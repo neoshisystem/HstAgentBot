@@ -435,11 +435,11 @@ configure_environment() {
     fi
 
     set_env_value V52_MIGRATIONS_ENABLED "1" "$env_file"
-    set_env_value V52_UI_ENABLED "1" "$env_file"
+    set_env_value V52_UI_ENABLED "0" "$env_file"
     set_env_value BUILD_COMMIT "$REPO_HEAD" "$env_file"
     chmod 0640 "$env_file"
     chown root:"$SERVICE_GROUP" "$env_file"
-    log ".env mode=0640 owner=root:$SERVICE_GROUP; v5.2 migrations/UI enabled"
+    log ".env mode=0640 owner=root:$SERVICE_GROUP; v5.2 migrations enabled; UI pending financial cutover"
 }
 
 
@@ -568,7 +568,7 @@ PY
     install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$INSTALL_DIR/backups"
     (
         cd "$INSTALL_DIR"
-        env V52_MIGRATIONS_ENABLED=1 V52_UI_ENABLED=1 "$VENV_DIR/bin/python" - <<'PY'
+        env V52_MIGRATIONS_ENABLED=1 V52_UI_ENABLED=0 "$VENV_DIR/bin/python" - <<'PY'
 import asyncio
 import config
 import database
@@ -581,7 +581,7 @@ async def bootstrap():
         me = await bot.get_me()
         result = database.bootstrap_v52_installation(
             bot_id=int(me.id), username=str(getattr(me, "username", "") or ""),
-            token=config.BOT_TOKEN,
+            token=config.BOT_TOKEN, offline_cutover=True,
         )
         print("v5.2 installation bootstrap PASS", result)
     finally:
@@ -723,7 +723,17 @@ main() {
     configure_environment
     prepare_runtime_paths
     run_project_tests
+    # The old workers must release the DB before the financial snapshot begins.
+    local unit_load
+    unit_load="$(systemctl show "$SERVICE_NAME.service" --property=LoadState --value)" ||
+        [[ "$unit_load" == "not-found" ]] || die "Cannot check service state before cutover"
+    case "$unit_load" in
+        not-found) ;;
+        loaded|masked) systemctl stop "$SERVICE_NAME.service" || die "Cannot stop service before cutover" ;;
+        *) die "Unknown service state before cutover: $unit_load" ;;
+    esac
     backup_existing_database
+    set_env_value V52_UI_ENABLED "1" "$INSTALL_DIR/.env"
     step 10 "Apply ownership, install hardened systemd unit, and start service"
     apply_permissions
     write_systemd_unit

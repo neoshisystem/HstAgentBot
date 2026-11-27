@@ -361,3 +361,167 @@ def test_opening_anchor_preserves_signed_debt(tmp_path, monkeypatch):
             ).fetchall() == pre_merchant_wallets
         finally:
             conn.close()
+
+
+@pytest.fixture
+def legacy_install_db(tmp_path, monkeypatch):
+    import base64
+    import sys
+    root = Path(__file__).resolve().parents[1]
+    helpers, db, _ = _load_helpers(root, monkeypatch, tmp_path)
+    monkeypatch.setitem(sys.modules, "database", db)
+    monkeypatch.setattr(db, "ADMIN_TELEGRAM_ID", 9090)
+    import identity_service
+    monkeypatch.setattr(sys.modules["config"], "ADMIN_TELEGRAM_ID", 9090)
+    monkeypatch.setattr(identity_service, "config", sys.modules["config"])
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", base64.urlsafe_b64encode(bytes(range(32))).decode())
+    with helpers.make_db(db, monkeypatch, tmp_path):
+        yield db
+
+
+@pytest.fixture
+def install_db(legacy_install_db, monkeypatch):
+    monkeypatch.setenv("V52_MIGRATIONS_ENABLED", "1")
+    legacy_install_db.init_db()
+    return legacy_install_db
+
+
+def _install(db, **kwargs):
+    return db.bootstrap_v52_installation(bot_id=77, username="fixture", token="fixture", **kwargs)
+
+
+def test_installation_rejects_uncut_legacy_data(install_db):
+    with install_db.get_db() as conn:
+        conn.execute("INSERT INTO user_wallets(user_id,balance_toman) VALUES(101,100000)")
+    with pytest.raises(BootstrapError, match="offline"):
+        _install(install_db)
+    with install_db.get_db() as conn:
+        assert not conn.execute("SELECT 1 FROM system_settings WHERE key='v52_ui_enabled' AND value='1'").fetchone()
+
+
+def test_offline_cutover_retry_and_reconciliation(install_db):
+    from financial_service import available_balance
+    from report_service import reconcile_balances
+    db = install_db
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO user_wallets(user_id,balance_toman) VALUES(101,100000),(102,30000)")
+        conn.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON financial_ledger
+            WHEN NEW.transaction_type='opening_anchor' AND NEW.user_id=102
+            BEGIN SELECT RAISE(ABORT,'injected opening failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="injected opening failure"):
+        _install(db, offline_cutover=True)
+    with db.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM financial_ledger").fetchone()[0] == 0
+        assert not conn.execute("SELECT 1 FROM system_settings WHERE key='v52.bootstrap.financial_cutoff'").fetchone()
+        assert not conn.execute("SELECT 1 FROM system_settings WHERE key='v52_ui_enabled' AND value='1'").fetchone()
+        conn.execute("DROP TRIGGER fail_second")
+    _install(db, offline_cutover=True)
+    with db.get_db() as conn:
+        anchors = list(map(tuple, conn.execute("SELECT id,business_key FROM financial_ledger ORDER BY id")))
+        assert available_balance(conn, "wallet:root:101") == 100000
+        assert reconcile_balances(conn=conn)["state"] == "matched"
+    _install(db)
+    with db.get_db() as conn:
+        assert anchors == list(map(tuple, conn.execute("SELECT id,business_key FROM financial_ledger ORDER BY id")))
+        conn.execute("UPDATE user_wallets SET balance_toman=99999 WHERE user_id=101")
+    with pytest.raises(BootstrapError, match="reconciliation"):
+        _install(db)
+
+
+def test_gate_rejects_unresolved_legacy_receipt_and_preserves_it(install_db):
+    db = install_db
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO payment_receipts(tracking_code,user_id,role,amount_toman) "
+                     "VALUES('old',101,'end_user',5000)")
+    with pytest.raises(BootstrapError, match="unresolved payment_receipts"):
+        _install(db, offline_cutover=True)
+    with db.get_db() as conn:
+        assert tuple(conn.execute("SELECT status,amount_toman FROM payment_receipts").fetchone()) == ("pending", 5000)
+        assert conn.execute("SELECT count(*) FROM financial_ledger").fetchone()[0] == 0
+        conn.execute("UPDATE payment_receipts SET status='rejected' WHERE tracking_code='old'")
+    _install(db, offline_cutover=True)
+
+
+def test_fresh_cutover_restart_and_corrupt_marker(install_db):
+    from bootstrap_v52 import require_financial_activation
+    db = install_db
+    with pytest.raises(BootstrapError, match="missing financial cutoff"):
+        db.set_setting("v52_ui_enabled", "1")
+    _install(db)
+    db.init_db()  # Install-time seed may add a native child under root.
+    _install(db)
+    with db.get_db() as conn:
+        require_financial_activation(conn)
+        conn.execute("UPDATE system_settings SET value='[]' WHERE key='v52.bootstrap.financial_cutoff'")
+    with db.get_db() as conn, pytest.raises(BootstrapError, match="invalid financial cutoff"):
+        require_financial_activation(conn)
+
+
+def test_upgrade_preserves_an_existing_empty_native_child_edge(install_db):
+    from bootstrap_v52 import require_financial_activation
+    db = install_db
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO representatives(rep_code,name,telegram_id,scope_filter) "
+                     "VALUES('root_admin_rep','root',9090,'')")
+        conn.execute("INSERT INTO representatives(id,rep_code,name,scope_filter) VALUES(202,'parent','parent','')")
+        conn.execute("INSERT INTO representatives(id,rep_code,name,scope_filter,parent_rep_id) "
+                     "VALUES(203,'child','child','',202)")
+        conn.execute("INSERT INTO rep_edges(parent_key,child_rep_id,billing_mode,started_at) "
+                     "VALUES('rep:202',203,'credit',100)")
+    with db.get_db() as conn:
+        child_edge = conn.execute("SELECT id,parent_key FROM rep_edges WHERE parent_key<>'root'").fetchone()
+        assert child_edge is not None
+    _install(db, offline_cutover=True)
+    with db.get_db() as conn:
+        require_financial_activation(conn)
+        anchor = conn.execute("SELECT merchant_key,balance_after FROM financial_ledger "
+                              "WHERE edge_id=? AND transaction_type='opening_anchor'", (child_edge[0],)).fetchone()
+        assert tuple(anchor) == (child_edge[1], 0)
+
+
+def test_missing_opening_blocks_restart_without_reanchoring(install_db):
+    db = install_db
+    _install(db)
+    with db.get_db() as conn:
+        conn.execute("UPDATE system_settings SET value=json_set(value,'$.anchor_count',7) "
+                     "WHERE key='v52.bootstrap.financial_cutoff'")
+        before = conn.execute("SELECT COUNT(*) FROM financial_ledger").fetchone()[0]
+    with pytest.raises(BootstrapError, match="counts do not match"):
+        _install(db, offline_cutover=True)
+    with db.get_db() as conn:
+        assert conn.execute("SELECT count(*) FROM financial_ledger").fetchone()[0] == before
+
+
+def test_upgrade_from_legacy_file_uses_signed_cache_and_skips_old_history(legacy_install_db, monkeypatch):
+    from financial_service import available_balance
+    from report_service import reconcile_balances
+    db = legacy_install_db
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO representatives(id,rep_code,name,scope_filter) VALUES(202,'seller','seller','')")
+        conn.execute("INSERT INTO user_wallets(user_id,balance_toman) VALUES(101,100000)")
+        conn.execute("UPDATE representatives SET balance_toman=-40000 WHERE id=202")
+        conn.execute("INSERT INTO financial_ledger(user_id,transaction_type,amount,balance_after,"
+                     "description,actor_id) VALUES(101,'credit',100000,100000,'legacy',9090)")
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='schema_migrations'").fetchone()
+    monkeypatch.setenv("V52_MIGRATIONS_ENABLED", "1")
+    db.init_db()
+    with pytest.raises(BootstrapError, match="offline"):
+        _install(db)
+    _install(db, offline_cutover=True)
+    with db.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 18
+        assert available_balance(conn, "wallet:root:101") == 100000
+        assert conn.execute("SELECT debt_toman FROM rep_edges WHERE child_rep_id=202").fetchone()[0] == -40000
+        assert conn.execute("SELECT COUNT(*) FROM financial_ledger WHERE ledger_scope='legacy'").fetchone()[0] == 1
+        assert reconcile_balances(conn=conn)["state"] == "matched"
+
+
+def test_unmarked_live_posting_cannot_be_turned_into_an_opening(install_db):
+    db = install_db
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO financial_ledger(user_id,transaction_type,amount,balance_after,description,"
+                     "actor_id,merchant_key,ledger_scope) VALUES(101,'credit',100,100,'v52',101,'root','wallet')")
+    with pytest.raises(BootstrapError, match="unmarked v5.2"):
+        _install(db, offline_cutover=True)
+    with db.get_db() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT transaction_type,amount FROM financial_ledger")] == [("credit", 100)]

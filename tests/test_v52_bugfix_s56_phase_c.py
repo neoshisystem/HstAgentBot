@@ -264,7 +264,7 @@ def test_the_setting_prompt_page_hides_the_raw_key(monkeypatch, tmp_path):
         body = message.edits[-1][0]
         assert "v52_ui_enabled" not in body
         assert "کلید سیستمی" not in body
-        assert "🟢 فعال (1)" in body
+        assert "🔴 غیرفعال (0)" in body
         assert service_errors_fa.is_persian(body)
 
 

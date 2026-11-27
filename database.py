@@ -153,7 +153,7 @@ DEFAULT_SETTINGS = [
     # the policy registry with a value only, so they used to reach the settings
     # centre with no Persian title and no explanation. Listing them here gives the
     # operator a readable name, a practical description and a readable value.
-    ("v52_ui_enabled", "1", "رابط کاربری نسخهٔ ۵.۲",
+    ("v52_ui_enabled", "0", "رابط کاربری نسخهٔ ۵.۲",
      "با فعال بودن (۱) منوها و صفحات نسخهٔ ۵.۲ — پروفایل ۳۶۰ درجه، فروشگاه دیجیتال، سطوح قیمت‌گذاری و وضعیت‌های پویا — نمایش داده می‌شود؛ با غیرفعال کردن (۰) رابط قدیمی برمی‌گردد"),
     ("v52_persona_switcher_enabled", "1", "جابه‌جایی بین میزکار مدیر کل، نمایندگی و کاربر",
      "با فعال بودن (۱) مدیر کل می‌تواند از منوی اصلی بین سه میزکار جابه‌جا شود؛ با غیرفعال کردن (۰) این دکمه‌ها پنهان می‌شوند"),
@@ -1258,7 +1258,7 @@ def _ensure_digital_category(conn, title: str) -> int:
     return int(cursor.lastrowid)
 
 
-def bootstrap_v52_installation(*, bot_id: int, username: str, token: str) -> dict:
+def bootstrap_v52_installation(*, bot_id: int, username: str, token: str, offline_cutover: bool = False) -> dict:
     """Idempotently seed v5.2 policies, the primary bot, root identity and default panel."""
     if isinstance(bot_id, bool) or not isinstance(bot_id, int) or bot_id <= 0:
         raise ValueError("Telegram getMe bot_id must be a positive integer")
@@ -1299,7 +1299,10 @@ def bootstrap_v52_installation(*, bot_id: int, username: str, token: str) -> dic
                     values[name] = ""
         return values
 
+    from bootstrap_v52 import prepare_financial_activation
+
     with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         seed_approved_policies(conn)
         seed_tier_defaults(conn)
         seed_feature_defaults(conn)
@@ -1406,6 +1409,7 @@ def bootstrap_v52_installation(*, bot_id: int, username: str, token: str) -> dic
 
         identity = identity_service.ensure_personal_identity(conn, root_id)
         profiles = bootstrap_profiles.backfill_profiles(conn)
+        prepare_financial_activation(conn, offline_cutover=offline_cutover, now=now)
         conn.execute(
             "INSERT INTO system_settings(key,value) VALUES('v52_ui_enabled','1') "
             "ON CONFLICT(key) DO UPDATE SET value='1'"
@@ -1541,6 +1545,12 @@ def set_setting(key: str, value, actor_id=0, actor_name="admin"):
         # makes every send target a chat that does not exist.
         str_val = str(normalize_group_chat_id(str_val))
     with get_db() as conn:
+        if key in {"v52_ui_enabled", "v52_multi_bot_enabled"} and str_val.lower() in {
+            "1", "true", "yes", "on", "enabled"
+        }:
+            from bootstrap_v52 import require_financial_activation
+            conn.execute("BEGIN IMMEDIATE")
+            require_financial_activation(conn)
         cur = conn.cursor()
         cur.execute("UPDATE system_settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?", (str_val, key))
         conn.commit()

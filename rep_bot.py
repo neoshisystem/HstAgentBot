@@ -1681,10 +1681,25 @@ def _v52_run_domain_verify(domain_id: int):
         return domain_service.verify_domain(conn, int(domain_id))
 
 
+def _legacy_only_runtime(context):
+    data = getattr(context, "bot_data", None)
+    if not data or not data.get("legacy_only"):
+        return False
+    if _runtime_flag("v52_ui_enabled"):
+        from bootstrap_v52 import require_financial_activation
+        with database.get_db() as conn:
+            require_financial_activation(conn)
+        data["legacy_only"] = False
+    return data["legacy_only"]
+
+
 async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     query = getattr(update, "callback_query", None)
     if query is None:
         return False
+    if _legacy_only_runtime(context):
+        await query.answer("بخش مالی نسخهٔ جدید هنوز فعال نشده است.", show_alert=True)
+        return True
     data, user = str(query.data or ""), update.effective_user
     selected_role = role or "user"
     if selected_role == "rep" and rep is None:
@@ -2968,6 +2983,12 @@ async def _submit_v52_order_receipt(update, context, role):
     attempt_id = state.get("v52_payment_attempt_id")
     if not attempt_id or not state.get("v52_payment_pending") or message is None or not message.photo:
         return False
+    if _legacy_only_runtime(context):
+        await message.reply_text(
+            "دریافت رسید برای سفارش نسخهٔ جدید هنوز فعال نشده است.",
+            reply_markup=build_receipt_navigation_keyboard(role),
+        )
+        return True
     if role not in {"end_user", "rep"} or database.is_user_blocked(user.id):
         await message.reply_text(
             "⛔️ ثبت رسید برای این نقش/حساب مجاز نیست.",
@@ -3011,6 +3032,8 @@ async def _submit_v52_order_receipt(update, context, role):
 
 
 async def _route_v52_fsm_text(update, context):
+    if _legacy_only_runtime(context):
+        return False
     user, chat, message = update.effective_user, update.effective_chat, update.message
     bot_api = getattr(context, "bot", None)
     if not all((user, chat, getattr(bot_api, "id", None), message)):
@@ -3404,6 +3427,8 @@ async def _route_v52_fsm_text(update, context):
     return True
 
 async def _route_v52_fsm_photo(update, context):
+    if _legacy_only_runtime(context):
+        return False
     user, chat, bot, message = update.effective_user, update.effective_chat, getattr(context, "bot", None), update.message
     if not all((user, chat, getattr(bot, "id", None), message, message.photo)):
         return False
@@ -7428,7 +7453,18 @@ async def _bootstrap_v52_startup(application: Application) -> None:
 
 def main():
     database.init_db()
-    if _runtime_flag("v52_multi_bot_enabled"):
+    multi_bot = _runtime_flag("v52_multi_bot_enabled")
+    # The single-bot migration path verifies (or initializes) the cutoff in post_init.
+    # Multi-bot and UI-only starts can bypass that hook.
+    migrate = config.read_v52_settings().migrations_enabled
+    ui_requested = _runtime_flag("v52_ui_enabled") or os.getenv("V52_UI_ENABLED", "").strip().lower() in {
+        "1", "true", "yes", "on", "enabled"
+    }
+    if multi_bot or (not migrate and ui_requested):
+        from bootstrap_v52 import require_financial_activation
+        with database.get_db() as conn:
+            require_financial_activation(conn)
+    if multi_bot:
         startup_sync = database.sync_all_active_reps_detailed()
         if startup_sync.get("status") != "success":
             logger.error("Initial panel-scoped database sync failed: %s", startup_sync.get("message"))
@@ -7457,6 +7493,7 @@ def main():
         asyncio.create_task(receipt_notification_worker(application))
 
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app.bot_data["legacy_only"] = not (migrate or ui_requested)
     _register_application_handlers(app)
     logger.info("Starting upgraded HstAgentBot polling with Watchdog...")
     # Never discard pending Telegram updates during startup.

@@ -99,3 +99,28 @@ def test_v12_minimal_inputs_and_v52_bootstrap_contract():
     assert 'database.bootstrap_v52_installation(' in source
     assert 'await bot.get_me()' in source
     assert '--service-name NAME' in source and '--advanced' in source
+
+
+def test_cutover_failure_keeps_rollout_off_and_prevents_restart(tmp_path):
+    # Run the real orchestration with all host operations replaced by recording stubs.
+    source = _installer_text().rsplit('parse_args "$@"', 1)[0]
+    stubs = """
+for action in print_banner require_root setup_logging_and_lock check_supported_os install_system_dependencies \
+    prompt_install_paths checkout_source verify_source_contract ensure_service_account configure_environment \
+    prepare_runtime_paths run_project_tests apply_permissions write_systemd_unit write_install_report print_summary sleep; do
+    eval "$action() { :; }"
+done
+backup_existing_database() { echo CUTOVER; return "$CUTOVER_RC"; }
+set_env_value() { echo "env $1 $2"; }
+systemctl() { if [[ $1 == show ]]; then echo loaded; else echo "systemctl $*"; fi; }
+main
+"""
+    for code in (1, 0):
+        run = subprocess.run(["bash", "-c", f"CUTOVER_RC={code}\n" + source + stubs],
+                             cwd=tmp_path, text=True, capture_output=True)
+        assert run.returncode == code
+        assert run.stdout.index("systemctl stop") < run.stdout.index("CUTOVER")
+        if code:
+            assert "systemctl restart" not in run.stdout and "env V52_UI_ENABLED 1" not in run.stdout
+        else:
+            assert run.stdout.index("CUTOVER") < run.stdout.index("env V52_UI_ENABLED 1") < run.stdout.index("systemctl restart")

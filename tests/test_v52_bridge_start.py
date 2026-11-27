@@ -153,3 +153,31 @@ def test_onboarding_and_single_scheduler(tmp_path, monkeypatch):
             "watchdog_worker(primary_app)"
         ) == 1
         assert not Path(sentinel).exists()
+
+
+def test_unadmitted_runtime_stops_before_sync_or_polling(tmp_path, monkeypatch):
+    import pytest
+    from bootstrap_v52 import BootstrapError
+    root = Path(__file__).resolve().parents[1]
+    helper = _load(Path(__file__).with_name("v52_helpers.py"), "_cutoff_runtime_helpers", monkeypatch)
+    db, _ = helper.load_database_module(root, monkeypatch, tmp_path)
+    with helper.make_db(db, monkeypatch, tmp_path):
+        monkeypatch.setattr(rep_bot, "database", db)
+        monkeypatch.setattr(rep_bot.config, "read_v52_settings",
+                            lambda: SimpleNamespace(migrations_enabled=False))
+        for multi in (False, True):
+            monkeypatch.setattr(rep_bot, "_runtime_flag", lambda key: multi and key == "v52_multi_bot_enabled")
+            monkeypatch.setenv("V52_UI_ENABLED", "0" if multi else "1")
+            with pytest.raises(BootstrapError, match="missing financial cutoff"):
+                rep_bot.main()
+
+
+def test_stale_v52_button_in_legacy_runtime_is_refused(monkeypatch):
+    from unittest.mock import AsyncMock
+    answer = AsyncMock()
+    update = SimpleNamespace(callback_query=SimpleNamespace(data="v52:user:checkout", answer=answer))
+    ctx = SimpleNamespace(bot_data={"legacy_only": True})
+    monkeypatch.setattr(rep_bot, "_runtime_flag", lambda key: False)
+    assert asyncio.run(rep_bot._dispatch_v52_callback(update, ctx))
+    answer.assert_awaited_once()
+    assert answer.await_args.kwargs["show_alert"]
