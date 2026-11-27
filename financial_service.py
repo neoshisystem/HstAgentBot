@@ -57,13 +57,38 @@ def _active_holds(conn: sqlite3.Connection, source_key: str) -> int:
     ).fetchone()[0])
 
 
+def _ledger_balance(
+    conn: sqlite3.Connection, source_filter: str, parameters: dict, *, scope: str, increase: str
+) -> int:
+    # The two callers supply fixed SQL predicates. Both reads share one SQLite snapshot.
+    row = conn.execute(
+        f"""
+        WITH opening AS (
+            SELECT id, balance_after FROM financial_ledger
+            WHERE {source_filter} AND ledger_scope=:scope AND transaction_type='opening_anchor'
+            ORDER BY id DESC LIMIT 1
+        )
+        SELECT COALESCE((SELECT balance_after FROM opening), 0)
+             + COALESCE(SUM(CASE WHEN transaction_type=:increase THEN amount ELSE -amount END), 0)
+        FROM financial_ledger
+        WHERE {source_filter} AND transaction_type IN ('debit','credit')
+          AND id > COALESCE((SELECT id FROM opening), 0)
+          AND (ledger_scope=:scope OR (ledger_scope='legacy' AND NOT EXISTS (SELECT 1 FROM opening)))
+        """,
+        {**parameters, "scope": scope, "increase": increase},
+    ).fetchone()
+    return int(row[0])
+
+
 def _wallet_balance(conn: sqlite3.Connection, merchant_key: str, user_tg_id: int) -> int:
-    return int(conn.execute(
-        "SELECT COALESCE(SUM(CASE transaction_type "
-        "WHEN 'credit' THEN amount WHEN 'debit' THEN -amount ELSE 0 END),0) "
-        "FROM financial_ledger WHERE user_id=? AND merchant_key=? AND edge_id IS NULL",
-        (user_tg_id, merchant_key),
-    ).fetchone()[0])
+    return _ledger_balance(
+        conn, "merchant_key=:merchant AND user_id=:user AND edge_id IS NULL",
+        {"merchant": merchant_key, "user": user_tg_id}, scope="wallet", increase="credit",
+    )
+
+
+def _edge_debt(conn: sqlite3.Connection, edge_id: int) -> int:
+    return _ledger_balance(conn, "edge_id=:edge", {"edge": edge_id}, scope="edge", increase="debit")
 
 
 def available_balance(conn: sqlite3.Connection, source_key: str) -> int | None:
@@ -103,12 +128,7 @@ def available_balance(conn: sqlite3.Connection, source_key: str) -> int | None:
     limit = int(edge[1])
     if limit < 0:
         raise FinancialSourceError("credit limit cannot be negative")
-    debt = int(conn.execute(
-        "SELECT COALESCE(SUM(CASE transaction_type "
-        "WHEN 'debit' THEN amount WHEN 'credit' THEN -amount ELSE 0 END),0) "
-        "FROM financial_ledger WHERE edge_id=?",
-        (edge_id,),
-    ).fetchone()[0])
+    debt = _edge_debt(conn, edge_id)
     held = _active_holds(conn, source_key)
     if mode == "credit":
         if limit == 0:
@@ -227,16 +247,6 @@ def _require_transaction(conn: sqlite3.Connection) -> None:
         raise FinancialError("financial posting must run inside the caller transaction")
 
 
-def _edge_debt(conn: sqlite3.Connection, edge_id: int) -> int:
-    row = conn.execute(
-        "SELECT COALESCE(SUM(CASE transaction_type "
-        "WHEN 'debit' THEN amount WHEN 'credit' THEN -amount ELSE 0 END),0) "
-        "FROM financial_ledger WHERE edge_id=?",
-        (edge_id,),
-    ).fetchone()
-    return int(row[0])
-
-
 def post_entry(
     conn: sqlite3.Connection,
     *,
@@ -338,12 +348,19 @@ def _sync_projection_cache(
         if user_id is None:
             raise FinancialError("wallet projection requires user_id")
         balance = _wallet_balance(conn, merchant_key, user_id)
-        conn.execute(
-            "INSERT INTO user_wallets(user_id,balance_toman,updated_at) "
-            "VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(user_id) DO UPDATE SET "
-            "balance_toman=excluded.balance_toman,updated_at=CURRENT_TIMESTAMP",
-            (user_id, balance),
-        )
+        if merchant_key == "root":
+            conn.execute(
+                "INSERT INTO user_wallets(user_id,balance_toman,updated_at) "
+                "VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(user_id) DO UPDATE SET "
+                "balance_toman=excluded.balance_toman,updated_at=CURRENT_TIMESTAMP",
+                (user_id, balance),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO merchant_wallets(merchant_key,user_tg_id,balance_toman) VALUES(?,?,?) "
+                "ON CONFLICT(merchant_key,user_tg_id) DO UPDATE SET balance_toman=excluded.balance_toman",
+                (merchant_key, user_id, balance),
+            )
         return balance
     if ledger_scope == "edge":
         if edge_id is None:

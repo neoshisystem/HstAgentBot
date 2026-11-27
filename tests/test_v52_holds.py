@@ -231,3 +231,32 @@ def test_atomic_chain_and_double_spend(tmp_path, monkeypatch):
         assert Path(sentinel) != Path(db_path)
 
     assert network_attempts == []
+
+
+def test_wallet_cutoff_is_local_to_merchant_and_owner(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    helpers = _load_helpers()
+    database, _ = helpers.load_database_module(root, monkeypatch, tmp_path)
+    with helpers.make_db(database, monkeypatch, tmp_path):
+        with database.get_db() as conn:
+            apply_migrations(conn, root / "migrations", now=100)
+            helpers.seed_actor(database)
+            conn.executemany(
+                "INSERT INTO financial_ledger(user_id,merchant_key,ledger_scope,transaction_type,"
+                "amount,balance_after,description,actor_id) VALUES(?,?,?,?,?,?,'fixture',101)",
+                [
+                    (101, "root", "legacy", "credit", 40_000, 40_000),
+                    (101, "root", "wallet", "credit", 60_000, 100_000),
+                    (101, "root", "wallet", "opening_anchor", 100_000, 100_000),
+                    (101, "root", "wallet", "credit", 10_000, 110_000),
+                    (101, "root", "wallet", "debit", 3_000, 107_000),
+                    (101, "root", "legacy", "credit", 1_000, 1_000),
+                    (101, "rep:202", "wallet", "opening_anchor", 700, 700),
+                    (102, "root", "legacy", "credit", 500, 500),
+                    (102, "root", "wallet", "debit", 40, 460),
+                ],
+            )
+            assert available_balance(conn, "wallet:root:101") == 107_000
+            assert available_balance(conn, "wallet:rep:202:101") == 700
+            assert available_balance(conn, "wallet:root:102") == 460
+            assert available_balance(conn, "wallet:root:103") == 0
