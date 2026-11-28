@@ -194,6 +194,24 @@ def _map_reserved_packages(conn: sqlite3.Connection, default_panel_id: int) -> i
     return mapped
 
 
+def seed_default_panel_offers(conn, panel_id):
+    """Supply initial offers once, preserving explicit policies and removals on retry."""
+    marker = conn.execute(
+        "INSERT INTO system_settings(key,value) VALUES('v52.seed.initial_panel_offers','1') "
+        "ON CONFLICT(key) DO NOTHING"
+    )
+    if not marker.rowcount or conn.execute(
+        "SELECT 1 FROM system_settings WHERE key='v52.bootstrap.financial_admission'"
+    ).fetchone():
+        return 0
+    return conn.execute(
+        "INSERT INTO plan_panels(plan_code,panel_id,allowed) "
+        "SELECT p.plan_code,?,1 FROM pricing_plans p "
+        "WHERE NOT EXISTS (SELECT 1 FROM plan_panels b WHERE b.plan_code=p.plan_code) "
+        "ON CONFLICT DO NOTHING", (panel_id,)
+    ).rowcount
+
+
 def bootstrap_legacy_panel(conn, panel_spec, now):
     """Map only legacy, unscoped data to one validated default panel.
 
@@ -210,12 +228,7 @@ def bootstrap_legacy_panel(conn, panel_spec, now):
             "WHERE panel_id IS NULL",
             (panel_id,),
         )
-        conn.execute(
-            "INSERT INTO plan_panels(plan_code,panel_id,allowed) "
-            "SELECT plan_code,?,1 FROM pricing_plans WHERE 1 "
-            "ON CONFLICT DO NOTHING",
-            (panel_id,),
-        )
+        seed_default_panel_offers(conn, panel_id)
         mapped_reservations = _map_reserved_packages(conn, panel_id)
         return {
             "panel_id": panel_id,

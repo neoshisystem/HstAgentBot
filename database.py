@@ -853,19 +853,18 @@ def init_db():
                     rep_info["scope_filter"]
                 ))
             
-        # Seed default pricing plans
-        for p in DEFAULT_PLANS:
-            cur.execute("""
-            INSERT INTO pricing_plans (plan_code, name, gb, days, rep_price, user_price, is_quick, sort_order)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(plan_code) DO UPDATE SET
-                name = excluded.name,
-                gb = excluded.gb,
-                days = excluded.days,
-                is_quick = excluded.is_quick,
-                sort_order = excluded.sort_order
-            """, p)
-            
+        seed_plans = cur.execute(
+            "INSERT INTO system_settings(key,value) VALUES('v52.seed.initial_pricing_plans','1') "
+            "ON CONFLICT(key) DO NOTHING"
+        )
+        if seed_plans.rowcount:
+            cur.executemany("""
+                INSERT INTO pricing_plans
+                    (plan_code,name,gb,days,rep_price,user_price,is_quick,sort_order)
+                VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(plan_code) DO NOTHING
+            """, DEFAULT_PLANS)
+
         conn.commit()
 
         # Versioned schema rollout is opt-in.  The legacy schema transaction
@@ -892,12 +891,12 @@ def init_db():
         import inventory_import_service
         inventory_import_service.ensure_staging_table(conn)
         ensure_product_usage_guide_column(conn)
-        # Plan catalogue, tier price matrix and the staging sample ecosystem. All
-        # three are idempotent, so a restart repairs a partially provisioned
-        # database without ever rewriting an operator's own rows.
         ensure_plan_catalog_schema(conn)
         ensure_tier_plan_prices_table(conn)
-        _seed_default_sample_ecosystem(conn)
+        if os.getenv("HSTAGENTBOT_SEED_STAGING_SAMPLES", "").strip().lower() in {
+            "1", "true", "yes", "on"
+        }:
+            _seed_default_sample_ecosystem(conn)
         conn.commit()
 
 
@@ -996,16 +995,7 @@ def ensure_tier_plan_prices_table(conn) -> None:
 
 
 def _seed_default_sample_ecosystem(conn) -> dict:
-    """Seed the staging ecosystem once, without ever clobbering operator data.
-
-    This installation is an active staging deployment where the super admin
-    exercises all four hierarchy levels (super admin, master rep, sub-rep, end
-    user). An empty catalogue makes the store, the tariff matrix and the tier
-    ladder untestable, so a realistic sample is created — but only where nothing
-    exists yet. Every statement is an ``INSERT ... ON CONFLICT DO NOTHING`` or is
-    guarded by a ``COUNT(*)``, so a restart never rewrites an operator's edit and
-    a restored backup is never re-seeded.
-    """
+    """Provision fixtures for an explicitly selected staging environment."""
     seeded = {"plan_categories": 0, "plan_links": 0, "plan_panels": 0,
               "tiers": 0, "tier_plan_prices": 0, "store_products": 0,
               "store_inventory": 0, "coupons": 0, "sub_reps": 0}
@@ -1044,43 +1034,12 @@ def _seed_default_sample_ecosystem(conn) -> dict:
         )
         seeded["plan_links"] += 1
 
-    # 2. Default plan -> default panel binding.
-    #
-    # ``bootstrap_v52_installation`` writes one ``plan_panels`` row per plan for
-    # the default panel through ``fill_required``, which supplies ``0`` for the
-    # NOT NULL integer ``allowed`` column. The result is an explicit *denial* of
-    # every plan on the only active panel, so ``eligibility_service`` refuses every
-    # sale and ``panel_provisioning_service`` falls back to the unscoped list. The
-    # repair below is deliberately narrow: it only touches a seeded plan that has
-    # no allowed panel anywhere, which is exactly the state the bootstrap creates
-    # and never the state an operator reaches on purpose (a deliberate withdrawal
-    # uses ``sale_status``/``is_active``).
     if _table_present(conn, "plan_panels") and _table_present(conn, "panels"):
-        default_panel = conn.execute(
-            "SELECT id FROM panels WHERE is_default=1 ORDER BY id LIMIT 1").fetchone()
-        if default_panel is None:
-            default_panel = conn.execute(
-                "SELECT id FROM panels WHERE lifecycle='active' ORDER BY id LIMIT 1").fetchone()
-        if default_panel is not None:
-            panel_id = int(default_panel["id"])
-            for plan_code, _name, _gb, _days, _rep, _user, _quick, _order in DEFAULT_PLANS:
-                any_allowed = conn.execute(
-                    "SELECT 1 FROM plan_panels WHERE plan_code=? AND allowed=1 LIMIT 1",
-                    (plan_code,),
-                ).fetchone()
-                if any_allowed is not None:
-                    continue
-                cursor = conn.execute(
-                    "UPDATE plan_panels SET allowed=1 WHERE plan_code=? AND panel_id=? AND allowed=0",
-                    (plan_code, panel_id),
-                )
-                if cursor.rowcount != 1:
-                    cursor = conn.execute(
-                        "INSERT INTO plan_panels(plan_code,panel_id,allowed) VALUES(?,?,1) "
-                        "ON CONFLICT(plan_code,panel_id) DO NOTHING",
-                        (plan_code, panel_id),
-                    )
-                seeded["plan_panels"] += max(cursor.rowcount, 0)
+        from bootstrap_v52 import seed_default_panel_offers
+
+        panel = conn.execute("SELECT id FROM panels WHERE is_default=1").fetchone()
+        if panel is not None:
+            seeded["plan_panels"] = seed_default_panel_offers(conn, int(panel["id"]))
 
     # 3. Default tier ladder. A tier that already exists is left alone unless it
     #    is *provably untouched*: every configurable field still sits at its zero

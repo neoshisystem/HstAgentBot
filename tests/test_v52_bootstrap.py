@@ -566,3 +566,42 @@ def test_unresolved_reservation_activation_lock_blocks_cutover(install_db):
                      "VALUES('reservation-activation:10','fixture',1)")
     with pytest.raises(BootstrapError, match="operation_locks"):
         _install(install_db, offline_cutover=True)
+
+
+def test_restart_preserves_operator_tariffs_and_offer_rules(install_db):
+    db = install_db
+    panel = _install(db)["default_panel_id"]
+    with db.get_db() as conn:
+        conn.execute("UPDATE pricing_plans SET name='edited',gb=31,days=19,is_quick=0,sort_order=88 "
+                     "WHERE plan_code='20gb_30d'")
+        conn.execute("UPDATE plan_panels SET allowed=0 WHERE plan_code='20gb_30d' AND panel_id=?", (panel,))
+        conn.execute("DELETE FROM plan_panels WHERE plan_code='30gb_30d'")
+        conn.execute("DELETE FROM plan_panels WHERE plan_code='10gb_30d'")
+        conn.execute("DELETE FROM pricing_plans WHERE plan_code='10gb_30d'")
+    db.init_db()
+    _install(db)
+    with db.get_db() as conn:
+        plan = conn.execute("SELECT name,gb,days,is_quick,sort_order FROM pricing_plans "
+                            "WHERE plan_code='20gb_30d'").fetchone()
+        assert tuple(plan) == ("edited", 31, 19, 0, 88)
+        assert conn.execute("SELECT allowed FROM plan_panels WHERE plan_code='20gb_30d' AND panel_id=?",
+                            (panel,)).fetchone()[0] == 0
+        assert conn.execute("SELECT 1 FROM plan_panels WHERE plan_code='30gb_30d'").fetchone() is None
+        assert conn.execute("SELECT 1 FROM pricing_plans WHERE plan_code='10gb_30d'").fetchone() is None
+
+
+def test_startup_sample_data_requires_explicit_staging_opt_in(install_db, monkeypatch):
+    db = install_db
+    monkeypatch.delenv("HSTAGENTBOT_SEED_STAGING_SAMPLES", raising=False)
+    _install(db)
+    db.init_db()
+    with db.get_db() as conn:
+        for table in ("digital_products", "digital_inventory", "coupons"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        assert conn.execute("SELECT 1 FROM representatives WHERE rep_code=?",
+                            (db.SAMPLE_SUB_REP_CODE,)).fetchone() is None
+    monkeypatch.setenv("HSTAGENTBOT_SEED_STAGING_SAMPLES", "1")
+    db.init_db()
+    with db.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM digital_products").fetchone()[0] > 0
+        assert conn.execute("SELECT COUNT(*) FROM coupons").fetchone()[0] == 1

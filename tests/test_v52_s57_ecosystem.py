@@ -755,23 +755,12 @@ def test_the_sample_ecosystem_is_seeded_once_and_never_clobbers_operator_data(mo
         assert counts["tier_prices"] == len(database.DEFAULT_TIER_PLAN_PRICES)
 
 
-def test_the_seed_repairs_the_bootstrap_plan_panel_denial(monkeypatch, tmp_path):
-    """``fill_required`` wrote ``allowed=0``; a seeded plan must be sellable again."""
+def test_the_seed_preserves_explicit_denials_even_without_an_alternate_panel(monkeypatch, tmp_path):
     with _ecosystem_db(monkeypatch, tmp_path, filename="s57-seed-panels.sqlite3"):
         with database.get_db() as conn:
-            # The bootstrap's denial of every default plan on the only active panel
-            # is repaired by the seed.
             assert conn.execute(
                 "SELECT allowed FROM plan_panels WHERE plan_code='20gb_30d' AND panel_id=1"
             ).fetchone()[0] == 1
-            # A plan that some other panel already serves keeps its explicit denial:
-            # the repair only touches a plan with no allowed panel anywhere.
-            conn.execute(
-                "INSERT OR IGNORE INTO panels(id,panel_code,name,panel_type,lifecycle,is_default) "
-                "VALUES(9,'s57-seed-p9','پنل ۹','3x-ui','active',0)")
-            conn.execute(
-                "INSERT INTO plan_panels(plan_code,panel_id,allowed) VALUES('30gb_30d',9,1) "
-                "ON CONFLICT(plan_code,panel_id) DO UPDATE SET allowed=1")
             conn.execute(
                 "UPDATE plan_panels SET allowed=0 WHERE plan_code='30gb_30d' AND panel_id=1")
             conn.commit()
