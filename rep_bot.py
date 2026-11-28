@@ -388,7 +388,12 @@ async def _run_multi_bot_runtime():
         asyncio.create_task(receipt_notification_worker(primary_app), name="central-receipt-outbox"),
         asyncio.create_task(backup_document_worker(primary_app), name="central-backup-outbox"),
         asyncio.create_task(account_rotation_worker(), name="central-account-rotation"),
+        asyncio.create_task(paid_renewal_worker(), name="central-paid-renewal"),
     ]
+    workers.extend(
+        asyncio.create_task(paid_renewal_notice_worker(app), name=f"paid-renewal-notices-{bot_id}")
+        for bot_id, app in runtime["applications"].items()
+    )
     try:
         await asyncio.Event().wait()
     finally:
@@ -2881,8 +2886,17 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "preview_buy":
                 page = _v52_quote_page(ctx, persona, plan_code=str(params["plan_code"]), account_id=None)
             elif name == "preview_renew":
-                page = _v52_quote_page(ctx, persona, plan_code=str(params["plan_code"]),
-                                       account_id=int(params["account_id"]))
+                plan_code = str(params["plan_code"])
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("اجرای تمدید روی پنل در حال حاضر آماده نیست.")
+                plan = _load_plan(plan_code)
+                if plan is None or not plan["is_active"]:
+                    raise ValueError("تعرفهٔ فعال تمدید یافت نشد.")
+                preview_text, preview_markup = await _create_v52_renewal_checkout(
+                    user, selected_role, rep, {"id": int(params["account_id"])},
+                    plan["gb"], plan["days"], plan_code, int(ctx["bot_id"]),
+                )
+                page = {"text": preview_text, "reply_markup": preview_markup}
             elif name == "show_renewal_menu":
                 page = _v52_show_renewal_menu(ctx, persona, int(params["account_id"]))
             elif name == "begin_order":
@@ -4862,12 +4876,27 @@ async def _create_v52_renewal_checkout(
         raise ValueError("حساب فاقد اتصال یکتای پنل است؛ عملیات انجام نشد.")
     if str(binding.get("lifecycle") or "") not in {"active", "capacity"}:
         raise ValueError("چرخه عمر پنل اجازه تمدید را نمی‌دهد.")
+    if str(binding.get("panel_type") or "").lower().replace("_", "-") not in {"3x-ui", "3xui", "xui"}:
+        raise ValueError("تمدید خودکار برای این نوع پنل آماده نیست.")
 
+    from access_service import authorize_account
+    from eligibility_service import can_renew_existing
+    if not authorize_account({"actor_tg_id": user.id}, account_id, "renew"):
+        raise PermissionError("اختیار تمدید این حساب وجود ندارد.")
+    with database.get_db() as conn:
+        if not can_renew_existing(
+            conn, panel_id=int(binding["panel_id"]), actor_type="rep" if role == "rep" else "end_user",
+            rep_id=rep.get("id") if isinstance(rep, dict) else None,
+        ):
+            raise PermissionError("شرایط فعلی پنل اجازهٔ تمدید این حساب را نمی‌دهد.")
     adapter = database.get_panel_adapter_for_account(account_id)
     lookup = await adapter.get_client(str(binding["email"]))
     if getattr(lookup, "state", None) != "found" or getattr(lookup, "client", None) is None:
         raise ValueError("وضعیت فعلی حساب از پنل قابل تأیید نیست.")
     current = lookup.client
+    if current.ref[:2] != (account_id, int(binding["panel_id"])) \
+            or current.ref[2].casefold() != str(binding["email"]).casefold():
+        raise ValueError("پاسخ پنل به این حساب متصل نیست.")
 
     from renewal_calculator import calculate_renewal
     from pricing_service import price_chain
@@ -4889,13 +4918,14 @@ async def _create_v52_renewal_checkout(
     }
     if current.quota_mode != "finite" or current.time_mode != "dated":
         raise ValueError("حالت حجم/زمان پنل برای تمدید خودکار پشتیبانی‌شده نیست.")
+    if type(current.enabled) is not bool or not current.subscription_id or not current.credential_revision:
+        raise ValueError("وضعیت و هویت اتصال حساب برای تمدید قابل تأیید نیست.")
 
     remaining_bytes = max(int(current.quota_bytes or 0) - int(current.used_bytes or 0), 0)
     remaining_days = max(int(current.expires_at or now) - now, 0) / 86400
-    modes = database.get_account_renewal_modes(str(binding["account_code"]), int(user.id))
     rollover_gb = database.get_setting("rollover_max_gb", default=2.0, cast_type=float)
     rollover_days = database.get_setting("rollover_max_days", default=2.0, cast_type=float)
-    if root_personal or not bool(modes.get("rollover_enabled")):
+    if root_personal or not bool(binding["rollover_enabled"]):
         method = "reset_volume_time"
     elif remaining_bytes <= int(float(rollover_gb) * (1024 ** 3)) and remaining_days <= float(rollover_days):
         method = "add_both"
@@ -4950,6 +4980,9 @@ async def _create_v52_renewal_checkout(
                 "before": before, "after": public_after,
                 "renewal_method": method, "days": int(days),
                 "plan_quota_bytes": plan_bytes,
+                "account_revision": int(binding["revision"]),
+                "acl_revision": int(binding["acl_revision"]),
+                "panel_revision": int(binding["panel_revision"]),
             },
             price_edges=list(pricing["price_edges"]),
             account_id=account_id, plan_code=plan_code,
@@ -7546,6 +7579,28 @@ async def account_rotation_worker():
         await asyncio.sleep(5)
 
 
+async def paid_renewal_worker():
+    from paid_renewal import process_pending
+
+    while True:
+        try:
+            await asyncio.to_thread(process_pending)
+        except Exception as exc:
+            logger.warning("Paid renewal cycle failed: %s", type(exc).__name__)
+        await asyncio.sleep(5)
+
+
+async def paid_renewal_notice_worker(application: Application):
+    from paid_renewal_delivery import deliver_pending
+
+    while True:
+        try:
+            await deliver_pending(application.bot)
+        except Exception as exc:
+            logger.warning("Paid renewal delivery failed: %s", type(exc).__name__)
+        await asyncio.sleep(5)
+
+
 
 async def _sync_v52_forum_topics(bot_api, bot_id: int, group_chat_id: int, *, owner_key: str = "root") -> dict:
     """Bridge synchronous forum_manager calls to the async Telegram Bot API."""
@@ -7645,6 +7700,8 @@ def main():
         asyncio.create_task(receipt_notification_worker(application))
         asyncio.create_task(backup_document_worker(application))
         asyncio.create_task(account_rotation_worker())
+        asyncio.create_task(paid_renewal_worker())
+        asyncio.create_task(paid_renewal_notice_worker(application))
 
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     _register_application_handlers(app)

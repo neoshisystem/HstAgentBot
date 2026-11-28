@@ -3048,7 +3048,8 @@ def get_account_panel_binding(*, account_id=None, email=None, account_code=None)
         if account_id is not None:
             rows = conn.execute(
                 "SELECT a.id,a.panel_id,a.email,a.account_code,a.rep_id,a.owner_tg_id,"
-                "a.seller_key,a.is_personal_use,a.revision,p.lifecycle "
+                "a.seller_key,a.is_personal_use,a.revision,a.acl_revision,a.rollover_enabled,p.lifecycle,"
+                "p.revision AS panel_revision,p.panel_type "
                 "FROM accounts a LEFT JOIN panels p ON p.id=a.panel_id "
                 "WHERE a.id=? AND a.deleted_at IS NULL",
                 (int(account_id),),
@@ -3060,7 +3061,8 @@ def get_account_panel_binding(*, account_id=None, email=None, account_code=None)
                 return None
             rows = conn.execute(
                 "SELECT a.id,a.panel_id,a.email,a.account_code,a.rep_id,a.owner_tg_id,"
-                "a.seller_key,a.is_personal_use,a.revision,p.lifecycle "
+                "a.seller_key,a.is_personal_use,a.revision,a.acl_revision,a.rollover_enabled,p.lifecycle,"
+                "p.revision AS panel_revision,p.panel_type "
                 "FROM accounts a LEFT JOIN panels p ON p.id=a.panel_id "
                 "WHERE a.deleted_at IS NULL AND "
                 "(LOWER(a.email)=? OR LOWER(a.account_code)=?) ORDER BY a.id",

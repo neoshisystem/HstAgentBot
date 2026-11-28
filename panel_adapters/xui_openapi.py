@@ -907,7 +907,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("unknown", {"stage": "normalization"})
 
 
-    async def extend_client(self, email: str, renewal_result: Mapping[str, Any], operation_id: str) -> MutationResult:
+    async def extend_client(
+        self, email: str, renewal_result: Mapping[str, Any], operation_id: str, *,
+        expected_before: Mapping[str, Any] | None = None,
+        before_write: Callable[[], bool] | None = None,
+    ) -> MutationResult:
         """Apply an approved renewal target, resetting counters only when required.
 
         A reset is independently read back before the replacement update. Any
@@ -925,6 +929,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
         try:
             before = self._canonical(wire)
+            if expected_before is not None and any(
+                getattr(before, key, None) != value for key, value in expected_before.items()
+            ):
+                return MutationResult("definite_failure", {"network_call_made": False})
             if before.used_bytes is None:
                 return MutationResult("unknown", {"stage": "pre_read", "reason": "usage_unavailable"})
 
@@ -952,6 +960,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
 
             expected_enabled = before.enabled
             if reset_needed:
+                if before_write is not None and not before_write():
+                    return MutationResult("definite_failure", {"network_call_made": False})
                 reset = await self._request(
                     "POST", f"clients/resetTraffic/{quote(email, safe='')}"
                 )
@@ -999,6 +1009,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
 
             payload["totalGB"] = panel_quota
             payload["expiryTime"] = panel_expiry
+            if before_write is not None and not before_write():
+                if reset_needed:
+                    return MutationResult("unknown", {"reason": "scope_changed_after_reset"})
+                return MutationResult("definite_failure", {"network_call_made": False})
             sent = await self._post_full_client(email, payload)
             if not self._api_ok(sent):
                 return MutationResult(self._update_failure_state(sent), {
