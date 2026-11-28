@@ -95,7 +95,8 @@ def test_v12_minimal_inputs_and_v52_bootstrap_contract():
     source = _installer_text()
     assert 'Report supergroup ID [$main_group_id; 0 to disable]' in source
     assert 'V52_MIGRATIONS_ENABLED "1"' in source
-    assert 'V52_UI_ENABLED "1"' in source
+    assert 'V52_UI_ENABLED "0"' in source
+    assert 'V52_UI_ENABLED "1"' not in source
     assert 'database.bootstrap_v52_installation(' in source
     assert 'await bot.get_me()' in source
     assert '--service-name NAME' in source and '--advanced' in source
@@ -124,7 +125,8 @@ main
         if code:
             assert "systemctl restart" not in run.stdout and "env V52_UI_ENABLED 1" not in run.stdout
         else:
-            assert run.stdout.index("CUTOVER") < run.stdout.index("env V52_UI_ENABLED 1") < run.stdout.index("systemctl restart")
+            assert run.stdout.index("CUTOVER") < run.stdout.index("systemctl restart")
+            assert "env V52_UI_ENABLED 1" not in run.stdout
 
 
 def test_existing_checkout_stops_service_before_writing_source(tmp_path):

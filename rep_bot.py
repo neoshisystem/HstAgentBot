@@ -309,6 +309,7 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 def _register_application_handlers(application: Application, bot_id: int | None = None):
     """Attach the exact same command/message/callback surface to each isolated bot."""
+    application.bot_data["enforce_v52_readiness"] = True
     application.add_handler(CommandHandler("start", start_cmd))
     application.add_handler(CommandHandler("admin", start_cmd))
     application.add_handler(CommandHandler("panel", start_cmd))
@@ -408,7 +409,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _cleanup_deposit_amount_prompt(context, chat.id)
     _reset_all_conversation_states(user.id, _bot_id_of(context), context)
 
-    if _runtime_flag("v52_multi_bot_enabled") and chat and chat.type == "private":
+    if (_runtime_flag("v52_multi_bot_enabled") and chat and chat.type == "private"
+            and (not getattr(context, "bot_data", {}).get("enforce_v52_readiness")
+                 or database.v52_feature_available("multibot"))):
         try:
             role, rep = _onboard_v52_start(user, int(context.bot.id))
         except Exception:
@@ -1480,7 +1483,7 @@ def _v52_apply_bot_action(conn, action: str, row, nonce: str, now: int):
         conn, actor_tg_id=actor_id, bot_id=bot_id, nonce=str(nonce), now=now)
 
 
-def _v52_consume_confirmation(ctx, persona: str, nonce: str):
+def _v52_consume_confirmation(ctx, persona: str, nonce: str, *, context=None):
     """CAS-consume a confirmation and run the transition it is bound to.
 
     The bot-lifecycle actions are performed here rather than merely recorded: the
@@ -1495,6 +1498,13 @@ def _v52_consume_confirmation(ctx, persona: str, nonce: str):
         return render_error("این درخواست تأیید وجود ندارد یا منقضی شده است.", persona=persona,
                             parent_callback="v52:home:" + persona)
     action = str(row["action"])
+    feature = {
+        "rotate_connection_credentials": "uuid_disconnect",
+        "rotate_subscription_url": "preview",
+    }.get(action, "multibot" if action in _BOT_LIFECYCLE_ACTIONS else "corefinance")
+    if _v52_feature_is_blocked(context, feature):
+        return render_error("این قابلیت در حال حاضر آمادهٔ استفاده نیست.", persona=persona,
+                            parent_callback="v52:home:" + persona)
     now = int(time.time())
     applied, result = None, None
     try:
@@ -1683,7 +1693,7 @@ def _v52_run_domain_verify(domain_id: int):
 
 def _legacy_only_runtime(context):
     data = getattr(context, "bot_data", None)
-    if not data or not data.get("legacy_only"):
+    if not data or data.get("enforce_v52_readiness") or not data.get("legacy_only"):
         return False
     if _runtime_flag("v52_ui_enabled"):
         from bootstrap_v52 import require_financial_activation
@@ -1693,14 +1703,64 @@ def _legacy_only_runtime(context):
     return data["legacy_only"]
 
 
+def _v52_route_feature(route):
+    key = route.removeprefix("v52:").split(":", 1)[0]
+    if key in {"ops", "reconcile", "refund", "refunds", "refundstart", "refund_destination",
+               "refundorder", "orders", "order", "fulfill", "goods_manual_secret", "no", "ok", "receipt"}:
+        return None
+    if key.startswith(("shop", "goods", "inventory_digital")) or key in {"inventory", "invok", "invno"}:
+        return "digital"
+    if key.startswith(("support", "ticket", "abuse")) or key in {"newticket", "close", "reopen", "escalate", "p360tkt"}:
+        return "support"
+    if key.startswith("domain"):
+        return "subgateway"
+    if key.startswith("panel") or key in {"poolimport", "poolok", "poolno", "inventory_manual_batch"}:
+        return "multipanel"
+    if key.startswith("bot"):
+        return "multibot"
+    if key == "forums":
+        return "forums"
+    if key == "rotate" and "cred" in route.split(":")[2:]:
+        return "uuid_disconnect"
+    if key in {"rotate", "account", "profile", "profiles", "sub", "cfg", "qr", "allcfg", "grants",
+               "back", "home", "persona", "expiry", "subreps"}:
+        return "preview"
+    return "corefinance"
+
+
+def _v52_route_is_blocked(context, route):
+    if not getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
+        return False
+    if route.startswith("v52:wz:"):
+        from ui_v52 import wizard_state
+
+        if route == "v52:wz:cancel":
+            return False
+        state = wizard_state(getattr(context, "user_data", {}))
+        if state:
+            route = state["return_callback"]
+    return _v52_feature_is_blocked(context, _v52_route_feature(route))
+
+
+def _v52_feature_is_blocked(context, feature):
+    return bool(
+        getattr(context, "bot_data", {}).get("enforce_v52_readiness")
+        and feature is not None
+        and not database.v52_feature_available(None if feature == "preview" else feature)
+    )
+
+
 async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     query = getattr(update, "callback_query", None)
     if query is None:
         return False
-    if _legacy_only_runtime(context):
-        await query.answer("بخش مالی نسخهٔ جدید هنوز فعال نشده است.", show_alert=True)
+    data = str(query.data or "")
+    if _v52_route_is_blocked(context, data) or (
+        _v52_route_feature(data) is not None and _legacy_only_runtime(context)
+    ):
+        await query.answer("این قابلیت هنوز شواهد لازم برای فعال‌سازی را ندارد یا خاموش است.", show_alert=True)
         return True
-    data, user = str(query.data or ""), update.effective_user
+    user = update.effective_user
     selected_role = role or "user"
     if selected_role == "rep" and rep is None:
         current_role, current_rep = database.get_user_role(
@@ -2831,7 +2891,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "resolve_quote_preview":
                 page = _v52_confirmation_page(ctx, persona, str(params["nonce"]))
             elif name == "consume_and_dispatch":
-                page = _v52_consume_confirmation(ctx, persona, str(params["nonce"]))
+                page = _v52_consume_confirmation(ctx, persona, str(params["nonce"]), context=context)
             elif name == "cancel_confirmation":
                 page = _v52_cancel_confirmation(ctx, persona, str(params["nonce"]))
             elif name == "plan_hub":
@@ -3042,6 +3102,12 @@ async def _route_v52_fsm_text(update, context):
     route = v52_router.route_text(identity, message.text or "", now=int(time.time()))
     if route is False:
         return False
+    if _v52_route_is_blocked(context, route.name):
+        await message.reply_text(
+            "این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
+            reply_markup=build_actor_navigation_keyboard("end_user"),
+        )
+        return True
     payload = dict(route.params.get("payload") or {})
     role, rep_actor = _persona_aware_role(
         user, chat, getattr(message, "message_thread_id", None),
@@ -3436,6 +3502,12 @@ async def _route_v52_fsm_photo(update, context):
                                    str(message.photo[-1].file_id), now=int(time.time()))
     if route is False:
         return False
+    if _v52_route_is_blocked(context, "support"):
+        await message.reply_text(
+            "این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
+            reply_markup=build_actor_navigation_keyboard("end_user"),
+        )
+        return True
     role, _rep_actor = _persona_aware_role(user, chat, getattr(message, "message_thread_id", None))
     await message.reply_text(
         "تصویر به draft پشتیبانی v5.2 متصل شد؛ مسیر رسید legacy اجرا نشد.",
@@ -5595,7 +5667,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # A live step-by-step wizard owns the next text message. It is consulted before
     # the draft FSM and the legacy per-module forms because it is the most recently
     # started conversation state, and it keeps the chat on a single screen.
-    from ui_v52 import wizard_handle_text
+    from ui_v52 import wizard_handle_text, wizard_state
+    active_wizard = wizard_state(context.user_data)
+    if active_wizard and _v52_route_is_blocked(context, active_wizard["return_callback"]):
+        await update.message.reply_text(
+            "این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
+            reply_markup=build_actor_navigation_keyboard("end_user"),
+        )
+        return
     if await wizard_handle_text(update, context):
         return
 
@@ -6224,7 +6303,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         v52_enabled = str(database.get_setting("v52_ui_enabled", "0")).strip().lower() in {"1", "true", "yes", "on", "enabled"}
     except Exception:
         pass
-    if v52_enabled and (data.startswith("reset_sub:") or data.startswith("confirm_reset_sub:") or data.startswith("do_reset_sub:")):
+    if v52_enabled and not _v52_feature_is_blocked(context, "preview") and (data.startswith("reset_sub:") or data.startswith("confirm_reset_sub:") or data.startswith("do_reset_sub:")):
         await _show_legacy_reset_preview(update, context, role, rep)
         return
 
@@ -7441,7 +7520,7 @@ async def _bootstrap_v52_startup(application: Application) -> None:
     )
     logger.info("v5.2 bootstrap completed: %s", result)
     main_group_id = database.get_main_group_id()
-    if main_group_id:
+    if main_group_id and database.v52_feature_available("forums"):
         try:
             topic_result = await _sync_v52_forum_topics(
                 application.bot, int(me.id), int(main_group_id), owner_key="root",
@@ -7454,16 +7533,11 @@ async def _bootstrap_v52_startup(application: Application) -> None:
 def main():
     database.init_db()
     multi_bot = _runtime_flag("v52_multi_bot_enabled")
-    # The single-bot migration path verifies (or initializes) the cutoff in post_init.
-    # Multi-bot and UI-only starts can bypass that hook.
-    migrate = config.read_v52_settings().migrations_enabled
-    ui_requested = _runtime_flag("v52_ui_enabled") or os.getenv("V52_UI_ENABLED", "").strip().lower() in {
-        "1", "true", "yes", "on", "enabled"
-    }
-    if multi_bot or (not migrate and ui_requested):
+    if multi_bot:
         from bootstrap_v52 import require_financial_activation
         with database.get_db() as conn:
             require_financial_activation(conn)
+        multi_bot = database.v52_feature_available("multibot")
     if multi_bot:
         startup_sync = database.sync_all_active_reps_detailed()
         if startup_sync.get("status") != "success":
@@ -7493,7 +7567,6 @@ def main():
         asyncio.create_task(receipt_notification_worker(application))
 
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
-    app.bot_data["legacy_only"] = not (migrate or ui_requested)
     _register_application_handlers(app)
     logger.info("Starting upgraded HstAgentBot polling with Watchdog...")
     # Never discard pending Telegram updates during startup.

@@ -445,7 +445,7 @@ def test_gate_rejects_unresolved_legacy_receipt_and_preserves_it(install_db):
 def test_fresh_cutover_restart_and_corrupt_marker(install_db):
     from bootstrap_v52 import require_financial_activation
     db = install_db
-    with pytest.raises(BootstrapError, match="missing financial cutoff"):
+    with pytest.raises(ValueError, match="readiness blocked"):
         db.set_setting("v52_ui_enabled", "1")
     _install(db)
     db.init_db()  # Install-time seed may add a native child under root.
@@ -605,3 +605,37 @@ def test_startup_sample_data_requires_explicit_staging_opt_in(install_db, monkey
     with db.get_db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM digital_products").fetchone()[0] > 0
         assert conn.execute("SELECT COUNT(*) FROM coupons").fetchone()[0] == 1
+
+
+def test_runtime_uses_evidence_for_selected_feature_and_preserves_admin_disable(install_db, monkeypatch, tmp_path):
+    import hashlib
+    import json
+
+    commit = "a" * 40
+    tests = '<testsuite>' + ''.join(
+        f'<testcase classname="test_v52_support" name="test_case_{n}"/>' for n in range(502)
+    ) + '</testsuite>'
+    report = tmp_path / "suite.xml"
+    report.write_text(tests)
+    entry = {"file": report.name, "sha256": hashlib.sha256(report.read_bytes()).hexdigest()}
+    manifest = tmp_path / "evidence.json"
+    manifest.write_text(json.dumps({
+        "commit": commit, "evidence": {"EV-01:suite": entry}, "contracts": {"support_contract": entry},
+    }))
+    monkeypatch.setenv("V52_READINESS_MANIFEST", str(manifest))
+    monkeypatch.setenv("BUILD_COMMIT", commit)
+    monkeypatch.setenv("V52_UI_ENABLED", "1")
+    db = install_db
+    _install(db)
+    assert db.get_setting("v52_ui_enabled") == "0"
+    assert not db.v52_feature_available("support")
+
+    db.set_setting("v52_ui_enabled", "1")
+    assert db.v52_feature_available("support")
+    assert not db.v52_feature_available("digital")
+    db.set_setting("v52_ui_enabled", "0")
+    _install(db)
+    assert not db.v52_feature_available("support")
+    monkeypatch.setenv("BUILD_COMMIT", "b" * 40)
+    with pytest.raises(ValueError, match="readiness blocked"):
+        db.set_setting("v52_ui_enabled", "1")

@@ -1,6 +1,7 @@
 """W20 release gate for reproducible compile, test, evidence and scope checks."""
 from __future__ import annotations
 
+import argparse
 import ast
 import hashlib
 import importlib.util
@@ -28,13 +29,6 @@ REQUIRED_POLICY_IDS = frozenset(
     [f"PA-{number:02d}" for number in range(1, 27)] + ["OPT-01", "OPT-07"]
 )
 REQUIRED_EVIDENCE_IDS = frozenset(f"EV-{number:02d}" for number in range(1, 6))
-EVIDENCE_SOURCES = {
-    "EV-01": "tests/test_v52_acceptance_finance.py",
-    "EV-02": "tests/test_v52_acceptance_access.py",
-    "EV-03": "tests/test_v52_dispatch.py",
-    "EV-04": "tests/test_v52_bot_context.py",
-    "EV-05": "tests/test_v52_gateway_http.py",
-}
 _SECRET_PATTERNS = (
     re.compile(r"\b[0-9]{8,12}:[A-Za-z0-9_-]{30,}\b"),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
@@ -83,15 +77,6 @@ def _load_policy_ids(root: Path) -> tuple[set[str], str | None]:
     if len(ids) != len(policies) or len(ids) != 28:
         return ids, None
     return ids, str(getattr(module, "POLICY_VERSION", ""))
-
-
-def _evidence_digests(root: Path) -> dict[str, str]:
-    digests: dict[str, str] = {}
-    for evidence_id, relative in EVIDENCE_SOURCES.items():
-        path = root / relative
-        if path.is_file():
-            digests[evidence_id] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return digests
 
 
 def _python_files(root: Path) -> Iterable[Path]:
@@ -168,6 +153,8 @@ def check_release(
     changed_files: Mapping[str, str] | Iterable[str] | None = None,
     policy_ids: Iterable[str] | None = None,
     evidence_ids: Iterable[str] | None = None,
+    evidence_manifest: str | Path | None = None,
+    upgrade_source: str | Path | None = None,
     run_tests: bool = False,
     minimum_tests: int = 502,
 ) -> dict[str, Any]:
@@ -194,21 +181,45 @@ def check_release(
     missing_policies = sorted(REQUIRED_POLICY_IDS - selected_policies)
     unexpected_policies = sorted(selected_policies - REQUIRED_POLICY_IDS)
 
-    evidence_hashes = _evidence_digests(root_path)
-    selected_evidence = (
-        set(evidence_ids) if evidence_ids is not None else set(evidence_hashes)
-    )
+    # Import here so the script also works as a CLI executed from tools/.
+    project_dir = str(Path(__file__).resolve().parents[1])
+    if project_dir not in sys.path:
+        sys.path.insert(0, project_dir)
+    from readiness_evidence import CONTRACT_MODULES, EVIDENCE_SCOPES, load_readiness_evidence
+
+    commit_sha = _git(root_path, "rev-parse", "HEAD")
+    evidence = load_readiness_evidence(evidence_manifest, commit_sha, minimum_tests=minimum_tests)
+    missing_contracts = sorted(CONTRACT_MODULES.keys() - evidence["contracts"].keys())
+    evidence_hashes = {key: item["sha256"] for key, item in evidence["evidence"].items()}
+    selected_evidence = set(evidence_ids) if evidence_ids is not None else set(REQUIRED_EVIDENCE_IDS)
     missing_evidence = sorted(REQUIRED_EVIDENCE_IDS - selected_evidence)
     missing_evidence_sources = sorted(
-        item for item in REQUIRED_EVIDENCE_IDS if item not in evidence_hashes
+        f"{ev_id}:{scope}" for ev_id, scopes in EVIDENCE_SCOPES.items() if ev_id in selected_evidence
+        for scope in scopes if f"{ev_id}:{scope}" not in evidence_hashes
     )
+
+    upgrade_gate = {"status": "NOT_ASSESSED", "reason": "no_upgrade_source"}
+    if upgrade_source is not None:
+        from readiness_service import check_feature_readiness
+
+        source = Path(upgrade_source)
+        digest = None
+        if source.is_file():
+            with source.open("rb") as stream:
+                hasher = hashlib.sha256()
+                while chunk := stream.read(1024 * 1024):
+                    hasher.update(chunk)
+                digest = hasher.hexdigest()
+        upgrade_gate = check_feature_readiness(
+            production_db_path=source, evidence=evidence["evidence"],
+            targets={"source_sha256": digest}, evidence_errors=evidence["errors"],
+        )["production_migration_gate"]
 
     missing_files = sorted(path for path in expected_paths if not (root_path / path).is_file())
     compile_failures = _compile_in_memory(root_path)
     callback_violations = _callback_violations(root_path)
     secret_findings = _secret_findings(root_path)
 
-    commit_sha = _git(root_path, "rev-parse", "HEAD")
     tree_sha = _git(root_path, "rev-parse", "HEAD^{tree}")
     pytest_result: dict[str, Any] = {"status": "NOT_RUN"}
     if run_tests:
@@ -234,11 +245,13 @@ def check_release(
         "all_expected_files_present": not missing_files,
         "policy_registry_complete": not missing_policies and not unexpected_policies,
         "evidence_complete": not missing_evidence and not missing_evidence_sources,
+        "feature_contracts": not missing_contracts,
         "compile": not compile_failures,
+        "upgrade_source": upgrade_gate["status"] != "BLOCKED",
         "callback_bytes": not callback_violations,
         "raw_secrets": not secret_findings,
         "git_metadata": bool(commit_sha and tree_sha),
-        "pytest": pytest_result["status"] in {"PASS", "NOT_RUN"},
+        "pytest": pytest_result["status"] == "PASS" or (not run_tests and "EV-01:suite" in evidence_hashes),
     }
     failures = [name for name, passed in checks.items() if not passed]
     return {
@@ -252,22 +265,30 @@ def check_release(
         "missing_files": missing_files,
         "missing_policy_ids": missing_policies,
         "unexpected_policy_ids": unexpected_policies,
+        "missing_contract_tests": missing_contracts,
         "missing_evidence_ids": missing_evidence,
         "missing_evidence_sources": missing_evidence_sources,
         "compile_failures": compile_failures,
         "callback_violations": callback_violations,
         "secret_findings": secret_findings,
         "evidence_sha256": evidence_hashes,
+        "evidence_errors": evidence["errors"],
         "commit_sha": commit_sha,
         "tree_sha": tree_sha,
         "product_version": PRODUCT_VERSION,
         "policy_version": policy_version,
         "pytest": pytest_result,
+        "upgrade_source_gate": upgrade_gate,
     }
 
 
 def main() -> int:
-    result = check_release(run_tests=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evidence-manifest", default=os.environ.get("V52_READINESS_MANIFEST"))
+    parser.add_argument("--upgrade-source", type=Path)
+    args = parser.parse_args()
+    result = check_release(run_tests=True, evidence_manifest=args.evidence_manifest,
+                           upgrade_source=args.upgrade_source)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
     return 0 if result["status"] == "PASS" else 1
 

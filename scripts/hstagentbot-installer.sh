@@ -736,7 +736,6 @@ main() {
     prepare_runtime_paths
     run_project_tests
     backup_existing_database
-    set_env_value V52_UI_ENABLED "1" "$INSTALL_DIR/.env"
     step 10 "Apply ownership, install hardened systemd unit, and start service"
     apply_permissions
     write_systemd_unit

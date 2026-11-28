@@ -35,13 +35,8 @@ logger = logging.getLogger("RepPanel")
 
 
 def _v52_ui_enabled() -> bool:
-    enabled = {"1", "true", "yes", "on", "enabled"}
-    try:
-        value = database.get_setting("v52_ui_enabled", "0")
-    except Exception:
-        value = "0"
-    environment = os.getenv("V52_UI_ENABLED", os.getenv("V52_MIGRATIONS_ENABLED", "0"))
-    return str(value).strip().lower() in enabled or str(environment).strip().lower() in enabled
+    return database.v52_feature_available()
+
 
 
 async def _dispatch_v52_from_rep(update, context, rep):

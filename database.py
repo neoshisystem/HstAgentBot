@@ -1278,10 +1278,6 @@ def bootstrap_v52_installation(*, bot_id: int, username: str, token: str, offlin
         identity = identity_service.ensure_personal_identity(conn, root_id)
         profiles = bootstrap_profiles.backfill_profiles(conn)
         prepare_financial_activation(conn, offline_cutover=offline_cutover, now=now)
-        conn.execute(
-            "INSERT INTO system_settings(key,value) VALUES('v52_ui_enabled','1') "
-            "ON CONFLICT(key) DO UPDATE SET value='1'"
-        )
         conn.commit()
 
     return {
@@ -1406,6 +1402,41 @@ def get_setting(key: str, default=None, cast_type=None):
                 return default
         return val
 
+def _runtime_readiness(conn):
+    from pathlib import Path
+    from urllib.parse import urlsplit
+    from readiness_service import deployment_readiness
+
+    build_file = Path(__file__).with_name(".build_info")
+    commit = build_file.read_text(encoding="ascii").strip() if build_file.is_file() else os.getenv("BUILD_COMMIT")
+    host = urlsplit(os.getenv("SUB_GATEWAY_BASE_URL", "")).hostname
+    return deployment_readiness(
+        conn, manifest_path=os.getenv("V52_READINESS_MANIFEST"), commit=commit,
+        targets={"host": host, "panel_version": os.getenv("V52_PANEL_VERSION"),
+                 "xray_version": os.getenv("V52_XRAY_VERSION")},
+    )
+
+
+def v52_ui_requested() -> bool:
+    setting = get_setting("v52_ui_enabled", None)
+    if setting is None:
+        setting = os.getenv("V52_UI_ENABLED", "0")
+    return str(setting).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+
+
+def v52_feature_available(feature=None) -> bool:
+    try:
+        if not v52_ui_requested():
+            return False
+        with get_db() as conn:
+            features = _runtime_readiness(conn)["features"]
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    selected = features.values() if feature is None else (features[feature],)
+    return any(item["enabled_effective"] for item in selected)
+
+
+
 def set_setting(key: str, value, actor_id=0, actor_name="admin"):
     str_val = str(value).strip()
     if key in GROUP_ID_SETTING_KEYS:
@@ -1416,11 +1447,18 @@ def set_setting(key: str, value, actor_id=0, actor_name="admin"):
         if key in {"v52_ui_enabled", "v52_multi_bot_enabled"} and str_val.lower() in {
             "1", "true", "yes", "on", "enabled"
         }:
-            from bootstrap_v52 import require_financial_activation
             conn.execute("BEGIN IMMEDIATE")
-            require_financial_activation(conn)
+            features = _runtime_readiness(conn)["features"]
+            selected = ("multibot",) if key == "v52_multi_bot_enabled" else tuple(features)
+            if not any(features[name]["enabled_effective"] for name in selected):
+                reasons = ", ".join(f"{name}={features[name]['reasons']}" for name in selected)
+                raise ValueError(f"v5.2 readiness blocked: {reasons}")
         cur = conn.cursor()
-        cur.execute("UPDATE system_settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?", (str_val, key))
+        if key in {"v52_ui_enabled", "v52_multi_bot_enabled"}:
+            cur.execute("INSERT INTO system_settings(key,value) VALUES(?,?) ON CONFLICT(key) "
+                        "DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP", (key, str_val))
+        else:
+            cur.execute("UPDATE system_settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?", (str_val, key))
         conn.commit()
     log_audit(
         rep_id=None, account_code=None, email=None, action="update_setting",

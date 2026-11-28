@@ -19,50 +19,50 @@ _FEATURE_CONTRACT = {
     "corefinance": {
         "migrations": ("008_orders", "009_finance", "010_payments", "011_operations"),
         "bootstrap": ("financial_edges",),
-        "evidence": ("EV-01", "EV-02"),
+        "evidence": ("EV-01:suite",),
         "contracts": ("finance_acceptance",),
     },
     "multipanel": {
         "migrations": ("002_panels", "003_accounts"),
         "bootstrap": ("panels",),
-        "evidence": ("EV-03",),
+        "evidence": ("EV-01:suite",),
         "contracts": ("multipanel_contract",),
     },
     "multibot": {
         "migrations": ("006_bots", "007_access"),
         "bootstrap": ("bots",),
-        "evidence": ("EV-04",),
+        "evidence": ("EV-05:bot_identity",),
         "contracts": ("multibot_contract",),
     },
     "subgateway": {
         "migrations": ("013_profiles", "014_domains"),
         "bootstrap": ("profiles",),
-        "evidence": ("EV-05",),
+        "evidence": ("EV-05:gateway",),
         "contracts": ("subgateway_contract",),
     },
     "digital": {
         "migrations": ("012_goods", "016_refunds_promos"),
         "bootstrap": ("digital_catalog",),
-        "evidence": ("EV-02",),
+        "evidence": ("EV-01:suite",),
         "contracts": ("digital_contract",),
     },
     "support": {
         "migrations": ("015_support",),
         "bootstrap": ("support",),
-        "evidence": ("EV-04",),
+        "evidence": ("EV-01:suite",),
         "contracts": ("support_contract",),
     },
     "forums": {
         "migrations": (),
         "bootstrap": ("forums",),
-        "evidence": ("EV-05",),
+        "evidence": ("EV-05:bot_identity",),
         "contracts": ("forums_contract",),
     },
     "uuid_disconnect": {
         "migrations": ("011_operations",),
         "bootstrap": ("uuid_disconnect",),
-        "evidence": ("EV-03",),
-        "contracts": ("uuid_disconnect_contract", "uuid_disconnect_live"),
+        "evidence": ("EV-03:uuid_disconnect",),
+        "contracts": ("uuid_disconnect_contract",),
     },
 }
 
@@ -113,6 +113,8 @@ def check_feature_readiness(
     verifiers: Mapping[str, Any] | None = None,
     live_evidence: Mapping[str, Any] | None = None,
     production_db_path: str | Path | None = None,
+    targets: Mapping[str, Any] | None = None,
+    evidence_errors: Mapping[str, str] | None = None,
     unknown_payments: int = 0,
     unknown_operations: int = 0,
     pending_outbox: int = 0,
@@ -128,7 +130,24 @@ def check_feature_readiness(
     contract_tests = contract_tests or {}
     flags = flags or {}
     verifiers = verifiers or {}
-    live_evidence = live_evidence or {}
+    targets = targets or {}
+    evidence_errors = evidence_errors or {}
+    target_fields = {
+        "EV-05:bot_identity": ("bot_id",),
+        "EV-05:gateway": ("host",),
+        "EV-04:restore": ("source_sha256",),
+        "EV-03:uuid_disconnect": ("panel_version", "xray_version"),
+    }
+
+    def evidence_reason(name):
+        if name in evidence_errors:
+            return evidence_errors[name]
+        if not _evidence_is_valid(evidence.get(name)):
+            return evidence_errors.get("manifest", "missing_evidence")
+        for field in target_fields.get(name, ()):
+            if not targets.get(field) or evidence[name].get("observations", {}).get(field) != targets[field]:
+                return f"{field}_mismatch"
+        return None
 
     feature_results: dict[str, dict[str, Any]] = {}
     for feature in FEATURES:
@@ -138,17 +157,13 @@ def check_feature_readiness(
         missing_bootstrap = [
             name for name in requirements["bootstrap"] if bootstrap.get(name) is not True
         ]
-        missing_evidence = [
-            name for name in requirements["evidence"]
-            if not _evidence_is_valid(evidence.get(name))
-        ]
+        evidence_problems = {
+            name: reason for name in requirements["evidence"] if (reason := evidence_reason(name))
+        }
         missing_contracts = [
             name for name in requirements["contracts"]
             if not _contract_passed(contract_tests.get(name))
         ]
-        if feature == "uuid_disconnect" and requested:
-            if not _evidence_is_valid(live_evidence.get("uuid_disconnect")):
-                missing_evidence.append("uuid_disconnect_live_evidence")
 
         if not requested:
             status, reasons = "DISABLED", ["feature_flag_disabled"]
@@ -158,7 +173,7 @@ def check_feature_readiness(
                 reasons.append("missing_migrations")
             if missing_bootstrap:
                 reasons.append("missing_bootstrap")
-            if missing_evidence:
+            if evidence_problems:
                 reasons.append("missing_or_invalid_evidence")
             if missing_contracts:
                 reasons.append("contract_tests_not_passed")
@@ -170,7 +185,8 @@ def check_feature_readiness(
             "enabled_effective": status == "PASS",
             "missing_migrations": missing_migrations,
             "missing_bootstrap": missing_bootstrap,
-            "missing_evidence": sorted(set(missing_evidence)),
+            "missing_evidence": sorted(evidence_problems),
+            "evidence_errors": evidence_problems,
             "missing_contract_tests": missing_contracts,
             "reasons": reasons,
         }
@@ -185,11 +201,9 @@ def check_feature_readiness(
     if production_db_path is None:
         production_gate = {"status": "NOT_ASSESSED", "reason": "no_production_db_path"}
     else:
-        exists = Path(production_db_path).is_file()
-        production_gate = {
-            "status": "PASS" if exists else "BLOCKED",
-            "reason": "database_present" if exists else "production_database_missing",
-        }
+        reason = (evidence_reason("EV-04:restore") if Path(production_db_path).is_file()
+                  else "production_database_missing")
+        production_gate = {"status": "BLOCKED" if reason else "PASS", "reason": reason}
 
     payment_count = max(0, int(unknown_payments))
     unknown_count = max(0, int(unknown_operations))
@@ -221,3 +235,39 @@ def check_feature_readiness(
 
 
 __all__ = ["FEATURES", "check_feature_readiness"]
+
+
+def deployment_readiness(conn, *, manifest_path, commit, targets=None):
+    """Evaluate the deployed build against its migration registry and selected bot."""
+    from readiness_evidence import load_readiness_evidence
+
+    reports = load_readiness_evidence(manifest_path, commit, minimum_tests=502)
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations")] if "schema_migrations" in tables else []
+    primary = None
+    if "bot_registry" in tables:
+        primary = conn.execute("SELECT bot_id FROM bot_registry WHERE is_primary=1 AND status='active'").fetchone()
+    primary_id = primary[0] if primary else None
+    financial = conn.execute(
+        "SELECT 1 FROM system_settings AS cutoff JOIN system_settings AS admission "
+        "ON admission.key='v52.bootstrap.financial_admission' "
+        "WHERE cutoff.key='v52.bootstrap.financial_cutoff' AND json_valid(cutoff.value) "
+        "AND json_extract(cutoff.value,'$.cutoff_id')=admission.value"
+    ).fetchone() if "system_settings" in tables else None
+    default_panel = conn.execute("SELECT 1 FROM panels WHERE is_default=1").fetchone() if "panels" in tables else None
+    return check_feature_readiness(
+        migration_versions=versions,
+        bootstrap={
+            "financial_edges": financial is not None,
+            "panels": default_panel is not None,
+            "bots": primary is not None,
+            "profiles": primary is not None and "subscription_profiles" in tables,
+            "digital_catalog": {"digital_products", "digital_inventory"} <= tables,
+            "support": "support_tickets" in tables,
+            "forums": primary is not None,
+            "uuid_disconnect": default_panel is not None,
+        },
+        evidence=reports["evidence"], evidence_errors=reports["errors"],
+        contract_tests=reports["contracts"], flags=dict.fromkeys(FEATURES, True),
+        targets={**(targets or {}), "bot_id": primary_id},
+    )

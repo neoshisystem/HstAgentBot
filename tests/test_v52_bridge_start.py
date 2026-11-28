@@ -165,11 +165,9 @@ def test_unadmitted_runtime_stops_before_sync_or_polling(tmp_path, monkeypatch):
         monkeypatch.setattr(rep_bot, "database", db)
         monkeypatch.setattr(rep_bot.config, "read_v52_settings",
                             lambda: SimpleNamespace(migrations_enabled=False))
-        for multi in (False, True):
-            monkeypatch.setattr(rep_bot, "_runtime_flag", lambda key: multi and key == "v52_multi_bot_enabled")
-            monkeypatch.setenv("V52_UI_ENABLED", "0" if multi else "1")
-            with pytest.raises(BootstrapError, match="missing financial cutoff"):
-                rep_bot.main()
+        monkeypatch.setattr(rep_bot, "_runtime_flag", lambda key: key == "v52_multi_bot_enabled")
+        with pytest.raises(BootstrapError, match="missing financial cutoff"):
+            rep_bot.main()
 
 
 def test_stale_v52_button_in_legacy_runtime_is_refused(monkeypatch):
@@ -181,3 +179,16 @@ def test_stale_v52_button_in_legacy_runtime_is_refused(monkeypatch):
     assert asyncio.run(rep_bot._dispatch_v52_callback(update, ctx))
     answer.assert_awaited_once()
     assert answer.await_args.kwargs["show_alert"]
+
+
+def test_registered_callback_blocks_only_its_unready_capability(monkeypatch):
+    from unittest.mock import AsyncMock
+    answer = AsyncMock()
+    context = SimpleNamespace(bot_data={"enforce_v52_readiness": True})
+    monkeypatch.setattr(rep_bot.database, "v52_feature_available", lambda feature: feature == "support")
+    update = SimpleNamespace(callback_query=SimpleNamespace(data="v52:shop", answer=answer))
+    assert asyncio.run(rep_bot._dispatch_v52_callback(update, context))
+    answer.assert_awaited_once()
+    assert answer.await_args.kwargs["show_alert"]
+    assert not rep_bot._v52_route_is_blocked(context, "v52:tickets")
+    assert not rep_bot._v52_route_is_blocked(context, "v52:reconcile:1")
