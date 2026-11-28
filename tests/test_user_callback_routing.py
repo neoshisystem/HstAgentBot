@@ -402,7 +402,7 @@ def test_handle_photo_success_attaches_role_specific_navigation_keyboard(
         return {"attempted": 0, "sent": 0}
 
     monkeypatch.setattr(rep_bot, "process_receipt_notification_outbox", no_op_outbox)
-    context = SimpleNamespace(bot=object(), user_data={
+    context = SimpleNamespace(bot=SimpleNamespace(id=9001), user_data={
         "fsm_state": "awaiting_receipt_photo",
         "active_receipt_code": "RCP-NAV-TEST",
         "deposit_amount": 500_000,
@@ -412,6 +412,7 @@ def test_handle_photo_success_attaches_role_specific_navigation_keyboard(
     asyncio.run(rep_bot.handle_photo(update, context))
 
     assert submissions and submissions[0]["role"] == role
+    assert submissions[0]["source_bot_id"] == 9001
     assert message.replies
     keyboard = message.replies[0][1]["reply_markup"]
     callbacks = [

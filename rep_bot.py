@@ -385,14 +385,14 @@ async def _run_multi_bot_runtime():
 
     workers = [
         asyncio.create_task(watchdog_worker(primary_app), name="central-reservation-watchdog"),
-        asyncio.create_task(receipt_notification_worker(primary_app), name="central-receipt-outbox"),
         asyncio.create_task(backup_document_worker(primary_app), name="central-backup-outbox"),
         asyncio.create_task(account_rotation_worker(), name="central-account-rotation"),
         asyncio.create_task(paid_renewal_worker(), name="central-paid-renewal"),
     ]
     workers.extend(
-        asyncio.create_task(paid_renewal_notice_worker(app), name=f"paid-renewal-notices-{bot_id}")
+        asyncio.create_task(worker(app), name=f"{worker.__name__}-{bot_id}")
         for bot_id, app in runtime["applications"].items()
+        for worker in (receipt_notification_worker, paid_renewal_notice_worker)
     )
     try:
         await asyncio.Event().wait()
@@ -3670,6 +3670,8 @@ async def _route_v52_fsm_photo(update, context):
     user, chat, bot, message = update.effective_user, update.effective_chat, getattr(context, "bot", None), update.message
     if not all((user, chat, getattr(bot, "id", None), message, message.photo)):
         return False
+    if int(chat.id) <= 0:
+        return False
     route = v52_router.route_photo({"bot_id": int(bot.id), "actor_tg_id": int(user.id), "chat_id": int(chat.id)},
                                    str(message.photo[-1].file_id), now=int(time.time()))
     if route is False:
@@ -5765,6 +5767,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             recipient_thread_id=admin_dm_top if admin_dm_top and int(admin_dm_top) > 0 else None,
             sender_name=user.full_name or "",
             sender_username=user.username or "",
+            source_bot_id=int(context.bot.id),
         )
         tr_code = receipt["tracking_code"]
     except PermissionError:

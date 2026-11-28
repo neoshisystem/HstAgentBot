@@ -314,7 +314,7 @@ def test_t02b_schema_migration_adds_atomic_renewal_link_columns_without_data_los
 
 
 
-def test_init_db_releases_pending_thread_blocked_outbox_rows_idempotently_without_financial_changes(
+def test_init_db_preserves_pending_thread_routes_idempotently_without_financial_changes(
     tmp_path, monkeypatch
 ):
     db_path = tmp_path / "receipt-outbox-thread-migration.sqlite3"
@@ -362,6 +362,8 @@ def test_init_db_releases_pending_thread_blocked_outbox_rows_idempotently_withou
                 """,
                 (status, f"lease-{user_id}", error, receipts[user_id]["id"]),
             )
+        for name in ("source_bot_id", "finance_chat_id", "finance_thread_id"):
+            conn.execute(f"ALTER TABLE receipt_notification_outbox DROP COLUMN {name}")
 
     with database.get_db() as conn:
         wallets_before = [
@@ -427,10 +429,11 @@ def test_init_db_releases_pending_thread_blocked_outbox_rows_idempotently_withou
             "SELECT COUNT(*) FROM payment_receipts"
         ).fetchone()[0]
 
-    assert tuple(recovered) == ("pending", None, 0.0, None, None, 4)
-    assert tuple(recovered_thread_variant) == ("pending", None, 0.0, None, None, 4)
+    assert tuple(recovered) == ("pending", 77, 987654321.0, "lease-93001", 987654999.0, 4)
+    assert tuple(recovered_thread_variant) == ("pending", 77, 987654321.0, "lease-93002", 987654999.0, 4)
     assert tuple(unrelated) == ("pending", 77, 987654321.0, "lease-93003", 987654999.0, 4)
     assert tuple(terminal) == ("sent", 77, 987654321.0, "lease-93004", 987654999.0, 4)
+    assert database.get_receipt_notification_outbox(receipts[93001]["id"])["source_bot_id"] is None
     assert wallets_after == wallets_before
     assert ledger_after == ledger_before
     assert receipts_after == receipt_rows_before

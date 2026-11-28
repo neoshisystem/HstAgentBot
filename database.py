@@ -499,8 +499,11 @@ def init_db():
         CREATE TABLE IF NOT EXISTS receipt_notification_outbox (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             receipt_id INTEGER NOT NULL UNIQUE,
+            source_bot_id INTEGER,
             recipient_chat_id INTEGER,
             recipient_thread_id INTEGER,
+            finance_chat_id INTEGER,
+            finance_thread_id INTEGER,
             sender_name TEXT NOT NULL DEFAULT '',
             sender_username TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'pending'
@@ -775,17 +778,10 @@ def init_db():
         if "cancelled_at" not in cols_receipts:
             cur.execute("ALTER TABLE payment_receipts ADD COLUMN cancelled_at TIMESTAMP")
 
-        # Release pending receipt notifications blocked by an invalid Telegram topic/thread.
-        # This migration changes delivery metadata only; it does not touch receipts or financial state.
-        cur.execute("""
-            UPDATE receipt_notification_outbox
-            SET recipient_thread_id = NULL,
-                next_attempt_at = 0,
-                lease_token = NULL,
-                lease_until = NULL
-            WHERE status = 'pending'
-              AND LOWER(COALESCE(last_error, '')) LIKE '%thread%'
-        """)
+        cols_receipt_outbox = [c[1] for c in cur.execute("PRAGMA table_info(receipt_notification_outbox)")]
+        for name in ("source_bot_id", "finance_chat_id", "finance_thread_id"):
+            if name not in cols_receipt_outbox:
+                cur.execute(f"ALTER TABLE receipt_notification_outbox ADD COLUMN {name} INTEGER")
 
         led_info = cur.execute("PRAGMA table_info(financial_ledger)").fetchall()
         rep_col = next((c for c in led_info if c[1] == "rep_id"), None)
@@ -5313,16 +5309,17 @@ def create_payment_receipt(user_id: int, role: str, amount_toman: int, rep_id: i
 
 def _insert_receipt_notification_outbox_cur(
     cur, receipt_id: int, recipient_chat_id=None, recipient_thread_id=None,
-    sender_name: str = "", sender_username: str = ""
+    sender_name: str = "", sender_username: str = "", source_bot_id: int | None = None,
 ):
     """Insert the single canonical admin notification row for a submitted receipt."""
     cur.execute("""
         INSERT OR IGNORE INTO receipt_notification_outbox
-        (receipt_id, recipient_chat_id, recipient_thread_id, sender_name, sender_username,
+        (receipt_id, source_bot_id, recipient_chat_id, recipient_thread_id, sender_name, sender_username,
          status, attempts, next_attempt_at)
-        VALUES (?, ?, ?, ?, ?, 'pending', 0, 0)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0)
     """, (
         int(receipt_id),
+        source_bot_id,
         int(recipient_chat_id) if recipient_chat_id else None,
         int(recipient_thread_id) if recipient_thread_id else None,
         str(sender_name or "")[:200],
@@ -5334,6 +5331,8 @@ def _insert_receipt_notification_outbox_cur(
     ).fetchone()
     if not row:
         raise RuntimeError("Receipt notification outbox row was not persisted")
+    if source_bot_id is not None and row["source_bot_id"] not in (None, source_bot_id):
+        raise PermissionError("Receipt photo belongs to a different bot")
     return dict(row)
 
 
@@ -5349,6 +5348,7 @@ def submit_payment_receipt(
     recipient_thread_id=None,
     sender_name: str = "",
     sender_username: str = "",
+    source_bot_id: int | None = None,
 ) -> dict:
     """Persist a submitted receipt and its admin notification in one SQLite transaction.
 
@@ -5369,6 +5369,8 @@ def submit_payment_receipt(
         raise ValueError("Representative receipt requires a representative ID")
     if not photo_id:
         raise ValueError("A Telegram receipt photo file_id is required")
+    if source_bot_id is not None and (type(source_bot_id) is not int or source_bot_id <= 0):
+        raise ValueError("Receipt source bot must be a positive Telegram ID")
 
     with get_db() as conn:
         cur = conn.cursor()
@@ -5441,6 +5443,7 @@ def submit_payment_receipt(
             recipient_thread_id=recipient_thread_id,
             sender_name=sender_name,
             sender_username=sender_username,
+            source_bot_id=source_bot_id,
         )
         return dict(stored)
 
@@ -5454,14 +5457,19 @@ def get_receipt_notification_outbox(receipt_id: int) -> dict | None:
         return dict(row) if row else None
 
 
-def claim_next_receipt_notification(now: float | None = None, lease_seconds: int = 120) -> dict | None:
+def claim_next_receipt_notification(
+    now: float | None = None, lease_seconds: int = 120, *, bot_id: int,
+) -> dict | None:
     """Claim one due notification under an immediate transaction and a finite lease."""
-    now = time.time() if now is None else float(now)
     lease_seconds = max(30, int(lease_seconds))
     token = uuid.uuid4().hex
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
+        now = time.time() if now is None else float(now)
+        receipt_columns = {row[1] for row in cur.execute("PRAGMA table_info(payment_receipts)")}
+        # Order receipts already carry the submitting bot from migration 010.
+        source = "COALESCE(r.bot_id,n.source_bot_id)" if "bot_id" in receipt_columns else "n.source_bot_id"
         # Do not send stale review notifications after a receipt was already settled.
         cur.execute("""
             UPDATE receipt_notification_outbox
@@ -5474,15 +5482,15 @@ def claim_next_receipt_notification(now: float | None = None, lease_seconds: int
                     AND r.status != 'pending'
               )
         """)
-        row = cur.execute("""
-            SELECT id
-            FROM receipt_notification_outbox
-            WHERE status = 'pending'
-              AND next_attempt_at <= ?
-              AND (lease_until IS NULL OR lease_until <= ?)
-            ORDER BY next_attempt_at ASC, id ASC
+        row = cur.execute(f"""
+            SELECT n.id
+            FROM receipt_notification_outbox n JOIN payment_receipts r ON r.id = n.receipt_id
+            WHERE n.status = 'pending' AND r.status = 'pending' AND {source} = ?
+              AND n.next_attempt_at <= ?
+              AND (n.lease_until IS NULL OR n.lease_until <= ?)
+            ORDER BY n.next_attempt_at ASC, n.id ASC
             LIMIT 1
-        """, (now, now)).fetchone()
+        """, (bot_id, now, now)).fetchone()
         if not row:
             return None
         notification_id = int(row["id"])
@@ -5495,16 +5503,20 @@ def claim_next_receipt_notification(now: float | None = None, lease_seconds: int
         """, (token, now + lease_seconds, notification_id, now))
         if cur.rowcount != 1:
             return None
-        item = cur.execute("""
+        item = cur.execute(f"""
             SELECT
                 n.id AS notification_id,
                 n.receipt_id,
                 n.recipient_chat_id,
                 n.recipient_thread_id,
+                n.finance_chat_id,
+                n.finance_thread_id,
                 n.sender_name,
                 n.sender_username,
                 n.attempts,
                 n.lease_token,
+                n.delivery_method,
+                {source} AS source_bot_id,
                 r.tracking_code,
                 r.user_id,
                 r.role,
@@ -5535,6 +5547,31 @@ def mark_receipt_notification_sent(
             WHERE id = ? AND status = 'pending' AND lease_token = ?
         """, (delivery_method, int(notification_id), str(lease_token)))
         return cur.rowcount == 1
+
+
+def checkpoint_receipt_notification_dm(notification_id: int, lease_token: str, method: str) -> bool:
+    """Persist the DM outcome while keeping the finance delivery pending."""
+    with get_db() as conn:
+        result = conn.execute("""
+            UPDATE receipt_notification_outbox
+            SET delivery_method = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'pending' AND lease_token = ?
+        """, (method, notification_id, lease_token))
+        return result.rowcount == 1
+
+
+def bind_receipt_notification_finance_route(
+    notification_id: int, lease_token: str, chat_id: int, thread_id: int,
+) -> bool:
+    """Pin the first finance destination under the active receipt claim."""
+    with get_db() as conn:
+        result = conn.execute("""
+            UPDATE receipt_notification_outbox
+            SET finance_chat_id = ?, finance_thread_id = ?
+            WHERE id = ? AND status = 'pending' AND lease_token = ?
+              AND finance_chat_id IS NULL AND finance_thread_id IS NULL
+        """, (chat_id, thread_id, notification_id, lease_token))
+        return result.rowcount == 1
 
 
 def retry_receipt_notification(
