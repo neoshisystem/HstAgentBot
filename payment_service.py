@@ -841,6 +841,14 @@ def reject_order_receipt(
                 "WHERE order_id=? AND status='pending_review'",
                 (str(row[4]),),
             )
+        elif str(row[8]) == "pending_review":
+            changed = conn.execute(
+                "UPDATE payment_orders SET status='expired',revision=revision+1 "
+                "WHERE order_id=? AND status='pending_review'", (str(row[4]),),
+            )
+            if changed.rowcount:
+                from order_service import release_order_resources
+                release_order_resources(conn, order_id=str(row[4]), now=now)
         return {
             "receipt_id": receipt_id, "order_id": str(row[4]),
             "status": "rejected", "attempt_reusable": False,

@@ -275,6 +275,10 @@ def create_order(
                 conn, order_id=order_id, code=coupon, price_toman=amount, now=now
             )
 
+        if purpose == "digital_product_buy":
+            from digital_checkout import reserve_order_stock
+            reserve_order_stock(conn, quote, order_id, now)
+
         return {
             "order_id": order_id, "quote_id": quote_id, "merchant_key": merchant_key,
             "purpose": purpose, "payment_rail": rail, "amount_toman": amount,
@@ -313,6 +317,11 @@ def release_order_resources(
     if coupon is not None and str(coupon[0]) == "held":
         finalize_coupon(conn, order_id=order_id, success=False)
         coupon_released = True
+    digital = conn.execute("SELECT 1 FROM payment_orders WHERE order_id=? AND purpose='digital_product_buy'",
+                           (order_id,)).fetchone()
+    if digital:
+        from goods_service import release_inventory
+        release_inventory(order_id, conn=conn)
     return {
         "holds_released": int(holds),
         "capacity_released": capacity_released,
@@ -321,7 +330,7 @@ def release_order_resources(
 
 
 def expire_unpaid_orders(
-    conn: sqlite3.Connection, *, now: int,
+    conn: sqlite3.Connection, *, now: int, purpose: str | None = None,
 ) -> dict:
     """Expire awaiting_payment orders only; pending_review orders keep their resources."""
     if isinstance(now, bool) or not isinstance(now, int) or now < 0:
@@ -332,8 +341,8 @@ def expire_unpaid_orders(
         rows = conn.execute(
             "SELECT order_id,status FROM payment_orders "
             "WHERE expires_at<=? AND status IN ('awaiting_payment','pending_review') "
-            "ORDER BY order_id",
-            (now,),
+            "AND (? IS NULL OR purpose=?) ORDER BY order_id",
+            (now, purpose, purpose),
         ).fetchall()
         for row in rows:
             order_id, status = str(row[0]), str(row[1])

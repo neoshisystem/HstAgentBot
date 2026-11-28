@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections.abc import Mapping
 
 from crypto_store import decrypt_secret, encrypt_secret
 from goods_service import (
@@ -59,13 +60,22 @@ def _decrypt_payload(cipher: str, *, as_json: bool = False):
 
 def _dispatch(order_id: str, payload, sender, state: str) -> dict:
     """Invoke an injected sender only after exposure has been durably committed."""
-    if sender is None or state == "delivered":
+    if sender is None or state != "ready":
         return {
             "order_id": order_id,
             "state": state,
             "payload": payload,
             "replayed": state in {"ready", "exception", "delivered"},
         }
+    with _database_connection() as db, _atomic(db):
+        claim = db.execute(
+            "UPDATE goods_fulfillments SET state='preparing',revision=revision+1 WHERE order_id=? AND state='ready' "
+            "AND NOT EXISTS(SELECT 1 FROM delivery_outbox WHERE event_key=? AND purpose='digital_goods')",
+            (order_id, f"digital-order:{order_id}"),
+        )
+        if claim.rowcount != 1:
+            current = db.execute("SELECT state FROM goods_fulfillments WHERE order_id=?", (order_id,)).fetchone()
+            return {"order_id": order_id, "state": current[0], "payload": payload, "replayed": True}
     try:
         result = sender(payload)
     except Exception:
@@ -73,31 +83,33 @@ def _dispatch(order_id: str, payload, sender, state: str) -> dict:
             db.execute(
                 """
                 UPDATE goods_fulfillments SET state='exception',revision=revision+1
-                WHERE order_id=? AND state IN('ready','exception')
+                WHERE order_id=? AND state='preparing'
                 """,
                 (order_id,),
             )
         raise
+    message_id = result.get("message_id") if isinstance(result, Mapping) else getattr(result, "message_id", result)
+    state = "delivered" if type(message_id) is int and message_id > 0 else "exception"
     with _database_connection() as db, _atomic(db):
         db.execute(
             """
-            UPDATE goods_fulfillments SET state='delivered',revision=revision+1
-            WHERE order_id=? AND state IN('ready','exception')
+            UPDATE goods_fulfillments SET state=?,revision=revision+1
+            WHERE order_id=? AND state='preparing'
             """,
-            (order_id,),
+            (state, order_id),
         )
     return {
         "order_id": order_id,
-        "state": "delivered",
+        "state": state,
         "payload": payload,
         "delivery_result": result,
         "replayed": state in {"ready", "exception", "delivered"},
     }
 
 
-def _prepare_inventory(order_id: str, now: int):
+def _prepare_inventory(order_id: str, now: int, *, conn=None):
     """Expose one reserved item, or recover an already exposed payload."""
-    with _database_connection() as db, _atomic(db):
+    with _database_connection(conn) as db, _atomic(db):
         order = _order_product(db, order_id)
         if order["delivery_type"] != "auto_inventory":
             raise FulfillmentError("order is not an automatic-inventory product")
@@ -118,13 +130,13 @@ def _prepare_inventory(order_id: str, now: int):
             """
             SELECT id,secret_cipher FROM digital_inventory
             WHERE order_id=? AND product_id=? AND status='reserved'
-              AND reservation_until IS NOT NULL AND reservation_until>?
               AND exposed_at IS NULL
+              AND sold_to_tg_id=?
             """,
-            (order_id, int(order["product_id"]), now),
+            (order_id, int(order["product_id"]), order["actor_tg_id"]),
         ).fetchone()
         if inventory is None:
-            raise FulfillmentError("order has no live reserved inventory item")
+            raise FulfillmentError("paid order has no reserved inventory item")
         payload = decrypt_secret(inventory["secret_cipher"], _COLUMNS_LABEL)
         payload_cipher = encrypt_secret(payload, _COLUMNS_LABEL)
         cursor = db.execute(
@@ -200,8 +212,8 @@ def fulfill_inventory(order_id: str, *, sender=None, now: int | None = None) -> 
     return result
 
 
-def _prepare_file(order_id: str, now: int):
-    with _database_connection() as db, _atomic(db):
+def _prepare_file(order_id: str, now: int, *, conn=None):
+    with _database_connection(conn) as db, _atomic(db):
         order = _order_product(db, order_id)
         if order["delivery_type"] != "file_document":
             raise FulfillmentError("order is not a file-document product")

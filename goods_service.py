@@ -351,14 +351,15 @@ def reserve_inventory(
             order is None
             or order["purpose"] != "digital_product_buy"
             or order["product_id"] != product_id
-            or order["status"] not in {"accepted", "completed"}
+            or order["status"] not in {"awaiting_payment", "pending_review", "accepted"}
         ):
-            raise GoodsValidationError("order is not an accepted purchase for this product")
+            raise GoodsValidationError("order cannot reserve this product")
         product = db.execute(
             "SELECT delivery_type,is_active FROM digital_products WHERE id=?",
             (product_id,),
         ).fetchone()
-        if product is None or not product["is_active"] or product["delivery_type"] != "auto_inventory":
+        if (product is None or product["delivery_type"] != "auto_inventory"
+                or (not product["is_active"] and order["status"] == "awaiting_payment")):
             raise GoodsValidationError("product does not support automatic inventory")
         db.execute(
             """
@@ -367,8 +368,11 @@ def reserve_inventory(
             WHERE product_id=? AND status='reserved'
               AND reservation_until IS NOT NULL AND reservation_until<=?
               AND exposed_at IS NULL
+              AND EXISTS(SELECT 1 FROM payment_orders o WHERE o.order_id=digital_inventory.order_id
+                         AND (o.status IN ('expired','cancelled','closed_refunded')
+                              OR (o.status='awaiting_payment' AND o.expires_at<=?)))
             """,
-            (product_id, timestamp),
+            (product_id, timestamp, timestamp),
         )
         existing = db.execute(
             """
@@ -381,7 +385,7 @@ def reserve_inventory(
             return {
                 "inventory_id": int(existing["id"]),
                 "order_id": order_id,
-                "reservation_until": int(existing["reservation_until"]),
+                "reservation_until": existing["reservation_until"],
                 "replayed": True,
             }
         item = db.execute(
@@ -438,6 +442,8 @@ def release_inventory(
             UPDATE digital_inventory
             SET status='available',order_id=NULL,sold_to_tg_id=NULL,reservation_until=NULL
             WHERE order_id=? AND status='reserved' AND exposed_at IS NULL
+              AND EXISTS(SELECT 1 FROM payment_orders o WHERE o.order_id=digital_inventory.order_id
+                         AND o.status IN ('awaiting_payment','expired','cancelled','closed_refunded'))
             """,
             (order_id,),
         )

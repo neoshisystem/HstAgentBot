@@ -238,7 +238,7 @@ def preview_product(
         title = str(product.get("title") or product.get("product_code") or product_id)
         stock_text = "نامشخص" if count is None else str(count)
         callback = str(quote.get("checkout_callback") or "v52:q:" + str(quote.get("quote_nonce") or ""))
-        if not re.fullmatch(r"v52:q:[A-Za-z0-9_-]{16,40}", callback):
+        if not re.fullmatch(r"v52:(?:q|order):[A-Za-z0-9_-]{16,40}", callback):
             raise ValueError("checkout callback باید nonce معتبر و حداکثر ۶۴ بایت باشد.")
         return render_page(
             "پیش‌نمایش کالا",

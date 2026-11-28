@@ -100,12 +100,12 @@ def test_timeout_does_not_resell(tmp_path, monkeypatch):
         seen = []
         retried = fulfill_inventory(
             "W13-DELIVERY-A",
-            sender=lambda payload: seen.append(payload) or "local-ack",
+            sender=lambda payload: seen.append(payload) or {"message_id": 1},
             now=1794237004,
         )
-        assert seen == ["W13-DELIVERY-SECRET"]
+        assert seen == []
         assert retried["payload"] == "W13-DELIVERY-SECRET"
-        assert retried["state"] == "delivered"
+        assert retried["state"] == "exception"
 
         file_product = save_product(
             product_code="W13-FILE-DELIVERY",

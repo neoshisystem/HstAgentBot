@@ -783,15 +783,6 @@ def _load_digital_products() -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def _load_digital_product(product_id: int) -> dict | None:
-    """Read one digital product row; None when it does not exist."""
-    with database.get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM digital_products WHERE id=?", (int(product_id),)
-        ).fetchone()
-    return dict(row) if row is not None else None
-
-
 def _load_digital_stock_counts() -> dict[int, int]:
     """Available inventory count per product, so the catalogue reports real stock."""
     with database.get_db() as conn:
@@ -973,7 +964,7 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
                 "SELECT purpose FROM quotes WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
                 (quote_id, actor_id, bot_id),
             ).fetchone()
-        if purpose is not None and purpose[0] == "vpn_buy":
+        if purpose is not None and purpose[0] in {"vpn_buy", "digital_product_buy"}:
             _v52_confirmation_identity(ctx)
         if existing is not None:
             order_id, status = str(existing["order_id"]), str(existing["status"])
@@ -1030,24 +1021,55 @@ def _v52_receipt_review_page(ctx, persona: str, receipt_id: str):
     return checkout_ui.preview_receipt(ctx, attempt, order=order)
 
 
-def _v52_manual_delivery_page(ctx, persona: str, order_id: str):
-    """Two-step manual fulfilment: preview first, then confirm with the DM secret."""
-    import goods_ui
-    from ui_v52 import render_error
+def _v52_manual_order(ctx, order_id):
+    from payment_service import _reviewer_authorized
+    from quote_service import _bot_context
+
+    actor_id, bot_id = _v52_confirmation_identity(ctx)
     order = _load_v52_order(order_id)
-    if order is None:
-        return render_error("سفارش موردنظر یافت نشد.", persona=persona, parent_callback="v52:shop")
+    if (order is None or order["status"] != "accepted" or order["purpose"] != "digital_product_buy"
+            or order["bot_id"] != bot_id or order.get("delivery_type") != "manual_fulfill"):
+        raise PermissionError("این سفارش برای تحویل دستی در این بات در دسترس نیست.")
+    with database.get_db() as conn:
+        merchant = _bot_context(conn, bot_id)["merchant_key"]
+        if merchant != order["merchant_key"] or not _reviewer_authorized(
+            conn, reviewer_tg_id=actor_id, merchant_key=merchant,
+        ):
+            raise PermissionError("ثبت تحویل به اپراتور همان فروشنده محدود است.")
+    return order
+
+
+def _v52_manual_delivery_page(ctx, persona: str, order_id: str):
+    """Bind the encrypted DM draft to its current paid order and operator."""
+    import goods_ui
+    from crypto_store import decrypt_secret
+    from ui_v52 import render_page
+
+    order = _v52_manual_order(ctx, order_id)
     now = int(time.time())
+    with database.get_db() as conn:
+        state = conn.execute("SELECT state FROM goods_fulfillments WHERE order_id=?", (order_id,)).fetchone()
+    if state is not None and state[0] in {"ready", "delivered", "exception"}:
+        return render_page(
+            "وضعیت تحویل", "محتوای این سفارش قبلاً ثبت شده است. وضعیت ارسال در صف تحویل پیگیری می‌شود.",
+            persona=persona, parent_callback="v52:shop",
+        )
     entry = v52_router.DEFAULT_FSM.peek(ctx, now=now)
-    secret = None
-    if entry is not None and entry.state == "goods_manual_secret":
-        secret = str(entry.payload.get("secret") or "") or None
-    if secret:
-        return goods_ui.prepare_manual_delivery(ctx, order, secret_payload=secret, confirm=True)
-    v52_router.DEFAULT_FSM.set(
-        ctx, "goods_manual_secret", payload={"order_id": str(order_id)},
-        parent_callback="v52:shop", now=now)
-    return goods_ui.prepare_manual_delivery(ctx, order, confirm=False)
+    if (entry is not None and entry.state == "goods_manual_secret"
+            and entry.payload.get("order_id") == order_id and entry.payload.get("secret_cipher")):
+        secret = decrypt_secret(entry.payload["secret_cipher"], "hstagent/columns/v1")
+        page = goods_ui.prepare_manual_delivery(
+            {**ctx, "merchant_key": order["merchant_key"]}, order, secret_payload=secret, confirm=True, now=now,
+        )
+        if page.kind == "result":
+            v52_router.DEFAULT_FSM.clear(ctx)
+        return page
+    v52_router.DEFAULT_FSM.set(ctx, "goods_manual_secret", payload={"order_id": order_id},
+                              parent_callback="v52:shop", now=now)
+    return render_page(
+        "تحویل دستی", "محتوای تحویل را در همین گفت‌وگوی خصوصی وارد کنید.",
+        persona=persona, parent_callback="v52:shop", page_kind="form",
+    )
 
 
 def _load_panel_operations(ctx, operation_id=None) -> list[dict]:
@@ -1122,14 +1144,33 @@ def _v52_begin_digital_import(ctx, product_id: int):
 
 def _v52_orders_page(ctx, persona: str):
     """List the acting user's own payment orders; another actor's orders never appear."""
-    from ui_v52 import render_page
+    from payment_service import _reviewer_authorized
+    from quote_service import QuoteError, _bot_context
+    from ui_v52 import button, render_page
     actor_id = int(ctx.get("actor_tg_id") or 0)
+    bot_id = ctx.get("bot_id")
+    tasks = []
     with database.get_db() as conn:
         rows = conn.execute(
             "SELECT order_id,status,purpose,amount_toman,created_at FROM payment_orders "
             "WHERE actor_tg_id=? ORDER BY created_at DESC, order_id LIMIT 12",
             (actor_id,),
         ).fetchall()
+        if ctx.get("chat_type") == "private" and ctx.get("chat_id") == actor_id and bot_id:
+            try:
+                merchant = _bot_context(conn, bot_id)["merchant_key"]
+            except QuoteError:
+                merchant = None
+            if merchant is not None and _reviewer_authorized(conn, reviewer_tg_id=actor_id, merchant_key=merchant):
+                tasks = conn.execute(
+                    "SELECT o.order_id FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
+                    "JOIN digital_products p ON p.id=q.product_id "
+                    "LEFT JOIN goods_fulfillments f ON f.order_id=o.order_id "
+                    "WHERE o.bot_id=? AND o.merchant_key=? AND o.purpose='digital_product_buy' "
+                    "AND o.payment_rail='card_to_card' AND o.status='accepted' AND p.delivery_type='manual_fulfill' "
+                    "AND (f.state IS NULL OR f.state IN ('awaiting_manual','preparing')) "
+                    "ORDER BY o.created_at,o.order_id LIMIT 8", (bot_id, merchant),
+                ).fetchall()
     if not rows:
         body = "سفارشی برای این حساب ثبت نشده است."
     else:
@@ -1139,7 +1180,8 @@ def _v52_orders_page(ctx, persona: str):
             for row in rows
         ]
         body = f"تعداد سفارش‌های شما: {len(rows)}\n" + "\n".join(lines)
-    return render_page("سفارش‌های من", body, persona=persona,
+    actions = [[button(f"ثبت تحویل {task['order_id'][:12]}", f"v52:fulfill:{task['order_id']}")] for task in tasks]
+    return render_page("سفارش‌های من", body, persona=persona, rows=actions,
                        parent_callback="v52:home:" + persona)
 
 
@@ -2817,14 +2859,20 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 text, rows = goods_ui.confirm_product_delete(ctx, int(params["product_id"]))
                 page = render_page("🗑 حذف محصول", text, persona="admin", rows=rows)
             elif name == "preview_product":
+                import digital_checkout
                 import goods_ui
                 from ui_v52 import render_error
-                product = _load_digital_product(int(params["product_id"]))
-                if product is None:
-                    page = render_error("کالای موردنظر یافت نشد.", persona=persona,
-                                        parent_callback="v52:shop")
-                else:
-                    page = goods_ui.preview_product(ctx, product)
+                _v52_confirmation_identity(ctx)
+                pid = int(params["product_id"])
+                with database.get_db() as conn:
+                    product = conn.execute("SELECT * FROM digital_products WHERE id=?", (pid,)).fetchone()
+                    if product is None:
+                        raise ValueError("کالای موردنظر یافت نشد.")
+                    product = dict(product)
+                    count = conn.execute("SELECT COUNT(*) FROM digital_inventory WHERE product_id=? AND status='available'",
+                                         (pid,)).fetchone()[0]
+                    quote = digital_checkout.make_quote(conn, ctx, product)
+                page = goods_ui.preview_product(ctx, product, quote=quote, stock_count=count)
             elif name == "add_member":
                 import subscription_ui
                 page = subscription_ui.add_member(ctx, int(params["profile_id"]), int(params["account_id"]))
@@ -2922,6 +2970,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "preview_receipt":
                 page = _v52_receipt_review_page(ctx, persona, str(params.get("receipt_id") or ""))
             elif name == "prepare_manual_delivery":
+                if _v52_feature_is_blocked(context, "digital"):
+                    raise ValueError("تحویل کالا در حال حاضر آماده نیست.")
                 page = _v52_manual_delivery_page(ctx, persona, str(params["order_id"]))
             elif name == "show_operations":
                 import operations_ui
@@ -3437,14 +3487,17 @@ async def _route_v52_fsm_text(update, context):
             return True
         if route.name == "goods_manual_secret":
             import goods_ui
-            order = _load_v52_order(str(payload.get("order_id") or ""))
-            if order is None:
-                raise ValueError("سفارش موردنظر یافت نشد.")
+            from crypto_store import encrypt_secret
+            if _v52_feature_is_blocked(context, "digital"):
+                raise ValueError("تحویل کالا در حال حاضر آماده نیست.")
+            order = _v52_manual_order(ctx, str(payload.get("order_id") or ""))
+            if not text_value or len(text_value.encode()) > 16_384:
+                raise ValueError("محتوای تحویل خالی یا بیش از حد طولانی است.")
             v52_router.DEFAULT_FSM.set(
-                ctx, "goods_manual_secret",
-                payload={"order_id": str(payload.get("order_id")), "secret": text_value},
-                parent_callback="v52:shop", now=int(time.time()))
-            page = goods_ui.prepare_manual_delivery(ctx, order, confirm=False)
+                ctx, "goods_manual_secret", parent_callback="v52:shop", now=int(time.time()),
+                payload={"order_id": order["order_id"],
+                         "secret_cipher": encrypt_secret(text_value, "hstagent/columns/v1")})
+            page = goods_ui.prepare_manual_delivery({**ctx, "merchant_key": order["merchant_key"]}, order)
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
         if route.name == "inventory_manual_batch":
@@ -7607,26 +7660,29 @@ async def account_rotation_worker():
 
 
 async def paid_renewal_worker():
-    from paid_renewal import process_pending
+    import paid_goods
+    import paid_renewal
 
     while True:
-        try:
-            await asyncio.to_thread(process_pending)
-        except Exception as exc:
-            logger.warning("Paid renewal cycle failed: %s", type(exc).__name__)
+        for process in (paid_renewal.process_pending, paid_goods.process_pending):
+            try:
+                await asyncio.to_thread(process)
+            except Exception as exc:
+                logger.warning("Paid fulfillment cycle failed: %s", type(exc).__name__)
         await asyncio.sleep(5)
 
 
 async def paid_renewal_notice_worker(application: Application):
-    from paid_renewal_delivery import deliver_pending
+    import goods_delivery
+    import paid_renewal_delivery
 
     while True:
-        try:
-            await deliver_pending(application.bot)
-        except Exception as exc:
-            logger.warning("Paid renewal delivery failed: %s", type(exc).__name__)
+        for deliver in (paid_renewal_delivery.deliver_pending, goods_delivery.deliver_pending):
+            try:
+                await deliver(application.bot)
+            except Exception as exc:
+                logger.warning("Paid order delivery failed: %s", type(exc).__name__)
         await asyncio.sleep(5)
-
 
 
 async def _sync_v52_forum_topics(bot_api, bot_id: int, group_chat_id: int, *, owner_key: str = "root") -> dict:
