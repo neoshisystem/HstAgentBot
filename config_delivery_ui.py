@@ -110,7 +110,12 @@ def _subscription_fallback(account: Mapping[str, Any]) -> dict[str, Any] | None:
     back to that URL means the operator can always copy the link and get its QR code
     instead of being told there is nothing to deliver.
     """
-    sub_id = str(account.get("sub_id") or "").strip()
+    cipher = account.get("sub_id_cipher")
+    if cipher:
+        from crypto_store import decrypt_secret
+        sub_id = decrypt_secret(cipher, "hstagent/columns/v1").strip()
+    else:
+        sub_id = str(account.get("sub_id") or "").strip()
     if not sub_id:
         return None
     url = ""

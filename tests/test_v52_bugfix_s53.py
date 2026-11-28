@@ -62,6 +62,7 @@ def _adapter(session, resolver=None):
 
 def _isolated_database(tmp_path, monkeypatch, filename):
     """Load the real Product database module against a fresh migrated temp DB."""
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", __import__("base64").urlsafe_b64encode(b"s" * 32).decode())
     helper_path = Path(__file__).with_name("v52_helpers.py")
     spec = importlib.util.spec_from_file_location("_s53_helpers", helper_path)
     assert spec and spec.loader

@@ -128,6 +128,29 @@ def _timestamp(now: int | Callable[[], int]) -> int:
     return value
 
 
+def _compatibility_statements(conn, version, statements):
+    """Admit databases previously processed by the standalone secret migrator."""
+    if version == "003_accounts":
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(accounts)")}
+        if "sub_id_cipher" in columns:
+            statements = [
+                sql.replace("rollover_enabled)", "rollover_enabled,sub_id_cipher)")
+                   .replace("rollover_enabled FROM accounts", "rollover_enabled,sub_id_cipher FROM accounts")
+                if _first_keyword(sql) == "INSERT" and "INSERT INTO accounts_v52(" in sql else sql
+                for sql in statements
+            ]
+    if version == "010_payments":
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(bank_cards)")}
+        if {"legacy_source", "card_number_cipher"} <= columns and "merchant_key" not in columns:
+            conn.execute("ALTER TABLE bank_cards RENAME TO legacy_encrypted_cards")
+    if version == "017_fulfillment_audit":
+        columns = {row[1]: str(row[2]).upper() for row in conn.execute("PRAGMA table_info(audit_logs)")}
+        if columns.get("details_cipher") == "TEXT":
+            statements = [sql for sql in statements
+                          if sql.strip().rstrip(";") != "ALTER TABLE audit_logs ADD COLUMN details_cipher TEXT"]
+    return statements
+
+
 def apply_migrations(
     conn: sqlite3.Connection,
     migration_dir: str | Path,
@@ -183,7 +206,7 @@ def apply_migrations(
                 conn.rollback()
                 continue
 
-            for statement in statements:
+            for statement in _compatibility_statements(conn, version, statements):
                 conn.execute(statement)
                 if not conn.in_transaction:
                     raise MigrationError(

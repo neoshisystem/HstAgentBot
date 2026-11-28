@@ -1,6 +1,9 @@
 import json
 import os
 import sqlite3
+from pathlib import Path
+
+import pytest
 
 import backup
 import crypto_store
@@ -113,3 +116,137 @@ def test_no_plaintext_and_preserved_access(tmp_path, monkeypatch):
     else:
         raise AssertionError("missing key must fail closed")
     assert missing_key_db.read_bytes() == before
+
+
+def test_small_batches_scan_past_already_clean_and_nonsensitive_rows(tmp_path, monkeypatch):
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", _key())
+    path = tmp_path / "fixture.db"
+    _make_legacy_db(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT INTO accounts(id,sub_id) VALUES(2,'second-sub')")
+        conn.executemany(
+            "INSERT INTO audit_logs(id,action,details_json) VALUES(?,'fixture',?)",
+            [(0, '{"public":"visible"}'), (2, '{"token":"later-audit-marker"}')],
+        )
+        conn.executemany("INSERT INTO system_settings VALUES(?,?)",
+                         [("aaa_public", "public"), ("webhook_secret", "later-settings-marker")])
+    counts = secret_migration.migrate_legacy_secrets(path, batch_size=1)
+    assert counts == {"accounts": 2, "bank_cards": 1, "audit_logs": 2, "settings": 2}
+    assert secret_migration.read_account_sub_id(2, path) == "second-sub"
+    assert secret_migration.read_system_setting("webhook_secret", path) == "later-settings-marker"
+    assert not any(secret_migration.migrate_legacy_secrets(path, batch_size=1).values())
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_bad_encrypted_replacement_preserves_all_plaintext_until_success(tmp_path, monkeypatch, malformed):
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", _key())
+    path = tmp_path / "fixture.db"
+    _make_legacy_db(path)
+    existing = "invalid-cipher" if malformed else crypto_store.encrypt_secret("other-value", secret_migration.COLUMNS_DOMAIN)
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT INTO accounts VALUES(2,'recoverable',?)", (existing,))
+    with pytest.raises(secret_migration.SecretMigrationError):
+        secret_migration.migrate_legacy_secrets(path, batch_size=1)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT sub_id FROM accounts ORDER BY id").fetchall() == [
+            ("sub-secret-marker",), ("recoverable",),
+        ]
+        conn.execute("UPDATE accounts SET sub_id_cipher=NULL WHERE id=2")
+    assert secret_migration.migrate_legacy_secrets(path, batch_size=1)["accounts"] == 2
+
+
+def test_busy_checkpoint_is_reported_and_replay_finishes_cleanup(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", _key())
+    path = tmp_path / "fixture.db"
+    _make_legacy_db(path)
+    connect = sqlite3.connect
+    with closing(connect(path)) as reader:
+        reader.execute("PRAGMA journal_mode=WAL")
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT sub_id FROM accounts").fetchone()[0] == "sub-secret-marker"
+
+        def immediate_timeout(*args, **kwargs):
+            kwargs["timeout"] = 0
+            return connect(*args, **kwargs)
+
+        monkeypatch.setattr(secret_migration.sqlite3, "connect", immediate_timeout)
+        with pytest.raises(secret_migration.SecretMigrationError, match="WAL cleanup is incomplete"):
+            secret_migration.migrate_legacy_secrets(path)
+        assert reader.execute("SELECT sub_id FROM accounts").fetchone()[0] == "sub-secret-marker"
+    assert not any(secret_migration.migrate_legacy_secrets(path).values())
+    assert secret_migration.read_account_sub_id(1, path) == "sub-secret-marker"
+
+
+def test_wrong_key_rejected_before_writes(tmp_path, monkeypatch):
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", _key())
+    path = tmp_path / "fixture.db"
+    _make_legacy_db(path)
+    secret_migration.migrate_legacy_secrets(path)
+    before = path.read_bytes()
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", crypto_store.base64.urlsafe_b64encode(b"z" * 32).decode())
+    with pytest.raises(secret_migration.SecretMigrationError, match="does not match"):
+        secret_migration.verify_key_for_database(path)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("order", ["schema_first", "encrypted_first", "historical_staging"])
+def test_legacy_card_is_readable_in_final_payment_schema(tmp_path, monkeypatch, order):
+    import runpy
+    from migrations_runner import apply_migrations
+
+    root = Path(__file__).resolve().parents[1]
+    helpers = runpy.run_path(str(Path(__file__).with_name("v52_helpers.py")))
+    db, _ = helpers["load_database_module"](root, monkeypatch, tmp_path)
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", _key())
+    with helpers["make_db"](db, monkeypatch, tmp_path) as path:
+        helpers["seed_actor"](db)
+        helpers["seed_account"](db, account_id=51, sub_id="fixture-subscription")
+        with db.get_db() as conn:
+            conn.execute("UPDATE card_settings SET card_number='1111-2222-3333-4444',"
+                         "card_holder='Fixture',bank_name='Test' WHERE id=1")
+            conn.execute(
+                "INSERT INTO audit_logs(action,details_json,result_status,actor_id) VALUES('fixture',?, 'ok',101)",
+                ('{"token":"fixture-audit"}',),
+            )
+        if order != "schema_first":
+            assert secret_migration.migrate_legacy_secrets(path)["bank_cards"] == 1
+            if order == "historical_staging":
+                with db.get_db() as conn:
+                    conn.execute("ALTER TABLE legacy_encrypted_cards RENAME TO bank_cards")
+        with db.get_db() as conn:
+            assert len(apply_migrations(conn, root / "migrations", now=1_794_500_000)) == 18
+        secret_migration.migrate_legacy_secrets(path)
+        with db.get_db() as conn:
+            card = db.primary_root_card(conn)
+            assert card["card_number"] == "1111-2222-3333-4444"
+            assert conn.execute("SELECT COUNT(*) FROM bank_cards WHERE merchant_key='root'").fetchone()[0] == 1
+            assert conn.execute("SELECT card_number FROM card_settings").fetchone()[0] == "[REDACTED]"
+            assert conn.execute("SELECT COUNT(*) FROM legacy_encrypted_cards").fetchone()[0] == 0
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert db.read_account_sub_id(51) == "fixture-subscription"
+        assert not any(secret_migration.migrate_legacy_secrets(path).values())
+
+
+def test_backup_closes_source_if_opening_destination_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", _key())
+    source = tmp_path / "source.db"
+    with sqlite3.connect(source) as conn:
+        conn.execute("CREATE TABLE fixture (id INTEGER)")
+    connect = sqlite3.connect
+    opened = []
+
+    def broken_destination(path, *args, **kwargs):
+        if Path(path) == source:
+            connection = connect(path, *args, **kwargs)
+            opened.append(connection)
+            return connection
+        raise sqlite3.OperationalError("fixture destination unavailable")
+
+    monkeypatch.setattr(backup.sqlite3, "connect", broken_destination)
+    with pytest.raises(sqlite3.OperationalError, match="destination unavailable"):
+        backup.run_backup(source_db=source, backup_dir=tmp_path / "backups", upload=False)
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")

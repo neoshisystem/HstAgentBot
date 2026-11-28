@@ -43,7 +43,7 @@ def _snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         "accounts", "financial_ledger", "financial_holds", "panel_operations",
         "delivery_outbox", "payment_orders", "payment_attempts", "payment_receipts",
         "subscription_profiles", "user_wallets", "merchant_wallets", "rep_edges",
-        "operation_locks", "reserved_packages",
+        "operation_locks", "reserved_packages", "audit_logs", "bank_cards",
     ):
         if table not in tables:
             result[table] = {"present": False, "count": 0}
@@ -53,6 +53,17 @@ def _snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         columns = {
             str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')
         }
+        encrypted_columns = {
+            "accounts": ("sub_id_cipher", "id"),
+            "audit_logs": ("details_cipher", "id"),
+            "bank_cards": ("card_number_cipher", "id"),
+        }
+        if table in encrypted_columns:
+            cipher, key = encrypted_columns[table]
+            if {cipher, key} <= columns:
+                result[table]["encrypted_digest"] = _digest_query(
+                    conn, f"SELECT {key},{cipher} FROM {table} ORDER BY {key}"
+                )
         if table == "accounts" and "owner_tg_id" in columns:
             result[table]["owned_count"] = int(conn.execute(
                 'SELECT COUNT(*) FROM accounts WHERE owner_tg_id IS NOT NULL'
@@ -203,7 +214,7 @@ def _migration_invariant_mismatches(
 ) -> list[str]:
     """Compare stable data invariants for every table present on both sides."""
     stable_fields = {
-        "accounts": ("count", "owned_count", "owner_identity_digest", "ownership_digest"),
+        "accounts": ("count", "owned_count", "owner_identity_digest", "ownership_digest", "encrypted_digest"),
         "operation_locks": ("count", "legacy_lock_digest"),
         "reserved_packages": ("count", "reservation_digest", "binding_digest"),
         "financial_ledger": ("count", "amount_sum", "balance_digest"),
@@ -260,18 +271,14 @@ def rehearse_migration_restore(
     crypto_store.load_master_key()
     output.mkdir(parents=True, exist_ok=True)
     work_dir = output / "working"
-    work_dir.mkdir()
+    work_dir.mkdir(mode=0o700)
     copy_path = work_dir / "database-copy.sqlite3"
     source_sha_before = _sha256(source)
 
-    src = _connect_read_only(source)
-    dst = sqlite3.connect(copy_path)
-    try:
+    copy_path.touch(mode=0o600, exist_ok=False)
+    with closing(_connect_read_only(source)) as src, closing(sqlite3.connect(copy_path)) as dst:
         src.backup(dst)
         dst.commit()
-    finally:
-        dst.close()
-        src.close()
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from migrations_runner import apply_migrations
@@ -309,7 +316,11 @@ def rehearse_migration_restore(
             "SELECT 1 FROM reserved_packages WHERE panel_id IS NULL OR account_id IS NULL LIMIT 1"
         ).fetchone()
         panel_binding = bootstrap_installation_panel(binding_conn, 1794500000) if pending_binding else None
-        before_snapshot = _snapshot(binding_conn)
+    from secret_migration import migrate_legacy_secrets
+
+    migrated_secrets = migrate_legacy_secrets(copy_path)
+    with closing(_connect_read_only(copy_path)) as migrated:
+        before_snapshot = _snapshot(migrated)
 
     integrity, foreign_key_violations = _check_sqlite(copy_path)
     if integrity != "ok" or foreign_key_violations:
@@ -357,6 +368,7 @@ def rehearse_migration_restore(
         "restored_foreign_key_violations": restored_fk_violations,
         "panel_binding": panel_binding,
         "financial_cutover_checked": False,
+        "secret_migration": migrated_secrets,
         "snapshot": before_snapshot,
         "restored_snapshot": restored_snapshot,
         "unknown_operations_and_outbox_preserved": before_snapshot == restored_snapshot,

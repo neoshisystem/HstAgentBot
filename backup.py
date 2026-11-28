@@ -10,7 +10,7 @@ import sys
 import sqlite3
 import tarfile
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 import crypto_store
@@ -434,14 +434,9 @@ def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
         temp_db = os.path.join(temp_dir, "agent_bot.db")
         if not os.path.isfile(source_db):
             raise FileNotFoundError(f"Configured SQLite database does not exist: {source_db}")
-        src = sqlite3.connect(source_db, timeout=30)
-        dst = sqlite3.connect(temp_db)
-        try:
+        with closing(sqlite3.connect(source_db, timeout=30)) as src, closing(sqlite3.connect(temp_db)) as dst:
             src.backup(dst)
             dst.commit()
-        finally:
-            dst.close()
-            src.close()
         _sqlite_integrity_check(temp_db)
 
         # 2. Copy source files and optional document registry.

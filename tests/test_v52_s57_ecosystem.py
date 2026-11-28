@@ -428,7 +428,7 @@ def test_a_gold_representative_is_charged_their_tier_price(monkeypatch, tmp_path
 # 3. Bank card, domains, pool view and panel settings
 # --------------------------------------------------------------------------
 
-def test_updating_the_card_writes_both_stores_and_the_payment_reader_sees_it(monkeypatch, tmp_path):
+def test_updating_the_card_encrypts_the_number_and_the_payment_reader_sees_it(monkeypatch, tmp_path):
     with _ecosystem_db(monkeypatch, tmp_path, filename="s57-card.sqlite3"):
         database.update_card_info("6037-9911-2233-4455", "علی رضا محمدی", "بانک سامان")
         info = database.get_card_info()
@@ -444,7 +444,7 @@ def test_updating_the_card_writes_both_stores_and_the_payment_reader_sees_it(mon
             # The legacy singleton keeps the readable value the old menus render.
             legacy = conn.execute(
                 "SELECT card_number FROM card_settings WHERE id=1").fetchone()[0]
-        assert legacy == "6037-9911-2233-4455"
+        assert legacy == "[REDACTED]"
 
         # A second edit updates the same row instead of creating a duplicate.
         database.update_card_info("6104-3388-0000-1111", "سارا احمدی", "بانک پاسارگاد")

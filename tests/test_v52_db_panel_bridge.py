@@ -29,6 +29,7 @@ class _FakeAdapter:
 
 
 def test_database_no_panel_url_or_network_in_tx(tmp_path, monkeypatch):
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", __import__("base64").urlsafe_b64encode(b"s" * 32).decode())
     root = Path(__file__).resolve().parents[1]
     helpers = _load(Path(__file__).with_name("v52_helpers.py"), "_w18_db_helpers", monkeypatch)
     helpers.guard_network(monkeypatch)
@@ -92,6 +93,10 @@ def test_database_no_panel_url_or_network_in_tx(tmp_path, monkeypatch):
         monkeypatch.setattr(database, "_get_panel_adapter", lambda panel_id: adapters[int(panel_id)])
 
         result = database.sync_all_active_reps_detailed()
+        with database.get_db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM accounts WHERE sub_id IS NOT NULL").fetchone()[0] == 0
+        assert database.read_account_sub_id(301) == "panel-one-sub"
+        assert database.read_account_sub_id(302) == "panel-two-sub"
         assert result["status"] == "success"
         assert result["count"] == 2
         assert adapters[1].calls == adapters[2].calls == 1
@@ -103,7 +108,7 @@ def test_database_no_panel_url_or_network_in_tx(tmp_path, monkeypatch):
             ).fetchall()
             assert [(int(row["id"]), int(row["panel_id"])) for row in rows] == [(301, 1), (302, 2)]
             assert [float(row["total_gb"]) for row in rows] == [5.0, 20.0]
-            assert [row["sub_id"] for row in rows] == ["panel-one-sub", "panel-two-sub"]
+            assert all(row["sub_id"] is None for row in rows)
             assert conn.execute(
                 "SELECT rep_id FROM accounts WHERE id=301"
             ).fetchone()[0] == 202
@@ -121,7 +126,7 @@ def test_database_no_panel_url_or_network_in_tx(tmp_path, monkeypatch):
                 "WHERE email='shared@example.invalid' ORDER BY panel_id"
             ).fetchall()
             assert [(int(row["panel_id"]), float(row["total_gb"]), row["sub_id"]) for row in rows] == [
-                (1, 5.0, "panel-one-sub"), (2, 20.0, "panel-two-sub")
+                (1, 5.0, None), (2, 20.0, None)
             ]
 
         source = (root / "database.py").read_text(encoding="utf-8")

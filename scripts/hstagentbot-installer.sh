@@ -354,22 +354,48 @@ validate_telegram_token() {
     rm -f "$response"
     return 1
 }
+inspect_existing_encryption() {
+    (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python" -c '
+from secret_migration import has_encrypted_database_rows
+import sys
+print(int(has_encrypted_database_rows(sys.argv[1])))' "$1")
+}
+configure_backup_key() {
+    local env_file="$1" saved_key configured_key backup_path configured_db encrypted=0
+    saved_key="$(get_env_value BACKUP_ENCRYPTION_KEY "$env_file")"
+    configured_key="${BACKUP_ENCRYPTION_KEY:-$saved_key}"
+    if [[ -n "$saved_key" && "${saved_key%=}" != "${configured_key%=}" ]]; then
+        die "Existing .env and environment encryption keys differ"
+    fi
+    if [[ -z "$configured_key" ]]; then
+        backup_path="${BACKUP_DIR:-$(get_env_value BACKUP_DIR "$env_file")}"
+        backup_path="${backup_path:-$INSTALL_DIR/backups}"
+        configured_db="$(resolve_database_path)" || die "Cannot detect the existing database before generating a key"
+        [[ "$backup_path" = /* ]] || backup_path="$INSTALL_DIR/$backup_path"
+        if [[ -f "$configured_db" ]]; then
+            encrypted="$(inspect_existing_encryption "$configured_db")" ||
+                die "Cannot verify whether the existing database needs its original key"
+        fi
+        if [[ "$encrypted" != 0 ]] || [[ -d "$backup_path" && -n "$(find "$backup_path" -name '*.tar.gz.enc' -print -quit)" ]]; then
+            die "Existing encrypted data requires its original BACKUP_ENCRYPTION_KEY"
+        fi
+        configured_key="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+        log "Generated 256-bit BACKUP_ENCRYPTION_KEY"
+    fi
+    if [[ -z "$saved_key" ]]; then
+        set_env_value BACKUP_ENCRYPTION_KEY "$configured_key" "$env_file"
+    fi
+}
+
 configure_environment() {
     step 5 "Configure Telegram credentials and v5.2 Plug-and-Play defaults"
-    local env_file="$INSTALL_DIR/.env" encryption_key admin_id main_group_id selected key current
+    local env_file="$INSTALL_DIR/.env" admin_id main_group_id selected key current
     if [[ ! -f "$env_file" ]]; then
         if [[ -f "$INSTALL_DIR/.env.example" ]]; then install -m 0640 "$INSTALL_DIR/.env.example" "$env_file"
         else install -m 0640 /dev/null "$env_file"
         fi
     fi
-    encryption_key="$(get_env_value BACKUP_ENCRYPTION_KEY "$env_file")"
-    if [[ -z "$encryption_key" ]]; then
-        encryption_key="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-        set_env_value BACKUP_ENCRYPTION_KEY "$encryption_key" "$env_file"
-        log "Generated 256-bit BACKUP_ENCRYPTION_KEY"
-    else
-        log "Preserving existing BACKUP_ENCRYPTION_KEY"
-    fi
+    configure_backup_key "$env_file"
 
     BOT_TOKEN="$(get_env_value BOT_TOKEN "$env_file")"
     if [[ -n "$BOT_TOKEN" ]] && validate_token_format "$BOT_TOKEN"; then
@@ -544,7 +570,7 @@ run_project_tests() {
     run_migration_smoke_test
 }
 resolve_database_path() {
-    (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python" -c "import database; print(database.DB_PATH)")
+    (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python" -c "import database, os; print(os.path.abspath(database.DB_PATH))")
 }
 backup_existing_database() {
     step 9 "Back up existing SQLite database, apply migrations and seed v5.2"
@@ -556,7 +582,9 @@ backup_existing_database() {
             DB_PATH="$db_path" "$VENV_DIR/bin/python" - <<'PYBACKUP'
 from pathlib import Path
 import backup
+from secret_migration import verify_key_for_database
 
+verify_key_for_database(backup.DB_PATH)
 result = backup.run_backup(
     source_db=backup.DB_PATH, backup_dir=Path(backup.BACKUP_DIR) / "pre-migration", upload=False,
 )
@@ -591,6 +619,8 @@ async def bootstrap():
         await bot.shutdown()
 
 database.init_db()
+from secret_migration import migrate_legacy_secrets
+print("Verified legacy secret migration:", migrate_legacy_secrets(database.DB_PATH))
 asyncio.run(bootstrap())
 PY
     )

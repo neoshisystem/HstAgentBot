@@ -116,6 +116,14 @@ def test_rehearsal_never_mutates_source(tmp_path, monkeypatch, capsys):
         assert report["pre_migration_snapshot"]["accounts"]["count"] == 1
         assert report["post_migration_snapshot"]["accounts"]["ownership_digest"]
         assert report["backup_encrypted"] is True
+        assert report["secret_migration"]["accounts"] == 1
+        from secret_migration import read_account_sub_id
+        restored, = output_dir.glob("restored/*/agent_bot.db")
+        assert read_account_sub_id(303, restored) == "W20_REHEARSAL_SECRET_MUST_NOT_PRINT"
+        with sqlite3.connect(restored) as conn:
+            assert conn.execute("SELECT sub_id FROM accounts WHERE id=303").fetchone()[0] is None
+        with sqlite3.connect(source_path) as conn:
+            assert conn.execute("SELECT sub_id FROM accounts WHERE id=303").fetchone()[0]
         assert report["copied_sqlite_integrity"] == "ok"
         assert report["restored_sqlite_integrity"] == "ok"
         assert report["copied_foreign_key_violations"] == 0

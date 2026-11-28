@@ -215,3 +215,21 @@ def test_install_permissions_keep_private_data_and_archives_private(tmp_path):
     assert S_IMODE((repo / ".env").stat().st_mode) == 0o640
     for name in ("data/agent_bot.db", "backups/fixture.enc", "custom.sqlite3"):
         assert S_IMODE((repo / name).stat().st_mode) == 0o600
+
+
+def test_missing_key_stops_existing_install_without_replacing_configuration(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("BACKUP_ENCRYPTION_KEY=\n")
+    (tmp_path / "existing.db").touch()
+    monkeypatch.delenv("BACKUP_ENCRYPTION_KEY", raising=False)
+    source = _installer_text().rsplit('parse_args "$@"', 1)[0]
+    stubs = """
+resolve_database_path() { printf '%s\n' "$PWD/existing.db"; }
+inspect_existing_encryption() { echo 1; }
+openssl() { echo "unexpected key generation" >&2; exit 5; }
+configure_backup_key "$PWD/.env"
+"""
+    run = subprocess.run(["bash", "-c", source + stubs], cwd=tmp_path, text=True, capture_output=True)
+    assert run.returncode != 0 and "requires its original" in run.stdout
+    assert "unexpected key generation" not in run.stderr
+    assert env_file.read_text() == "BACKUP_ENCRYPTION_KEY=\n"

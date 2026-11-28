@@ -3210,8 +3210,10 @@ def _sync_panel_rows(target_reps):
                     expiry_time = int(prior.get("expiry_time") or 0) if prior else 0
 
                 sub_id = _sync_client_value(client, "subscription_id")
-                if not isinstance(sub_id, str) or not sub_id:
-                    sub_id = ""
+                sub_id_cipher = None
+                if isinstance(sub_id, str) and sub_id:
+                    from crypto_store import encrypt_secret
+                    sub_id_cipher = encrypt_secret(sub_id, "hstagent/columns/v1")
                 account_code = str(prior.get("account_code") or email) if prior else email
                 customer_name = str(prior.get("customer_name") or "") if prior else ""
                 owner_tg_id = prior.get("owner_tg_id") if prior else None
@@ -3222,18 +3224,19 @@ def _sync_panel_rows(target_reps):
                 # the ON CONFLICT(panel_id,email) branch leaves it untouched.
                 insert_id = account_id if account_id > 0 else None
                 conn.execute(
-                    "INSERT INTO accounts(id,rep_id,account_code,email,customer_name,sub_id,enable,"
+                    "INSERT INTO accounts(id,rep_id,account_code,email,customer_name,sub_id_cipher,enable,"
                     "total_gb,expiry_time,owner_tg_id,panel_id,updated_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
                     "ON CONFLICT(panel_id,email COLLATE NOCASE) DO UPDATE SET "
                     "rep_id=excluded.rep_id, "
                     "account_code=CASE WHEN accounts.account_code='' THEN excluded.account_code ELSE accounts.account_code END, "
                     "customer_name=CASE WHEN excluded.customer_name<>'' THEN excluded.customer_name ELSE accounts.customer_name END, "
-                    "sub_id=CASE WHEN excluded.sub_id<>'' THEN excluded.sub_id ELSE accounts.sub_id END, "
+                    "sub_id=CASE WHEN excluded.sub_id_cipher IS NOT NULL THEN NULL ELSE accounts.sub_id END, "
+                    "sub_id_cipher=COALESCE(excluded.sub_id_cipher,accounts.sub_id_cipher), "
                     "enable=excluded.enable,total_gb=excluded.total_gb,expiry_time=excluded.expiry_time, "
                     "owner_tg_id=CASE WHEN excluded.owner_tg_id IS NOT NULL THEN excluded.owner_tg_id ELSE accounts.owner_tg_id END, "
                     "updated_at=CURRENT_TIMESTAMP",
-                    (insert_id, selected_rep_id, account_code, email, customer_name, sub_id,
+                    (insert_id, selected_rep_id, account_code, email, customer_name, sub_id_cipher,
                      enabled, total_gb, expiry_time, owner_tg_id, panel_id),
                 )
                 count += 1
@@ -3531,13 +3534,16 @@ def upsert_account_record(
             where_sql = "panel_id = ? AND email = ? COLLATE NOCASE"
             where_params = (selected_panel_id, email_value)
 
+        from crypto_store import encrypt_secret
+        sub_id_cipher = encrypt_secret(str(sub_id), "hstagent/columns/v1") if sub_id else None
         cur = conn.execute(
             f"""
             UPDATE accounts
             SET rep_id = ?,
                 account_code = ?,
                 customer_name = CASE WHEN ? != '' THEN ? ELSE accounts.customer_name END,
-                sub_id = CASE WHEN ? != '' THEN ? ELSE accounts.sub_id END,
+                sub_id = CASE WHEN ? IS NOT NULL THEN NULL ELSE accounts.sub_id END,
+                sub_id_cipher = COALESCE(?,accounts.sub_id_cipher),
                 enable = ?,
                 total_gb = CASE WHEN ? > 0 THEN ? ELSE accounts.total_gb END,
                 expiry_time = ?,
@@ -3551,7 +3557,7 @@ def upsert_account_record(
                 rep_id,
                 account_code_value,
                 customer_name, customer_name,
-                sub_id, sub_id,
+                sub_id_cipher, sub_id_cipher,
                 enable,
                 total_gb, total_gb,
                 expiry_time,
@@ -3563,13 +3569,13 @@ def upsert_account_record(
             conn.execute(
                 """
                 INSERT INTO accounts (
-                    rep_id, account_code, email, customer_name, sub_id, enable,
+                    rep_id, account_code, email, customer_name, sub_id_cipher, enable,
                     total_gb, expiry_time, owner_tg_id, panel_id, updated_at
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 """,
                 (
-                    rep_id, account_code_value, email_value, customer_name, sub_id,
+                    rep_id, account_code_value, email_value, customer_name, sub_id_cipher,
                     enable, total_gb, expiry_time, owner_tg_id, selected_panel_id,
                 ),
             )
@@ -3688,20 +3694,16 @@ def get_card_info() -> dict:
 
 
 def update_card_info(card_number: str, card_holder: str, bank_name: str):
-    """Write the canonical root card to both stores inside one transaction.
-
-    ``card_settings`` keeps the readable singleton the legacy menus render, while
-    ``bank_cards`` receives the encrypted row the payment rail selects from. A
-    missing root card is created on first save, so editing the card from
-    ``admin:finance`` immediately makes it eligible for card-to-card payment
-    instead of leaving the payer with no selectable card.
-    """
+    """Use the encrypted payment store once the payment schema is available."""
     number = str(card_number or "").strip()
     if not number:
         raise ValueError("card_number is required")
     holder = str(card_holder or "").strip()
     bank = str(bank_name or "").strip()
     with get_db() as conn:
+        encrypted_store = "merchant_key" in {
+            row[1] for row in conn.execute("PRAGMA table_info(bank_cards)")
+        }
         cur = conn.cursor()
         cur.execute("""
         INSERT INTO card_settings (id, card_number, card_holder, bank_name, updated_at)
@@ -3711,8 +3713,8 @@ def update_card_info(card_number: str, card_holder: str, bank_name: str):
             card_holder = excluded.card_holder,
             bank_name = excluded.bank_name,
             updated_at = CURRENT_TIMESTAMP
-        """, (number, holder, bank))
-        if _table_present(conn, "bank_cards"):
+        """, ("[REDACTED]" if encrypted_store else number, holder, bank))
+        if encrypted_store:
             from crypto_store import encrypt_secret
             cipher = encrypt_secret(number, "hstagent/columns/v1")
             existing = cur.execute(
