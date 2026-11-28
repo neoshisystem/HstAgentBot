@@ -126,38 +126,28 @@ def _archive_members(archive: tarfile.TarFile):
 
 
 def resolve_backup_destination() -> dict:
-    """Where the encrypted archive goes: the backups topic, else the admin DM.
-
-    The live destination is ``system_settings.backups_topic_id`` inside the
-    ``main_group_id`` supergroup. The legacy ``BACKUPS_TOPIC_ID`` env constant is
-    only a fallback for a deployment that never wrote the setting, and a bare
-    topic id with no group falls back to the super-admin direct message so a
-    backup is never silently dropped.
-    """
-    if BACKUPS_TOPIC_ID:
-        # Historical contract: the constant already names a delivery target.
-        return {"configured": True, "target": "legacy_constant",
-                "chat_id": int(BACKUPS_TOPIC_ID), "topic_id": int(BACKUPS_TOPIC_ID)}
+    """Route a positive thread to the configured group, or use the root DM."""
     try:
         import database
+
         group_id = database.get_main_group_id()
-        topic_id = database.get_setting("backups_topic_id", None, cast_type=int) or 0
+        topic_id = database.get_setting("backups_topic_id", None, cast_type=int)
         admin_id = database.get_setting("admin_telegram_id", None, cast_type=int) or 0
-    except Exception as exc:
-        return {"configured": False,
-                "reason": "BACKUPS_TOPIC_ID is not configured and the backups topic "
-                          f"setting is unreadable ({type(exc).__name__})"}
-    if group_id and topic_id:
+        legacy = int(BACKUPS_TOPIC_ID or 0)
+    except (ValueError, TypeError, sqlite3.Error):
+        return {"configured": False, "reason": "Backup destination settings are unreadable"}
+    topic_id = legacy if topic_id is None else topic_id
+    if group_id < 0 and topic_id > 0:
         return {"configured": True, "target": "group_topic",
-                "chat_id": int(group_id), "topic_id": int(topic_id)}
-    if admin_id:
-        # The direct-message fallback must not require a group: a deployment whose
-        # main group is not configured yet still has a super-admin to deliver to,
-        # and a backup must never be dropped for want of a group id.
+                "chat_id": group_id, "topic_id": topic_id}
+    if admin_id > 0:
         return {"configured": True, "target": "admin_dm",
-                "chat_id": int(admin_id), "topic_id": None}
-    return {"configured": False,
-            "reason": "BACKUPS_TOPIC_ID is not configured and no backups topic is registered"}
+                "chat_id": admin_id, "topic_id": None}
+    if legacy < 0 and topic_id == legacy and not group_id:
+        # A historical negative value was sometimes a whole-chat destination.
+        return {"configured": True, "target": "legacy_chat",
+                "chat_id": legacy, "topic_id": None}
+    return {"configured": False, "reason": "Backup destination is not configured"}
 
 
 @contextmanager
@@ -364,32 +354,76 @@ def restore_backup_archive(archive_path: str, destination_dir: str) -> dict:
     }
 
 
-def prune_old_backups(backup_dir: str | None = None, keep: int = DEFAULT_RETENTION) -> list[str]:
-    """Prune only verified archives and always keep at least one verified backup."""
+def _pending_backup_paths(conn):
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_outbox'"
+    ).fetchone():
+        return set()
+    paths = set()
+    rows = conn.execute(
+        "SELECT resource_id FROM delivery_outbox WHERE resource_type='encrypted_backup' "
+        "AND NOT (state='sent' AND COALESCE(message_id,0)>0) "
+        "AND state NOT IN ('cancelled','definite_failure')"
+    )
+    for (cipher,) in rows:
+        resource = json.loads(crypto_store.decrypt_secret(cipher, "hstagent/columns/v1"))
+        path = resource["path"]
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise ValueError("invalid queued backup reference")
+        paths.add(os.path.realpath(path))
+    return paths
+
+
+def prune_old_backups(backup_dir: str | None = None, keep: int = DEFAULT_RETENTION, *, queue_db=None) -> list[str]:
+    """Remove verified older backups after checking the durable delivery references."""
     backup_dir = os.path.abspath(backup_dir or BACKUP_DIR)
-    keep = max(1, int(keep))
     verified = []
     for filename in os.listdir(backup_dir):
-        if not (filename.startswith(ARCHIVE_PREFIX) and (filename.endswith(ARCHIVE_SUFFIX) or filename.endswith(ENCRYPTED_ARCHIVE_SUFFIX))):
+        if not filename.startswith(ARCHIVE_PREFIX) or not filename.endswith((ARCHIVE_SUFFIX, ENCRYPTED_ARCHIVE_SUFFIX)):
             continue
-        archive_path = os.path.join(backup_dir, filename)
+        path = os.path.join(backup_dir, filename)
         try:
-            verify_backup_archive(archive_path)
+            if os.path.islink(path):
+                continue
+            verify_backup_archive(path)
+            verified.append((os.path.getmtime(path), path))
         except Exception:
-            # Unverified/legacy archives are preserved for manual inspection.
+            # Preserve archives that fail verification for manual inspection.
             continue
-        verified.append((os.path.getmtime(archive_path), archive_path))
+    candidates = [path for _, path in sorted(verified, reverse=True)[max(1, int(keep)):]]
 
-    verified.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    deleted = []
-    for _, archive_path in verified[keep:]:
-        # verified[0:keep] always includes the newest valid archive.
-        os.remove(archive_path)
-        sidecar_path = archive_path + ".sha256"
-        if os.path.exists(sidecar_path):
-            os.remove(sidecar_path)
-        deleted.append(archive_path)
-    return deleted
+    def remove(paths, pinned=frozenset()):
+        deleted = []
+        for path in paths:
+            if os.path.realpath(path) in pinned:
+                continue
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                continue
+            try:
+                os.remove(path + ".sha256")
+            except FileNotFoundError:
+                pass
+            deleted.append(path)
+        return deleted
+
+    if not any(path.endswith(ENCRYPTED_ARCHIVE_SUFFIX) for path in candidates):
+        return remove(candidates)
+    if queue_db is None:
+        import database
+        queue_db = database.DB_PATH
+    try:
+        uri = Path(queue_db).resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=30)) as conn:
+            # Serialize the protection check and unlink with archive enqueue.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                pinned = _pending_backup_paths(conn)
+                return remove(candidates, pinned)
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+        # An unreadable queue cannot prove the archive is unreferenced.
+        return []
 
 
 def _build_manifest(temp_dir: str, created_at: str) -> dict:
@@ -495,6 +529,8 @@ def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
         )
         upload_status = "not_configured"
         upload_error = ""
+        delivery_id = None
+        message_id = None
         destination = resolve_backup_destination() if upload else {"configured": False, "reason": "upload_disabled"}
         if destination["configured"]:
             try:
@@ -508,11 +544,23 @@ def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
                     chat_id=destination["chat_id"], thread_id=destination["topic_id"],
                 )
                 if isinstance(upload_res, dict) and upload_res.get("ok"):
-                    upload_status = "sent"
+                    delivery_id = upload_res.get("delivery_id")
+                    state = upload_res.get("state")
+                    acknowledged = upload_res.get("message_id")
+                    if type(acknowledged) is int and acknowledged > 0 and state in (None, "sent"):
+                        upload_status, message_id = "sent", acknowledged
+                    elif state == "delivery_blocked":
+                        upload_status = "blocked"
+                    elif state == "delivery_unknown":
+                        upload_status = "unknown"
+                    elif upload_res.get("queued") and state in (None, "pending", "sending"):
+                        upload_status = "queued"
+                    else:
+                        upload_status = "unknown"
                 else:
                     upload_status = "failed"
                     upload_error = (
-                        str(upload_res.get("description") or upload_res)
+                        str(upload_res.get("description") or upload_res.get("error") or "Backup queue rejected the document")
                         if isinstance(upload_res, dict)
                         else f"Unexpected upload result type: {type(upload_res).__name__}"
                     )
@@ -523,7 +571,12 @@ def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
             upload_error = destination["reason"]
 
         # 5. Retain only verified archives. The current valid archive is included.
-        pruned = prune_old_backups(backup_dir, keep=DEFAULT_RETENTION)
+        if upload:
+            pruned = prune_old_backups(backup_dir, keep=DEFAULT_RETENTION)
+        elif os.path.realpath(source_db) == os.path.realpath(DB_PATH):
+            pruned = prune_old_backups(backup_dir, keep=DEFAULT_RETENTION, queue_db=source_db)
+        else:
+            pruned = []
 
         return {
             "status": "ok",
@@ -536,6 +589,8 @@ def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
             "verified_files": verification["file_count"],
             "sqlite_integrity": verification["sqlite_integrity"],
             "telegram_upload_status": upload_status,
+            "telegram_delivery_id": delivery_id,
+            "telegram_message_id": message_id,
             "telegram_upload_error": upload_error,
             "pruned_archives": pruned,
         }

@@ -498,6 +498,7 @@ def test_an_explicit_destination_reaches_the_outbox_with_its_thread(monkeypatch,
 
         archive = tmp_path / "synthetic.tar.gz.enc"
         archive.write_bytes(b"ciphertext-marker")
+        archive.with_name(archive.name + ".sha256").touch()
         monkeypatch.setattr(backup, "verify_backup_archive", lambda _p: {"sha256": "a" * 64})
 
         result = internal_reporting.send_telegram_document(
@@ -526,6 +527,7 @@ def test_a_direct_message_destination_reaches_the_outbox_without_a_thread(monkey
 
         archive = tmp_path / "synthetic.tar.gz.enc"
         archive.write_bytes(b"ciphertext-marker")
+        archive.with_name(archive.name + ".sha256").touch()
         monkeypatch.setattr(backup, "verify_backup_archive", lambda _p: {"sha256": "a" * 64})
 
         result = internal_reporting.send_telegram_document(
@@ -556,6 +558,7 @@ def test_the_router_path_still_works_when_no_destination_is_given(monkeypatch, t
 
         archive = tmp_path / "synthetic.tar.gz.enc"
         archive.write_bytes(b"ciphertext-marker")
+        archive.with_name(archive.name + ".sha256").touch()
         monkeypatch.setattr(backup, "verify_backup_archive", lambda _p: {"sha256": "a" * 64})
 
         result = internal_reporting.send_telegram_document(None, str(archive), "caption")
@@ -637,3 +640,109 @@ def test_the_backup_reporting_suite_passes_with_the_deployment_key_set():
 # verified by running the harness, not by a product test: with the re-pin in place
 # the permission-error lines in the audit log dropped from 81 to 67 and no
 # PermissionError remained, while the board stayed at 238/238 OK.
+
+
+def test_legacy_topic_fallback_keeps_chat_and_topic_distinct(monkeypatch):
+    monkeypatch.setattr(backup, "BACKUPS_TOPIC_ID", 17)
+    monkeypatch.setattr(database, "get_main_group_id", lambda: -100555)
+    monkeypatch.setattr(database, "get_setting", lambda key, default=None, **kw: 77 if key == "admin_telegram_id" else default)
+    assert backup.resolve_backup_destination() == {
+        "configured": True, "target": "group_topic", "chat_id": -100555, "topic_id": 17,
+    }
+    monkeypatch.setattr(database, "get_main_group_id", lambda: 0)
+    assert backup.resolve_backup_destination() == {
+        "configured": True, "target": "admin_dm", "chat_id": 77, "topic_id": None,
+    }
+
+
+def _backup_route_fixture(conn, monkeypatch):
+    from crypto_store import encrypt_secret
+    _seed_bot(conn)
+    conn.execute("UPDATE bot_registry SET token_cipher=? WHERE bot_id=?",
+                 (encrypt_secret("fixture-token", "hstagent/columns/v1"), BOT_ID))
+    conn.commit()
+    monkeypatch.setattr(backup, "backup_and_report", internal_reporting)
+    monkeypatch.setattr(backup, "resolve_backup_destination", lambda: {
+        "configured": True, "target": "group_topic", "chat_id": -100555, "topic_id": 17,
+    })
+
+
+def test_runtime_backup_transitions_from_queued_to_acknowledged_and_handles_unknown(tmp_path, monkeypatch):
+    from backup_delivery import process_backup_deliveries
+
+    import outbox_worker
+    monkeypatch.setattr(outbox_worker, "_default_rate_delay", lambda *args: 0)
+    _enable_crypto(monkeypatch)
+    with _migrated_db(monkeypatch, tmp_path, filename="backup-outbox.sqlite3"):
+        with database.get_db() as conn:
+            _apply_migrations(conn)
+            _backup_route_fixture(conn, monkeypatch)
+        queued = backup.run_backup(source_db=database.DB_PATH, backup_dir=tmp_path / "archives")
+        assert queued["telegram_upload_status"] == "queued"
+        assert queued["telegram_message_id"] is None
+        delivery_id = queued["telegram_delivery_id"]
+        assert delivery_id > 0
+
+        class Bot:
+            id = BOT_ID
+
+            def __init__(self):
+                self.calls = []
+                self.unknown = False
+
+            async def send_document(self, *, chat_id, message_thread_id, document, filename):
+                self.calls.append((chat_id, message_thread_id, filename))
+                assert document.read(3) == b"v1."
+                if self.unknown:
+                    raise TimeoutError("fixture lost acknowledgement")
+                return SimpleNamespace(message_id=82)
+
+        bot = Bot()
+        result = asyncio.run(process_backup_deliveries(bot, now=NOW))
+        assert result == [{"delivery_id": delivery_id, "state": "sent", "attempts": 1}]
+        assert bot.calls == [(-100555, 17, Path(queued["archive"]).name)]
+        assert internal_reporting.send_telegram_document(None, queued["archive"], chat_id=-100555,
+                                                        thread_id=17)["message_id"] == 82
+        assert asyncio.run(process_backup_deliveries(bot, now=NOW + 4)) == []
+
+        uncertain = backup.run_backup(source_db=database.DB_PATH, backup_dir=tmp_path / "archives")
+        bot.unknown = True
+        assert asyncio.run(process_backup_deliveries(bot, now=NOW + 5))[0]["state"] == "delivery_unknown"
+        assert asyncio.run(process_backup_deliveries(bot, now=NOW + 6)) == []
+        assert len(bot.calls) == 2
+        with database.get_db() as conn:
+            assert [tuple(row) for row in conn.execute(
+                "SELECT state,message_id FROM delivery_outbox ORDER BY id"
+            )] == [("sent", 82), ("delivery_unknown", None)]
+        # A changed destination is detected before resolving or sending the next archive.
+        backup.run_backup(source_db=database.DB_PATH, backup_dir=tmp_path / "archives")
+        monkeypatch.setattr(backup, "resolve_backup_destination", lambda: {
+            "configured": True, "target": "admin_dm", "chat_id": 77, "topic_id": None,
+        })
+        assert asyncio.run(process_backup_deliveries(bot, now=NOW + 7))[0]["state"] == "delivery_blocked"
+        assert len(bot.calls) == 2
+
+
+def test_retention_pins_references_until_delivery_is_acknowledged(tmp_path, monkeypatch):
+    _enable_crypto(monkeypatch)
+    with _migrated_db(monkeypatch, tmp_path, filename="backup-retention.sqlite3"):
+        with database.get_db() as conn:
+            _apply_migrations(conn)
+            _backup_route_fixture(conn, monkeypatch)
+        archives = tmp_path / "archives"
+        backlog = [backup.run_backup(source_db=database.DB_PATH, backup_dir=archives) for _ in range(5)]
+        for i, item in enumerate(backlog):
+            os.utime(item["archive"], (i + 1, i + 1))
+        states = ["sent", "sending", "delivery_unknown", "delivery_blocked", "pending"]
+        with database.get_db() as conn:
+            conn.executemany("UPDATE delivery_outbox SET state=?,message_id=? WHERE id=?", [
+                (state, 55 if state == "sent" else None, item["telegram_delivery_id"])
+                for state, item in zip(states, backlog)
+            ])
+        assert backup.prune_old_backups(archives, keep=1, queue_db=database.DB_PATH) == [backlog[0]["archive"]]
+        assert all(Path(item["sha256_file"]).is_file() for item in backlog[1:])
+        with database.get_db() as conn:
+            conn.execute("UPDATE delivery_outbox SET resource_id='unreadable' WHERE state='delivery_unknown'")
+            conn.execute("UPDATE delivery_outbox SET state='sent',message_id=99 WHERE state='sending'")
+        assert backup.prune_old_backups(archives, keep=1, queue_db=database.DB_PATH) == []
+        assert all(Path(item["archive"]).is_file() for item in backlog[1:])

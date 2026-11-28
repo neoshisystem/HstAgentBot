@@ -391,6 +391,7 @@ async def _run_multi_bot_runtime():
     workers = [
         asyncio.create_task(watchdog_worker(primary_app), name="central-reservation-watchdog"),
         asyncio.create_task(receipt_notification_worker(primary_app), name="central-receipt-outbox"),
+        asyncio.create_task(backup_document_worker(primary_app), name="central-backup-outbox"),
     ]
     try:
         await asyncio.Event().wait()
@@ -7468,6 +7469,19 @@ async def receipt_notification_worker(application: Application):
         await asyncio.sleep(30)
 
 
+async def backup_document_worker(application: Application):
+    from backup_delivery import process_backup_deliveries
+
+    while True:
+        try:
+            await process_backup_deliveries(application.bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Backup document outbox cycle failed")
+        await asyncio.sleep(30)
+
+
 
 async def _sync_v52_forum_topics(bot_api, bot_id: int, group_chat_id: int, *, owner_key: str = "root") -> dict:
     """Bridge synchronous forum_manager calls to the async Telegram Bot API."""
@@ -7565,6 +7579,7 @@ def main():
         # Single-bot compatibility mode keeps exactly one watchdog/outbox worker.
         asyncio.create_task(watchdog_worker(application))
         asyncio.create_task(receipt_notification_worker(application))
+        asyncio.create_task(backup_document_worker(application))
 
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     _register_application_handlers(app)

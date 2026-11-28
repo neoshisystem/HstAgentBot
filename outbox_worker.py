@@ -16,6 +16,10 @@ class DeliveryError(RuntimeError):
     """A delivery could not be performed safely."""
 
 
+class DeliveryRejected(DeliveryError):
+    """The transport reported a definitive, non-retryable rejection."""
+
+
 class StaleDeliveryLease(DeliveryError):
     """A worker no longer owns the delivery lease."""
 
@@ -165,6 +169,8 @@ def deliver_one(
     try:
         response = send(bot_id, token, chat_id, thread_id, resource)
     except Exception as exc:
+        if isinstance(exc, DeliveryRejected):
+            return record("delivery_blocked", error="telegram_delivery_rejected")
         retry_after = getattr(exc, "retry_after", None)
         if retry_after is not None:
             delay = retry_delay(attempts, retry_after=retry_after)
@@ -184,5 +190,5 @@ def deliver_one(
 
 
 __all__ = [
-    "DeliveryError", "StaleDeliveryLease", "retry_delay", "deliver_one",
+    "DeliveryError", "DeliveryRejected", "StaleDeliveryLease", "retry_delay", "deliver_one",
 ]

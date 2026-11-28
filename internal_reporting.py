@@ -49,6 +49,11 @@ def _queue(logical_key: str, *, purpose: str, resource_type: str,
             actor = int(row["telegram_id"]) if row and row["telegram_id"] is not None else 0
         event.update({"rep_id": int(rep_id), "actor_tg_id": int(actor)})
     with database.get_db() as conn:
+        if resource_type == "encrypted_backup":
+            conn.execute("BEGIN IMMEDIATE")
+            archive = json.loads(resource_id)["path"]
+            if not os.path.isfile(archive) or not os.path.isfile(archive + ".sha256"):
+                raise ValueError("verified archive is no longer available")
         if chat_id is None:
             route = route_event(event, conn=conn)
             bot_id = int(route["bot_id"])
@@ -62,9 +67,10 @@ def _queue(logical_key: str, *, purpose: str, resource_type: str,
         event_hash = hashlib.sha256(
             (logical_key + "\0" + str(destination_chat) + "\0" + resource_id).encode("utf-8")
         ).hexdigest()
+        suffix = str(destination_thread) if resource_type == "encrypted_backup" else uuid.uuid4().hex[:12]
         queued = enqueue_delivery(
             conn,
-            event_key=f"w19:{logical_key}:{event_hash}:{uuid.uuid4().hex[:12]}",
+            event_key=f"w19:{logical_key}:{event_hash}:{suffix}",
             bot_id=bot_id,
             chat_id=destination_chat,
             thread_id=destination_thread,
@@ -72,11 +78,17 @@ def _queue(logical_key: str, *, purpose: str, resource_type: str,
             resource_type=resource_type,
             resource_id=resource_id,
         )
+        acknowledged = None
+        if queued["state"] == "sent":
+            row = conn.execute("SELECT message_id FROM delivery_outbox WHERE id=?",
+                               (queued["delivery_id"],)).fetchone()
+            acknowledged = row[0] if row else None
     return {
         "ok": True,
         "queued": True,
         "state": queued["state"],
         "delivery_id": queued["delivery_id"],
+        "message_id": acknowledged,
         "logical_key": logical_key,
     }
 
