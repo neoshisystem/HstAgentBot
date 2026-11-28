@@ -23,8 +23,9 @@ from config import (
     MAIN_GROUP_ID,
     OPERATIONAL_LOGS_TOPIC_ID,
     BACKUPS_TOPIC_ID,
-    ADMIN_DM_LOGS_TOPIC_ID
+    ADMIN_DM_LOGS_TOPIC_ID,
 )
+from private_db_paths import ensure_db_parent
 MY_PROJECT_GROUP_ID = int(MAIN_GROUP_ID)
 
 from server_integrations import load_integration
@@ -169,35 +170,28 @@ DEFAULT_SETTINGS = [
 
 
 def _insert_audit(cur, rep_id, account_code, email, action, actor_id, actor_name, details, result_status):
-    """Delegate encrypted audit writes; legacy schemas receive redacted metadata only."""
+    """Keep audit details encrypted or record the event with metadata alone."""
     import audit_service
+    import crypto_store
 
     columns = {row[1] for row in cur.connection.execute("PRAGMA table_info(audit_logs)")}
-    encryption_ready = "details_cipher" in columns
-    if encryption_ready:
+    details_status = "schema_unavailable"
+    if "details_cipher" in columns:
+        details_status = None
         try:
-            import crypto_store
-            crypto_store.load_master_key()
-        except Exception:
-            encryption_ready = False
+            if details is not None:
+                crypto_store.load_master_key()
+        except crypto_store.CryptoStoreError:
+            details_status = "key_unavailable"
 
-    if not encryption_ready:
-        safe_details = audit_service.redact_sensitive(details)
-        if isinstance(safe_details, dict):
-            safe_metadata = dict(safe_details)
-        else:
-            safe_metadata = {"details": safe_details} if safe_details is not None else {}
-        safe_metadata["_audit_action"] = str(action)
-        safe_metadata["_audit_result"] = str(result_status)
-        details_json = json.dumps(
-            safe_metadata, ensure_ascii=False, sort_keys=True, default=str,
-        )
+    if details_status is not None:
+        metadata = {"action": str(action), "result": str(result_status), "details_status": details_status}
         cur.execute(
             "INSERT INTO audit_logs(rep_id,account_code,email,action,actor_id,actor_name,details_json,result_status) "
             "VALUES(?,?,?,?,?,?,?,?)",
             (
                 rep_id, str(account_code or ""), str(email or ""), str(action),
-                int(actor_id or 0), actor_name, details_json, str(result_status),
+                int(actor_id or 0), actor_name, json.dumps(metadata, ensure_ascii=False), str(result_status),
             ),
         )
         return int(cur.lastrowid)
@@ -278,7 +272,16 @@ def get_db():
     explicitly commit within the context when a result must be durable before
     a subsequent operation.
     """
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    db_path = DB_PATH
+    if db_path and db_path != ":memory:":
+        ensure_db_parent(db_path)
+        try:
+            fd = os.open(db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout = 30000")
@@ -291,10 +294,9 @@ def get_db():
         raise
     finally:
         conn.close()
+
+
 def init_db():
-    db_parent = os.path.dirname(DB_PATH)
-    if db_parent:
-        os.makedirs(db_parent, exist_ok=True)
     with get_db() as conn:
         cur = conn.cursor()
         
@@ -3599,21 +3601,7 @@ def is_account_in_rep_scope(rep_id, query):
 
 def log_audit(rep_id, account_code, email, action, actor_id, actor_name, details, result_status):
     with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("""
-        INSERT INTO audit_logs (rep_id, account_code, email, action, actor_id, actor_name, details_json, result_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            rep_id,
-            str(account_code),
-            str(email or ""),
-            action,
-            actor_id,
-            actor_name,
-            json.dumps(details, ensure_ascii=False) if isinstance(details, (dict, list)) else str(details),
-            result_status
-        ))
-        conn.commit()
+        _insert_audit(conn.cursor(), rep_id, account_code, email, action, actor_id, actor_name, details, result_status)
 
 
 # ==========================================

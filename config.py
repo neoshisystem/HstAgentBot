@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from pathlib import Path
 from dotenv import load_dotenv
+from private_db_paths import ensure_db_parent
 
 # Base Directory & Environment Loading
 BASE_DIR = Path(__file__).resolve().parent
@@ -48,10 +49,7 @@ def _read_subscription_port():
 SUB_PORT = _read_subscription_port()
 SUB_PATH = os.getenv("SUB_PATH", "sub").strip("/")
 
-# Ensure local directories exist
-db_parent = os.path.dirname(DB_PATH)
-if db_parent:
-    os.makedirs(db_parent, exist_ok=True)
+ensure_db_parent(DB_PATH)
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
 

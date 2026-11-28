@@ -90,3 +90,37 @@ def test_secret_not_logged_and_ambiguous_lookup(tmp_path, monkeypatch):
             assert restored["new_sub_id"] == "legacy-reset-secret-marker"
 
         assert Path(sentinel) != Path(database.DB_PATH)
+
+
+@pytest.mark.parametrize("key_state", ["missing", "invalid", "valid", "legacy_schema"])
+def test_audit_entry_points_keep_private_details_out_of_plaintext(tmp_path, monkeypatch, key_state):
+    import database
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "audit.sqlite3"))
+    if key_state == "missing":
+        monkeypatch.delenv("BACKUP_ENCRYPTION_KEY", raising=False)
+    else:
+        key = "malformed" if key_state == "invalid" else base64.urlsafe_b64encode(bytes(32)).decode()
+        monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", key)
+    database.init_db()
+    if key_state != "legacy_schema":
+        with database.get_db() as conn:
+            apply_migrations(conn, root / "migrations", now=1_800_000_000)
+    details = {"unclassified_receipt_field": "synthetic-private-marker", "amount": 938271}
+    with database.get_db() as conn:
+        database._insert_audit(conn.cursor(), None, "", "", "receipt_review", 101, None, details, "success")
+    database.log_audit(None, "", "", "legacy_operation", 101, None, details, "success")
+
+    with database.get_db() as conn:
+        rows = conn.execute("SELECT * FROM audit_logs ORDER BY id").fetchall()
+    assert [row["action"] for row in rows] == ["receipt_review", "legacy_operation"]
+    for row in rows:
+        assert "synthetic-private-marker" not in row["details_json"]
+        assert "938271" not in row["details_json"]
+        metadata = json.loads(row["details_json"])
+        if key_state == "valid":
+            assert json.loads(crypto_store.decrypt_secret(row["details_cipher"], "hstagent/columns/v1")) == details
+        else:
+            assert metadata["details_status"] == ("schema_unavailable" if key_state == "legacy_schema" else "key_unavailable")
+            assert "details_cipher" not in row.keys() or row["details_cipher"] is None

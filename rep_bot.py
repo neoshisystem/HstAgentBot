@@ -6,7 +6,8 @@ import asyncio
 import time
 import re
 import html
-import traceback
+from collections import deque
+from traceback import walk_tb
 from types import SimpleNamespace
 from datetime import datetime, timezone
 
@@ -267,28 +268,22 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     exc = context.error
     if exc is None:
         return
-    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    # Keep the alert bounded (Telegram max 4096 per message).
-    short_tb = tb[-3500:] if len(tb) > 3500 else tb
-
-    actor_id = 0
-    route = ""
+    # Update content, exception messages and source text can contain private data.
+    update_kind = "background"
     if update is not None:
-        user = update.effective_user
-        if user is not None:
-            actor_id = user.id
-        if update.callback_query:
-            route = str(update.callback_query.data or "")[:120]
-        elif update.message:
-            route = str(update.message.text or "")[:120]
+        update_kind = "other_update"
+        if getattr(update, "callback_query", None) is not None:
+            update_kind = "callback_query"
+        elif getattr(update, "message", None) is not None:
+            update_kind = "message"
 
-    alert = (
-        f"🚨 <b>خطای پیش‌بینی‌نشده</b>\n\n"
-        f"• Actor ID: <code>{actor_id}</code>\n"
-        f"• Route: <code>{html.escape(route)}</code>\n"
-        f"• Exception: <code>{html.escape(str(exc)[:300])}</code>\n\n"
-        f"<pre>{html.escape(short_tb)}</pre>"
-    )
+    frames = deque(walk_tb(exc.__traceback__), maxlen=8)
+    locations = [
+        f"{os.path.basename(frame.f_code.co_filename)[:45]}:{line} in {frame.f_code.co_name[:45]}"
+        for frame, line in frames
+    ]
+    summary = "\n".join([f"{type(exc).__name__[:80]} ({update_kind})", *reversed(locations)])[:650]
+    alert = f"🚨 <b>خطای پیش‌بینی‌نشده</b>\n\n<pre>{html.escape(summary, quote=False)}</pre>"
 
     try:
         import forum_manager
@@ -301,10 +296,10 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 parse_mode="HTML",
             )
             return
-    except Exception as log_exc:
-        logger.debug("Error-radar topic delivery failed: %s", log_exc)
+    except Exception:
+        logger.debug("Error-radar topic delivery failed")
 
-    logger.error("Unhandled exception (no error topic configured):\n%s", tb)
+    logger.error("Unhandled exception (error topic unavailable):\n%s", summary)
 
 
 def _register_application_handlers(application: Application, bot_id: int | None = None):
