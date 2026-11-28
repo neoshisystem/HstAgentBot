@@ -274,6 +274,23 @@ def sync_report_topics(
         conn.commit()
         outcomes.append({"topic_key": key, "state": "active",
                          "thread_id": created_thread_id, "action": "created"})
+    # A competing sync may have resolved a creating intent while the API call
+    # was in progress. Publish only the state that survived the database update.
+    for outcome in outcomes:
+        stored = conn.execute(
+            "SELECT state,thread_id FROM forum_topics WHERE owner_key=? AND bot_id=? "
+            "AND group_chat_id=? AND generation=? AND topic_key=?",
+            (owner_key, selected_bot, chat_id, int(generation), outcome["topic_key"]),
+        ).fetchone()
+        if stored is None:
+            raise ForumError("forum topic intent disappeared")
+        if stored["state"] != outcome["state"] or (
+            outcome.get("thread_id") is not None and stored["thread_id"] != outcome["thread_id"]
+        ):
+            outcome.update(state=stored["state"], action="manual_repair_required")
+            outcome.pop("thread_id", None)
+            if stored["state"] == "active" and stored["thread_id"] is not None:
+                outcome.update(thread_id=int(stored["thread_id"]), action="unchanged")
     return outcomes
 
 

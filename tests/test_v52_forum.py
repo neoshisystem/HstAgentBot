@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
+import pytest
 
-from forum_manager import check_forum_permissions, sync_report_topics
+from forum_manager import STANDARD_TOPIC_KEYS, check_forum_permissions, provision_standard_topics, sync_report_topics
 
 
 class FakeForum:
@@ -108,3 +110,37 @@ def test_permission_and_create_timeout():
         assert denied["reason"] == "can_post_messages_required_for_channel"
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("late_error", [False, True])
+def test_late_create_response_uses_the_state_written_by_the_other_sync(tmp_path, late_error):
+    path = tmp_path / "forum.sqlite3"
+    with closing(_db()) as schema, closing(sqlite3.connect(path)) as first, closing(sqlite3.connect(path)) as second:
+        first.executescript("\n".join(schema.iterdump()))
+        first.row_factory = second.row_factory = sqlite3.Row
+        contender = FakeForum(second)
+
+        class InterruptedForum(FakeForum):
+            def create_forum_topic(self, **kwargs):
+                self.creates += 1
+                result = sync_report_topics(
+                    second, contender, bot_id=700, group_chat_id=-10001,
+                    now=101, topic_keys=("pendingreceipts",),
+                )
+                assert result[0]["state"] == "unknown"
+                if late_error:
+                    raise TimeoutError("response lost after the other sync")
+                return {"message_thread_id": 777}
+
+        api = InterruptedForum(first)
+        result = sync_report_topics(
+            first, api, bot_id=700, group_chat_id=-10001, now=100, topic_keys=("pendingreceipts",),
+        )
+        row = second.execute("SELECT state,thread_id FROM forum_topics").fetchone()
+        assert tuple(row) == ("unknown", None)
+        assert result[0]["state"] == row["state"]
+        assert result[0].get("thread_id") is None
+        assert result[0]["action"] == "manual_repair_required"
+        settings = provision_standard_topics(first, api, bot_id=700, group_chat_id=-10001, now=102)
+        assert "pending_receipts_topic_id" not in settings["settings"]
+        assert api.creates == len(STANDARD_TOPIC_KEYS) and contender.creates == 0
