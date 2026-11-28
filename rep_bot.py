@@ -866,42 +866,18 @@ def _v52_edit_plan(ctx, persona: str, plan_code: str, *, confirm_all: bool):
         confirm_all_explicit=bool(confirm_all), parent_callback="v52:plans")
 
 
-def _v52_quote_page(ctx, persona: str, *, plan_code: str, account_id: int | None):
-    """Build a real immutable quote and render the checkout preview for buy/renew."""
+async def _v52_quote_page(ctx, persona: str, *, plan_code: str):
+    """Render a purchase quote bound to a sellable panel."""
     import checkout_ui
-    import pricing_service
-    import quote_service
+    import purchase_checkout
     from ui_v52 import render_error
-    actor_id = int(ctx.get("actor_tg_id") or 0)
-    bot_id = int(ctx.get("bot_id") or 0)
-    now = int(time.time())
-    purpose = "vpn_renew" if account_id else "vpn_buy"
-    if account_id:
-        with database.get_db() as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM accounts WHERE id=? AND deleted_at IS NULL", (int(account_id),)
-            ).fetchone()
-        if exists is None:
-            return render_error("اکانت موردنظر برای تمدید یافت نشد.", persona=persona,
-                                parent_callback="v52:home:" + persona)
     try:
-        with database.get_db() as conn:
-            chain = pricing_service.price_chain(
-                conn, plan_code=str(plan_code), seller_key="root",
-                buyer_tg_id=actor_id, purpose="sale", now=now)
-            quote = quote_service.create_quote(
-                conn, actor_tg_id=actor_id, bot_id=bot_id,
-                merchant_key=str(chain.get("merchant_key") or "root"), purpose=purpose,
-                amount_toman=int(chain["amount_toman"]), spec={"plan_code": str(plan_code)},
-                price_edges=list(chain.get("price_edges") or []), account_id=account_id,
-                plan_code=str(plan_code), now=now)
+        _v52_confirmation_identity(ctx)
+        quote = await purchase_checkout.quote(ctx, plan_code)
     except Exception as exc:
-        fallback = f"v52:account:{account_id}" if account_id else "v52:shop"
         return render_error(f"ساخت پیشنهاد قیمت ممکن نشد: {exc}", persona=persona,
-                            parent_callback=fallback)
-    if account_id:
-        return checkout_ui.preview_renew(ctx, int(account_id), str(plan_code), quote=quote)
-    return checkout_ui.preview_buy(ctx, str(plan_code), quote=quote)
+                            parent_callback="v52:shop")
+    return checkout_ui.preview_buy(ctx, plan_code, quote=quote, parent_callback="v52:shop")
 
 
 def _v52_show_renewal_menu(ctx, persona: str, account_id: int):
@@ -980,7 +956,7 @@ def _v52_show_renewal_menu(ctx, persona: str, account_id: int):
                        rows=buttons, parent_callback=parent)
 
 
-def _v52_begin_order(ctx, persona: str, quote_id: str):
+async def _v52_begin_order(ctx, persona: str, quote_id: str):
     """Create (or reuse) the payment order for a locked quote and offer the enabled rail."""
     import order_service
     from ui_v52 import render_page, button, render_error
@@ -993,14 +969,24 @@ def _v52_begin_order(ctx, persona: str, quote_id: str):
                 "SELECT order_id,status FROM payment_orders WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
                 (str(quote_id), actor_id, bot_id),
             ).fetchone()
-            if existing is not None:
-                order_id, status = str(existing["order_id"]), str(existing["status"])
+            purpose = conn.execute(
+                "SELECT purpose FROM quotes WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
+                (quote_id, actor_id, bot_id),
+            ).fetchone()
+        if purpose is not None and purpose[0] == "vpn_buy":
+            _v52_confirmation_identity(ctx)
+        if existing is not None:
+            order_id, status = str(existing["order_id"]), str(existing["status"])
+        else:
+            if purpose is not None and purpose[0] == "vpn_buy":
+                from purchase_checkout import create_card_order
+                created = await create_card_order(ctx, quote_id)
             else:
-                created = order_service.create_order(
-                    conn, quote_id=str(quote_id), actor_tg_id=actor_id, bot_id=bot_id,
-                    payment_rail="card_to_card", now=now)
-                order_id = str(created["order_id"])
-                status = str(created.get("status") or "awaiting_payment")
+                with database.get_db() as conn:
+                    created = order_service.create_order(
+                        conn, quote_id=str(quote_id), actor_tg_id=actor_id, bot_id=bot_id,
+                        payment_rail="card_to_card", now=now)
+            order_id, status = str(created["order_id"]), str(created["status"])
     except Exception as exc:
         return render_error(f"ایجاد سفارش پرداخت ممکن نشد: {exc}", persona=persona,
                             parent_callback="v52:shop")
@@ -2885,7 +2871,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     ctx, int(params["account_id"]),
                     access_level=str(params.get("level") or "viewer"), persona=persona)
             elif name == "preview_buy":
-                page = _v52_quote_page(ctx, persona, plan_code=str(params["plan_code"]), account_id=None)
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("خرید حساب جدید در حال حاضر آماده نیست.")
+                page = await _v52_quote_page(ctx, persona, plan_code=str(params["plan_code"]))
             elif name == "preview_renew":
                 plan_code = str(params["plan_code"])
                 if _v52_feature_is_blocked(context, "multipanel"):
@@ -2901,7 +2889,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "show_renewal_menu":
                 page = _v52_show_renewal_menu(ctx, persona, int(params["account_id"]))
             elif name == "begin_order":
-                page = _v52_begin_order(ctx, persona, str(params["quote_id"]))
+                page = await _v52_begin_order(ctx, persona, str(params["quote_id"]))
             elif name == "begin_addon":
                 import addon_checkout
                 import checkout_ui

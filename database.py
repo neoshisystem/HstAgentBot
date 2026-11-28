@@ -3151,6 +3151,12 @@ def _sync_panel_rows(target_reps):
     with get_db() as conn:
         # Network reads have completed. No panel request is allowed below BEGIN IMMEDIATE.
         conn.execute("BEGIN IMMEDIATE")
+        pending_sales = set()
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone():
+            pending_sales = {(row["panel_id"], row["email"].casefold()) for row in conn.execute(
+                "SELECT a.panel_id,a.email FROM panel_operations p JOIN accounts a ON a.id=p.account_id "
+                "WHERE p.kind='vpn_buy' AND p.state<>'succeeded'"
+            )}
         for panel_id, clients in panel_clients.items():
             for client in clients:
                 try:
@@ -3158,6 +3164,8 @@ def _sync_panel_rows(target_reps):
                 except (TypeError, ValueError):
                     continue
                 email_l = email.casefold()
+                if (panel_id, email_l) in pending_sales:
+                    continue
                 prior_row = conn.execute(
                     "SELECT id,rep_id,account_code,customer_name,enable,total_gb,"
                     "expiry_time,owner_tg_id,seller_key,is_personal_use "

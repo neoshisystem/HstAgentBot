@@ -470,13 +470,15 @@ def finalize_success(
                     raise OperationConflict("account mapping target is missing or moved to another panel")
 
         order_id = str(row["order_id"] or "")
+        purchase = False
         if order_id:
             order = conn.execute(
-                "SELECT status FROM payment_orders WHERE order_id=?", (order_id,)
+                "SELECT status,purpose FROM payment_orders WHERE order_id=?", (order_id,)
             ).fetchone()
             if order is None:
                 raise OperationConflict("operation payment order is missing")
             order_state = str(order[0])
+            purchase = order["purpose"] == "vpn_buy"
             if order_state == "accepted":
                 hold_count = int(conn.execute(
                     "SELECT COUNT(*) FROM financial_holds WHERE order_id=? "
@@ -505,9 +507,25 @@ def finalize_success(
         )
         if changed.rowcount != 1:
             raise OperationConflict("operation generation or lock ownership changed")
+        if purchase:
+            _allocate_purchase_capacity(conn, order_id, int(row["panel_id"]), int(row["account_id"]))
         replay_state = {"operation_id": operation_id, "state": "succeeded",
                         "replayed": False, "evidence": safe_evidence}
     return replay_state
+
+
+def _allocate_purchase_capacity(conn, order_id, panel_id, account_id):
+    from capacity_service import release_capacity
+
+    reservation = conn.execute(
+        "SELECT reservation_id,state,account_id FROM capacity_reservations WHERE order_id=? AND panel_id=?",
+        (order_id, panel_id),
+    ).fetchone()
+    if reservation is not None and reservation["state"] == "allocated" and reservation["account_id"] == account_id:
+        return
+    if (reservation is None or reservation["account_id"] not in (None, account_id)
+            or not release_capacity(conn, reservation["reservation_id"], outcome="allocated", account_id=account_id)):
+        raise OperationConflict("purchase capacity could not be allocated to the verified account")
 
 
 def finalize_failure(

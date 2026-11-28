@@ -8,6 +8,7 @@ import logging
 import time
 
 import database
+import paid_purchase
 from access_service import _actor, _authorize_row
 from confirmation_service import create_confirmation
 from crypto_store import decrypt_secret
@@ -26,7 +27,7 @@ from v52_models import MutationResult
 
 logger = logging.getLogger(__name__)
 _KEY = "fulfill:order:"
-_PREFIXES = {"vpn_renew": "paid-renewal:", "vpn_addon": "paid-addon:"}
+_PREFIXES = {"vpn_renew": "paid-renewal:", "vpn_addon": "paid-addon:", "vpn_buy": "paid-purchase:"}
 _DOMAIN = "hstagent/columns/v1"
 _FIELDS = ("quota_mode", "quota_bytes", "used_bytes", "time_mode", "expires_at", "enabled")
 _PANEL_TYPES = {"3x-ui", "3xui", "xui"}
@@ -175,6 +176,10 @@ def _prepare(conn, order_id, *, clock):
                                      now=order["created_at"])
         if quote["purpose"] != kind or quote["amount_toman"] != order["amount_toman"]:
             raise RenewalReview("the paid quote does not match the order")
+        if kind == "vpn_buy":
+            op_id = paid_purchase.prepare(conn, order, quote, receipt_id, int(clock()))
+            _job_state(conn, order_id, "running")
+            return op_id
         spec = quote["spec"]
         before, target, addon = _terms(spec, kind, quote["created_at"])
         now = int(clock())
@@ -235,6 +240,10 @@ def _no_write(reason):
 
 def _mutate(conn, row, claim, envelope, *, clock, ready):
     request = envelope["request"]
+    if row["kind"] == "vpn_buy":
+        return asyncio.run(paid_purchase.dispatch(
+            conn, row, claim, request, clock=clock, ready=ready, approved_card=_approved_card,
+        ))
     op_id, generation = row["operation_id"], claim["generation"]
 
     def before_write():
@@ -297,8 +306,9 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
     return asyncio.run(run())
 
 
-def _finish(conn, row, request, *, clock, recovered=None):
+def _finish(conn, row, request, *, clock, recovered=None, purchase_client=None):
     op_id, generation = row["operation_id"], row["generation"]
+    purchase = row["kind"] == "vpn_buy"
     with _atomic(conn):
         current = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
         if current["generation"] != generation:
@@ -308,7 +318,8 @@ def _finish(conn, row, request, *, clock, recovered=None):
             if current["state"] != "needs_reconciliation":
                 return
             evidence = {"outcome": "success", "reconciliation_state": "applied",
-                        "expected_effect": {"effect_verified": True}, "enabled_after": recovered.enabled}
+                        "expected_effect": {"client_created" if purchase else "effect_verified": True},
+                        "enabled_after": recovered.enabled}
         else:
             if current["state"] != "dispatching" or current["lease_until"] is not None:
                 return
@@ -325,13 +336,28 @@ def _finish(conn, row, request, *, clock, recovered=None):
             if attempt["outcome"] == "definite_failure":
                 finalize_failure(conn, operation_id=op_id, generation=generation,
                                  evidence=evidence, now=now)
+                if purchase:
+                    paid_purchase.retire_account(conn, row, now)
                 _job_state(conn, row["order_id"], "complete")
                 return
             if attempt["outcome"] != "success":
                 return
+        order = _approved_card(conn, row, request["receipt_id"])
+        if purchase:
+            client = recovered if recovered is not None else purchase_client
+            if client is None or order is None or not paid_purchase.same_panel(conn, row, request):
+                mark_unknown(conn, operation_id=op_id, generation=generation,
+                             evidence={"reason": "purchase_effect_could_not_be_matched"}, now=now)
+                return
+            mapping = paid_purchase.success_mapping(conn, row, request, order, client)
+            finalize_success(conn, operation_id=op_id, generation=generation, evidence=evidence,
+                             account_mapping=mapping, now=now)
+            paid_purchase.assign_account(conn, row, order)
+            conn.execute("UPDATE accounts SET revision=revision+1 WHERE id=?", (row["account_id"],))
+            _job_state(conn, row["order_id"], "complete")
+            return
         account = _account(conn, row["account_id"])
-        if (account is None or _binding(account) != request["binding"]
-                or _approved_card(conn, row, request["receipt_id"]) is None):
+        if account is None or _binding(account) != request["binding"] or order is None:
             mark_unknown(conn, operation_id=op_id, generation=generation,
                          evidence={"reason": "renewal_local_binding_or_payment_changed"}, now=now)
             _job_state(conn, row["order_id"], "operator_review")
@@ -352,6 +378,11 @@ def _load_operation(conn, op_id):
 
 
 def _reconcile(conn, row, request, *, clock):
+    if row["kind"] == "vpn_buy":
+        recovered = asyncio.run(paid_purchase.verify(conn, row, request))
+        if recovered is not None:
+            _finish(conn, row, request, clock=clock, recovered=recovered)
+        return
     baseline = json.loads(row["expected_effect_json"]).get("baseline")
     if baseline is None:
         return
@@ -394,7 +425,15 @@ def _process(conn, order_id, *, clock, ready):
         return
     request = json.loads(decrypt_secret(row["request_cipher"], _DOMAIN))["request"]
     if row["state"] == "dispatching":
-        _finish(conn, row, request, clock=clock)
+        client = None
+        if row["kind"] == "vpn_buy":
+            attempt = conn.execute(
+                "SELECT outcome FROM operation_attempts WHERE operation_id=? AND attempt_no=? "
+                "AND finished_at IS NOT NULL", (row["operation_id"], row["generation"]),
+            ).fetchone()
+            if attempt is not None and attempt["outcome"] == "success":
+                client = asyncio.run(paid_purchase.verify(conn, row, request))
+        _finish(conn, row, request, clock=clock, purchase_client=client)
     elif row["updated_at"] <= int(clock()) - 30:
         with _atomic(conn):
             touched = conn.execute(
@@ -419,9 +458,10 @@ def process_pending(*, limit=5, clock=time.time):
             "SELECT o.order_id FROM scheduled_jobs j JOIN payment_orders o "
             "ON o.order_id=substr(j.job_key,?) LEFT JOIN panel_operations p "
             "ON p.idempotency_key=(CASE o.purpose WHEN 'vpn_addon' THEN 'paid-addon:' "
+            "WHEN 'vpn_buy' THEN 'paid-purchase:' "
             "ELSE 'paid-renewal:' END)||o.order_id "
             "WHERE j.kind='fulfill_order' AND j.job_key=?||o.order_id "
-            "AND o.purpose IN ('vpn_renew','vpn_addon') AND o.payment_rail='card_to_card' "
+            "AND o.purpose IN ('vpn_renew','vpn_addon','vpn_buy') AND o.payment_rail='card_to_card' "
             "AND j.state IN ('pending','running') AND j.due_at<=? "
             "AND ((? AND (p.operation_id IS NULL OR p.state='prepared')) "
             "OR (p.state='dispatching' AND (p.lease_until IS NULL OR p.lease_until<=?)) "

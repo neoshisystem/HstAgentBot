@@ -155,6 +155,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             "set_traffic", "set_expiry", "extend_client", "get_inbound_traffic",
             "add_traffic_and_days",
         }
+        if operation_preflight is not None:
+            verified.add("create_client")
         # EV-03 is deliberately absent until the installed panel/Xray build has
         # demonstrated termination of existing live sessions.
         super().__init__(PanelCapabilities(frozenset(verified)))
@@ -1270,6 +1272,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if lookup != "not_found":
             return MutationResult("unknown", {"stage": "collision_pre_read", "lookup": lookup})
 
+        now_s = int(self._clock())
+        expires_at = spec.get("expires_at", now_s + duration)
+        if now_s <= 0 or type(expires_at) is not int or not now_s < expires_at <= 253402300799:
+            return MutationResult("definite_failure", {"reason": "invalid_expiry", "network_call_made": False})
+
         stable_request = {
             "email": email,
             "inbound_ids": list(inbound_ids),
@@ -1279,6 +1286,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             "comment": comment,
             "credentials": candidate,
         }
+        if "expires_at" in spec:
+            stable_request["expires_at"] = expires_at
         try:
             prepared = bool(self._operation_preflight(operation_id, stable_request, "client_create"))
         except Exception:
@@ -1289,10 +1298,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 "network_call_made": False,
             })
 
-        now_s = int(self._clock())
-        if now_s <= 0:
-            return MutationResult("definite_failure", {"reason": "invalid_clock"})
-        expiry_ms = (now_s + duration) * 1000
+        expiry_ms = expires_at * 1000
         tg_id = spec.get("tg_id", 0)
         limit_ip = spec.get("limit_ip", 0)
         limit_hwid = spec.get("limit_hwid", 0)
@@ -1324,50 +1330,51 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 "partial_application_possible": True,
             })
 
-        state, wire, read = await self._get_wire_client(email)
+        actual = await self._read_created_client(
+            email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled,
+        )
+        return MutationResult(
+            "success" if actual is not None else "unknown",
+            {"stage": "create_readback", "client_matches": actual is not None},
+            {"client_created": actual is not None, "inbound_ids": list(inbound_ids)},
+        )
+
+    async def read_created_client(self, spec: ClientCreateSpec) -> CanonicalClient | None:
+        """Read only the exact client and credentials from a frozen create target."""
+        candidate = self._normalize_credential_candidate(spec["candidate_credentials"])
+        return await self._read_created_client(
+            spec["email"], spec["inbound_ids"], candidate, spec["quota_bytes"] or 0,
+            spec["expires_at"], spec["comment"], True,
+        )
+
+    async def _read_created_client(self, email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled):
+        state, wire, _ = await self._get_wire_client(email)
         if state != "found" or wire is None:
-            return MutationResult("unknown", {"stage": "create_readback", "lookup": state})
+            return None
         try:
             actual = self._canonical(wire)
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "create_readback_malformed"})
-        expected_quota_mode, expected_quota = normalize_volume(total_bytes, zero_is_unlimited=True)
-        expected_expiry_mode, expected_expiry = normalize_expiry(expiry_ms, zero_is_unlimited=True)
+            return None
+        quota_mode, quota_bytes = normalize_volume(total_bytes, zero_is_unlimited=True)
         inbound_readback = wire.get("inboundIds")
-        inbounds_match = (
-            isinstance(inbound_readback, list)
-            and all(isinstance(i, int) and not isinstance(i, bool) for i in inbound_readback)
-            and set(inbound_readback) == set(inbound_ids)
-        )
-        credentials_match = all(
-            (wire.get("uuid") == value or wire.get("id") == value) if name == "id"
-            else wire.get(name) == value
-            for name, value in candidate.items()
-        )
-        inbound_credentials_match = await self._verify_inbound_credentials(
-            email, list(inbound_ids), candidate
-        )
-        matches = (
-            actual.ref[2] == email
-            and actual.enabled is enabled
-            and actual.quota_mode == expected_quota_mode
-            and actual.quota_bytes == expected_quota
-            and actual.time_mode == expected_expiry_mode
-            and actual.expires_at == expected_expiry
-            and wire.get("comment") == comment
-            and inbounds_match
-            and credentials_match
-            and inbound_credentials_match
-        )
-        return MutationResult(
-            "success" if matches else "unknown",
-            {"stage": "create_readback", "client_matches": matches,
-             "inbounds_match": inbounds_match, "credentials_match": credentials_match,
-             "all_inbound_credentials_match": inbound_credentials_match,
-             "http_status": read.status_code if read else None,
-             "external_identifier": email},
-            {"client_created": matches, "inbound_ids": list(inbound_ids)},
-        )
+        if (actual.ref[2] != email or actual.enabled is not enabled
+                or (actual.quota_mode, actual.quota_bytes) != (quota_mode, quota_bytes)
+                or (actual.time_mode, actual.expires_at) != ("dated", expires_at)
+                or wire.get("expiryTime") != expires_at * 1000 or wire.get("comment") != comment
+                or not isinstance(inbound_readback, list)
+                or any(type(item) is not int for item in inbound_readback)
+                or sorted(inbound_readback) != sorted(inbound_ids)):
+            return None
+        for name, value in candidate.items():
+            aliases = (name, "uuid") if name == "id" else (name,)
+            observed = [wire[key] for key in aliases if key in wire]
+            if not observed or any(item != value for item in observed):
+                return None
+        if not await self._verify_inbound_credentials(
+            email, list(inbound_ids), candidate, uuid_protocols_only=False,
+        ):
+            return None
+        return actual
 
     async def set_client_enabled(self, identifier: str, enabled: bool, operation_id: str) -> MutationResult:
         if not isinstance(identifier, str) or not identifier or not isinstance(enabled, bool):

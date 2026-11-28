@@ -1,0 +1,249 @@
+"""Offline card purchase from the Telegram quote through 3X-UI read-back."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import json
+from types import SimpleNamespace
+from urllib.parse import unquote
+
+import pytest
+
+import database
+import paid_renewal
+import paid_renewal_delivery
+from crypto_store import decrypt_secret
+from test_callback_confirmations import BOT, OWNER, _button, _press, _select, db
+from test_paid_renewal_worker import _approve_card, _state, panel
+from test_account_rotation_worker import ProcessInterrupted
+
+
+class PurchasePanel:
+    def __init__(self, existing):
+        self.clients = {existing["email"]: deepcopy(existing)}
+        self.created = None
+        self.calls = []
+        self.inbound_enabled = True
+        self.interrupt = False
+        self.missing_effect = False
+        self.partial = False
+
+    @staticmethod
+    def response(obj=None, status=200):
+        return SimpleNamespace(status_code=status, json=lambda: {"success": status == 200, "obj": obj})
+
+    async def request(self, method, url, **kwargs):
+        self.calls.append((method, url))
+        if method == "GET" and url.endswith("/clients/list"):
+            return self.response(deepcopy(list(self.clients.values())))
+        if method == "GET" and url.endswith("/inbounds/list"):
+            clients = [{"id": self.created["id"], "email": self.created["email"]}] if self.created and not self.partial else []
+            return self.response([{"id": 9, "enable": self.inbound_enabled, "protocol": "vless",
+                                   "settings": {"clients": clients}}])
+        if method == "GET" and "/clients/get/" in url:
+            client = self.clients.get(unquote(url.rsplit("/", 1)[1]))
+            return self.response(deepcopy(client), status=200 if client else 404)
+        if method == "POST" and url.endswith("/clients/add"):
+            payload = deepcopy(kwargs["json"])
+            if self.missing_effect:
+                return self.response(status=502)
+            client = payload["client"]
+            client.update(inboundIds=payload["inboundIds"], subId="offline-purchase-link",
+                          traffic={"up": 0, "down": 0})
+            self.clients[client["email"]] = self.created = client
+            if self.interrupt:
+                raise ProcessInterrupted
+            return self.response()
+        raise AssertionError((method, url))
+
+    @property
+    def writes(self):
+        return sum(method == "POST" for method, _ in self.calls)
+
+
+@pytest.fixture
+def purchase_panel(panel, monkeypatch):
+    adapter = PurchasePanel(panel.client)
+    monkeypatch.setattr("requests.Session", lambda: adapter)
+    with database.get_db() as conn:
+        conn.execute("UPDATE panels SET max_clients=3,default_inbound_ids_json='[9]' WHERE id=9")
+        conn.execute("UPDATE pricing_plans SET panel_scope='all' WHERE plan_code='20gb_30d'")
+    return adapter
+
+
+def _checkout():
+    preview = _press("v52:buy:20gb_30d")
+    assert "پنل: Fixture" in preview.text, preview.text
+    return _button(preview, "v52:order:")
+
+
+def _approve_purchase():
+    button = _checkout()
+    selection = _press(button)
+    assert "انتخاب روش پرداخت" in selection.text, selection.text
+    assert _select("SELECT state FROM capacity_reservations")[0] == "active"
+    _, now = _approve_card(selection)
+    return now
+
+
+def _purchase():
+    return _select("SELECT * FROM panel_operations WHERE kind='vpn_buy'")
+
+
+def _account():
+    return _select("SELECT * FROM accounts WHERE id=?", (_purchase()["account_id"],))
+
+
+def _assert_pending():
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert tuple(_select("SELECT state,account_id FROM capacity_reservations")) == ("active", None)
+    assert (_account()["owner_tg_id"], _account()["enable"], _account()["sub_id_cipher"]) == (None, 0, None)
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+
+
+def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchase_panel, monkeypatch):
+    monkeypatch.setattr("outbox_worker._default_rate_delay", lambda *_: 0)
+    now = _approve_purchase()
+    assert _purchase() is None and purchase_panel.writes == 0
+    with database.get_db() as conn:
+        conn.execute("UPDATE pricing_plans SET gb=900,days=90 WHERE plan_code='20gb_30d'")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        tasks = [workers.submit(paid_renewal.process_pending, clock=lambda: now) for _ in range(2)]
+        for task in tasks:
+            task.result(timeout=8)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert purchase_panel.writes == 1
+    op, account = _purchase(), _account()
+    assert tuple(_select("SELECT state,account_id FROM capacity_reservations")) == ("allocated", account["id"])
+    assert (account["owner_tg_id"], account["enable"], account["total_gb"]) == (OWNER, 1, 20)
+    assert account["expiry_time"] == (now + 30 * 86400) * 1000
+    assert account["sub_id"] is None and database.read_account_sub_id(account["id"]) == purchase_panel.created["subId"]
+    spec = json.loads(decrypt_secret(op["request_cipher"], "hstagent/columns/v1"))["request"]["spec"]
+    assert spec["email"] == purchase_panel.created["email"]
+    assert spec["candidate_credentials"]["id"] == purchase_panel.created["id"]
+    assert purchase_panel.created["id"] not in op["evidence_json"] + op["expected_effect_json"]
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+
+    messages = []
+
+    async def send_message(**message):
+        messages.append(message)
+        return SimpleNamespace(message_id=75)
+
+    for bot_id in (9999, BOT, BOT):
+        bot = SimpleNamespace(id=bot_id, token="offline-telegram-token", send_message=send_message)
+        asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now))
+    assert len(messages) == 1 and messages[0]["chat_id"] == OWNER
+    assert messages[0]["reply_markup"].inline_keyboard[0][0].callback_data == f"v52:account:{account['id']}"
+    assert purchase_panel.created["subId"] not in messages[0]["text"]
+
+    # The new account is visible on the panel; its allocated reservation must not count twice.
+    assert "انتخاب روش پرداخت" in _press(_checkout()).text
+    assert tuple(_select("SELECT COUNT(*),SUM(state='active') FROM capacity_reservations")) == (2, 1)
+
+
+def test_recovers_created_client_without_second_create(purchase_panel):
+    now = _approve_purchase()
+    purchase_panel.interrupt = True
+    with pytest.raises(ProcessInterrupted):
+        paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "dispatching")
+    paid_renewal.process_pending(clock=lambda: now + 120)
+    _assert_pending()
+    paid_renewal.process_pending(clock=lambda: now + 151)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert purchase_panel.writes == 1 and _account()["owner_tg_id"] == OWNER
+
+
+def test_prepared_purchase_starts_full_duration_when_worker_dispatches(purchase_panel):
+    now = _approve_purchase()
+    order_id = _select("SELECT order_id FROM payment_orders")[0]
+    with database.get_db() as conn:
+        operation_id = paid_renewal._prepare(conn, order_id, clock=lambda: now)
+    assert _purchase()["state"] == "prepared" and purchase_panel.writes == 0
+    start = now + 86400
+    paid_renewal.process_pending(clock=lambda: start)
+    assert _purchase()["operation_id"] == operation_id
+    assert _state() == ("complete", "completed", "succeeded")
+    assert _account()["expiry_time"] == (start + 30 * 86400) * 1000
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_ambiguous_create_retains_capacity_and_provisional_account(purchase_panel, missing):
+    now = _approve_purchase()
+    purchase_panel.missing_effect = missing
+    purchase_panel.partial = not missing
+    paid_renewal.process_pending(clock=lambda: now)
+    paid_renewal.process_pending(clock=lambda: now + 31)
+    _assert_pending()
+    assert purchase_panel.writes == 1
+    database._sync_panel_rows([])
+    _assert_pending()
+    # A partially created client visible on the panel and its active reservation
+    # jointly reserve one slot, leaving room for one more purchase.
+    assert "انتخاب روش پرداخت" in _press(_checkout()).text
+    last = _press("v52:buy:20gb_30d")
+    assert "ظرفیت" in last.text and "پیش‌نمایش خرید" not in last.text
+
+
+def test_no_write_refund_and_capacity_release_retry_together(purchase_panel):
+    now = _approve_purchase()
+    purchase_panel.inbound_enabled = False
+    with database.get_db() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_capacity_release BEFORE UPDATE OF state ON capacity_reservations "
+            "WHEN NEW.state='released' BEGIN SELECT RAISE(ABORT,'fixture interrupted release'); END"
+        )
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "dispatching")
+    assert _select("SELECT state FROM capacity_reservations")[0] == "active"
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+    assert _account()["deleted_at"] is None
+    calls = len(purchase_panel.calls)
+    with database.get_db() as conn:
+        conn.execute("DROP TRIGGER fail_capacity_release")
+    paid_renewal.process_pending(clock=lambda: now + 1)
+    paid_renewal.process_pending(clock=lambda: now + 2)
+    assert _state() == ("complete", "closed_refunded", "definite_failure")
+    assert _select("SELECT state FROM capacity_reservations")[0] == "released"
+    assert _account()["deleted_at"] == now + 1
+    assert tuple(_select("SELECT COUNT(*),SUM(amount) FROM financial_ledger")) == (
+        1, _select("SELECT received_toman FROM payment_orders")[0],
+    )
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 1
+    assert purchase_panel.writes == 0 and len(purchase_panel.calls) == calls
+
+
+def test_purchase_local_failure_retries_verified_account_assignment(purchase_panel):
+    now = _approve_purchase()
+    with database.get_db() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_purchase_owner BEFORE UPDATE OF owner_tg_id ON accounts "
+            "WHEN NEW.owner_tg_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture interrupted mapping'); END"
+        )
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "dispatching")
+    assert _select("SELECT lease_until FROM panel_operations")[0] is None
+    assert _select("SELECT outcome FROM operation_attempts")[0] == "success"
+    assert _select("SELECT state FROM capacity_reservations")[0] == "active"
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+    assert _account()["sub_id_cipher"] is None and _account()["owner_tg_id"] is None
+    with database.get_db() as conn:
+        conn.execute("DROP TRIGGER fail_purchase_owner")
+    paid_renewal.process_pending(clock=lambda: now + 1)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert purchase_panel.writes == 1 and _account()["owner_tg_id"] == OWNER
+
+
+def test_two_orders_compete_for_last_observed_capacity_slot(purchase_panel):
+    with database.get_db() as conn:
+        conn.execute("UPDATE panels SET max_clients=2 WHERE id=9")
+    callbacks = [_checkout(), _checkout()]
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pages = list(workers.map(_press, callbacks))
+    assert sum("انتخاب روش پرداخت" in page.text for page in pages) == 1
+    assert sum("ظرفیت فروش این پنل تکمیل" in page.text for page in pages) == 1
+    assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 1
+    assert _select("SELECT COUNT(*) FROM capacity_reservations")[0] == 1

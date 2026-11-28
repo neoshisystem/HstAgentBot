@@ -1,0 +1,177 @@
+"""Prepare and finish a paid VPN purchase without repeating a panel create."""
+from __future__ import annotations
+
+import uuid
+
+import database
+from crypto_store import encrypt_secret
+from operation_service import OperationConflict, _atomic, _canonical
+from panel_provisioning_service import GIB, build_candidate_credentials, build_client_email
+from purchase_checkout import XUI_TYPES, eligible_inbounds
+from quote_service import QuoteError, _bot_context
+from v52_models import MutationResult
+
+
+DOMAIN = "hstagent/columns/v1"
+
+
+def _reservation(conn, order_id, panel_id):
+    return conn.execute(
+        "SELECT reservation_id FROM capacity_reservations WHERE order_id=? AND panel_id=? "
+        "AND state='active' AND account_id IS NULL", (order_id, panel_id),
+    ).fetchone()
+
+
+def _panel(conn, panel_id):
+    return conn.execute("SELECT * FROM panels WHERE id=?", (panel_id,)).fetchone()
+
+
+def prepare(conn, order, quote, receipt_id, now):
+    panel_id, order_id = quote["panel_id"], order["order_id"]
+    panel, terms = _panel(conn, panel_id), quote["spec"]
+    quota, duration, inbounds = (
+        terms.get("quota_bytes"), terms.get("duration_seconds"), terms.get("inbound_ids"),
+    )
+    if (panel is None or panel_id != terms.get("panel_id") or quote["account_id"] is not None
+            or order["merchant_key"] != quote["merchant_key"]
+            or panel["panel_type"].lower().replace("_", "-") not in XUI_TYPES
+            or _reservation(conn, order_id, panel_id) is None
+            or type(quota) is not int or not 0 <= quota <= 2**63 - 1
+            or type(duration) is not int or not 0 < duration <= 253402300799 - now
+            or type(terms.get("panel_revision")) is not int
+            or not isinstance(inbounds, list) or not inbounds
+            or any(type(item) is not int or item <= 0 for item in inbounds)
+            or len(set(inbounds)) != len(inbounds)):
+        raise OperationConflict("purchase has no valid bound panel, terms or capacity reservation")
+    op_id = str(uuid.uuid4())
+    email = build_client_email(dict(panel))
+    account_id = conn.execute(
+        "INSERT INTO accounts(account_code,email,enable,panel_id,seller_key) VALUES(?,?,0,?,?)",
+        (email, email, panel_id, order["merchant_key"]),
+    ).lastrowid
+    request = {
+        "receipt_id": receipt_id, "panel_revision": terms["panel_revision"],
+        "spec": {"operation_id": op_id, "email": email, "quota_mode": "finite" if quota else "unlimited",
+                 "quota_bytes": quota or None, "duration_seconds": duration,
+                 "on_first_connect": False, "inbound_ids": inbounds, "comment": "",
+                 "candidate_credentials": build_candidate_credentials(), "enable": True},
+    }
+    expected = {"snapshot": {"account_id": account_id, "panel_id": panel_id},
+                "target": {"client_created": True}}
+    conn.execute(
+        "INSERT INTO panel_operations(operation_id,order_id,actor_tg_id,bot_id,account_id,panel_id,"
+        "kind,request_cipher,expected_effect_json,state,lock_key,lock_token,idempotency_key,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,?,'vpn_buy',?,?,'prepared',?,?,?,?,?)",
+        (op_id, order_id, order["actor_tg_id"], order["bot_id"], account_id, panel_id,
+         encrypt_secret(_canonical({"request": request}), DOMAIN), _canonical(expected),
+         f"account:{account_id}", uuid.uuid4().hex, f"paid-purchase:{order_id}", now, now),
+    )
+    return op_id
+
+
+def _provisional(conn, row, request, merchant):
+    return conn.execute(
+        "SELECT 1 FROM accounts WHERE id=? AND panel_id=? AND email=? AND seller_key=? "
+        "AND deleted_at IS NULL AND owner_tg_id IS NULL AND rep_id IS NULL AND enable=0",
+        (row["account_id"], row["panel_id"], request["spec"]["email"], merchant),
+    ).fetchone() is not None
+
+
+def same_panel(conn, row, request):
+    panel = _panel(conn, row["panel_id"])
+    return (panel is not None and panel["revision"] == request["panel_revision"]
+            and panel["panel_type"].lower().replace("_", "-") in XUI_TYPES)
+
+
+async def dispatch(conn, row, claim, request, *, clock, ready, approved_card):
+    spec = request["spec"]
+
+    def may_write():
+        if not ready():
+            return False
+        order = approved_card(conn, row, request["receipt_id"])
+        try:
+            bot = _bot_context(conn, row["bot_id"])
+        except QuoteError:
+            return False
+        panel = _panel(conn, row["panel_id"])
+        buyer = conn.execute("SELECT 1 FROM bot_users WHERE telegram_id=? AND is_blocked=0",
+                             (row["actor_tg_id"],)).fetchone()
+        return (order is not None and order["merchant_key"] == bot["merchant_key"] and buyer is not None
+                and panel is not None and panel["lifecycle"] == "active"
+                and panel["revision"] == request["panel_revision"]
+                and panel["panel_type"].lower().replace("_", "-") in XUI_TYPES
+                and _reservation(conn, row["order_id"], row["panel_id"]) is not None
+                and _provisional(conn, row, request, order["merchant_key"])
+                and conn.execute(
+                    "SELECT 1 FROM panel_operations WHERE operation_id=? AND state='dispatching' "
+                    "AND generation=? AND lease_until>?", (row["operation_id"], claim["generation"], int(clock())),
+                ).fetchone() is not None)
+
+    def preflight(operation_id, candidate, kind):
+        expected = {key: spec[key] for key in ("email", "inbound_ids", "quota_mode", "duration_seconds",
+                                               "expires_at", "comment")}
+        expected.update(quota_bytes=spec["quota_bytes"] or 0, credentials=spec["candidate_credentials"])
+        return kind == "client_create" and operation_id == row["operation_id"] and candidate == expected and may_write()
+
+    def not_written(reason):
+        return MutationResult("definite_failure", {"not_applied_proven": True, "proof": reason})
+
+    # Anchor the purchased duration to the first dispatch, even if a prepared
+    # operation spent time offline. Persist the exact expiry before panel I/O.
+    with _atomic(conn):
+        if not may_write():
+            return not_written("purchase_scope_changed_before_write")
+        spec["expires_at"] = int(clock()) + spec["duration_seconds"]
+        conn.execute("UPDATE panel_operations SET request_cipher=? WHERE operation_id=?",
+                     (encrypt_secret(_canonical({"request": request}), DOMAIN), row["operation_id"]))
+    adapter = database._get_panel_adapter(row["panel_id"], operation_preflight=preflight)
+    if not adapter.capabilities.supports("create_client"):
+        return not_written("purchase_capability_unavailable")
+    if not set(spec["inbound_ids"]) <= eligible_inbounds(await adapter.list_inbounds()):
+        return not_written("purchase_inbound_changed_before_write")
+    effect = await adapter.create_client(spec)
+    if effect.state == "definite_failure":
+        return not_written("adapter_proved_no_purchase_write")
+    if effect.state == "success" and effect.expected_effect.get("client_created") is True:
+        return MutationResult("success", {}, {"client_created": True})
+    return MutationResult("unknown", {"reason": "purchase_effect_unverified"})
+
+
+async def verify(conn, row, request):
+    if "expires_at" not in request["spec"] or not same_panel(conn, row, request):
+        return None
+    panel_id = row["panel_id"]
+    adapter = database._get_panel_adapter(panel_id)
+    client = await adapter.read_created_client(request["spec"])
+    if client and client.ref == (row["account_id"], panel_id, request["spec"]["email"]) and client.subscription_id:
+        return client
+    return None
+
+
+def success_mapping(conn, row, request, order, client):
+    if not _provisional(conn, row, request, order["merchant_key"]):
+        raise OperationConflict("provisional purchase account is no longer available")
+    return {"enable": True, "total_gb": (client.quota_bytes or 0) / GIB,
+            "expiry_time": client.expires_at * 1000, "sub_id": client.subscription_id}
+
+
+def assign_account(conn, row, order):
+    seller = order["merchant_key"]
+    rep_id = int(seller.removeprefix("rep:")) if seller != "root" else None
+    conn.execute("UPDATE accounts SET owner_tg_id=?,rep_id=? WHERE id=?",
+                 (order["actor_tg_id"], rep_id, row["account_id"]))
+
+
+def retire_account(conn, row, now):
+    reservation = conn.execute("SELECT state FROM capacity_reservations WHERE order_id=?",
+                               (row["order_id"],)).fetchone()
+    if reservation is None or reservation[0] != "released":
+        raise OperationConflict("failed purchase capacity could not be released")
+    changed = conn.execute(
+        "UPDATE accounts SET deleted_at=?,enable=0,revision=revision+1 WHERE id=? AND panel_id=? "
+        "AND owner_tg_id IS NULL AND rep_id IS NULL AND deleted_at IS NULL",
+        (now, row["account_id"], row["panel_id"]),
+    )
+    if changed.rowcount != 1:
+        raise OperationConflict("provisional purchase account changed before retirement")

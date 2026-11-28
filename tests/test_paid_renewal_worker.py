@@ -101,7 +101,7 @@ def _approve_card(preview, *, change=None, bot=BOT):
             approve_order_receipt(conn, **args)
     if change is not None:
         change()
-    return json.loads(order["spec_json"])["spec"]["after"], now + 3600
+    return json.loads(order["spec_json"])["spec"].get("after"), now + 3600
 
 
 def _approve_addon(kind, quantity, *, bot=BOT):

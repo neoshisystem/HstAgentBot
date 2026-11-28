@@ -214,12 +214,15 @@ def preview_buy(
         code = str(plan_code or "").strip()
         if not code:
             raise ValueError("plan_code is required")
-        amount, purpose, edges, _snapshot = _quote_values(quote)
+        amount, purpose, edges, snapshot = _quote_values(quote)
         if purpose and purpose not in {"vpn_buy", "sale", "personal_use"}:
             raise ValueError("quote purpose is not a purchase")
         if amount <= 0 and purpose != "personal_use":
             raise ValueError("paid purchase quote must be positive")
         lines = [f"پلن: {code}", *_quote_lines(amount, quote, edges)]
+        spec = snapshot.get("spec", {})
+        if spec.get("panel_name"):
+            lines.insert(1, f"پنل: {spec['panel_name']}")
         rows = [[button("ادامه به انتخاب روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
         return render_page("پیش‌نمایش خرید", "\n".join(lines),
                            persona=persona or _persona(ctx), page_kind="preview",
