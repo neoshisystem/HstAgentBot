@@ -25,7 +25,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     "goods_manual_secret", "support_ticket_body", "support_reply",
     "panel_connection_url", "panel_connection_token",
     "inventory_manual_batch", "inventory_digital_batch",
-    "ownership_transfer", "goods_product_draft",
+    "ownership_transfer", "ownership_transfer_reason", "goods_product_draft",
     "goods_product_price", "goods_product_guide",
     "panel_connection_name",
     "ticket_status_new", "ticket_status_edit",

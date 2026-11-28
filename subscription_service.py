@@ -433,12 +433,13 @@ def add_profile_member(
 def _consume_profile_confirmation(
     conn: sqlite3.Connection, *, nonce: str, actor_tg_id: int,
     profile, action: str, now: int, target_type: str = "subscription_profile",
-    target_id: str | int | None = None,
+    target_id: str | int | None = None, source_bot_id: int | None = None,
 ) -> None:
     try:
         result = consume_confirmation(
             conn, nonce=nonce, actor_tg_id=actor_tg_id,
-            bot_id=int(profile["created_bot_id"]), action=action,
+            bot_id=int(profile["created_bot_id"]) if source_bot_id is None else source_bot_id,
+            action=action,
             target_type=target_type,
             target_id=profile["profile_id"] if target_id is None else target_id,
             expected_revision=int(profile["revision"]), now=now,
@@ -451,7 +452,7 @@ def _consume_profile_confirmation(
 
 def remove_profile_member(
     conn: sqlite3.Connection, actor_tg_id: int, profile_id: int, account_id: int,
-    *, nonce: str, now: int,
+    *, nonce: str, now: int, source_bot_id: int | None = None,
 ) -> bool:
     """Remove the confirmed membership only; retain the source account unchanged."""
     timestamp = _timestamp(now)
@@ -463,7 +464,7 @@ def remove_profile_member(
         _consume_profile_confirmation(
             conn, nonce=nonce, actor_tg_id=actor["id"], profile=profile,
             action="profile.member.remove", target_type="subscription_profile_account",
-            target_id=f"{selected_profile}:{selected_account}", now=timestamp,
+            target_id=f"{selected_profile}:{selected_account}", now=timestamp, source_bot_id=source_bot_id,
         )
         changed = conn.execute(
             "DELETE FROM subscription_profile_accounts WHERE profile_id=? AND account_id=?",
@@ -481,7 +482,7 @@ def remove_profile_member(
 
 
 def rotate_profile_token(
-    conn: sqlite3.Connection, actor_tg_id: int, profile_id: int, *, nonce: str, now: int,
+    conn: sqlite3.Connection, actor_tg_id: int, profile_id: int, *, nonce: str, now: int, source_bot_id: int | None = None,
 ) -> ProfileResult:
     """Rotate the current token; the old hash becomes invalid in the same commit."""
     timestamp = _timestamp(now)
@@ -490,7 +491,7 @@ def rotate_profile_token(
         profile, actor = _require_profile_access(conn, actor_tg_id, selected_profile)
         _consume_profile_confirmation(
             conn, nonce=nonce, actor_tg_id=actor["id"], profile=profile,
-            action="profile.rotate", now=timestamp,
+            action="profile.rotate", now=timestamp, source_bot_id=source_bot_id,
         )
         token, token_hash, token_cipher = _new_token_material()
         changed = conn.execute(
@@ -506,7 +507,7 @@ def rotate_profile_token(
 
 def set_profile_enabled(
     conn: sqlite3.Connection, actor_tg_id: int, profile_id: int, enabled: bool,
-    *, nonce: str, now: int,
+    *, nonce: str, now: int, source_bot_id: int | None = None,
 ) -> ProfileResult:
     """Pause/resume without changing bot or panel credentials."""
     if not isinstance(enabled, bool):
@@ -518,7 +519,7 @@ def set_profile_enabled(
         profile, actor = _require_profile_access(conn, actor_tg_id, selected_profile)
         _consume_profile_confirmation(
             conn, nonce=nonce, actor_tg_id=actor["id"], profile=profile,
-            action=action, now=timestamp,
+            action=action, now=timestamp, source_bot_id=source_bot_id,
         )
         changed = conn.execute(
             "UPDATE subscription_profiles SET enabled=?,revision=revision+1 "
@@ -531,7 +532,7 @@ def set_profile_enabled(
 
 
 def clear_profile(
-    conn: sqlite3.Connection, actor_tg_id: int, profile_id: int, *, nonce: str, now: int,
+    conn: sqlite3.Connection, actor_tg_id: int, profile_id: int, *, nonce: str, now: int, source_bot_id: int | None = None,
 ) -> int:
     """Clear only memberships; even a default profile remains active and present."""
     timestamp = _timestamp(now)
@@ -540,7 +541,7 @@ def clear_profile(
         profile, actor = _require_profile_access(conn, actor_tg_id, selected_profile)
         _consume_profile_confirmation(
             conn, nonce=nonce, actor_tg_id=actor["id"], profile=profile,
-            action="profile.clear", now=timestamp,
+            action="profile.clear", now=timestamp, source_bot_id=source_bot_id,
         )
         removed = int(conn.execute(
             "DELETE FROM subscription_profile_accounts WHERE profile_id=?",
@@ -557,7 +558,7 @@ def clear_profile(
 
 
 def delete_profile(
-    conn: sqlite3.Connection, actor_tg_id: int, profile_id: int, *, nonce: str, now: int,
+    conn: sqlite3.Connection, actor_tg_id: int, profile_id: int, *, nonce: str, now: int, source_bot_id: int | None = None,
 ) -> bool:
     """Soft-delete a custom profile; the DB trigger independently protects default."""
     timestamp = _timestamp(now)
@@ -568,7 +569,7 @@ def delete_profile(
             raise ProfileError("the default profile cannot be deleted")
         _consume_profile_confirmation(
             conn, nonce=nonce, actor_tg_id=actor["id"], profile=profile,
-            action="profile.delete", now=timestamp,
+            action="profile.delete", now=timestamp, source_bot_id=source_bot_id,
         )
         changed = conn.execute(
             "UPDATE subscription_profiles SET deleted_at=?,enabled=0,revision=revision+1 "

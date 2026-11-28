@@ -105,6 +105,7 @@ async def verify_bot_registration(
     conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int, token: str,
     get_me: Callable[[str], Any], now: int, rep_id: int | None = None,
     is_primary: bool = False, ttl_seconds: int = 300,
+    source_bot_id: int | None = None,
 ) -> dict[str, Any]:
     """Verify getMe outside SQL transaction; store encrypted pending identity and preview."""
     actor = _root(actor_tg_id)
@@ -153,7 +154,9 @@ async def verify_bot_registration(
                 (declared, selected_rep, int(is_primary), cipher, username),
             )
             confirmation = create_confirmation(
-                conn, actor_tg_id=actor, bot_id=declared, action="bot.activate",
+                conn, actor_tg_id=actor,
+                bot_id=declared if source_bot_id is None else source_bot_id,
+                action="bot.activate",
                 target_type="bot_registry", target_id=declared, expected_revision=1,
                 payload={"bot_id": declared, "rep_id": selected_rep,
                          "is_primary": is_primary, "username": username, "revision": 1},
@@ -171,7 +174,7 @@ async def verify_bot_registration(
 
 
 def activate_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
-                 nonce: str, now: int) -> dict[str, Any]:
+                 nonce: str, now: int, source_bot_id: int | None = None) -> dict[str, Any]:
     """Consume root preview and activate one pending identity exactly once."""
     actor, selected, now = _root(actor_tg_id), _positive(bot_id, "bot_id"), _now(now)
     try:
@@ -189,10 +192,13 @@ def activate_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
             else:
                 raise BotRegistryConflict("only a pending bot can be activated")
             consumed = consume_confirmation(
-                conn, nonce=nonce, actor_tg_id=actor, bot_id=selected,
+                conn, nonce=nonce, actor_tg_id=actor,
+                bot_id=selected if source_bot_id is None else source_bot_id,
                 action="bot.activate", target_type="bot_registry", target_id=selected,
                 expected_revision=expected, now=now,
             )
+            if consumed["replayed"]:
+                return {"bot_id": selected, "status": status, "revision": revision, "replayed": True}
             if status == "active":
                 return {"bot_id": selected, "status": "active",
                         "revision": revision, "replayed": bool(consumed["replayed"])}
@@ -210,7 +216,7 @@ def activate_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
 
 
 def prepare_bot_disable(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
-                        now: int, ttl_seconds: int = 300) -> dict[str, Any]:
+                        now: int, ttl_seconds: int = 300, source_bot_id: int | None = None) -> dict[str, Any]:
     """Preview a disable operation while preserving orders and bot customer links."""
     actor, selected, now = _root(actor_tg_id), _positive(bot_id, "bot_id"), _now(now)
     try:
@@ -231,7 +237,9 @@ def prepare_bot_disable(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: i
             ).fetchone()[0])
             revision = int(row["revision"])
             confirmation = create_confirmation(
-                conn, actor_tg_id=actor, bot_id=selected, action="bot.disable",
+                conn, actor_tg_id=actor,
+                bot_id=selected if source_bot_id is None else source_bot_id,
+                action="bot.disable",
                 target_type="bot_registry", target_id=selected, expected_revision=revision,
                 payload={"bot_id": selected, "rep_id": row["rep_id"],
                          "is_primary": bool(row["is_primary"]),
@@ -247,7 +255,7 @@ def prepare_bot_disable(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: i
 
 
 def disable_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
-                nonce: str, now: int) -> dict[str, Any]:
+                nonce: str, now: int, source_bot_id: int | None = None) -> dict[str, Any]:
     """Disable active bot; do not delete, reassign or mutate pending orders."""
     actor, selected, now = _root(actor_tg_id), _positive(bot_id, "bot_id"), _now(now)
     try:
@@ -265,10 +273,13 @@ def disable_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
             else:
                 raise BotRegistryConflict("only an active bot can be disabled")
             consumed = consume_confirmation(
-                conn, nonce=nonce, actor_tg_id=actor, bot_id=selected,
+                conn, nonce=nonce, actor_tg_id=actor,
+                bot_id=selected if source_bot_id is None else source_bot_id,
                 action="bot.disable", target_type="bot_registry", target_id=selected,
                 expected_revision=expected, now=now,
             )
+            if consumed["replayed"]:
+                return {"bot_id": selected, "status": status, "revision": revision, "replayed": True}
             if status == "disabled":
                 return {"bot_id": selected, "status": "disabled",
                         "revision": revision, "replayed": bool(consumed["replayed"])}
@@ -309,7 +320,7 @@ def _assert_slot_free(conn: sqlite3.Connection, bot_id: int, rep_id: Any,
 
 
 def prepare_bot_enable(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
-                       now: int, ttl_seconds: int = 300) -> dict[str, Any]:
+                       now: int, ttl_seconds: int = 300, source_bot_id: int | None = None) -> dict[str, Any]:
     """Preview re-activating a disabled bot.
 
     ``disable_bot`` had no counterpart: once a bot was disabled the only path back to
@@ -330,7 +341,9 @@ def prepare_bot_enable(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: in
             revision = int(row["revision"])
             _assert_slot_free(conn, selected, row["rep_id"], bool(row["is_primary"]))
             confirmation = create_confirmation(
-                conn, actor_tg_id=actor, bot_id=selected, action="bot.enable",
+                conn, actor_tg_id=actor,
+                bot_id=selected if source_bot_id is None else source_bot_id,
+                action="bot.enable",
                 target_type="bot_registry", target_id=selected, expected_revision=revision,
                 payload={"bot_id": selected, "rep_id": row["rep_id"],
                          "is_primary": bool(row["is_primary"]),
@@ -345,7 +358,7 @@ def prepare_bot_enable(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: in
 
 
 def enable_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
-               nonce: str, now: int) -> dict[str, Any]:
+               nonce: str, now: int, source_bot_id: int | None = None) -> dict[str, Any]:
     """Re-activate a disabled bot exactly once; the counterpart of ``disable_bot``."""
     actor, selected, now = _root(actor_tg_id), _positive(bot_id, "bot_id"), _now(now)
     try:
@@ -363,10 +376,13 @@ def enable_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
             else:
                 raise BotRegistryConflict("only a disabled bot can be enabled")
             consumed = consume_confirmation(
-                conn, nonce=nonce, actor_tg_id=actor, bot_id=selected,
+                conn, nonce=nonce, actor_tg_id=actor,
+                bot_id=selected if source_bot_id is None else source_bot_id,
                 action="bot.enable", target_type="bot_registry", target_id=selected,
                 expected_revision=expected, now=now,
             )
+            if consumed["replayed"]:
+                return {"bot_id": selected, "status": status, "revision": revision, "replayed": True}
             if status == "active":
                 return {"bot_id": selected, "status": "active", "revision": revision,
                         "replayed": bool(consumed["replayed"])}
@@ -385,7 +401,7 @@ def enable_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
 
 def prepare_bot_reassign(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
                          new_rep_id: int | None, now: int,
-                         ttl_seconds: int = 300) -> dict[str, Any]:
+                         ttl_seconds: int = 300, source_bot_id: int | None = None) -> dict[str, Any]:
     """Preview moving a bot to another representative, or confiscating it to root.
 
     ``new_rep_id=None`` confiscates the bot to root: the offending representative
@@ -412,7 +428,9 @@ def prepare_bot_reassign(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: 
                 _assert_slot_free(conn, selected, target, False)
             revision = int(row["revision"])
             confirmation = create_confirmation(
-                conn, actor_tg_id=actor, bot_id=selected, action="bot.reassign",
+                conn, actor_tg_id=actor,
+                bot_id=selected if source_bot_id is None else source_bot_id,
+                action="bot.reassign",
                 target_type="bot_registry", target_id=selected, expected_revision=revision,
                 payload={"bot_id": selected, "rep_id": row["rep_id"],
                          "new_rep_id": target, "revision": revision},
@@ -426,7 +444,7 @@ def prepare_bot_reassign(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: 
 
 
 def reassign_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
-                 new_rep_id: int | None, nonce: str, now: int) -> dict[str, Any]:
+                 new_rep_id: int | None, nonce: str, now: int, source_bot_id: int | None = None) -> dict[str, Any]:
     """Move a bot to another representative, or confiscate it to root (``None``)."""
     actor, selected, now = _root(actor_tg_id), _positive(bot_id, "bot_id"), _now(now)
     target = None if new_rep_id is None else _positive(new_rep_id, "new_rep_id")
@@ -442,10 +460,13 @@ def reassign_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
                 raise BotRegistryConflict("the primary bot cannot be reassigned")
             revision = int(row["revision"])
             consumed = consume_confirmation(
-                conn, nonce=nonce, actor_tg_id=actor, bot_id=selected,
+                conn, nonce=nonce, actor_tg_id=actor,
+                bot_id=selected if source_bot_id is None else source_bot_id,
                 action="bot.reassign", target_type="bot_registry", target_id=selected,
                 expected_revision=revision, now=now,
             )
+            if consumed["replayed"]:
+                return {"bot_id": selected, "rep_id": row["rep_id"], "revision": revision, "replayed": True}
             if row["rep_id"] == target:
                 return {"bot_id": selected, "rep_id": target, "revision": revision,
                         "replayed": bool(consumed["replayed"])}
@@ -463,7 +484,7 @@ def reassign_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
 
 
 def prepare_bot_delete(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
-                       now: int, ttl_seconds: int = 300) -> dict[str, Any]:
+                       now: int, ttl_seconds: int = 300, source_bot_id: int | None = None) -> dict[str, Any]:
     """Preview a hard delete, so an irreversible removal is always confirmed first."""
     actor, selected, now = _root(actor_tg_id), _positive(bot_id, "bot_id"), _now(now)
     try:
@@ -480,7 +501,9 @@ def prepare_bot_delete(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: in
                 raise BotRegistryConflict("an active bot must be disabled before deletion")
             revision = int(row["revision"])
             confirmation = create_confirmation(
-                conn, actor_tg_id=actor, bot_id=selected, action="bot.delete",
+                conn, actor_tg_id=actor,
+                bot_id=selected if source_bot_id is None else source_bot_id,
+                action="bot.delete",
                 target_type="bot_registry", target_id=selected, expected_revision=revision,
                 payload={"bot_id": selected, "rep_id": row["rep_id"],
                          "revision": revision},
@@ -493,7 +516,7 @@ def prepare_bot_delete(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: in
 
 
 def delete_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
-               now: int, nonce: str | None = None) -> dict[str, Any]:
+               now: int, nonce: str | None = None, source_bot_id: int | None = None) -> dict[str, Any]:
     """Remove a bot from the registry when nothing operational depends on it.
 
     ``PRAGMA foreign_keys`` is ON, so a bot that ever served a customer, order, ticket
@@ -519,11 +542,15 @@ def delete_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
                 raise BotRegistryConflict("the primary bot cannot be deleted")
             revision = int(row["revision"])
             if nonce is not None:
-                consume_confirmation(
-                    conn, nonce=nonce, actor_tg_id=actor, bot_id=selected,
+                consumed = consume_confirmation(
+                    conn, nonce=nonce, actor_tg_id=actor,
+                    bot_id=selected if source_bot_id is None else source_bot_id,
                     action="bot.delete", target_type="bot_registry", target_id=selected,
                     expected_revision=revision, now=now,
                 )
+                if consumed["replayed"]:
+                    return {"bot_id": selected, "status": str(row["status"]),
+                            "revision": revision, "replayed": True}
             conn.execute("DELETE FROM bot_registry WHERE bot_id=?", (selected,))
             return {"bot_id": selected, "status": "deleted", "revision": revision}
     except sqlite3.IntegrityError:

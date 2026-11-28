@@ -112,6 +112,14 @@ def _validate_bot(conn: sqlite3.Connection, bot_id: int) -> None:
         raise OwnershipError("the selected Telegram bot is not registered and active")
 
 
+def _require_new_owner(conn: sqlite3.Connection, target_owner: int) -> None:
+    row = conn.execute(
+        "SELECT is_blocked FROM bot_users WHERE telegram_id=?", (target_owner,),
+    ).fetchone()
+    if row is None or bool(row["is_blocked"]):
+        raise OwnershipError("new owner must be an existing, unblocked Telegram user")
+
+
 def _assert_no_unknown_mutation(conn: sqlite3.Connection, account_id: int) -> None:
     row = conn.execute(
         "SELECT operation_id,state FROM panel_operations WHERE account_id=? "
@@ -159,12 +167,7 @@ def preview_transfer(
         ).fetchone()
         if account is None or account["deleted_at"] is not None:
             raise OwnershipError("account does not exist or is deleted")
-        owner = conn.execute(
-            "SELECT telegram_id,is_blocked FROM bot_users WHERE telegram_id=?",
-            (target_owner,),
-        ).fetchone()
-        if owner is None or bool(owner["is_blocked"]):
-            raise OwnershipError("new owner must be an existing, unblocked Telegram user")
+        _require_new_owner(conn, target_owner)
 
         revision = int(account["revision"])
         before = {
@@ -229,10 +232,10 @@ def execute_transfer(
     selected_account = _positive(account_id, "account_id")
     target_owner = _positive(new_owner_tg_id, "new_owner_tg_id")
     selected_bot = _bot_id(actor_ctx, bot_id)
-    timestamp = _timestamp(now)
 
     try:
         with database.get_db() as conn, _atomic(conn):
+            timestamp = _timestamp(now)
             _validate_bot(conn, selected_bot)
             confirmation = conn.execute(
                 "SELECT expected_revision,payload_json FROM action_confirmations WHERE nonce=?",
@@ -289,6 +292,7 @@ def execute_transfer(
                     }
                 raise OwnershipConflict("consumed ownership operation does not match current account state")
 
+            _require_new_owner(conn, target_owner)
             _assert_no_unknown_mutation(conn, selected_account)
             if int(account["revision"]) != expected_revision:
                 raise ConfirmationStale("account changed after ownership preview")

@@ -741,8 +741,8 @@ def build_actor_navigation_keyboard(role: str) -> InlineKeyboardMarkup:
 def _begin_ownership_transfer(ctx, account_id: int, persona: str):
     """W17.19 root transfer: show the account card and ask for the new owner id."""
     from ui_v52 import render_page, render_error
-    if not ctx.get("is_root"):
-        return render_error("انتقال مالکیت فقط در اختیار root است.", persona=persona,
+    if not ctx.get("is_root") or ctx.get("chat_type") != "private":
+        return render_error("انتقال مالکیت فقط در گفت‌وگوی خصوصی مدیر کل مجاز است.", persona=persona,
                             parent_callback=f"v52:sub:{account_id}")
     with database.get_db() as conn:
         account = conn.execute(
@@ -1372,19 +1372,31 @@ def _load_confirmation(nonce: str):
             (str(nonce),)).fetchone()
 
 
+def _v52_confirmation_identity(ctx):
+    actor_id, bot_id = ctx.get("actor_tg_id"), ctx.get("bot_id")
+    if (type(actor_id) is not int or actor_id <= 0 or type(bot_id) is not int or bot_id <= 0
+            or ctx.get("chat_type") != "private" or ctx.get("chat_id") != actor_id):
+        raise PermissionError("تأیید فقط در گفت‌وگوی خصوصی درخواست‌کننده مجاز است.")
+    return actor_id, bot_id
+
+
+def _v52_bound_confirmation(ctx, nonce):
+    actor_id, bot_id = _v52_confirmation_identity(ctx)
+    row = _load_confirmation(nonce)
+    if row is None or (row["actor_tg_id"], row["bot_id"]) != (actor_id, bot_id):
+        raise PermissionError("این درخواست تأیید برای این کاربر و بات در دسترس نیست.")
+    return row
+
+
 def _v52_confirmation_page(ctx, persona: str, nonce: str):
     """Preview a pending confirmation without consuming it."""
-    from ui_v52 import render_page, render_error
-    row = _load_confirmation(nonce)
-    if row is None:
-        return render_error("این درخواست تأیید وجود ندارد یا منقضی شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
+    from ui_v52 import button, render_page, render_error
+    try:
+        row = _v52_bound_confirmation(ctx, nonce)
+    except PermissionError as exc:
+        return render_error(str(exc), persona=persona, parent_callback="v52:home:" + persona)
     if row["consumed_at"] is not None:
         return render_error("این درخواست تأیید قبلاً مصرف شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    if int(row["actor_tg_id"]) != int(ctx.get("actor_tg_id") or 0) \
-            or int(row["bot_id"]) != int(ctx.get("bot_id") or 0):
-        return render_error("این درخواست تأیید متعلق به این کاربر/بات نیست.", persona=persona,
                             parent_callback="v52:home:" + persona)
     if int(row["expires_at"]) <= int(time.time()):
         return render_error("مهلت این درخواست تأیید به پایان رسیده است.", persona=persona,
@@ -1395,6 +1407,7 @@ def _v52_confirmation_page(ctx, persona: str, nonce: str):
         f"revision: {int(row['expected_revision'])}\nانقضا: {int(row['expires_at'])}\n\n"
         "هیچ تغییری تا زدن دکمهٔ تأیید اعمال نمی‌شود.",
         persona=persona, page_kind="preview", parent_callback="v52:home:" + persona,
+        rows=[[button("تأیید", f"v52:ok:{nonce}"), button("لغو", f"v52:no:{nonce}")]],
     )
 
 
@@ -1406,6 +1419,7 @@ _BOT_LIFECYCLE_ACTIONS = {
     "bot.disable": "disable_bot",
     "bot.enable": "enable_bot",
     "bot.reassign": "reassign_bot",
+    "bot.delete": "delete_bot",
 }
 
 
@@ -1424,15 +1438,6 @@ def _v52_arm_bot_token_state(ctx, *, rep_id, is_primary) -> None:
         parent_callback="v52:bots", now=int(time.time()))
 
 
-def _v52_bot_actor(ctx) -> int:
-    """The acting operator, used as the audit actor of a bot transition."""
-    for key in ("actor_tg_id", "telegram_id"):
-        value = ctx.get(key) if hasattr(ctx, "get") else None
-        if value:
-            return int(value)
-    return int(ADMIN_TELEGRAM_ID)
-
-
 def _v52_load_bot(bot_id: int):
     """One ``bot_registry`` row joined with its owner, or ``None`` when unknown."""
     with database.get_db() as conn:
@@ -1447,110 +1452,128 @@ def _v52_load_bot(bot_id: int):
 def _v52_prepare_bot_action(ctx, name: str, bot_id: int, new_rep_id=None):
     """Run the matching ``prepare_*`` preview: a nonce is created, nothing changes."""
     import bot_registry_service
-    actor, now = _v52_bot_actor(ctx), int(time.time())
+    actor, source_bot = _v52_confirmation_identity(ctx)
+    request = {"actor_tg_id": actor, "bot_id": int(bot_id), "source_bot_id": source_bot,
+               "now": int(time.time())}
     with database.get_db() as conn:
         if name == "bot_enable":
             return bot_registry_service.prepare_bot_enable(
-                conn, actor_tg_id=actor, bot_id=int(bot_id), now=now)
+                conn, **request)
         if name == "bot_disable":
             return bot_registry_service.prepare_bot_disable(
-                conn, actor_tg_id=actor, bot_id=int(bot_id), now=now)
+                conn, **request)
         if name == "bot_delete":
             return bot_registry_service.prepare_bot_delete(
-                conn, actor_tg_id=actor, bot_id=int(bot_id), now=now)
+                conn, **request)
         if name == "bot_reassign":
             return bot_registry_service.prepare_bot_reassign(
-                conn, actor_tg_id=actor, bot_id=int(bot_id), new_rep_id=new_rep_id,
-                now=now)
+                conn, new_rep_id=new_rep_id, **request)
     raise ValueError("unknown bot action")
 
 
-def _v52_apply_bot_action(conn, action: str, row, nonce: str, now: int):
+def _v52_apply_bot_action(conn, ctx, action: str, row, nonce: str, now: int):
     """Perform the approved bot transition; the service consumes the nonce inside it."""
     import bot_registry_service
-    actor_id, bot_id = int(row["actor_tg_id"]), int(row["target_id"])
+    request = {"actor_tg_id": ctx["actor_tg_id"], "bot_id": int(row["target_id"]),
+               "source_bot_id": ctx["bot_id"], "nonce": nonce, "now": now}
     if str(action) == "bot.reassign":
         payload = json.loads(str(row["payload_json"] or "{}") or "{}")
         target = payload.get("new_rep_id")
         return bot_registry_service.reassign_bot(
-            conn, actor_tg_id=actor_id, bot_id=bot_id, nonce=str(nonce),
-            new_rep_id=None if target is None else int(target), now=now)
+            conn, new_rep_id=None if target is None else int(target), **request)
     return getattr(bot_registry_service, _BOT_LIFECYCLE_ACTIONS[str(action)])(
-        conn, actor_tg_id=actor_id, bot_id=bot_id, nonce=str(nonce), now=now)
+        conn, **request)
+
+
+_PROFILE_CONFIRMATIONS = {
+    "profile.rotate", "profile.pause", "profile.resume", "profile.clear",
+    "profile.delete", "profile.member.remove",
+}
+_OWNERSHIP_CONFIRMATION = "account.ownership.transfer"
+
+
+def _v52_apply_profile_confirmation(ctx, row, nonce):
+    import subscription_ui
+
+    action = row["action"].removeprefix("profile.")
+    if action == "member.remove":
+        profile_id, account_id = row["target_id"].split(":", 1)
+        subscription_ui.execute_profile_action(
+            ctx, int(profile_id), action, nonce, account_id=int(account_id),
+        )
+    else:
+        subscription_ui.execute_profile_action(ctx, int(row["target_id"]), action, nonce)
 
 
 def _v52_consume_confirmation(ctx, persona: str, nonce: str, *, context=None):
-    """CAS-consume a confirmation and run the transition it is bound to.
-
-    The bot-lifecycle actions are performed here rather than merely recorded: the
-    service consumes the nonce in the same transaction as the mutation, so the
-    operator's approval and the change are one atomic step. Every other action keeps
-    the previous behaviour and reports the bound operation id.
-    """
-    import confirmation_service
+    """Send a bound confirmation to the service that owns its state transition."""
     from ui_v52 import render_page, render_error
-    row = _load_confirmation(nonce)
-    if row is None:
-        return render_error("این درخواست تأیید وجود ندارد یا منقضی شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    action = str(row["action"])
-    feature = {
-        "rotate_connection_credentials": "uuid_disconnect",
-        "rotate_subscription_url": "preview",
-    }.get(action, "multibot" if action in _BOT_LIFECYCLE_ACTIONS else "corefinance")
-    if _v52_feature_is_blocked(context, feature):
-        return render_error("این قابلیت در حال حاضر آمادهٔ استفاده نیست.", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    now = int(time.time())
-    applied, result = None, None
+
+    parent = "v52:home:" + persona
     try:
-        with database.get_db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                if action in _BOT_LIFECYCLE_ACTIONS:
-                    applied = _v52_apply_bot_action(conn, action, row, str(nonce), now)
-                else:
-                    result = confirmation_service.consume_confirmation(
-                        conn, nonce=str(nonce), actor_tg_id=int(row["actor_tg_id"]),
-                        bot_id=int(row["bot_id"]), action=action,
-                        target_type=str(row["target_type"]), target_id=str(row["target_id"]),
-                        expected_revision=int(row["expected_revision"]), now=now)
-                conn.commit()
-            except Exception:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
+        row = _v52_bound_confirmation(ctx, nonce)
+        action = row["action"]
+        if action in _BOT_LIFECYCLE_ACTIONS or action == _OWNERSHIP_CONFIRMATION:
+            if persona != "admin" or ctx["actor_tg_id"] != int(config.ADMIN_TELEGRAM_ID):
+                raise PermissionError("این عملیات فقط برای مدیر کل مجاز است.")
+        if action in _BOT_LIFECYCLE_ACTIONS:
+            feature = "multibot"
+        elif action in _PROFILE_CONFIRMATIONS or action == _OWNERSHIP_CONFIRMATION:
+            feature = "corefinance"
+        else:
+            return render_error("این عملیات هنوز مسیر اجرای تأییدشده ندارد.",
+                                persona=persona, parent_callback=parent)
+        if _v52_feature_is_blocked(context, feature):
+            return render_error("این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
+                                persona=persona, parent_callback=parent)
+        now = int(time.time())
+        if row["consumed_at"] is not None:
+            if row["operation_id"] is None:
+                return render_error("این درخواست لغو شده است.", persona=persona, parent_callback=parent)
+            return render_page("نتیجهٔ تأیید", "این درخواست قبلاً انجام شده است.",
+                               persona=persona, page_kind="result", parent_callback=parent)
+        if int(row["expires_at"]) <= now:
+            return render_error("مهلت تأیید به پایان رسیده است.", persona=persona, parent_callback=parent)
+        if action in _BOT_LIFECYCLE_ACTIONS:
+            import bot_admin_ui
+            with database.get_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                result = _v52_apply_bot_action(conn, ctx, action, row, nonce, int(time.time()))
+            return bot_admin_ui.build_bot_action_result(ctx, result, action=action)
+        if action in _PROFILE_CONFIRMATIONS:
+            _v52_apply_profile_confirmation(ctx, row, nonce)
+        else:
+            import ownership_service
+            payload = json.loads(row["payload_json"])
+            ownership_service.execute_transfer(
+                ctx, int(row["target_id"]), int(payload["after"]["owner_tg_id"]), nonce,
+            )
     except Exception as exc:
-        return render_error(f"تأیید انجام نشد: {exc}", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    if applied is not None:
-        import bot_admin_ui
-        return bot_admin_ui.build_bot_action_result(ctx, applied, action=action)
-    notice = "این تأیید قبلاً مصرف شده بود." if result.get("replayed") else "تأیید ثبت شد."
-    return render_page(
-        "نتیجهٔ تأیید",
-        f"{notice}\nشناسه عملیات: {result.get('operation_id')}\n"
-        "پیشرفت واقعی عملیات از صف تطبیق قابل پیگیری است.",
-        persona=persona, page_kind="result", parent_callback="v52:home:" + persona,
-    )
+        logger.debug("Confirmation failed: %s", type(exc).__name__)
+        return render_error("تأیید انجام نشد. دسترسی و اعتبار پیش‌نمایش را بررسی کنید.",
+                            persona=persona, parent_callback=parent)
+    return render_page("نتیجهٔ تأیید", "عملیات تأییدشده انجام شد.",
+                       persona=persona, page_kind="result", parent_callback=parent)
 
 
 def _v52_cancel_confirmation(ctx, persona: str, nonce: str):
-    """Report a discarded confirmation; the row is left to expire untouched."""
+    """Persist cancellation before acknowledging it to Telegram."""
+    import confirmation_service
     from ui_v52 import render_page, render_error
-    row = _load_confirmation(nonce)
-    if row is None:
-        return render_error("این درخواست تأیید وجود ندارد یا منقضی شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    if row["consumed_at"] is not None:
-        return render_error("این درخواست تأیید قبلاً مصرف شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    return render_page(
-        "لغو شد",
-        f"عملیات «{row['action']}» لغو شد؛ هیچ تغییری اعمال نشد.\n"
-        "این درخواست تأیید تا انقضای طبیعی خود مصرف نمی‌شود.",
-        persona=persona, page_kind="result", parent_callback="v52:home:" + persona,
-    )
+
+    parent = "v52:home:" + persona
+    try:
+        actor_id, bot_id = _v52_confirmation_identity(ctx)
+        with database.get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            confirmation_service.cancel_confirmation(
+                conn, nonce=nonce, actor_tg_id=actor_id, bot_id=bot_id, now=int(time.time()),
+            )
+    except (PermissionError, confirmation_service.ConfirmationError):
+        return render_error("لغو برای این درخواست تأیید امکان‌پذیر نیست.",
+                            persona=persona, parent_callback=parent)
+    return render_page("لغو شد", "درخواست تأیید لغو شد.",
+                       persona=persona, page_kind="result", parent_callback=parent)
 
 
 async def _switch_v52_persona(update, context, target: str, role, rep):
@@ -2490,7 +2513,6 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "confirm_rotation":
                 import account_actions_ui
                 import confirmation_service
-                import time
                 aid = int(params["account_id"])
                 rtype = str(params["rotation_type"])
                 actor_id = int(ctx.get("actor_tg_id") or 0)
@@ -3136,7 +3158,7 @@ async def _route_v52_fsm_text(update, context):
                         conn, actor_tg_id=actor_id, bot_id=int(bot_id), token=token,
                         get_me=_get_me, now=int(time.time()),
                         rep_id=None if rep_id is None else int(rep_id),
-                        is_primary=bool(is_primary))
+                        is_primary=bool(is_primary), source_bot_id=ctx["bot_id"])
 
             page = await bot_admin_ui.begin_registration_from_text(
                 ctx, text_value, verify=_verify, rep_id=rep_id, is_primary=is_primary,
@@ -3313,24 +3335,38 @@ async def _route_v52_fsm_text(update, context):
                     persona, f"v52:ticket:{payload['ticket_id']}"),
             )
             return True
-        if route.name == "ownership_transfer":
-            import ownership_service
+        if route.name in {"ownership_transfer", "ownership_transfer_reason"}:
             from ui_v52 import render_page, button
-            target = text_value.strip()
-            if not target.isdigit() or int(target) <= 0:
-                raise ValueError("شناسه تلگرام مالک جدید باید یک عدد مثبت باشد.")
+            if persona != "admin" or not ctx.get("is_root"):
+                raise PermissionError("انتقال مالکیت فقط در اختیار مدیر کل است.")
+            _v52_confirmation_identity(ctx)
             account_id = int(payload.get("account_id", 0))
+            parent = f"v52:sub:{account_id}"
+            if route.name == "ownership_transfer":
+                if not text_value.isdecimal() or int(text_value) <= 0:
+                    raise ValueError("شناسه تلگرام مالک جدید باید یک عدد مثبت باشد.")
+                v52_router.DEFAULT_FSM.set(
+                    ctx, "ownership_transfer_reason",
+                    payload={"account_id": account_id, "new_owner_tg_id": int(text_value)},
+                    parent_callback=parent, now=int(time.time()),
+                )
+                prompt = render_page("دلیل انتقال مالکیت", "دلیل انتقال را در پیام بعدی وارد کنید.",
+                                     persona=persona, page_kind="form", parent_callback=parent)
+                await message.reply_text(prompt.text, reply_markup=prompt.reply_markup, parse_mode="HTML")
+                return True
+            import ownership_service
+            target = int(payload["new_owner_tg_id"])
             result = ownership_service.preview_transfer(
-                ctx, account_id, int(target), reason="v52 root transfer",
-                bot_id=ctx.get("bot_id"),
+                ctx, account_id, target, reason=text_value,
             )
             preview = render_page(
                 "پیش‌نمایش انتقال مالکیت",
-                f"اکانت {result['account_id']} → مالک {int(target)}\n"
+                f"اکانت {result['account_id']} → مالک {target}\n"
                 f"مالک فعلی: {result['before'].get('owner_tg_id')}\n"
+                f"دلیل انتقال: {result['reason']}\n"
                 f"انقضا: {result['expires_at']}",
                 persona=persona, page_kind="preview",
-                parent_callback=f"v52:sub:{account_id}",
+                parent_callback=parent,
                 rows=[[button("تأیید انتقال", result["callback_ok"]),
                        button("لغو", result["callback_no"])]],
             )
