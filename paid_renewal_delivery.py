@@ -11,13 +11,17 @@ from outbox_worker import DeliveryRejected, deliver_one
 
 def _order(conn, row):
     return conn.execute(
-        "SELECT o.order_id,o.actor_tg_id,o.bot_id FROM panel_operations p "
+        "SELECT o.order_id,o.actor_tg_id,o.bot_id,o.status,o.purpose FROM panel_operations p "
         "JOIN payment_orders o ON o.order_id=p.order_id "
         "JOIN bot_users u ON u.telegram_id=o.actor_tg_id AND u.is_blocked=0 "
-        "WHERE p.operation_id=? AND p.kind='vpn_renew' "
-        "AND p.idempotency_key='paid-renewal:'||o.order_id AND p.state='succeeded' "
-        "AND o.payment_rail='card_to_card' AND o.status='completed'",
-        (row["resource_id"],),
+        "WHERE p.operation_id=? AND p.kind=o.purpose AND p.kind IN ('vpn_renew','vpn_addon') "
+        "AND p.idempotency_key=(CASE p.kind WHEN 'vpn_addon' THEN 'paid-addon:' ELSE 'paid-renewal:' END)||o.order_id "
+        "AND o.payment_rail='card_to_card' "
+        "AND ((p.state='succeeded' AND o.status='completed' "
+        "AND ?='panel-operation:'||p.operation_id||':succeeded') "
+        "OR (p.state='definite_failure' AND o.status='closed_refunded' "
+        "AND ?='panel-operation:'||p.operation_id||':failed'))",
+        (row["resource_id"], row["event_key"], row["event_key"]),
     ).fetchone()
 
 
@@ -31,7 +35,10 @@ def _resource(conn, row):
     order = _order(conn, row)
     if order is None:
         raise ValueError("completed renewal is unavailable")
-    return {"text": f"تمدید سفارش {order['order_id']} تکمیل شد."}
+    if order["status"] == "closed_refunded":
+        return {"text": f"مبلغ سفارش {order['order_id']} به کیف پول شما نزد همان فروشنده برگشت."}
+    kind = "افزونهٔ" if order["purpose"] == "vpn_addon" else "تمدید"
+    return {"text": f"{kind} سفارش {order['order_id']} تکمیل شد."}
 
 
 def _deliver(bot_id, send, now, limit):
@@ -42,7 +49,9 @@ def _deliver(bot_id, send, now, limit):
         rows = conn.execute(
             "SELECT d.id FROM delivery_outbox d JOIN panel_operations p "
             "ON d.event_key='panel-operation:'||p.operation_id||':succeeded' "
-            "WHERE p.kind='vpn_renew' AND p.idempotency_key='paid-renewal:'||p.order_id "
+            "OR d.event_key='panel-operation:'||p.operation_id||':failed' "
+            "WHERE p.kind IN ('vpn_renew','vpn_addon') AND "
+            "p.idempotency_key=(CASE p.kind WHEN 'vpn_addon' THEN 'paid-addon:' ELSE 'paid-renewal:' END)||p.order_id "
             "AND d.bot_id=? AND d.purpose='panel_operation_result' AND d.resource_type='operation' "
             "AND ((d.state='pending' AND d.next_attempt_at<=?) OR (d.state='sending' AND d.lease_until<=?)) "
             "ORDER BY d.next_attempt_at,d.id LIMIT ?", (bot_id, selected, selected, limit),

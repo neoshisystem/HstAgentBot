@@ -1,4 +1,4 @@
-"""Fulfil one approved 3X-UI card renewal through the durable panel ledger."""
+"""Fulfil approved 3X-UI card renewals and add-ons through the durable panel ledger."""
 from __future__ import annotations
 
 import asyncio
@@ -14,18 +14,19 @@ from crypto_store import decrypt_secret
 from eligibility_service import can_renew_existing
 from operation_service import (
     OperationBusy, OperationConflict, OperationUnauthorized, _atomic, _canonical,
-    finalize_success, prepare_operation,
+    finalize_failure, finalize_success, prepare_operation,
 )
 from operation_worker import claim_prepared, dispatch_claimed
+from payment_service import approved_card_receipts
 from quote_service import QuoteError, load_quote_for_actor
 from reconciliation_service import mark_unknown
-from renewal_calculator import RenewalCalculationError, calculate_renewal
+from renewal_calculator import RenewalCalculationError, calculate_addon, calculate_renewal
 from v52_models import MutationResult
 
 
 logger = logging.getLogger(__name__)
 _KEY = "fulfill:order:"
-_KIND = "vpn_renew"
+_PREFIXES = {"vpn_renew": "paid-renewal:", "vpn_addon": "paid-addon:"}
 _DOMAIN = "hstagent/columns/v1"
 _FIELDS = ("quota_mode", "quota_bytes", "used_bytes", "time_mode", "expires_at", "enabled")
 _PANEL_TYPES = {"3x-ui", "3xui", "xui"}
@@ -33,19 +34,6 @@ _PANEL_TYPES = {"3x-ui", "3xui", "xui"}
 
 class RenewalReview(ValueError):
     """An approved renewal requires operator review before a panel write."""
-
-
-def _receipt_matches(conn, order, receipt_id):
-    return conn.execute(
-        "SELECT 1 FROM payment_receipts r JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id "
-        "WHERE r.id=? AND r.order_id=? AND a.order_id=r.order_id "
-        "AND r.user_id=? AND r.bot_id=? AND r.merchant_key=? AND a.merchant_key=r.merchant_key "
-        "AND r.status='approved' AND a.state='succeeded' AND a.rail='card_to_card' "
-        "AND r.amount_toman=? AND a.amount_toman=r.amount_toman "
-        "AND a.verified_at>=? AND a.verified_at<?",
-        (receipt_id, order["order_id"], order["actor_tg_id"], order["bot_id"], order["merchant_key"],
-         order["amount_toman"], order["created_at"], order["expires_at"]),
-    ).fetchone() is not None
 
 
 def _has_wallet_holds(conn, order_id):
@@ -57,7 +45,7 @@ def _has_wallet_holds(conn, order_id):
 
 def _account(conn, account_id):
     return conn.execute(
-        "SELECT a.*,p.revision AS panel_revision,p.panel_type FROM accounts a "
+        "SELECT a.*,p.revision AS panel_revision,p.panel_type,p.allow_addons FROM accounts a "
         "JOIN panels p ON p.id=a.panel_id WHERE a.id=? AND a.deleted_at IS NULL", (account_id,),
     ).fetchone()
 
@@ -70,15 +58,20 @@ def _binding(account):
     )}
 
 
+def _matches_receipt(conn, order, receipt_id):
+    receipts = approved_card_receipts(conn, order)
+    return len(receipts) == 1 and receipts[0][0] == receipt_id
+
+
 def _approved_card(conn, operation, receipt_id):
     order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?",
                          (operation["order_id"],)).fetchone()
-    if (order is None or order["status"] != "accepted" or order["purpose"] != _KIND
+    if (order is None or order["status"] != "accepted" or order["purpose"] != operation["kind"]
             or order["payment_rail"] != "card_to_card"
             or order["received_toman"] != order["amount_toman"] or order["amount_toman"] <= 0
             or (order["actor_tg_id"], order["bot_id"]) != (operation["actor_tg_id"], operation["bot_id"])
             or _has_wallet_holds(conn, order["order_id"])
-            or not _receipt_matches(conn, order, receipt_id)):
+            or not _matches_receipt(conn, order, receipt_id)):
         return None
     return order
 
@@ -92,7 +85,7 @@ def _may_send(conn, operation, request):
         return False
     bot = conn.execute("SELECT is_primary,rep_id,status FROM bot_registry WHERE bot_id=?",
                        (order["bot_id"],)).fetchone()
-    user = conn.execute("SELECT role,rep_id,is_blocked FROM bot_users WHERE telegram_id=?",
+    user = conn.execute("SELECT role,rep_id,tier,is_blocked FROM bot_users WHERE telegram_id=?",
                         (order["actor_tg_id"],)).fetchone()
     if bot is None or bot["status"] != "active" or user is None or user["is_blocked"]:
         return False
@@ -101,8 +94,9 @@ def _may_send(conn, operation, request):
     actor_type = "rep" if user["role"] in {"rep", "representative", "reseller"} else "end_user"
     return (merchant == account["seller_key"] == order["merchant_key"]
             and _authorize_row(conn, actor, account, "renew")
+            and (operation["kind"] != "vpn_addon" or bool(account["allow_addons"]))
             and can_renew_existing(conn, panel_id=operation["panel_id"], actor_type=actor_type,
-                                   rep_id=user["rep_id"], is_root=actor["root"]))
+                                   rep_id=user["rep_id"], actor_tier=user["tier"], is_root=actor["root"]))
 
 
 def _job_state(conn, order_id, state):
@@ -113,54 +107,84 @@ def _job_state(conn, order_id, state):
     )
 
 
+def _terms(spec, kind, quoted_at):
+    if not all(isinstance(spec.get(key), dict) for key in ("before", "after")):
+        raise RenewalReview("the paid quote contains no approved target")
+    fields = _FIELDS
+    if kind == "vpn_addon" and spec["before"].get("time_mode") == "on_hold":
+        fields += ("on_hold_expiry_ms",)
+    before = {key: spec["before"].get(key) for key in fields}
+    addon = None
+    if kind == "vpn_addon":
+        addon = {"add_bytes": spec.get("add_bytes"), "add_days": spec.get("add_days")}
+        calculated = calculate_addon(before, now=quoted_at, **addon)
+        calculated["on_hold_expiry_ms"] = before.get("on_hold_expiry_ms")
+        if (addon["add_bytes"] and before["quota_mode"] != "finite"
+                or addon["add_days"] and before["time_mode"] != "dated"
+                or "on_hold_expiry_ms" in fields and (
+                    type(before["on_hold_expiry_ms"]) is not int or before["on_hold_expiry_ms"] >= 0
+                )):
+            raise RenewalReview("the paid add-on is not applicable to the quoted account")
+    else:
+        calculated = calculate_renewal(
+            before, {"quota_bytes": spec.get("plan_quota_bytes"), "days": spec.get("days")},
+            spec.get("renewal_method", ""), quoted_at,
+        )
+    target = {key: spec["after"].get(key) for key in fields}
+    if type(before["enabled"]) is not bool or target != {key: calculated[key] for key in fields} or before == target:
+        raise RenewalReview("the approved target is inconsistent")
+    return before, target, addon
+
+
+def _target_still_current(target, addon, now):
+    if addon is not None:
+        return not addon["add_days"] or target["expires_at"] - addon["add_days"] * 86400 > now
+    return target["time_mode"] != "dated" or target["expires_at"] > now
+
+
 def _prepare(conn, order_id, *, clock):
     with _atomic(conn):
         job = conn.execute("SELECT * FROM scheduled_jobs WHERE job_key=? AND kind='fulfill_order'",
                            (_KEY + order_id,)).fetchone()
         if not job or job["state"] not in {"pending", "running"}:
             return None
+        order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
+        if order is None or order["purpose"] not in _PREFIXES or order["payment_rail"] != "card_to_card":
+            raise RenewalReview("a paid VPN order is required")
+        kind = order["purpose"]
+        operation_key = _PREFIXES[kind] + order_id
         op = conn.execute(
             "SELECT operation_id FROM panel_operations WHERE idempotency_key=? AND "
-            "kind=? AND order_id=?", ("paid-renewal:" + order_id, _KIND, order_id),
+            "kind=? AND order_id=?", (operation_key, kind, order_id),
         ).fetchone()
         if op:
             return op["operation_id"]
         if conn.execute("SELECT 1 FROM panel_operations WHERE order_id=?", (order_id,)).fetchone():
             raise RenewalReview("this order already has a different panel operation")
-        order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
-        if order is None or order["status"] != "accepted" or order["payment_rail"] != "card_to_card":
-            raise RenewalReview("a paid renewal order is required")
-        if _has_wallet_holds(conn, order_id):
-            raise RenewalReview("card renewal has conflicting wallet holds")
+        if order["status"] != "accepted" or _has_wallet_holds(conn, order_id):
+            raise RenewalReview("the card order is ineligible or has conflicting wallet holds")
         payload = json.loads(job["result_json"])
         receipt_id = payload.get("receipt_id")
         if (payload.get("order_id") != order_id or payload.get("source") != "card_to_card"
-                or type(receipt_id) is not int or not _receipt_matches(conn, order, receipt_id)
+                or type(receipt_id) is not int or not _matches_receipt(conn, order, receipt_id)
                 or order["received_toman"] != order["amount_toman"]):
             raise RenewalReview("the approved receipt does not match the order")
         # The immutable quote was accepted before expiry. A delayed worker may
         # verify and use the paid snapshot after expiry without repricing it.
         quote = load_quote_for_actor(conn, order["quote_id"], order["actor_tg_id"], order["bot_id"],
                                      now=order["created_at"])
-        if quote["purpose"] != _KIND or quote["amount_toman"] != order["amount_toman"]:
+        if quote["purpose"] != kind or quote["amount_toman"] != order["amount_toman"]:
             raise RenewalReview("the paid quote does not match the order")
         spec = quote["spec"]
-        if not all(isinstance(spec.get(key), dict) for key in ("before", "after")):
-            raise RenewalReview("the paid quote contains no approved renewal target")
-        before = {key: spec["before"].get(key) for key in _FIELDS}
-        calculated = calculate_renewal(
-            before, {"quota_bytes": spec.get("plan_quota_bytes"), "days": spec.get("days")},
-            spec.get("renewal_method", ""), quote["created_at"],
-        )
-        target = {key: spec["after"].get(key) for key in _FIELDS}
+        before, target, addon = _terms(spec, kind, quote["created_at"])
         now = int(clock())
-        if (type(before["enabled"]) is not bool or target != {key: calculated[key] for key in _FIELDS}
-                or before == target or target["expires_at"] <= now):
-            raise RenewalReview("the approved renewal target is stale or inconsistent")
+        if not _target_still_current(target, addon, now):
+            raise RenewalReview("the approved target has already expired")
         account = _account(conn, quote["account_id"])
         binding = _binding(account)
         if (quote["panel_id"] != account["panel_id"]
                 or account["panel_type"].lower().replace("_", "-") not in _PANEL_TYPES
+                or kind == "vpn_addon" and not account["allow_addons"]
                 or spec.get("account_revision", account["revision"]) != account["revision"]
                 or spec.get("acl_revision", account["acl_revision"]) != account["acl_revision"]
                 or spec.get("panel_revision", account["panel_revision"]) != account["panel_revision"]):
@@ -171,11 +195,13 @@ def _prepare(conn, order_id, *, clock):
             expected_revision=account["revision"], payload={"order_id": order_id}, now=now,
         )
         request = {"receipt_id": receipt_id, "binding": binding, "before": before, "target": target}
+        if addon is not None:
+            request["addon"] = addon
         operation = prepare_operation(
             conn, confirmation_nonce=confirmation["nonce"], actor_tg_id=order["actor_tg_id"],
-            bot_id=order["bot_id"], order_id=order_id, account_id=account["id"], kind=_KIND,
+            bot_id=order["bot_id"], order_id=order_id, account_id=account["id"], kind=kind,
             request=request, expected_effect={"snapshot": before, "target": {"effect_verified": True}},
-            idempotency_key="paid-renewal:" + order_id, now=now,
+            idempotency_key=operation_key, now=now,
         )
         _job_state(conn, order_id, "running")
         return operation["operation_id"]
@@ -193,12 +219,12 @@ def _identity(client, row, request):
 def _matches_effect(client, row, request, baseline, *, dispatched):
     target = request["target"]
     enabled_matches = client.enabled == target["enabled"]
-    if dispatched and target["used_bytes"] == 0 and type(client.enabled) is bool:
+    if dispatched and row["kind"] == "vpn_renew" and target["used_bytes"] == 0 and type(client.enabled) is bool:
         # The XUI adapter verifies the enable state after a reset, which may
         # legitimately re-enable a depleted client.
         enabled_matches = True
     return (_identity(client, row, request) and enabled_matches
-            and all(getattr(client, key) == target[key] for key in _FIELDS if key != "enabled")
+            and all(getattr(client, key) == value for key, value in target.items() if key != "enabled")
             and _fingerprint(client.subscription_id) == baseline["link"]
             and client.credential_revision == baseline["connection"])
 
@@ -218,20 +244,21 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
             "SELECT 1 FROM panel_operations WHERE operation_id=? AND state='dispatching' "
             "AND generation=? AND lease_until>?", (op_id, generation, int(clock())),
         ).fetchone()
-        return state is not None and request["target"]["expires_at"] > int(clock())
+        return state is not None and _target_still_current(request["target"], request.get("addon"), int(clock()))
 
     async def run():
         if not before_write():
             return _no_write("renewal_scope_changed_before_write")
         adapter = database._get_panel_adapter(row["panel_id"])
-        if not adapter.capabilities.supports("extend_client"):
+        capability = "add_traffic_and_days" if row["kind"] == "vpn_addon" else "extend_client"
+        if not adapter.capabilities.supports(capability):
             return _no_write("renewal_capability_unavailable")
         lookup = await adapter.get_client(request["binding"]["email"])
         client = lookup.client
         if lookup.state != "found" or not _identity(client, row, request):
             return _no_write("approved_client_could_not_be_verified")
         before = request["before"]
-        if any(getattr(client, key) != before[key] for key in _FIELDS):
+        if any(getattr(client, key) != value for key, value in before.items()):
             return _no_write("approved_snapshot_changed_before_write")
         baseline = {"link": _fingerprint(client.subscription_id), "connection": client.credential_revision}
         if baseline["link"] is None or baseline["connection"] is None:
@@ -243,12 +270,19 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
             record["baseline"] = baseline
             conn.execute("UPDATE panel_operations SET expected_effect_json=? WHERE operation_id=?",
                          (_canonical(record), op_id))
-        effect = await adapter.extend_client(
-            request["binding"]["email"], request["target"], op_id,
-            expected_before={**before, "subscription_id": client.subscription_id,
-                             "credential_revision": client.credential_revision},
-            before_write=before_write,
-        )
+        email = request["binding"]["email"]
+        approved_before = {**before, "subscription_id": client.subscription_id,
+                           "credential_revision": client.credential_revision}
+        if row["kind"] == "vpn_addon":
+            effect = await adapter.add_traffic_and_days(
+                email, **request["addon"], expected_before=approved_before,
+                expected_target=request["target"], before_write=before_write,
+            )
+        else:
+            effect = await adapter.extend_client(
+                email, request["target"], op_id,
+                expected_before=approved_before, before_write=before_write,
+            )
         if effect.state == "definite_failure" and effect.evidence.get("network_call_made") is False:
             return _no_write("adapter_proved_no_renewal_write")
         if effect.state == "success":
@@ -289,13 +323,9 @@ def _finish(conn, row, request, *, clock, recovered=None):
                              evidence={"reason": "missing_bound_renewal_result"}, now=now)
                 return
             if attempt["outcome"] == "definite_failure":
-                # A paid card receipt requires an explicit compensation decision.
-                conn.execute(
-                    "UPDATE panel_operations SET state='needs_reconciliation',updated_at=? "
-                    "WHERE operation_id=? AND generation=? AND state='dispatching' AND lease_until IS NULL",
-                    (now, op_id, generation),
-                )
-                _job_state(conn, row["order_id"], "operator_review")
+                finalize_failure(conn, operation_id=op_id, generation=generation,
+                                 evidence=evidence, now=now)
+                _job_state(conn, row["order_id"], "complete")
                 return
             if attempt["outcome"] != "success":
                 return
@@ -306,9 +336,11 @@ def _finish(conn, row, request, *, clock, recovered=None):
                          evidence={"reason": "renewal_local_binding_or_payment_changed"}, now=now)
             _job_state(conn, row["order_id"], "operator_review")
             return
-        mapping = {"total_gb": request["target"]["quota_bytes"] / 1024**3,
-                   "expiry_time": request["target"]["expires_at"] * 1000,
+        target = request["target"]
+        mapping = {"total_gb": (target["quota_bytes"] or 0) / 1024**3,
                    "enable": evidence["enabled_after"]}
+        mapping["expiry_time"] = (target["on_hold_expiry_ms"] if target["time_mode"] == "on_hold"
+                                  else (target["expires_at"] or 0) * 1000)
         finalize_success(conn, operation_id=op_id, generation=generation, evidence=evidence,
                          account_mapping=mapping, now=now)
         conn.execute("UPDATE accounts SET revision=revision+1 WHERE id=?", (row["account_id"],))
@@ -386,9 +418,10 @@ def process_pending(*, limit=5, clock=time.time):
         rows = conn.execute(
             "SELECT o.order_id FROM scheduled_jobs j JOIN payment_orders o "
             "ON o.order_id=substr(j.job_key,?) LEFT JOIN panel_operations p "
-            "ON p.idempotency_key='paid-renewal:'||o.order_id "
+            "ON p.idempotency_key=(CASE o.purpose WHEN 'vpn_addon' THEN 'paid-addon:' "
+            "ELSE 'paid-renewal:' END)||o.order_id "
             "WHERE j.kind='fulfill_order' AND j.job_key=?||o.order_id "
-            "AND o.purpose='vpn_renew' AND o.payment_rail='card_to_card' "
+            "AND o.purpose IN ('vpn_renew','vpn_addon') AND o.payment_rail='card_to_card' "
             "AND j.state IN ('pending','running') AND j.due_at<=? "
             "AND ((? AND (p.operation_id IS NULL OR p.state='prepared')) "
             "OR (p.state='dispatching' AND (p.lease_until IS NULL OR p.lease_until<=?)) "

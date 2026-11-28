@@ -289,7 +289,7 @@ def create_order(
 def release_order_resources(
     conn: sqlite3.Connection, *, order_id: str, now: int,
 ) -> dict:
-    """Release only unpaid-order reservations; caller owns the transaction."""
+    """Release uncaptured reservations after cancellation; caller owns the transaction."""
     holds = conn.execute(
         "UPDATE financial_holds SET state='released' "
         "WHERE order_id=? AND state='active'",

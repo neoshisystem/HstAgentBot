@@ -5,7 +5,7 @@ quote/order/payment services remain the only sources of executable state.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -290,6 +290,22 @@ def preview_renew(
         return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
 
 
+def preview_addon(ctx, account_id: int, *, quote: Mapping[str, Any]):
+    amount, purpose, edges, snapshot = _quote_values(quote)
+    if purpose != "vpn_addon":
+        raise ValueError("پیش‌نمایش قیمت برای خرید افزونه صادر نشده است.")
+    spec = snapshot["spec"]
+    unit = f"{spec['add_bytes'] // 1024**3} GiB" if spec["add_bytes"] else f"{spec['add_days']} روز"
+    body = [f"حساب: {account_id}", f"افزونه: {unit}", *_quote_lines(amount, quote, edges),
+            *_renewal_side_fa("پیش از افزونه", spec["before"]),
+            *_renewal_side_fa("پس از افزونه", spec["after"])]
+    return render_page(
+        "پیش‌نمایش افزونه", "\n".join(body), persona=_persona(ctx), page_kind="preview",
+        parent_callback=f"v52:addon:{account_id}",
+        rows=[[button("ادامه به پرداخت", f"v52:order:{quote['quote_id']}")]],
+    )
+
+
 def begin_addon(
     ctx: Any,
     account_id: int,
@@ -297,6 +313,7 @@ def begin_addon(
     value: int | float | None = None,
     *,
     on_hold: bool = False,
+    available_kinds: Collection[str] = ("gib", "day"),
     parent_callback: str | None = None,
     persona: str | None = None,
 ):
@@ -309,8 +326,10 @@ def begin_addon(
         if on_hold and kind == "day":
             raise ValueError("افزودن روز برای حساب معلق مجاز نیست؛ فقط افزایش حجم امکان‌پذیر است.")
         if value is None:
-            rows = [[button("افزایش حجم (GiB)", f"v52:addon:{aid}:gib")]]
-            if not on_hold:
+            rows = []
+            if "gib" in available_kinds:
+                rows.append([button("افزایش حجم (GiB)", f"v52:addon:{aid}:gib")])
+            if "day" in available_kinds and not on_hold:
                 rows.append([button("افزایش زمان (روز)", f"v52:addon:{aid}:day")])
             return render_page(
                 "افزونهٔ حساب",

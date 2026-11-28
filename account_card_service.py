@@ -256,7 +256,8 @@ async def build_account_card(
         rows.append([button("چرخش لینک اشتراک", f"v52:rotate:sub:{exact_id}"),
                      button("چرخش اعتبارنامه", f"v52:rotate:cred:{exact_id}")])
     if authorize(ctx, exact_id, "renew"):
-        rows.append([button("تمدید سرویس", f"v52:renew:{exact_id}")])
+        rows.append([button("تمدید سرویس", f"v52:renew:{exact_id}"),
+                     button("افزونهٔ حجم یا زمان", f"v52:addon:{exact_id}")])
     if _is_root(ctx):
         rows.append([button("ترافیک", f"v52:traffic:{exact_id}"),
                      button("زمان", f"v52:expiry:{exact_id}")])

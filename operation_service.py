@@ -186,11 +186,15 @@ def prepare_operation(
         snapshot["account_revision"] = int(account["revision"])
         snapshot_json = _canonical(snapshot)
         snapshot_hash = hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
-        if str(snapshot.get("time_mode", "dated")) == "on_hold":
+        addon = request_value.get("addon")
+        on_hold_volume = (kind == "vpn_addon" and isinstance(addon, Mapping)
+                          and type(addon.get("add_bytes")) is int and addon["add_bytes"] > 0
+                          and addon.get("add_days") == 0)
+        if str(snapshot.get("time_mode", "dated")) == "on_hold" and not on_hold_volume:
             raise OperationUnauthorized("on-hold account cannot be prepared for renewal")
 
         actor_row = conn.execute(
-            "SELECT role,rep_id,is_blocked FROM bot_users WHERE telegram_id=?", (actor_tg_id,)
+            "SELECT role,rep_id,tier,is_blocked FROM bot_users WHERE telegram_id=?", (actor_tg_id,)
         ).fetchone()
         if actor_row is None:
             raise OperationUnauthorized("active Telegram actor is not registered")
@@ -236,7 +240,7 @@ def prepare_operation(
         if not can_renew_existing(
             conn, panel_id=panel_id, actor_type=actor_type,
             rep_id=int(actor_row["rep_id"]) if actor_row["rep_id"] is not None else None,
-            is_root=bool(actor["root"]), on_hold=False,
+            actor_tier=actor_row["tier"], is_root=bool(actor["root"]), on_hold=False,
         ):
             raise OperationUnauthorized("panel lifecycle, audience or capability does not allow renewal")
 
@@ -521,7 +525,7 @@ def finalize_failure(
     result: dict[str, Any]
     with _atomic(conn):
         row = conn.execute(
-            "SELECT order_id,actor_tg_id,bot_id,state,generation,lock_token "
+            "SELECT order_id,actor_tg_id,bot_id,state,generation,lock_token,lease_until "
             "FROM panel_operations WHERE operation_id=?", (operation_id,)
         ).fetchone()
         if row is None:
@@ -536,20 +540,37 @@ def finalize_failure(
         if not str(row["lock_token"] or ""):
             raise OperationConflict("operation lock ownership token is missing")
         order_id = str(row["order_id"] or "")
+        release_resources = False
         if order_id:
             order = conn.execute(
-                "SELECT status FROM payment_orders WHERE order_id=?", (order_id,)
+                "SELECT * FROM payment_orders WHERE order_id=?", (order_id,)
             ).fetchone()
             if order is None:
                 raise OperationConflict("operation payment order is missing")
-            order_state = str(order[0])
+            order_state = str(order["status"])
             if order_state == "accepted":
-                from financial_service import release_holds
-                release_holds(conn, order_id=order_id)
-                conn.execute(
-                    "UPDATE payment_orders SET status='cancelled',revision=revision+1 "
-                    "WHERE order_id=? AND status='accepted'", (order_id,)
-                )
+                if order["payment_rail"] == "card_to_card":
+                    if state == "dispatching":
+                        attempt = conn.execute(
+                            "SELECT evidence_json FROM operation_attempts WHERE operation_id=? AND attempt_no=? "
+                            "AND outcome='definite_failure' AND finished_at IS NOT NULL", (operation_id, generation),
+                        ).fetchone()
+                        if (row["lease_until"] is not None or attempt is None
+                                or _finalization_evidence(json.loads(attempt[0])) != safe_evidence):
+                            raise OperationConflict("card compensation requires the bound failure result")
+                    from payment_service import compensate_card_order
+                    compensate_card_order(
+                        conn, order=order, operation_id=operation_id,
+                        actor_id=int(row["actor_tg_id"]), bot_id=int(row["bot_id"]),
+                    )
+                elif order["payment_rail"] in {"wallet", "exempt"}:
+                    conn.execute(
+                        "UPDATE payment_orders SET status='cancelled',revision=revision+1 "
+                        "WHERE order_id=? AND status='accepted'", (order_id,),
+                    )
+                else:
+                    raise OperationConflict("payment rail requires an explicit compensation decision")
+                release_resources = True
             elif order_state == "completed":
                 from financial_service import reverse_order
                 reversed_result = reverse_order(
@@ -572,6 +593,9 @@ def finalize_failure(
         )
         if changed.rowcount != 1:
             raise OperationConflict("operation generation or lock ownership changed")
+        if release_resources:
+            from order_service import release_order_resources
+            release_order_resources(conn, order_id=order_id, now=now)
         result = {"operation_id": operation_id, "state": "definite_failure", "replayed": False}
     return result
 

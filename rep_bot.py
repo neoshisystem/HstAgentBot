@@ -990,7 +990,8 @@ def _v52_begin_order(ctx, persona: str, quote_id: str):
     try:
         with database.get_db() as conn:
             existing = conn.execute(
-                "SELECT order_id,status FROM payment_orders WHERE quote_id=?", (str(quote_id),)
+                "SELECT order_id,status FROM payment_orders WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
+                (str(quote_id), actor_id, bot_id),
             ).fetchone()
             if existing is not None:
                 order_id, status = str(existing["order_id"]), str(existing["status"])
@@ -2902,9 +2903,34 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "begin_order":
                 page = _v52_begin_order(ctx, persona, str(params["quote_id"]))
             elif name == "begin_addon":
+                import addon_checkout
                 import checkout_ui
-                page = checkout_ui.begin_addon(
-                    ctx, int(params["account_id"]), str(params.get("addon_type") or "gib"))
+                from ui_v52 import render_page
+                _v52_confirmation_identity(ctx)
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("اجرای افزونه روی پنل در حال حاضر آماده نیست.")
+                aid, kind = int(params["account_id"]), params.get("addon_type")
+                _, client = await addon_checkout.read_account(ctx, aid)
+                kinds = addon_checkout.available_kinds(client, int(time.time()))
+                labels = {"gib": "حجم (GiB)", "day": "زمان (روز)"}
+                if kind is None:
+                    if not kinds:
+                        raise ValueError("برای وضعیت فعلی این حساب افزونه‌ای در دسترس نیست.")
+                    page = checkout_ui.begin_addon(
+                        ctx, aid, on_hold=client.time_mode == "on_hold", available_kinds=kinds,
+                        parent_callback=f"v52:sub:{aid}", persona=persona,
+                    )
+                else:
+                    if kind not in kinds:
+                        raise ValueError("این نوع افزونه برای وضعیت فعلی حساب در دسترس نیست.")
+                    v52_router.DEFAULT_FSM.set(
+                        ctx, "addon_quantity", payload={"account_id": aid, "addon_type": kind},
+                        parent_callback=f"v52:addon:{aid}", now=int(time.time()),
+                    )
+                    page = render_page(
+                        "مقدار افزونه", f"مقدار {labels[kind]} را به عدد صحیح مثبت وارد کنید.",
+                        persona=persona, parent_callback=f"v52:addon:{aid}", page_kind="form",
+                    )
             elif name == "preview_receipt":
                 page = _v52_receipt_review_page(ctx, persona, str(params.get("receipt_id") or ""))
             elif name == "prepare_manual_delivery":
@@ -3170,6 +3196,19 @@ async def _route_v52_fsm_text(update, context):
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     text_value = str(route.params.get("text") or "").strip()
     try:
+        if route.name == "addon_quantity":
+            import addon_checkout
+            import checkout_ui
+            _v52_confirmation_identity(ctx)
+            if _v52_feature_is_blocked(context, "multipanel"):
+                raise ValueError("اجرای افزونه روی پنل در حال حاضر آماده نیست.")
+            if not text_value.isdecimal() or len(text_value) > 19 or int(text_value) <= 0:
+                raise ValueError("مقدار افزونه باید یک عدد صحیح مثبت باشد.")
+            aid = int(payload["account_id"])
+            quote = await addon_checkout.quote(ctx, aid, payload["addon_type"], int(text_value))
+            page = checkout_ui.preview_addon(ctx, aid, quote=quote)
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
         if route.name in {"panel_connection_name", "panel_connection_url", "panel_connection_token"}:
             if persona != "admin" or not ctx.get("is_root") or chat.type != "private":
                 raise PermissionError("تنظیم اتصال پنل فقط در پیوی root مجاز است.")

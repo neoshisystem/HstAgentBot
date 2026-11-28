@@ -24,6 +24,7 @@ class CanonicalClient:
     credential_revision: str | None = field(repr=False)
     observed_at: int = 0
     adapter_revision: str = ""
+    on_hold_expiry_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

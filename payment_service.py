@@ -608,6 +608,55 @@ def _queue_fulfillment(conn: sqlite3.Connection, *, order_id: str, receipt_id: i
         raise ReviewConflict("fulfilment job key is already bound to another receipt")
 
 
+def approved_card_receipts(conn, order):
+    """Return exact, successful receipts for this order's paid card attempt."""
+    return conn.execute(
+        "SELECT r.id FROM payment_receipts r JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id "
+        "WHERE r.order_id=? AND a.order_id=r.order_id "
+        "AND r.user_id=? AND r.bot_id=? AND r.merchant_key=? AND a.merchant_key=r.merchant_key "
+        "AND r.status='approved' AND a.state='succeeded' AND a.rail='card_to_card' "
+        "AND r.amount_toman=? AND a.amount_toman=r.amount_toman "
+        "AND a.verified_at>=? AND a.verified_at<?",
+        (order["order_id"], order["actor_tg_id"], order["bot_id"],
+         order["merchant_key"], order["amount_toman"], order["created_at"], order["expires_at"]),
+    ).fetchall()
+
+
+def compensate_card_order(conn, *, order, operation_id, actor_id, bot_id):
+    """Credit verified receipts once, within the caller's terminal-operation transaction."""
+    if not conn.in_transaction:
+        raise ReviewConflict("card compensation requires the finalization transaction")
+    order_id = order["order_id"]
+    amount, merchant, customer = order["received_toman"], order["merchant_key"], order["actor_tg_id"]
+    if (order["status"] != "accepted" or order["payment_rail"] != "card_to_card"
+            or amount <= 0 or amount != order["amount_toman"]
+            or actor_id != customer or bot_id != order["bot_id"]
+            or len(approved_card_receipts(conn, order)) != 1):
+        raise ReviewConflict("card compensation has no unique approved payment")
+    if conn.execute(
+        "SELECT 1 FROM financial_holds WHERE order_id=? AND state IN ('active','captured') LIMIT 1",
+        (order_id,),
+    ).fetchone() or conn.execute(
+        "SELECT 1 FROM refund_requests WHERE order_id=? AND state!='rejected' LIMIT 1", (order_id,),
+    ).fetchone():
+        raise ReviewConflict("card compensation conflicts with a hold or refund")
+    rep_id = None if merchant == "root" else int(merchant.removeprefix("rep:"))
+    post_entry(
+        conn, rep_id=rep_id, user_id=customer, transaction_type="credit", amount=amount,
+        balance_after=_wallet_balance(conn, merchant, customer) + amount,
+        description="Verified non-application of paid card order", actor_id=actor_id,
+        business_key=f"order:{order_id}:card-compensation", merchant_key=merchant,
+        ledger_scope="wallet", order_id=order_id, operation_id=operation_id,
+    )
+    _sync_projection_cache(conn, ledger_scope="wallet", merchant_key=merchant, user_id=customer)
+    updated = conn.execute(
+        "UPDATE payment_orders SET status='closed_refunded',revision=revision+1 "
+        "WHERE order_id=? AND status='accepted'", (order_id,),
+    )
+    if updated.rowcount != 1:
+        raise ReviewConflict("card order changed during compensation")
+
+
 def _amount_exception(conn: sqlite3.Connection, *, receipt_id: int, order_id: str,
                       expected: int, received: int, now: int) -> dict:
     payload = json.dumps(

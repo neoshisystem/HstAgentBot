@@ -375,6 +375,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             credential_revision=self._credential_revision(wire),
             observed_at=int(self._clock()),
             adapter_revision=self.ADAPTER_REVISION,
+            on_hold_expiry_ms=wire.get("expiryTime") if time_mode == "on_hold" else None,
         )
 
     # 3X-UI answers a missing record with HTTP 200 and a well-formed error
@@ -1117,7 +1118,12 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             })
         return sorted(inbounds, key=lambda item: item["id"])
 
-    async def add_traffic_and_days(self, email: str, add_bytes: int, add_days: int) -> MutationResult:
+    async def add_traffic_and_days(
+        self, email: str, add_bytes: int, add_days: int, *,
+        expected_before: Mapping[str, Any] | None = None,
+        expected_target: Mapping[str, Any] | None = None,
+        before_write: Callable[[], bool] | None = None,
+    ) -> MutationResult:
         """Add paid quota and days while preserving use; reconcile exact RFP targets."""
         if not isinstance(email, str) or not email:
             return MutationResult("definite_failure", {"reason": "invalid_email"})
@@ -1132,6 +1138,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
         try:
             before = self._canonical(wire)
+            if expected_before is not None and any(
+                getattr(before, key, None) != value for key, value in expected_before.items()
+            ):
+                return MutationResult("definite_failure", {"network_call_made": False})
             if before.time_mode == "on_hold" and add_days:
                 return MutationResult("definite_failure", {"reason": "on_hold_days_forbidden"})
             quota_delta = 0
@@ -1147,6 +1157,14 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if before.time_mode == "dated" and add_days:
                 expected_expiry = max(int(self._clock()), before.expires_at or 0) + add_days * 86400
 
+            if expected_target is not None and (
+                (target_quota, expected_expiry) != (expected_target["quota_bytes"], expected_target["expires_at"])
+                or any(getattr(before, key, None) != value for key, value in expected_target.items()
+                       if key not in {"quota_bytes", "expires_at"})
+            ):
+                return MutationResult("definite_failure", {"network_call_made": False})
+            if before_write is not None and not before_write():
+                return MutationResult("definite_failure", {"network_call_made": False})
             sent = await self._request(
                 "POST", "clients/bulkAdjust",
                 json_body={"emails": [email], "addBytes": quota_delta, "addDays": add_days},
@@ -1162,14 +1180,18 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             after = self._canonical(read_wire)
             usage_ok = before.used_bytes is not None and after.used_bytes == before.used_bytes
             quota_ok = (
-                before.quota_mode == "unlimited"
+                (before.quota_mode == "unlimited" and after.quota_mode == "unlimited")
                 or (before.quota_mode == "finite" and after.quota_mode == "finite"
                     and after.quota_bytes == target_quota)
             )
             expiry_ok = (
                 after.time_mode == before.time_mode and after.expires_at == expected_expiry
             )
-            reconciled = usage_ok and quota_ok and expiry_ok
+            reconciled = (usage_ok and quota_ok and expiry_ok
+                          and after.enabled == before.enabled
+                          and after.subscription_id == before.subscription_id
+                          and after.credential_revision == before.credential_revision
+                          and after.on_hold_expiry_ms == before.on_hold_expiry_ms)
             return MutationResult(
                 "success" if reconciled else "unknown",
                 {"stage": "readback", "quota_adjusted": quota_ok, "expiry_adjusted": expiry_ok,
