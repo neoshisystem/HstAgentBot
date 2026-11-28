@@ -33,6 +33,7 @@ from config import (
 )
 import config
 import database
+import runtime_workers
 import nlp_matcher
 import admin_panel
 import rep_panel
@@ -383,23 +384,13 @@ async def _run_multi_bot_runtime():
     if runtime.get("failed_bot_ids"):
         logger.error("Some registered bots failed to start: %s", runtime["failed_bot_ids"])
 
-    workers = [
-        asyncio.create_task(watchdog_worker(primary_app), name="central-reservation-watchdog"),
-        asyncio.create_task(backup_document_worker(primary_app), name="central-backup-outbox"),
-        asyncio.create_task(account_rotation_worker(), name="central-account-rotation"),
-        asyncio.create_task(paid_renewal_worker(), name="central-paid-renewal"),
-    ]
-    workers.extend(
-        asyncio.create_task(worker(app), name=f"{worker.__name__}-{bot_id}")
-        for bot_id, app in runtime["applications"].items()
-        for worker in (receipt_notification_worker, paid_renewal_notice_worker)
-    )
     try:
+        for bot_id, app in runtime["applications"].items():
+            _start_application_workers(app, central=bot_id == primary_id)
         await asyncio.Event().wait()
     finally:
-        for task in workers:
-            task.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
+        for app in runtime["applications"].values():
+            await runtime_workers.stop(app)
         await multi_bot_runtime.stop_registered_bots(runtime)
 
 
@@ -7601,13 +7592,43 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
     return result
 
 
+def _start_application_workers(application, *, central=True):
+    factories = [
+        ("receipt-notices", lambda: receipt_notification_worker(application)),
+        ("order-notices", lambda: paid_renewal_notice_worker(application)),
+    ]
+    if central:
+        factories.extend([
+            ("watchdog", lambda: watchdog_worker(application)),
+            ("backup-notices", lambda: backup_document_worker(application)),
+            ("account-rotation", account_rotation_worker),
+            ("paid-fulfillment", paid_renewal_worker),
+            ("operational-reports", operational_report_worker),
+        ])
+    return runtime_workers.start(application, factories)
+
+
+async def _stop_application_workers(application):
+    await runtime_workers.stop(application)
+
+
+async def operational_report_worker():
+    import operational_reporting
+    while True:
+        try:
+            await runtime_workers.run_in_thread(operational_reporting.process_pending)
+        except Exception as error:
+            logger.warning("Operational reports remain pending: %s", type(error).__name__)
+        await asyncio.sleep(60)
+
+
 async def watchdog_worker(application: Application):
     logger.info("Starting panel-scoped reservation watchdog (300-second interval)...")
     while True:
         try:
-            await _watchdog_cycle(application)
+            await runtime_workers.finish_on_cancel(_watchdog_cycle(application))
             import usage_monitor
-            await asyncio.to_thread(usage_monitor.process_pending)
+            await runtime_workers.run_in_thread(usage_monitor.process_pending)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -7619,7 +7640,9 @@ async def receipt_notification_worker(application: Application):
     logger.info("Starting durable receipt notification outbox worker...")
     while True:
         try:
-            result = await process_receipt_notification_outbox(application.bot, limit=10)
+            result = await runtime_workers.finish_on_cancel(
+                process_receipt_notification_outbox(application.bot, limit=10),
+            )
             if result.get("attempted"):
                 logger.info(
                     "Receipt notification worker attempted=%s sent=%s",
@@ -7650,7 +7673,7 @@ async def account_rotation_worker():
     while True:
         for process in (rotation_service.process_pending, panel_compat_recovery.process_pending):
             try:
-                await asyncio.to_thread(process)
+                await runtime_workers.run_in_thread(process)
             except Exception as exc:
                 logger.warning("Panel operation recovery failed: %s", type(exc).__name__)
         await asyncio.sleep(5)
@@ -7663,7 +7686,7 @@ async def paid_renewal_worker():
     while True:
         for process in (paid_renewal.process_pending, paid_goods.process_pending):
             try:
-                await asyncio.to_thread(process)
+                await runtime_workers.run_in_thread(process)
             except Exception as exc:
                 logger.warning("Paid fulfillment cycle failed: %s", type(exc).__name__)
         await asyncio.sleep(5)
@@ -7776,15 +7799,10 @@ def main():
 
     async def post_init(application: Application):
         await _bootstrap_v52_startup(application)
-        # Single-bot compatibility mode keeps exactly one watchdog/outbox worker.
-        asyncio.create_task(watchdog_worker(application))
-        asyncio.create_task(receipt_notification_worker(application))
-        asyncio.create_task(backup_document_worker(application))
-        asyncio.create_task(account_rotation_worker())
-        asyncio.create_task(paid_renewal_worker())
-        asyncio.create_task(paid_renewal_notice_worker(application))
+        _start_application_workers(application)
 
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = (Application.builder().token(BOT_TOKEN).post_init(post_init)
+           .post_stop(_stop_application_workers).build())
     _register_application_handlers(app)
     logger.info("Starting upgraded HstAgentBot polling with Watchdog...")
     # Never discard pending Telegram updates during startup.

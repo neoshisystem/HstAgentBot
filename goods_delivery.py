@@ -10,6 +10,7 @@ import re
 import time
 
 import database
+from runtime_workers import run_in_thread
 from goods_fulfillment import _decrypt_payload, delivery_text_for
 from operation_service import _atomic
 from order_payment import valid_payment
@@ -149,4 +150,4 @@ async def deliver_pending(bot, *, clock=time.time, limit=10):
             future.cancel()
             raise TimeoutError("goods delivery acknowledgment is unknown") from exc
 
-    await asyncio.to_thread(_deliver, int(bot.id), send, clock, limit)
+    await run_in_thread(_deliver, int(bot.id), send, clock, limit)

@@ -9,6 +9,7 @@ from pathlib import Path
 import backup
 from outbox_worker import DeliveryRejected, deliver_one
 from report_router import primary_bot_id, route_event
+from runtime_workers import run_in_thread
 
 
 def _authorized(conn, row):
@@ -74,4 +75,4 @@ async def process_backup_deliveries(bot, *, now=None, limit=5):
             future.cancel()
             raise TimeoutError("backup upload result is unknown") from exc
 
-    return await asyncio.to_thread(_process, int(bot.id), send, now, limit)
+    return await run_in_thread(_process, int(bot.id), send, now, limit)

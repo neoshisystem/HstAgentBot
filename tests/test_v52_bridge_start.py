@@ -149,9 +149,7 @@ def test_onboarding_and_single_scheduler(tmp_path, monkeypatch):
             asyncio.run(multi_bot_runtime.stop_registered_bots(runtime))
 
         assert "run_registered_bots" in __import__("inspect").getsource(rep_bot._run_multi_bot_runtime)
-        assert __import__("inspect").getsource(rep_bot._run_multi_bot_runtime).count(
-            "watchdog_worker(primary_app)"
-        ) == 1
+        assert "_start_application_workers(app, central=bot_id == primary_id)" in __import__("inspect").getsource(rep_bot._run_multi_bot_runtime)
         assert not Path(sentinel).exists()
 
 

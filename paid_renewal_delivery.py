@@ -6,6 +6,7 @@ import hmac
 import time
 
 import database
+from runtime_workers import run_in_thread
 from access_service import _actor, _authorize_row
 from outbox_worker import DeliveryRejected, StaleDeliveryLease, deliver_one
 
@@ -127,4 +128,4 @@ async def deliver_pending(bot, *, clock=time.time, limit=5):
             result.cancel()
             raise TimeoutError("panel notice result is unknown") from exc
 
-    await asyncio.to_thread(_deliver, int(bot.id), send, clock, limit)
+    await run_in_thread(_deliver, int(bot.id), send, clock, limit)

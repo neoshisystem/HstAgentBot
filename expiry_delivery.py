@@ -4,6 +4,7 @@ import hmac
 import time
 
 import database
+from runtime_workers import run_in_thread
 from outbox_service import _atomic, enqueue_delivery
 from outbox_worker import DeliveryRejected, StaleDeliveryLease, deliver_one
 
@@ -45,6 +46,9 @@ def stage_warning(conn, warning, *, now):
 
 
 def _account(conn, claim):
+    if claim["purpose"] == "operational_report":
+        from operational_reporting import notice
+        return notice(conn, claim)
     if claim["purpose"] == "usage_notice":
         from usage_monitor import notice_account
         return notice_account(conn, claim)
@@ -70,6 +74,8 @@ def _resource(conn, claim):
     account = _account(conn, claim)
     if account is None:
         raise DeliveryRejected("expiry warning access changed")
+    if claim["purpose"] == "operational_report":
+        return account
     if claim["purpose"] == "usage_notice":
         return {"text": "⏳ حجم باقیماندهٔ سرویس شما کم است. برای بررسی و افزایش حجم، سرویس‌های من را باز کنید."}
     return {"text": "⏳ اعتبار سرویس شما رو به پایان است. برای تمدید، سرویس‌های من را باز کنید."}
@@ -78,7 +84,7 @@ def _resource(conn, claim):
 def _deliver(bot_id, send, clock, limit):
     with database.get_db() as conn:
         rows = conn.execute(
-            "SELECT id FROM delivery_outbox WHERE bot_id=? AND purpose IN (?, 'usage_notice') "
+            "SELECT id FROM delivery_outbox WHERE bot_id=? AND purpose IN (?, 'usage_notice', 'operational_report') "
             "AND ((state='pending' AND next_attempt_at<=?) OR (state='sending' AND lease_until<=?)) "
             "ORDER BY next_attempt_at,id LIMIT ?", (bot_id, PURPOSE, int(clock()), int(clock()), limit),
         ).fetchall()
@@ -103,8 +109,8 @@ async def deliver_pending(bot, *, clock=time.time, limit=10):
             raise DeliveryRejected("registered bot credential changed")
         future = asyncio.run_coroutine_threadsafe(bot.send_message(
             chat_id=chat_id, text=resource["text"], reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("سرویس‌های من", callback_data="user:services")],
-                [InlineKeyboardButton("خانه", callback_data="v52:home:user")],
+                [InlineKeyboardButton("مدیریت" if resource.get("admin_report") else "سرویس‌های من", callback_data="v52:home:admin" if resource.get("admin_report") else "user:services")],
+                [InlineKeyboardButton("خانه", callback_data="v52:home:admin" if resource.get("admin_report") else "v52:home:user")],
             ]),
         ), loop)
         try:
@@ -117,4 +123,4 @@ async def deliver_pending(bot, *, clock=time.time, limit=10):
             future.cancel()
             raise TimeoutError("expiry warning outcome unknown") from error
 
-    await asyncio.to_thread(_deliver, int(bot.id), send, clock, limit)
+    await run_in_thread(_deliver, int(bot.id), send, clock, limit)
