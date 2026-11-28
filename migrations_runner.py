@@ -148,10 +148,19 @@ def apply_migrations(
     # Registry creation is deliberately outside per-migration transactions.
     conn.execute(_REGISTRY_SQL)
 
+    recorded = {row[0]: row[1] for row in conn.execute("SELECT version,checksum FROM schema_migrations")}
+    contents = {path.stem: path.read_bytes() for path in files}
+    missing = recorded.keys() - contents.keys()
+    if missing:
+        raise MigrationError("migration bundle is missing applied versions: " + ", ".join(sorted(missing)))
+    for version, checksum in recorded.items():
+        if hashlib.sha256(contents[version]).hexdigest() != checksum:
+            raise MigrationChecksumMismatch(f"checksum mismatch for migration {version}")
+
     applied: list[str] = []
     for path in files:
         version = path.stem
-        content = path.read_bytes()
+        content = contents[version]
         checksum = hashlib.sha256(content).hexdigest()
         try:
             sql_text = content.decode("utf-8")

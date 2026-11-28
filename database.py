@@ -1281,25 +1281,7 @@ def bootstrap_v52_installation(*, bot_id: int, username: str, token: str, offlin
     token_cipher = encrypt_secret(token_value, "hstagent/columns/v1")
     now = int(time.time())
 
-    def fill_required(columns, defaults):
-        values = dict(defaults)
-        for column in columns:
-            name = str(column["name"])
-            if name in values or bool(column["pk"]):
-                continue
-            if bool(column["notnull"]) and column["dflt_value"] is None:
-                kind = str(column["type"] or "").upper()
-                if name in {"created_at", "updated_at", "verified_at"}:
-                    values[name] = now
-                elif name.endswith("_json") or name.endswith("_json_text"):
-                    values[name] = "{}"
-                elif "INT" in kind or "REAL" in kind or "NUM" in kind:
-                    values[name] = 0
-                else:
-                    values[name] = ""
-        return values
-
-    from bootstrap_v52 import prepare_financial_activation
+    from bootstrap_v52 import bootstrap_installation_panel, prepare_financial_activation
 
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1307,80 +1289,7 @@ def bootstrap_v52_installation(*, bot_id: int, username: str, token: str, offlin
         seed_tier_defaults(conn)
         seed_feature_defaults(conn)
 
-        panels_exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='panels'"
-        ).fetchone()
-        if panels_exists is None:
-            raise RuntimeError("panels table is missing after v5.2 migrations")
-        panel_count = int(conn.execute("SELECT COUNT(*) FROM panels").fetchone()[0])
-        if panel_count == 0:
-            columns = conn.execute("PRAGMA table_info(panels)").fetchall()
-            defaults = {
-                "panel_code": "default-panel",
-                "name": "پنل اصلی (نیازمند تنظیم اتصال)",
-                "panel_type": "3x-ui",
-                "lifecycle": "maintenance",
-                "is_default": 1,
-                "raw_url": "",
-                "base_url": "",
-                "base_path": "",
-                "auth_cipher": "",
-                "api_token_cipher": "",
-                "adapter_version": "xui-openapi-v1",
-                "revision": 1,
-                "is_active": 0,
-                "enabled": 0,
-                "deleted_at": None,
-                "created_at": now,
-                "updated_at": now,
-            }
-            values = fill_required(columns, defaults)
-            names = [str(c["name"]) for c in columns if str(c["name"]) in values]
-            required = {"panel_code", "name", "panel_type", "lifecycle", "is_default"}
-            if not required.issubset(names):
-                raise RuntimeError("panels schema cannot store the approved default-panel record")
-            conn.execute(
-                f"INSERT INTO panels({','.join(names)}) VALUES({','.join('?' for _ in names)})",
-                tuple(values[name] for name in names),
-            )
-
-        default_panel = conn.execute(
-            "SELECT id FROM panels WHERE panel_code='default-panel' ORDER BY id LIMIT 1"
-        ).fetchone()
-        if default_panel is None:
-            default_panel = conn.execute(
-                "SELECT id FROM panels WHERE is_default=1 ORDER BY id LIMIT 1"
-            ).fetchone()
-        if default_panel is None:
-            raise RuntimeError("the installation has no resolvable default panel")
-        default_panel_id = int(default_panel["id"])
-
-        relation_exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_panels'"
-        ).fetchone()
-        if relation_exists is None:
-            raise RuntimeError("plan_panels table is missing after v5.2 migrations")
-        relation_columns = conn.execute("PRAGMA table_info(plan_panels)").fetchall()
-        relation_defaults = fill_required(relation_columns, {
-            "panel_id": default_panel_id, "plan_code": "",
-            "active": 1, "is_active": 1, "enabled": 1, "sale_enabled": 1,
-            "revision": 1, "created_at": now, "updated_at": now,
-        })
-        relation_names = [str(c["name"]) for c in relation_columns
-                          if str(c["name"]) in relation_defaults]
-        if not {"panel_id", "plan_code"}.issubset(relation_names):
-            raise RuntimeError("plan_panels schema is missing panel_id/plan_code")
-        plans = conn.execute(
-            "SELECT plan_code FROM pricing_plans ORDER BY sort_order,plan_code"
-        ).fetchall()
-        for plan in plans:
-            relation_values = dict(relation_defaults)
-            relation_values["plan_code"] = str(plan["plan_code"])
-            conn.execute(
-                f"INSERT OR IGNORE INTO plan_panels({','.join(relation_names)}) "
-                f"VALUES({','.join('?' for _ in relation_names)})",
-                tuple(relation_values[name] for name in relation_names),
-            )
+        default_panel_id = bootstrap_installation_panel(conn, now)["panel_id"]
 
         existing = conn.execute(
             "SELECT bot_id,is_primary,token_cipher,status FROM bot_registry WHERE bot_id=?",

@@ -130,9 +130,16 @@ def _ensure_default_panel(conn: sqlite3.Connection, panel_spec: Any, now: int) -
 
 
 def _map_reserved_packages(conn: sqlite3.Connection, default_panel_id: int) -> int:
+    mismatched = conn.execute(
+        "SELECT r.id FROM reserved_packages r LEFT JOIN accounts a ON a.id=r.account_id "
+        "WHERE r.account_id IS NOT NULL AND r.panel_id IS NOT NULL "
+        "AND a.panel_id IS NOT r.panel_id LIMIT 1"
+    ).fetchone()
+    if mismatched:
+        raise BootstrapError(f"reserved_packages row {mismatched[0]} points at an account on another panel")
     rows = conn.execute(
         "SELECT id,account_code,email,panel_id,account_id "
-        "FROM reserved_packages ORDER BY id"
+        "FROM reserved_packages WHERE account_id IS NULL OR panel_id IS NULL ORDER BY id"
     ).fetchall()
     mapped = 0
     for reservation in rows:
@@ -141,6 +148,13 @@ def _map_reserved_packages(conn: sqlite3.Connection, default_panel_id: int) -> i
             if reservation["panel_id"] is not None
             else default_panel_id
         )
+        if reservation["account_id"] is not None and reservation["panel_id"] is None:
+            bound = conn.execute(
+                "SELECT panel_id FROM accounts WHERE id=?", (reservation["account_id"],)
+            ).fetchone()
+            if bound is None or bound[0] is None:
+                raise BootstrapError(f"reserved_packages row {reservation['id']} has no bound account panel")
+            target_panel_id = int(bound[0])
         candidates = conn.execute(
             "SELECT id,account_code,email FROM accounts "
             "WHERE panel_id=? AND (account_code=? OR email=? COLLATE NOCASE) "
@@ -207,6 +221,22 @@ def bootstrap_legacy_panel(conn, panel_spec, now):
             "panel_id": panel_id,
             "mapped_reservations": mapped_reservations,
         }
+
+
+def bootstrap_installation_panel(conn, now):
+    """Use the configured default panel or create the maintenance panel on first install."""
+    with _atomic(conn):
+        panel = conn.execute(
+            "SELECT id,panel_code,name,panel_type,lifecycle FROM panels WHERE is_default=1"
+        ).fetchone()
+        if panel is None:
+            if conn.execute("SELECT 1 FROM panels LIMIT 1").fetchone():
+                raise BootstrapError("select a default panel before mapping legacy accounts")
+            panel = {
+                "panel_code": "default-panel", "name": "پنل اصلی (نیازمند تنظیم اتصال)",
+                "panel_type": "3x-ui", "lifecycle": "maintenance",
+            }
+        return bootstrap_legacy_panel(conn, dict(panel), now)
 
 
 def _insert_opening_anchor(
@@ -449,9 +479,8 @@ def _require_drained_finances(conn, now):
         "rep_action_intents": open_intents,
         "rep_renewal_intents": open_intents,
         "account_renewal_confirmations": open_intents,
-        "reserved_packages": "status='pending'",
         "payment_receipts": "order_id IS NULL AND status='pending'",
-        "operation_locks": "expires_at > ?",
+        "operation_locks": "expires_at > ? OR lock_key LIKE 'reservation-activation:%'",
     }
     for table, condition in checks.items():
         params = (now,) if table == "operation_locks" else ()

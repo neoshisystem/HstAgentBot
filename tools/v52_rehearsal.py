@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -42,6 +43,7 @@ def _snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         "accounts", "financial_ledger", "financial_holds", "panel_operations",
         "delivery_outbox", "payment_orders", "payment_attempts", "payment_receipts",
         "subscription_profiles", "user_wallets", "merchant_wallets", "rep_edges",
+        "operation_locks", "reserved_packages",
     ):
         if table not in tables:
             result[table] = {"present": False, "count": 0}
@@ -76,6 +78,22 @@ def _snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
                 result[table]["balance_digest"] = hashlib.sha256(
                     json.dumps(balances, separators=(",", ":"), default=str).encode("utf-8")
                 ).hexdigest()
+        if table == "accounts" and {"id", "owner_tg_id", "rep_id"} <= columns:
+            result[table]["owner_identity_digest"] = _digest_query(
+                conn, "SELECT id,owner_tg_id,rep_id FROM accounts ORDER BY id"
+            )
+        if table == "operation_locks" and {"lock_key", "token", "expires_at"} <= columns:
+            result[table]["legacy_lock_digest"] = _digest_query(
+                conn, "SELECT lock_key,token,expires_at FROM operation_locks ORDER BY lock_key"
+            )
+        if table == "reserved_packages" and {"id", "rep_id", "actor_id", "status"} <= columns:
+            result[table]["reservation_digest"] = _digest_query(
+                conn, "SELECT id,rep_id,actor_id,status FROM reserved_packages ORDER BY id"
+            )
+            if {"panel_id", "account_id"} <= columns:
+                result[table]["binding_digest"] = _digest_query(
+                    conn, "SELECT id,panel_id,account_id FROM reserved_packages ORDER BY id"
+                )
         if table == "accounts" and {
             "id", "owner_tg_id", "rep_id", "panel_id", "deleted_at"
         } <= columns:
@@ -185,7 +203,9 @@ def _migration_invariant_mismatches(
 ) -> list[str]:
     """Compare stable data invariants for every table present on both sides."""
     stable_fields = {
-        "accounts": ("count", "owned_count", "ownership_digest"),
+        "accounts": ("count", "owned_count", "owner_identity_digest", "ownership_digest"),
+        "operation_locks": ("count", "legacy_lock_digest"),
+        "reserved_packages": ("count", "reservation_digest", "binding_digest"),
         "financial_ledger": ("count", "amount_sum", "balance_digest"),
         "financial_holds": ("count", "hold_digest"),
         "panel_operations": ("count", "unresolved_count", "owned_lock_count", "lock_digest"),
@@ -201,10 +221,13 @@ def _migration_invariant_mismatches(
     failures = []
     for table, fields in stable_fields.items():
         left, right = before.get(table, {}), after.get(table, {})
-        if not left.get("present") or not right.get("present"):
+        if not left.get("present"):
+            continue
+        if not right.get("present"):
+            failures.append(f"{table}.present")
             continue
         for field in fields:
-            if field in left and field in right and left[field] != right[field]:
+            if field in left and left[field] != right.get(field):
                 failures.append(f"{table}.{field}")
     return failures
 
@@ -276,34 +299,27 @@ def rehearse_migration_restore(
             "migration changed preserved data invariants: "
             + ",".join(migration_invariant_mismatches)
         )
-    before_snapshot = post_migration_snapshot
+    from bootstrap_v52 import bootstrap_installation_panel
+
+    with closing(sqlite3.connect(copy_path, timeout=30)) as binding_conn:
+        binding_conn.row_factory = sqlite3.Row
+        binding_conn.execute("PRAGMA foreign_keys=ON")
+        pending_binding = binding_conn.execute(
+            "SELECT 1 FROM accounts WHERE panel_id IS NULL UNION ALL "
+            "SELECT 1 FROM reserved_packages WHERE panel_id IS NULL OR account_id IS NULL LIMIT 1"
+        ).fetchone()
+        panel_binding = bootstrap_installation_panel(binding_conn, 1794500000) if pending_binding else None
+        before_snapshot = _snapshot(binding_conn)
 
     integrity, foreign_key_violations = _check_sqlite(copy_path)
     if integrity != "ok" or foreign_key_violations:
         raise RuntimeError("copied database failed SQLite integrity checks")
 
     import backup
-    old_values = {
-        "DB_PATH": backup.DB_PATH,
-        "BACKUP_DIR": backup.BACKUP_DIR,
-        "BACKUPS_TOPIC_ID": backup.BACKUPS_TOPIC_ID,
-    }
-    archive_dir = output / "archives"
-    restored_dir = output / "restored"
-    try:
-        backup.DB_PATH = str(copy_path)
-        backup.BACKUP_DIR = str(archive_dir)
-        backup.BACKUPS_TOPIC_ID = None
-        backup_result = backup.run_backup()
-        archive_path = Path(str(backup_result["archive"]))
-        verification = backup.verify_backup_archive(str(archive_path))
-        restore_result = backup.restore_backup_archive(
-            str(archive_path), str(restored_dir)
-        )
-    finally:
-        backup.DB_PATH = old_values["DB_PATH"]
-        backup.BACKUP_DIR = old_values["BACKUP_DIR"]
-        backup.BACKUPS_TOPIC_ID = old_values["BACKUPS_TOPIC_ID"]
+    backup_result = backup.run_backup(source_db=copy_path, backup_dir=output / "archives", upload=False)
+    archive_path = Path(str(backup_result["archive"]))
+    verification = backup.verify_backup_archive(str(archive_path))
+    restore_result = backup.restore_backup_archive(str(archive_path), str(output / "restored"))
 
     restored_db = Path(restore_result["destination"]) / "agent_bot.db"
     restored_conn = _connect_read_only(restored_db)
@@ -339,6 +355,8 @@ def rehearse_migration_restore(
         "backup_encrypted": True,
         "restored_sqlite_integrity": restored_integrity,
         "restored_foreign_key_violations": restored_fk_violations,
+        "panel_binding": panel_binding,
+        "financial_cutover_checked": False,
         "snapshot": before_snapshot,
         "restored_snapshot": restored_snapshot,
         "unknown_operations_and_outbox_preserved": before_snapshot == restored_snapshot,

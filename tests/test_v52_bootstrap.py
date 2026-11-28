@@ -525,3 +525,44 @@ def test_unmarked_live_posting_cannot_be_turned_into_an_opening(install_db):
         _install(db, offline_cutover=True)
     with db.get_db() as conn:
         assert [tuple(row) for row in conn.execute("SELECT transaction_type,amount FROM financial_ledger")] == [("credit", 100)]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_installation_binds_legacy_reservations_atomically(legacy_install_db, monkeypatch, ambiguous):
+    db = legacy_install_db
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO representatives(id,rep_code,name,scope_filter) VALUES(202,'seller','seller','')")
+        _insert_legacy_account(conn, 303, 202, "first", "first@example.invalid", 101)
+        _insert_legacy_account(conn, 304, 202, "second", "second@example.invalid", 102)
+        _insert_legacy_reservation(conn, "first", "first@example.invalid")
+        _insert_legacy_reservation(conn, "second", "first@example.invalid" if ambiguous else "second@example.invalid")
+    monkeypatch.setenv("V52_MIGRATIONS_ENABLED", "1")
+    db.init_db()
+    if ambiguous:
+        with pytest.raises(BootstrapError, match="ambiguous"):
+            _install(db, offline_cutover=True)
+        with db.get_db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM panels").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM accounts WHERE panel_id IS NOT NULL").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM reserved_packages WHERE account_id IS NOT NULL").fetchone()[0] == 0
+        return
+
+    first = _install(db, offline_cutover=True)
+    panel = first["default_panel_id"]
+    assert _install(db, offline_cutover=True)["default_panel_id"] == panel
+    with db.get_db() as conn:
+        assert [tuple(r) for r in conn.execute(
+            "SELECT id,owner_tg_id,panel_id,seller_key FROM accounts ORDER BY id"
+        )] == [(303, 101, panel, "rep:202"), (304, 102, panel, "rep:202")]
+        assert [tuple(r) for r in conn.execute(
+            "SELECT account_id,panel_id,status FROM reserved_packages ORDER BY id"
+        )] == [(303, panel, "pending"), (304, panel, "pending")]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_unresolved_reservation_activation_lock_blocks_cutover(install_db):
+    with install_db.get_db() as conn:
+        conn.execute("INSERT INTO operation_locks(lock_key,token,expires_at) "
+                     "VALUES('reservation-activation:10','fixture',1)")
+    with pytest.raises(BootstrapError, match="operation_locks"):
+        _install(install_db, offline_cutover=True)

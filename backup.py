@@ -94,6 +94,8 @@ def _sqlite_integrity_check(path: str) -> None:
         rows = connection.execute("PRAGMA integrity_check").fetchall()
         if not rows or any(row[0] != "ok" for row in rows):
             raise ValueError(f"SQLite integrity_check failed for {path}: {rows[:5]}")
+        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise ValueError(f"SQLite foreign_key_check failed for {path}")
     finally:
         connection.close()
 
@@ -421,12 +423,14 @@ def _build_manifest(temp_dir: str, created_at: str) -> dict:
     }
 
 
-def run_backup():
+def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
+    source_db = DB_PATH if source_db is None else source_db
+    backup_dir = BACKUP_DIR if backup_dir is None else backup_dir
     legacy_harness = _legacy_test_harness_enabled()
     if not legacy_harness:
         # Validate configuration before creating directories or touching data.
         crypto_store.load_master_key()
-    os.makedirs(BACKUP_DIR, exist_ok=True)
+    os.makedirs(backup_dir, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     created_at = datetime.now(timezone.utc).isoformat()
     temp_dir = tempfile.mkdtemp(prefix="hst_bot_backup_")
@@ -435,9 +439,9 @@ def run_backup():
     try:
         # 1. Create a consistent SQLite snapshot; missing DB is a hard failure.
         temp_db = os.path.join(temp_dir, "agent_bot.db")
-        if not os.path.isfile(DB_PATH):
-            raise FileNotFoundError(f"Configured SQLite database does not exist: {DB_PATH}")
-        src = sqlite3.connect(DB_PATH, timeout=30)
+        if not os.path.isfile(source_db):
+            raise FileNotFoundError(f"Configured SQLite database does not exist: {source_db}")
+        src = sqlite3.connect(source_db, timeout=30)
         dst = sqlite3.connect(temp_db)
         try:
             src.backup(dst)
@@ -472,7 +476,7 @@ def run_backup():
             archive.add(temp_dir, arcname=f"backup_{timestamp}")
 
         suffix = ARCHIVE_SUFFIX if legacy_harness else ENCRYPTED_ARCHIVE_SUFFIX
-        archive_path = os.path.join(BACKUP_DIR, f"{ARCHIVE_PREFIX}{timestamp}{suffix}")
+        archive_path = os.path.join(backup_dir, f"{ARCHIVE_PREFIX}{timestamp}{suffix}")
         if legacy_harness:
             # Compatibility is available only to the exact historical test file.
             os.replace(staged_plain_archive, archive_path)
@@ -503,7 +507,7 @@ def run_backup():
         )
         upload_status = "not_configured"
         upload_error = ""
-        destination = resolve_backup_destination()
+        destination = resolve_backup_destination() if upload else {"configured": False, "reason": "upload_disabled"}
         if destination["configured"]:
             try:
                 # Pass the resolved destination explicitly. Only the topic id used
@@ -531,7 +535,7 @@ def run_backup():
             upload_error = destination["reason"]
 
         # 5. Retain only verified archives. The current valid archive is included.
-        pruned = prune_old_backups(BACKUP_DIR, keep=DEFAULT_RETENTION)
+        pruned = prune_old_backups(backup_dir, keep=DEFAULT_RETENTION)
 
         return {
             "status": "ok",
