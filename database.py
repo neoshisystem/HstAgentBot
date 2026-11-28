@@ -2167,15 +2167,13 @@ def acquire_operation_lock(lock_key: str, ttl_seconds: int | None = 300) -> str 
     key = str(lock_key or "").strip()
     if not key:
         raise ValueError("Operation lock key is required")
-    if ttl_seconds is None:
-        expires_at = 253402300799.0  # 9999-12-31 UTC; effectively persistent
-    else:
-        expires_at = time.time() + max(1, int(ttl_seconds))
-    now = time.time()
+    ttl = None if ttl_seconds is None else max(1, int(ttl_seconds))
     token = uuid.uuid4().hex
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        expires_at = 253402300799.0 if ttl is None else now + ttl
         cur.execute("DELETE FROM operation_locks WHERE expires_at <= ?", (now,))
         row = cur.execute(
             "SELECT token FROM operation_locks WHERE lock_key = ?", (key,)

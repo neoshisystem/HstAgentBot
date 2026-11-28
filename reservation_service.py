@@ -67,7 +67,6 @@ def prepare_activation(
         raise TypeError("conn must be a sqlite3.Connection")
     account_id = _positive_id(account_id, "account_id")
     reservation_id = _positive_id(reservation_id, "reservation_id")
-    timestamp = _timestamp(now)
     if conn.in_transaction:
         raise ReservationActivationError(
             "prepare_activation requires a clean connection; panel I/O must not run inside a transaction"
@@ -77,6 +76,7 @@ def prepare_activation(
     reservation_lock = f"reservation-activation:{reservation_id}"
     conn.execute("BEGIN IMMEDIATE")
     try:
+        timestamp = _timestamp(now)
         conn.execute(
             "DELETE FROM operation_locks WHERE expires_at <= ?",
             (timestamp,),

@@ -7516,7 +7516,7 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
                 continue
             with database.get_db() as conn:
                 prepared = reservation_service.prepare_activation(
-                    conn, int(binding["id"]), reservation_id, now=timestamp
+                    conn, int(binding["id"]), reservation_id, now=None if now is None else timestamp
                 )
             if prepared is None:
                 continue

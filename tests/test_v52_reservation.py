@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
+from types import SimpleNamespace
 import importlib.util
 import sqlite3
 
@@ -24,6 +26,46 @@ def _load_helpers():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_activation_cleans_expired_lock_after_writer_wait(tmp_path, monkeypatch):
+    import reservation_service
+
+    path = tmp_path / "reservation-writer.sqlite3"
+    waiting = Event()
+    now = 5_000
+    monkeypatch.setattr(reservation_service, "time", SimpleNamespace(time=lambda: now))
+    with closing(sqlite3.connect(path)) as holder:
+        holder.executescript("""
+            CREATE TABLE accounts(id, account_code, email, deleted_at);
+            CREATE TABLE reserved_packages(id, account_id, account_code, email, status);
+            CREATE TABLE operation_locks(lock_key PRIMARY KEY, token, expires_at);
+            INSERT INTO accounts VALUES(1, 'demo', 'demo@example.invalid', NULL);
+            INSERT INTO reserved_packages VALUES(2, 1, 'demo', 'demo@example.invalid', 'pending');
+            INSERT INTO operation_locks VALUES('account:1', 'prior', 5005);
+        """)
+        holder.execute("BEGIN IMMEDIATE")
+
+        def claim():
+            with closing(sqlite3.connect(path)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.set_trace_callback(lambda sql: waiting.set() if sql == "BEGIN IMMEDIATE" else None)
+                ticket = prepare_activation(conn, 1, 2)
+                assert not conn.in_transaction
+                return ticket
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            trial = pool.submit(claim)
+            try:
+                assert waiting.wait(timeout=3)
+                now = 5_005
+            finally:
+                holder.commit()
+            ticket = trial.result(timeout=3)
+        assert ticket["lock_order"] == ["account:1", "reservation-activation:2"]
+        rows = holder.execute("SELECT token,expires_at FROM operation_locks ORDER BY lock_key").fetchall()
+        assert rows == [(lock["token"], reservation_service.PERSISTENT_LOCK_EXPIRY) for lock in ticket["locks"]]
+        assert all(token != "prior" for token, _ in rows)
 
 
 def test_activation_restart_and_no_second_charge(tmp_path, monkeypatch):
