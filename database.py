@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import hmac
 import logging
+import math
 import json
 import secrets
 import time
@@ -5575,7 +5576,8 @@ def bind_receipt_notification_finance_route(
 
 
 def retry_receipt_notification(
-    notification_id: int, lease_token: str, error: str, now: float | None = None
+    notification_id: int, lease_token: str, error: str, now: float | None = None,
+    *, retry_after: float | None = None,
 ) -> bool:
     """Release a failed claim and persist capped exponential retry backoff."""
     now = time.time() if now is None else float(now)
@@ -5589,6 +5591,10 @@ def retry_receipt_notification(
             return False
         attempts = max(1, int(row["attempts"] or 1))
         delay = min(60 * (2 ** min(attempts - 1, 6)), 3600)
+        if retry_after is not None:
+            if isinstance(retry_after, bool) or not math.isfinite(retry_after) or retry_after < 0:
+                raise ValueError("retry_after must be finite and non-negative")
+            delay = max(delay, math.ceil(retry_after))
         cur.execute("""
             UPDATE receipt_notification_outbox
             SET next_attempt_at = ?, last_error = ?,

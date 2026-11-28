@@ -1,6 +1,7 @@
 """Deliver receipt notifications with the exact photo bot and destination."""
 
 import logging
+from datetime import timedelta
 
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, RetryAfter
@@ -135,8 +136,12 @@ async def process_receipt_notification_outbox(bot, limit: int = 10, now: float |
                 logger.warning("Receipt notification %s lost its delivery lease", item["notification_id"])
         except Exception as error:
             try:
+                retry_after = error.retry_after if isinstance(error, RetryAfter) else None
+                if isinstance(retry_after, timedelta):
+                    retry_after = retry_after.total_seconds()
                 if not database.retry_receipt_notification(
                     item["notification_id"], item["lease_token"], str(error), now=now,
+                    retry_after=retry_after,
                 ):
                     logger.warning("Receipt notification %s could not be rescheduled", item["notification_id"])
             except Exception:

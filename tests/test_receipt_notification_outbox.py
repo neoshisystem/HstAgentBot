@@ -2,7 +2,8 @@ import asyncio
 import time
 
 import pytest
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter
+from datetime import timedelta
 
 import database
 from receipt_notifications import process_receipt_notification_outbox
@@ -366,6 +367,22 @@ def test_receipt_photo_cannot_be_rebound_to_another_source_bot(isolated_db):
             photo_id=receipt["receipt_photo_id"], receipt_id_or_code=receipt["id"], source_bot_id=9002,
         )
     assert database.get_receipt_notification_outbox(receipt["id"])["source_bot_id"] == PHOTO_BOT
+
+
+@pytest.mark.parametrize("delay", [120, 7200, timedelta(seconds=125)])
+def test_telegram_retry_after_survives_worker_restart(isolated_db, delay):
+    receipt = _submit_receipt_to_destination(-1009000, 77)
+    bot = FakeBot(photo_error=RetryAfter(delay))
+    assert asyncio.run(process_receipt_notification_outbox(bot, now=100))["sent"] == 0
+    seconds = delay.total_seconds() if isinstance(delay, timedelta) else delay
+    row = database.get_receipt_notification_outbox(receipt["id"])
+    assert row["next_attempt_at"] >= 100 + seconds
+    database.init_db()
+    restarted = FakeBot()
+    assert asyncio.run(process_receipt_notification_outbox(restarted, now=100+seconds-1))["attempted"] == 0
+    assert not restarted.calls
+    assert asyncio.run(process_receipt_notification_outbox(restarted, now=100+seconds))["sent"] == 1
+    assert len(restarted.calls) == 1
 
 
 def test_checkout_receipt_is_claimed_by_its_bot_and_finance_route_is_sent_once(checkout_panel, monkeypatch):
