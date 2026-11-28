@@ -473,7 +473,7 @@ def finalize_success(
         purchase = False
         if order_id:
             order = conn.execute(
-                "SELECT status,purpose FROM payment_orders WHERE order_id=?", (order_id,)
+                "SELECT status,purpose,payment_rail FROM payment_orders WHERE order_id=?", (order_id,)
             ).fetchone()
             if order is None:
                 raise OperationConflict("operation payment order is missing")
@@ -484,6 +484,10 @@ def finalize_success(
                     "SELECT COUNT(*) FROM financial_holds WHERE order_id=? "
                     "AND state IN ('active','captured')", (order_id,)
                 ).fetchone()[0])
+                if order["payment_rail"] == "wallet" and not hold_count:
+                    raise OperationConflict("wallet success requires its financial reservations")
+                if order["payment_rail"] == "card_to_card" and hold_count:
+                    raise OperationConflict("card success conflicts with wallet reservations")
                 if hold_count:
                     from financial_service import capture_holds
                     capture_holds(conn, order_id=order_id, actor_id=int(row["actor_tg_id"]), now=now)
@@ -567,21 +571,26 @@ def finalize_failure(
                 raise OperationConflict("operation payment order is missing")
             order_state = str(order["status"])
             if order_state == "accepted":
-                if order["payment_rail"] == "card_to_card":
-                    if state == "dispatching":
-                        attempt = conn.execute(
-                            "SELECT evidence_json FROM operation_attempts WHERE operation_id=? AND attempt_no=? "
-                            "AND outcome='definite_failure' AND finished_at IS NOT NULL", (operation_id, generation),
-                        ).fetchone()
-                        if (row["lease_until"] is not None or attempt is None
-                                or _finalization_evidence(json.loads(attempt[0])) != safe_evidence):
-                            raise OperationConflict("card compensation requires the bound failure result")
+                rail = order["payment_rail"]
+                if rail in {"wallet", "card_to_card"} and state == "dispatching":
+                    attempt = conn.execute(
+                        "SELECT evidence_json FROM operation_attempts WHERE operation_id=? AND attempt_no=? "
+                        "AND outcome='definite_failure' AND finished_at IS NOT NULL", (operation_id, generation),
+                    ).fetchone()
+                    if (row["lease_until"] is not None or attempt is None
+                            or _finalization_evidence(json.loads(attempt[0])) != safe_evidence):
+                        raise OperationConflict("payment compensation requires the bound failure result")
+                if rail == "card_to_card":
                     from payment_service import compensate_card_order
                     compensate_card_order(
                         conn, order=order, operation_id=operation_id,
                         actor_id=int(row["actor_tg_id"]), bot_id=int(row["bot_id"]),
                     )
-                elif order["payment_rail"] in {"wallet", "exempt"}:
+                elif rail in {"wallet", "exempt"}:
+                    if rail == "wallet" and conn.execute(
+                        "SELECT 1 FROM financial_holds WHERE order_id=? AND state='captured'", (order_id,),
+                    ).fetchone():
+                        raise OperationConflict("captured wallet orders require a ledger reversal")
                     conn.execute(
                         "UPDATE payment_orders SET status='cancelled',revision=revision+1 "
                         "WHERE order_id=? AND status='accepted'", (order_id,),

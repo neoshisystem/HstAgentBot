@@ -19,7 +19,8 @@ def _db():
             email TEXT NOT NULL, customer_name TEXT, enable INTEGER,
             total_gb REAL, expiry_time INTEGER, sub_id TEXT, sub_id_cipher TEXT
         );
-        CREATE TABLE payment_orders(order_id TEXT PRIMARY KEY,status TEXT,revision INTEGER,purpose TEXT DEFAULT 'vpn_renew');
+        CREATE TABLE payment_orders(order_id TEXT PRIMARY KEY,status TEXT,revision INTEGER,
+                                    purpose TEXT DEFAULT 'vpn_renew',payment_rail TEXT DEFAULT 'wallet');
         CREATE TABLE financial_holds(
             hold_id TEXT PRIMARY KEY,order_id TEXT,state TEXT,source_key TEXT,
             amount_toman INTEGER,captured_ledger_id INTEGER

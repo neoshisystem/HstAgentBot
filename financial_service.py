@@ -423,6 +423,7 @@ def capture_holds(
     actor_id: int,
     now: int,
     policy_version: str = "v1.0",
+    complete_order: bool = True,
 ) -> dict:
     """Capture every active order hold atomically; the caller owns BEGIN IMMEDIATE/commit."""
     _require_transaction(conn)
@@ -537,11 +538,12 @@ def capture_holds(
         )
         captured_ids.append(ledger_id)
 
-    conn.execute(
-        "UPDATE payment_orders SET status='completed',revision=revision+1 "
-        "WHERE order_id=? AND status='accepted'",
-        (order_id,),
-    )
+    if complete_order:
+        conn.execute(
+            "UPDATE payment_orders SET status='completed',revision=revision+1 "
+            "WHERE order_id=? AND status='accepted'",
+            (order_id,),
+        )
     return {
         "order_id": order_id,
         "replayed": all(item[3] == "captured" for item in prepared),

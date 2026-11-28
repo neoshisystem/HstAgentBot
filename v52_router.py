@@ -166,6 +166,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:renew:([1-9][0-9]{0,17})$"), "show_renewal_menu", "manager/owner/seller/root", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:addon:([1-9][0-9]{0,17})(?::(gib|day))?$"), "begin_addon", "owner/seller/root", lambda m: {"account_id": int(m[1]), "addon_type": m[2]}),
     (re.compile(r"^v52:order:([A-Za-z0-9._:-]{1,36})$"), "begin_order", "payer", lambda m: {"quote_id": m[1]}),
+    (re.compile(r"^v52:wallet:([0-9a-f]{32})$"), "preview_wallet_checkout", "payer", lambda m: {"quote_id": m[1]}),
     (re.compile(r"^v52:pay:([A-Za-z0-9._:-]{1,36}):(wallet|card)$"), "choose_rail", "payer", lambda m: {"order_id": m[1], "rail": m[2]}),
     (re.compile(r"^v52:receipt:(approve|reject):([A-Za-z0-9._:-]{1,36})$"), "preview_receipt", "reviewer/root", lambda m: {"decision": m[1], "receipt_id": m[2]}),
     (re.compile(r"^v52:shop$"), "show_catalog", "actor", lambda m: {}),

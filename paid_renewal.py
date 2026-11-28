@@ -1,4 +1,4 @@
-"""Fulfil approved 3X-UI card renewals and add-ons through the durable panel ledger."""
+"""Fulfil approved VPN orders through the durable panel ledger."""
 from __future__ import annotations
 
 import asyncio
@@ -18,7 +18,7 @@ from operation_service import (
     finalize_failure, finalize_success, prepare_operation,
 )
 from operation_worker import claim_prepared, dispatch_claimed
-from payment_service import approved_card_receipts
+from order_payment import RAILS, cancel_unstarted_wallet, valid_payment
 from quote_service import QuoteError, load_quote_for_actor
 from reconciliation_service import mark_unknown
 from renewal_calculator import RenewalCalculationError, calculate_addon, calculate_renewal
@@ -37,13 +37,6 @@ class RenewalReview(ValueError):
     """An approved renewal requires operator review before a panel write."""
 
 
-def _has_wallet_holds(conn, order_id):
-    return conn.execute(
-        "SELECT 1 FROM financial_holds WHERE order_id=? AND state IN ('active','captured') LIMIT 1",
-        (order_id,),
-    ).fetchone() is not None
-
-
 def _account(conn, account_id):
     return conn.execute(
         "SELECT a.*,p.revision AS panel_revision,p.panel_type,p.allow_addons FROM accounts a "
@@ -59,26 +52,19 @@ def _binding(account):
     )}
 
 
-def _matches_receipt(conn, order, receipt_id):
-    receipts = approved_card_receipts(conn, order)
-    return len(receipts) == 1 and receipts[0][0] == receipt_id
-
-
-def _approved_card(conn, operation, receipt_id):
+def _approved_payment(conn, operation, request, *, fundable=False):
     order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?",
                          (operation["order_id"],)).fetchone()
-    if (order is None or order["status"] != "accepted" or order["purpose"] != operation["kind"]
-            or order["payment_rail"] != "card_to_card"
-            or order["received_toman"] != order["amount_toman"] or order["amount_toman"] <= 0
-            or (order["actor_tg_id"], order["bot_id"]) != (operation["actor_tg_id"], operation["bot_id"])
-            or _has_wallet_holds(conn, order["order_id"])
-            or not _matches_receipt(conn, order, receipt_id)):
+    if (order is None or order["purpose"] != operation["kind"]
+            or (order["actor_tg_id"], order["bot_id"]) != (operation["actor_tg_id"], operation["bot_id"])):
         return None
-    return order
+    return order if valid_payment(
+        conn, order, request.get("source", "card_to_card"), request.get("receipt_id"), fundable=fundable,
+    ) else None
 
 
 def _may_send(conn, operation, request):
-    order = _approved_card(conn, operation, request["receipt_id"])
+    order = _approved_payment(conn, operation, request, fundable=True)
     if order is None:
         return False
     account = _account(conn, operation["account_id"])
@@ -150,7 +136,7 @@ def _prepare(conn, order_id, *, clock):
         if not job or job["state"] not in {"pending", "running"}:
             return None
         order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
-        if order is None or order["purpose"] not in _PREFIXES or order["payment_rail"] != "card_to_card":
+        if order is None or order["purpose"] not in _PREFIXES or order["payment_rail"] not in RAILS:
             raise RenewalReview("a paid VPN order is required")
         kind = order["purpose"]
         operation_key = _PREFIXES[kind] + order_id
@@ -162,14 +148,10 @@ def _prepare(conn, order_id, *, clock):
             return op["operation_id"]
         if conn.execute("SELECT 1 FROM panel_operations WHERE order_id=?", (order_id,)).fetchone():
             raise RenewalReview("this order already has a different panel operation")
-        if order["status"] != "accepted" or _has_wallet_holds(conn, order_id):
-            raise RenewalReview("the card order is ineligible or has conflicting wallet holds")
         payload = json.loads(job["result_json"])
-        receipt_id = payload.get("receipt_id")
-        if (payload.get("order_id") != order_id or payload.get("source") != "card_to_card"
-                or type(receipt_id) is not int or not _matches_receipt(conn, order, receipt_id)
-                or order["received_toman"] != order["amount_toman"]):
-            raise RenewalReview("the approved receipt does not match the order")
+        source, receipt_id = payload.get("source"), payload.get("receipt_id")
+        if payload.get("order_id") != order_id or not valid_payment(conn, order, source, receipt_id):
+            raise RenewalReview("the approved payment does not match the order")
         # The immutable quote was accepted before expiry. A delayed worker may
         # verify and use the paid snapshot after expiry without repricing it.
         quote = load_quote_for_actor(conn, order["quote_id"], order["actor_tg_id"], order["bot_id"],
@@ -177,7 +159,7 @@ def _prepare(conn, order_id, *, clock):
         if quote["purpose"] != kind or quote["amount_toman"] != order["amount_toman"]:
             raise RenewalReview("the paid quote does not match the order")
         if kind == "vpn_buy":
-            op_id = paid_purchase.prepare(conn, order, quote, receipt_id, int(clock()))
+            op_id = paid_purchase.prepare(conn, order, quote, source, receipt_id, int(clock()))
             _job_state(conn, order_id, "running")
             return op_id
         spec = quote["spec"]
@@ -199,7 +181,7 @@ def _prepare(conn, order_id, *, clock):
             action="panel.operation.prepare", target_type="account", target_id=account["id"],
             expected_revision=account["revision"], payload={"order_id": order_id}, now=now,
         )
-        request = {"receipt_id": receipt_id, "binding": binding, "before": before, "target": target}
+        request = {"source": source, "receipt_id": receipt_id, "binding": binding, "before": before, "target": target}
         if addon is not None:
             request["addon"] = addon
         operation = prepare_operation(
@@ -242,7 +224,7 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
     request = envelope["request"]
     if row["kind"] == "vpn_buy":
         return asyncio.run(paid_purchase.dispatch(
-            conn, row, claim, request, clock=clock, ready=ready, approved_card=_approved_card,
+            conn, row, claim, request, clock=clock, ready=ready, approved_payment=_approved_payment,
         ))
     op_id, generation = row["operation_id"], claim["generation"]
 
@@ -342,7 +324,7 @@ def _finish(conn, row, request, *, clock, recovered=None, purchase_client=None):
                 return
             if attempt["outcome"] != "success":
                 return
-        order = _approved_card(conn, row, request["receipt_id"])
+        order = _approved_payment(conn, row, request)
         if purchase:
             client = recovered if recovered is not None else purchase_client
             if client is None or order is None or not paid_purchase.same_panel(conn, row, request):
@@ -404,7 +386,8 @@ def _process(conn, order_id, *, clock, ready):
         return
     except (RenewalReview, RenewalCalculationError, OperationConflict, OperationUnauthorized, QuoteError) as exc:
         with _atomic(conn):
-            _job_state(conn, order_id, "operator_review")
+            cancelled = cancel_unstarted_wallet(conn, order_id, int(clock()))
+            _job_state(conn, order_id, "complete" if cancelled else "operator_review")
         logger.info("Paid renewal %s requires review: %s", order_id, type(exc).__name__)
         return
     if op_id is None:
@@ -461,7 +444,7 @@ def process_pending(*, limit=5, clock=time.time):
             "WHEN 'vpn_buy' THEN 'paid-purchase:' "
             "ELSE 'paid-renewal:' END)||o.order_id "
             "WHERE j.kind='fulfill_order' AND j.job_key=?||o.order_id "
-            "AND o.purpose IN ('vpn_renew','vpn_addon','vpn_buy') AND o.payment_rail='card_to_card' "
+            "AND o.purpose IN ('vpn_renew','vpn_addon','vpn_buy') AND o.payment_rail IN ('card_to_card','wallet') "
             "AND j.state IN ('pending','running') AND j.due_at<=? "
             "AND ((? AND (p.operation_id IS NULL OR p.state='prepared')) "
             "OR (p.state='dispatching' AND (p.lease_until IS NULL OR p.lease_until<=?)) "

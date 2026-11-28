@@ -12,6 +12,7 @@ import time
 import database
 from goods_fulfillment import _decrypt_payload, delivery_text_for
 from operation_service import _atomic
+from order_payment import valid_payment
 from outbox_worker import DeliveryRejected, deliver_one
 from paid_goods import EVENT_PREFIX, JOB_PREFIX, PURPOSE, RESOURCE, _job_state
 
@@ -24,15 +25,15 @@ def _bound_order(conn, claim):
             or claim["resource_type"] != RESOURCE
             or claim["event_key"] != EVENT_PREFIX + claim["resource_id"]):
         return None
-    return conn.execute(
-        "SELECT o.order_id,q.spec_json,p.delivery_type,f.payload_cipher,f.inventory_id "
+    order = conn.execute(
+        "SELECT o.*,q.spec_json,p.delivery_type,f.payload_cipher,f.inventory_id "
         "FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
         "JOIN digital_products p ON p.id=q.product_id JOIN goods_fulfillments f ON f.order_id=o.order_id "
         "JOIN bot_users u ON u.telegram_id=o.actor_tg_id AND u.is_blocked=0 "
         "JOIN bot_registry b ON b.bot_id=o.bot_id AND b.status='active' "
         "WHERE o.order_id=? AND o.bot_id=? AND o.actor_tg_id=? AND o.status='accepted' AND f.state='ready' "
-        "AND o.purpose='digital_product_buy' AND o.payment_rail='card_to_card' "
-        "AND o.amount_toman>0 AND o.received_toman=o.amount_toman "
+        "AND o.purpose='digital_product_buy' AND o.amount_toman>0 "
+        "AND ((o.payment_rail='card_to_card' AND o.received_toman=o.amount_toman) OR o.payment_rail='wallet') "
         "AND ((b.is_primary=1 AND b.rep_id IS NULL AND o.merchant_key='root') "
         "OR (b.is_primary=0 AND b.rep_id IS NOT NULL AND o.merchant_key='rep:'||b.rep_id)) "
         "AND (f.inventory_id IS NULL OR EXISTS(SELECT 1 FROM digital_inventory i "
@@ -40,6 +41,11 @@ def _bound_order(conn, claim):
         "AND i.sold_to_tg_id=o.actor_tg_id AND i.status='sold' AND i.exposed_at IS NOT NULL))",
         (claim["resource_id"], claim["bot_id"], claim["chat_id"]),
     ).fetchone()
+    if order is not None and order["payment_rail"] == "wallet" and not valid_payment(
+        conn, order, "wallet", None, hold_state="captured",
+    ):
+        return None
+    return order
 
 
 def _allowed(conn, claim):

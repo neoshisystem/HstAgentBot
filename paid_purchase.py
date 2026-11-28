@@ -26,7 +26,7 @@ def _panel(conn, panel_id):
     return conn.execute("SELECT * FROM panels WHERE id=?", (panel_id,)).fetchone()
 
 
-def prepare(conn, order, quote, receipt_id, now):
+def prepare(conn, order, quote, source, receipt_id, now):
     panel_id, order_id = quote["panel_id"], order["order_id"]
     panel, terms = _panel(conn, panel_id), quote["spec"]
     quota, duration, inbounds = (
@@ -50,7 +50,7 @@ def prepare(conn, order, quote, receipt_id, now):
         (email, email, panel_id, order["merchant_key"]),
     ).lastrowid
     request = {
-        "receipt_id": receipt_id, "panel_revision": terms["panel_revision"],
+        "source": source, "receipt_id": receipt_id, "panel_revision": terms["panel_revision"],
         "spec": {"operation_id": op_id, "email": email, "quota_mode": "finite" if quota else "unlimited",
                  "quota_bytes": quota or None, "duration_seconds": duration,
                  "on_first_connect": False, "inbound_ids": inbounds, "comment": "",
@@ -83,13 +83,13 @@ def same_panel(conn, row, request):
             and panel["panel_type"].lower().replace("_", "-") in XUI_TYPES)
 
 
-async def dispatch(conn, row, claim, request, *, clock, ready, approved_card):
+async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment):
     spec = request["spec"]
 
     def may_write():
         if not ready():
             return False
-        order = approved_card(conn, row, request["receipt_id"])
+        order = approved_payment(conn, row, request, fundable=True)
         try:
             bot = _bot_context(conn, row["bot_id"])
         except QuoteError:

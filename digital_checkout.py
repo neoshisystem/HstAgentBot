@@ -5,6 +5,7 @@ import hashlib
 import time
 
 from goods_service import GoodsValidationError, InventoryUnavailable, reserve_inventory
+from order_payment import wallet_edge
 from pricing_service import _tier_discount
 from quote_service import _bot_context, create_quote
 
@@ -40,7 +41,8 @@ def make_quote(conn, ctx, product):
         raise GoodsValidationError("قیمت خرید این کالا برای نقش فعلی تنظیم نشده است.")
     quote = create_quote(
         conn, actor_tg_id=actor, bot_id=bot["bot_id"], merchant_key=bot["merchant_key"],
-        purpose="digital_product_buy", amount_toman=price, price_edges=[], product_id=product["id"],
+        purpose="digital_product_buy", amount_toman=price, product_id=product["id"],
+        price_edges=[wallet_edge(bot["merchant_key"], actor, price)],
         spec=terms, now=int(time.time()),
     )
     quote["checkout_callback"] = f"v52:order:{quote['quote_id']}"

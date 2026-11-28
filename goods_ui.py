@@ -240,13 +240,17 @@ def preview_product(
         callback = str(quote.get("checkout_callback") or "v52:q:" + str(quote.get("quote_nonce") or ""))
         if not re.fullmatch(r"v52:(?:q|order):[A-Za-z0-9_-]{16,40}", callback):
             raise ValueError("checkout callback باید nonce معتبر و حداکثر ۶۴ بایت باشد.")
+        from checkout_ui import wallet_option
+        rows = [[button("ادامه به checkout همان quote", callback)]]
+        if wallet := wallet_option(ctx, quote):
+            rows.append(wallet)
         return render_page(
             "پیش‌نمایش کالا",
             f"محصول: {title}\nنوع تحویل: {delivery}\nموجودی: {stock_text}\n"
             f"مبلغ قطعی quote: {amount:,} تومان\n"
             "تأیید این صفحه سفارش تازه یا تخصیص موجودی را تکراری ایجاد نمی‌کند.",
             persona=_persona(ctx), page_kind="preview", parent_callback=parent_callback,
-            rows=[[button("ادامه به checkout همان quote", callback)]],
+            rows=rows,
         )
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(str(exc), persona=_persona(ctx), parent_callback=parent_callback)

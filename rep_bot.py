@@ -957,7 +957,8 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
     try:
         with database.get_db() as conn:
             existing = conn.execute(
-                "SELECT order_id,status FROM payment_orders WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
+                "SELECT order_id,status,payment_rail,amount_toman FROM payment_orders "
+                "WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
                 (str(quote_id), actor_id, bot_id),
             ).fetchone()
             purpose = conn.execute(
@@ -968,10 +969,12 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
             _v52_confirmation_identity(ctx)
         if existing is not None:
             order_id, status = str(existing["order_id"]), str(existing["status"])
+            if existing["payment_rail"] != "card_to_card":
+                return checkout_ui.show_order(ctx, {**dict(existing), "actor_tg_id": actor_id})
         else:
             if purpose is not None and purpose[0] == "vpn_buy":
-                from purchase_checkout import create_card_order
-                created = await create_card_order(ctx, quote_id)
+                from purchase_checkout import create_sale_order
+                created = await create_sale_order(ctx, quote_id)
             else:
                 with database.get_db() as conn:
                     created = order_service.create_order(
@@ -1167,7 +1170,8 @@ def _v52_orders_page(ctx, persona: str):
                     "JOIN digital_products p ON p.id=q.product_id "
                     "LEFT JOIN goods_fulfillments f ON f.order_id=o.order_id "
                     "WHERE o.bot_id=? AND o.merchant_key=? AND o.purpose='digital_product_buy' "
-                    "AND o.payment_rail='card_to_card' AND o.status='accepted' AND p.delivery_type='manual_fulfill' "
+                    "AND o.payment_rail IN ('card_to_card','wallet') AND o.status='accepted' "
+                    "AND p.delivery_type='manual_fulfill' "
                     "AND (f.state IS NULL OR f.state IN ('awaiting_manual','preparing')) "
                     "ORDER BY o.created_at,o.order_id LIMIT 8", (bot_id, merchant),
                 ).fetchall()
@@ -2938,6 +2942,15 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = _v52_show_renewal_menu(ctx, persona, int(params["account_id"]))
             elif name == "begin_order":
                 page = await _v52_begin_order(ctx, persona, str(params["quote_id"]))
+            elif name == "preview_wallet_checkout":
+                import checkout_ui
+                import wallet_checkout
+                actor_id, bot_id = _v52_confirmation_identity(ctx)
+                with database.get_db() as conn:
+                    preview = wallet_checkout.preview(
+                        conn, quote_id=params["quote_id"], actor_id=actor_id, bot_id=bot_id, now=int(time.time()),
+                    )
+                page = checkout_ui.preview_wallet_checkout(ctx, preview)
             elif name == "begin_addon":
                 import addon_checkout
                 import checkout_ui
@@ -3009,7 +3022,18 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "resolve_quote_preview":
                 page = _v52_confirmation_page(ctx, persona, str(params["nonce"]))
             elif name == "consume_and_dispatch":
-                page = _v52_consume_confirmation(ctx, persona, str(params["nonce"]), context=context)
+                nonce = str(params["nonce"])
+                row = _load_confirmation(nonce)
+                if row is not None and row["action"] == "wallet.checkout":
+                    import checkout_ui
+                    import wallet_checkout
+                    row = _v52_bound_confirmation(ctx, nonce)
+                    if _v52_feature_is_blocked(context, "corefinance"):
+                        raise ValueError("پرداخت کیف‌پولی در حال حاضر آماده نیست.")
+                    order = await wallet_checkout.confirm(ctx, row)
+                    page = checkout_ui.show_order(ctx, order)
+                else:
+                    page = _v52_consume_confirmation(ctx, persona, nonce, context=context)
             elif name == "cancel_confirmation":
                 page = _v52_cancel_confirmation(ctx, persona, str(params["nonce"]))
             elif name == "plan_hub":
@@ -5068,11 +5092,9 @@ async def _create_v52_renewal_checkout(
             account_id=account_id, plan_code=plan_code,
             panel_id=int(binding["panel_id"]), now=now,
         )
-        rail = "exempt" if int(pricing["amount_toman"]) == 0 else "card_to_card"
-        order = create_order(
-            conn, quote_id=quote["quote_id"], actor_tg_id=int(user.id),
-            bot_id=bot_id, payment_rail=rail, now=now,
-        )
+        if pricing["amount_toman"] == 0:
+            create_order(conn, quote_id=quote["quote_id"], actor_tg_id=int(user.id),
+                         bot_id=bot_id, payment_rail="exempt", now=now)
 
     persona = "admin" if role == "super_admin" else "rep" if role == "rep" else "user"
     ctx = {
@@ -5082,8 +5104,7 @@ async def _create_v52_renewal_checkout(
         "is_root": int(user.id) == int(ADMIN_TELEGRAM_ID),
     }
     redirect = (
-        f"v52:pay:{order['order_id']}:card"
-        if rail == "card_to_card" else f"v52:home:{persona}"
+        f"v52:order:{quote['quote_id']}" if pricing["amount_toman"] > 0 else f"v52:home:{persona}"
     )
     page = checkout_ui.preview_renew(
         ctx, account_id, plan_code, quote=quote,

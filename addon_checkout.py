@@ -7,6 +7,7 @@ import database
 from access_service import _actor, _authorize_row
 from eligibility_service import can_renew_existing
 from operation_service import _atomic
+from order_payment import wallet_edge
 from quote_service import _bot_context, create_quote
 from renewal_calculator import calculate_addon
 
@@ -101,5 +102,5 @@ async def quote(ctx, account_id, kind, quantity):
             spec={"purpose": "vpn_addon", "before": before, "after": after, "add_bytes": add_bytes,
                   "add_days": add_days, "account_revision": account["revision"], "acl_revision": account["acl_revision"],
                   "panel_revision": account["panel_revision"]},
-            price_edges=[], now=now,
+            price_edges=[wallet_edge(account["seller_key"], ctx["actor_tg_id"], amount)], now=now,
         )

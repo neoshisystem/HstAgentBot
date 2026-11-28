@@ -120,7 +120,7 @@ async def quote(ctx, plan_code):
     raise CapacityUnavailable("ظرفیت یا ورودی قابل فروش برای این تعرفه تأیید نشد.")
 
 
-async def create_card_order(ctx, quote_id):
+async def create_sale_order(ctx, quote_id, *, payment_rail="card_to_card", finalize=None):
     actor_id, bot_id = ctx["actor_tg_id"], ctx["bot_id"]
     with database.get_db() as conn:
         frozen = load_quote_for_actor(conn, quote_id, actor_id, bot_id, now=int(time.time()))
@@ -139,10 +139,11 @@ async def create_card_order(ctx, quote_id):
         if _allocated_count(conn, panel_id) != allocated:
             raise CapacityUnavailable("ظرفیت هنگام بررسی تغییر کرد. دوباره تلاش کنید.")
         try:
-            return create_order(
-                conn, quote_id=quote_id, actor_tg_id=actor_id, bot_id=bot_id, payment_rail="card_to_card",
+            order = create_order(
+                conn, quote_id=quote_id, actor_tg_id=actor_id, bot_id=bot_id, payment_rail=payment_rail,
                 now=now, capacity_snapshot_count=_effective_panel_count(conn, panel_id, visible),
                 capacity_snapshot_at=observed_at,
             )
+            return finalize(conn, order, now) if finalize is not None else order
         except CapacityFull as exc:
             raise CapacityUnavailable("ظرفیت فروش این پنل تکمیل شده است.") from exc

@@ -258,11 +258,14 @@ def create_card_attempt(
     now = _timestamp(now)
     with _atomic(conn):
         order = conn.execute(
-            "SELECT actor_tg_id,bot_id,status,expires_at,merchant_key,amount_toman FROM payment_orders WHERE order_id=?",
+            "SELECT actor_tg_id,bot_id,status,expires_at,merchant_key,amount_toman,payment_rail "
+            "FROM payment_orders WHERE order_id=?",
             (order_id,),
         ).fetchone()
         if order is None or int(order[0]) != actor_tg_id or int(order[1]) != bot_id:
             raise PaymentError("payment order is missing or belongs to another actor/bot")
+        if str(order[6]) != "card_to_card":
+            raise PaymentError("order is bound to a different payment rail")
         if str(order[2]) != "awaiting_payment" or now >= int(order[3]):
             raise AttemptExpired("payment order is no longer open for card attempts")
         existing_receipt = conn.execute(
@@ -353,14 +356,14 @@ def submit_receipt(
         attempt = conn.execute(
             "SELECT a.attempt_id,a.order_id,a.rail,a.merchant_key,a.assigned_card_id,"
             "a.amount_toman,a.state,a.created_at,o.actor_tg_id,o.bot_id,o.status,"
-            "o.expires_at,o.purpose,o.merchant_key "
+            "o.expires_at,o.purpose,o.merchant_key,o.payment_rail "
             "FROM payment_attempts a JOIN payment_orders o ON o.order_id=a.order_id "
             "WHERE a.attempt_id=?",
             (attempt_id,),
         ).fetchone()
         if attempt is None or int(attempt[8]) != actor_tg_id or int(attempt[9]) != bot_id:
             raise PaymentError("payment attempt is missing or belongs to another actor/bot")
-        if str(attempt[2]) != "card_to_card" or str(attempt[3]) != str(attempt[13]):
+        if attempt[2] != attempt[14] or attempt[2] != "card_to_card" or str(attempt[3]) != str(attempt[13]):
             raise PaymentError("payment attempt rail/merchant binding is invalid")
 
         # Idempotent duplicate delivery is resolved before checking terminal attempt
@@ -518,7 +521,7 @@ def _receipt_context(conn: sqlite3.Connection, receipt_id: int):
     return conn.execute(
         "SELECT r.id,r.status,r.amount_toman,r.user_id,r.order_id,r.payment_attempt_id,"
         "r.bot_id,r.merchant_key,o.status,o.purpose,o.amount_toman,o.received_toman,"
-        "o.expires_at,o.actor_tg_id,o.merchant_key,a.assigned_card_id "
+        "o.expires_at,o.actor_tg_id,o.merchant_key,a.assigned_card_id,o.payment_rail "
         "FROM payment_receipts r JOIN payment_orders o ON o.order_id=r.order_id "
         "LEFT JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id WHERE r.id=?",
         (receipt_id,),
@@ -699,7 +702,7 @@ def approve_order_receipt(
     now = _timestamp(now)
     with _atomic(conn):
         row = _receipt_context(conn, receipt_id)
-        if row is None or str(row[1]) != "pending" or int(row[6]) != bot_id:
+        if row is None or str(row[1]) != "pending" or int(row[6]) != bot_id or row[16] != "card_to_card":
             raise ReviewConflict("receipt is missing, not pending or belongs to another bot")
         if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=str(row[7])):
             raise ReviewerNotAuthorized("reviewer is not root admin or an operator of this merchant")

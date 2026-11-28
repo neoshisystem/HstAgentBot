@@ -19,10 +19,10 @@ def _order(conn, row):
         "WHERE p.operation_id=? AND p.kind=o.purpose AND p.kind IN ('vpn_renew','vpn_addon','vpn_buy') "
         "AND p.idempotency_key=(CASE p.kind WHEN 'vpn_addon' THEN 'paid-addon:' "
         "WHEN 'vpn_buy' THEN 'paid-purchase:' ELSE 'paid-renewal:' END)||o.order_id "
-        "AND o.payment_rail='card_to_card' "
+        "AND o.payment_rail IN ('card_to_card','wallet') "
         "AND ((p.state='succeeded' AND o.status='completed' "
         "AND ?='panel-operation:'||p.operation_id||':succeeded') "
-        "OR (p.state='definite_failure' AND o.status='closed_refunded' "
+        "OR (p.state='definite_failure' AND o.status IN ('closed_refunded','cancelled') "
         "AND ?='panel-operation:'||p.operation_id||':failed'))",
         (row["resource_id"], row["event_key"], row["event_key"]),
     ).fetchone()
@@ -40,6 +40,8 @@ def _resource(conn, row):
         raise ValueError("completed renewal is unavailable")
     if order["status"] == "closed_refunded":
         return {"text": f"مبلغ سفارش {order['order_id']} به کیف پول شما نزد همان فروشنده برگشت."}
+    if order["status"] == "cancelled":
+        return {"text": f"سفارش {order['order_id']} انجام نشد و رزرو کیف پول آزاد شد."}
     if order["purpose"] == "vpn_buy":
         return {"text": f"حساب سفارش {order['order_id']} ساخته شد.", "account_id": order["account_id"]}
     kind = "افزونهٔ" if order["purpose"] == "vpn_addon" else "تمدید"

@@ -199,6 +199,30 @@ def _quote_lines(amount: int, quote: Mapping[str, Any], edges: list) -> list[str
     return lines
 
 
+def wallet_option(ctx, quote):
+    quote_id = quote.get("quote_id", "")
+    spec = (quote.get("snapshot") or {}).get("spec", {})
+    if (isinstance(quote_id, str) and len(quote_id) == 32 and all(c in "0123456789abcdef" for c in quote_id)
+            and spec.get("payer_tg_id") == _actor(ctx) and quote.get("price_edges")
+            and quote.get("amount_toman", 0) > 0):
+        return [button("پرداخت از کیف پول", f"v52:wallet:{quote_id}")]
+    return []
+
+
+def preview_wallet_checkout(ctx, result):
+    available = result["available"]
+    balance = "اعتبار نامحدود" if available is None else f"{available:,} تومان"
+    body = f"مبلغ کامل سفارش: {result['amount_toman']:,} تومان\nماندهٔ قابل‌مصرف: {balance}"
+    confirmation = result.get("confirmation")
+    if confirmation is None:
+        body += "\nمانده یا اعتبار لازم برای همهٔ بخش‌های پرداخت کافی نیست."
+    return render_page(
+        "تأیید پرداخت کیف‌پولی", body, persona=_persona(ctx), page_kind="preview", parent_callback="v52:orders",
+        rows=[[button("تأیید پرداخت", confirmation["callback_ok"]), button("لغو", confirmation["callback_no"])]]
+        if confirmation else [],
+    )
+
+
 def preview_buy(
     ctx: Any,
     plan_code: str,
@@ -224,6 +248,8 @@ def preview_buy(
         if spec.get("panel_name"):
             lines.insert(1, f"پنل: {spec['panel_name']}")
         rows = [[button("ادامه به انتخاب روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
+        if wallet := wallet_option(ctx, quote):
+            rows.append(wallet)
         return render_page("پیش‌نمایش خرید", "\n".join(lines),
                            persona=persona or _persona(ctx), page_kind="preview",
                            parent_callback=parent_callback, rows=rows)
@@ -285,6 +311,8 @@ def preview_renew(
                 rows = [[button("💳 شارژ سریع کیف پول", callback)]]
         else:
             rows = [[button("ادامه", callback)]]
+            if wallet := wallet_option(ctx, quote):
+                rows.append(wallet)
         return render_page("پیش‌نمایش تمدید", "\n".join(lines),
                            persona=persona or _persona(ctx), page_kind="preview",
                            parent_callback=parent_callback,
@@ -305,7 +333,7 @@ def preview_addon(ctx, account_id: int, *, quote: Mapping[str, Any]):
     return render_page(
         "پیش‌نمایش افزونه", "\n".join(body), persona=_persona(ctx), page_kind="preview",
         parent_callback=f"v52:addon:{account_id}",
-        rows=[[button("ادامه به پرداخت", f"v52:order:{quote['quote_id']}")]],
+        rows=[[button("ادامه به پرداخت", f"v52:order:{quote['quote_id']}")], wallet_option(ctx, quote)],
     )
 
 

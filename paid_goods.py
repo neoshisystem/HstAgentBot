@@ -7,12 +7,13 @@ import time
 
 import database
 from digital_checkout import product_terms
+from financial_service import capture_holds
 from goods_fulfillment import FulfillmentError, _prepare_file, _prepare_inventory
 from goods_service import reserve_inventory
 from operation_service import _atomic
+from order_payment import cancel_unstarted_wallet, valid_payment
 from order_service import expire_unpaid_orders
 from outbox_service import enqueue_delivery
-from payment_service import approved_card_receipts
 from quote_service import load_quote_for_actor
 
 
@@ -30,27 +31,20 @@ def _job_state(conn, order_id, state):
     )
 
 
-def _approved_order(conn, order_id, receipt_id):
+def _approved_order(conn, order_id, source, receipt_id):
     order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
-    if (order is None or order["status"] != "accepted" or order["purpose"] != "digital_product_buy"
-            or order["payment_rail"] != "card_to_card" or order["amount_toman"] <= 0
-            or order["received_toman"] != order["amount_toman"] or type(receipt_id) is not int
-            or conn.execute(
-                "SELECT 1 FROM financial_holds WHERE order_id=? AND state IN ('active','captured')", (order_id,),
-            ).fetchone()):
-        raise FulfillmentError("order has no eligible card payment")
-    receipts = approved_card_receipts(conn, order)
-    if len(receipts) != 1 or receipts[0][0] != receipt_id:
-        raise FulfillmentError("queued receipt does not match the approved payment")
+    if (order is None or order["purpose"] != "digital_product_buy"
+            or not valid_payment(conn, order, source, receipt_id, fundable=True)):
+        raise FulfillmentError("queued payment does not match the accepted digital order")
     return order
 
 
 def _prepare(conn, job, now):
     order_id = job["order_id"]
     payload = json.loads(job["result_json"])
-    if payload.get("order_id") != order_id or payload.get("source") != "card_to_card":
+    if payload.get("order_id") != order_id:
         raise FulfillmentError("fulfillment job does not match the order")
-    order = _approved_order(conn, order_id, payload.get("receipt_id"))
+    order = _approved_order(conn, order_id, payload.get("source"), payload.get("receipt_id"))
     quote = load_quote_for_actor(conn, order["quote_id"], order["actor_tg_id"], order["bot_id"],
                                  now=order["created_at"])
     if (quote["purpose"], quote["amount_toman"], quote["merchant_key"]) != (
@@ -88,6 +82,8 @@ def _prepare(conn, job, now):
             _prepare_file(order_id, now, conn=conn)
         else:
             raise FulfillmentError("unsupported paid delivery type")
+    if order["payment_rail"] == "wallet":
+        capture_holds(conn, order_id=order_id, actor_id=order["actor_tg_id"], now=now, complete_order=False)
     enqueue_delivery(conn, event_key=EVENT_PREFIX + order_id, bot_id=order["bot_id"],
                      chat_id=order["actor_tg_id"], thread_id=None, purpose=PURPOSE,
                      resource_type=RESOURCE, resource_id=order_id)
@@ -100,7 +96,7 @@ def _candidates(conn, *, now, limit):
         "JOIN payment_orders o ON j.job_key=?||o.order_id "
         "LEFT JOIN goods_fulfillments f ON f.order_id=o.order_id "
         "WHERE j.kind='fulfill_order' AND j.due_at<=? AND o.purpose='digital_product_buy' "
-        "AND o.payment_rail='card_to_card' AND (j.state='pending' OR (j.state='running' AND f.state='ready')) "
+        "AND o.payment_rail IN ('card_to_card','wallet') AND (j.state='pending' OR (j.state='running' AND f.state='ready')) "
         "AND NOT EXISTS(SELECT 1 FROM delivery_outbox d WHERE d.purpose=? AND d.event_key=?||o.order_id) "
         "ORDER BY j.due_at,j.job_key LIMIT ?",
         (JOB_PREFIX, now, PURPOSE, EVENT_PREFIX, limit),
@@ -138,7 +134,8 @@ def process_pending(*, limit=10, clock=time.time):
             with database.get_db() as conn, _atomic(conn):
                 if not conn.execute("SELECT 1 FROM delivery_outbox WHERE event_key=? AND purpose=?",
                                     (EVENT_PREFIX + job["order_id"], PURPOSE)).fetchone():
-                    _job_state(conn, job["order_id"], "operator_review")
+                    cancelled = cancel_unstarted_wallet(conn, job["order_id"], now)
+                    _job_state(conn, job["order_id"], "complete" if cancelled else "operator_review")
             logger.info("Digital order %s requires review: %s", job["order_id"], type(exc).__name__)
         except Exception as exc:
             logger.warning("Digital staging for %s will retry: %s", job["order_id"], type(exc).__name__)

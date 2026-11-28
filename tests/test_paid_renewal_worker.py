@@ -73,7 +73,7 @@ def panel(db, monkeypatch):
 def _approve(*, change=None):
     preview = _press("v52:renew:303:20gb_30d")
     assert "پیش از تمدید" in preview.text and "پس از تمدید" in preview.text, preview.text
-    return _approve_card(preview, change=change)
+    return _approve_card(_press(_button(preview, "v52:order:")), change=change)
 
 
 def _approve_card(preview, *, change=None, bot=BOT):
@@ -104,7 +104,7 @@ def _approve_card(preview, *, change=None, bot=BOT):
     return json.loads(order["spec_json"])["spec"].get("after"), now + 3600
 
 
-def _approve_addon(kind, quantity, *, bot=BOT):
+def _addon_preview(kind, quantity, *, bot=BOT):
     picker = _press("v52:addon:303", bot=bot)
     choice = _button(picker, f"v52:addon:303:{kind}")
     assert "عدد صحیح" in _press(choice, bot=bot).text
@@ -121,7 +121,11 @@ def _approve_addon(kind, quantity, *, bot=BOT):
     context = SimpleNamespace(bot=SimpleNamespace(id=bot), user_data={}, bot_data={})
     assert asyncio.run(rep_bot._route_v52_fsm_text(update, context))
     assert "پس از افزونه" in pages[-1].text, pages[-1].text
-    callback = _button(pages[-1], "v52:order:")
+    return pages[-1]
+
+
+def _approve_addon(kind, quantity, *, bot=BOT):
+    callback = _button(_addon_preview(kind, quantity, bot=bot), "v52:order:")
     order = _press(callback, bot=bot)
     order_id = _select("SELECT order_id FROM payment_orders")[0]
     assert order_id not in _press(callback, bot=bot, actor=102).text
