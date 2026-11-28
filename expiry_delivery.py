@@ -45,6 +45,9 @@ def stage_warning(conn, warning, *, now):
 
 
 def _account(conn, claim):
+    if claim["purpose"] == "usage_notice":
+        from usage_monitor import notice_account
+        return notice_account(conn, claim)
     try:
         account_id, expiry, day = claim["resource_id"].split(":")
         account_id, expiry = int(account_id), int(expiry)
@@ -67,13 +70,15 @@ def _resource(conn, claim):
     account = _account(conn, claim)
     if account is None:
         raise DeliveryRejected("expiry warning access changed")
+    if claim["purpose"] == "usage_notice":
+        return {"text": "⏳ حجم باقیماندهٔ سرویس شما کم است. برای بررسی و افزایش حجم، سرویس‌های من را باز کنید."}
     return {"text": "⏳ اعتبار سرویس شما رو به پایان است. برای تمدید، سرویس‌های من را باز کنید."}
 
 
 def _deliver(bot_id, send, clock, limit):
     with database.get_db() as conn:
         rows = conn.execute(
-            "SELECT id FROM delivery_outbox WHERE bot_id=? AND purpose=? "
+            "SELECT id FROM delivery_outbox WHERE bot_id=? AND purpose IN (?, 'usage_notice') "
             "AND ((state='pending' AND next_attempt_at<=?) OR (state='sending' AND lease_until<=?)) "
             "ORDER BY next_attempt_at,id LIMIT ?", (bot_id, PURPOSE, int(clock()), int(clock()), limit),
         ).fetchall()

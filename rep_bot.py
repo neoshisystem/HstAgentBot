@@ -7606,6 +7606,8 @@ async def watchdog_worker(application: Application):
     while True:
         try:
             await _watchdog_cycle(application)
+            import usage_monitor
+            await asyncio.to_thread(usage_monitor.process_pending)
         except asyncio.CancelledError:
             raise
         except Exception:
