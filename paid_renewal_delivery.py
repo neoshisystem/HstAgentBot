@@ -1,4 +1,4 @@
-"""Deliver paid VPN order notices through the registered bot and fenced outbox."""
+"""Deliver terminal panel operation notices through their registered bot."""
 from __future__ import annotations
 
 import asyncio
@@ -6,46 +6,81 @@ import hmac
 import time
 
 import database
-from outbox_worker import DeliveryRejected, deliver_one
+from access_service import _actor, _authorize_row
+from outbox_worker import DeliveryRejected, StaleDeliveryLease, deliver_one
 
 
-def _order(conn, row):
-    return conn.execute(
-        "SELECT o.order_id,o.actor_tg_id,o.bot_id,o.status,o.purpose,a.id AS account_id FROM panel_operations p "
-        "JOIN payment_orders o ON o.order_id=p.order_id "
-        "JOIN bot_users u ON u.telegram_id=o.actor_tg_id AND u.is_blocked=0 "
-        "LEFT JOIN accounts a ON a.id=p.account_id AND a.owner_tg_id=o.actor_tg_id "
-        "AND a.seller_key=o.merchant_key AND a.deleted_at IS NULL "
-        "WHERE p.operation_id=? AND p.kind=o.purpose AND p.kind IN ('vpn_renew','vpn_addon','vpn_buy') "
-        "AND p.idempotency_key=(CASE p.kind WHEN 'vpn_addon' THEN 'paid-addon:' "
-        "WHEN 'vpn_buy' THEN 'paid-purchase:' ELSE 'paid-renewal:' END)||o.order_id "
-        "AND o.payment_rail IN ('card_to_card','wallet') "
-        "AND ((p.state='succeeded' AND o.status='completed' "
-        "AND ?='panel-operation:'||p.operation_id||':succeeded') "
-        "OR (p.state='definite_failure' AND o.status IN ('closed_refunded','cancelled') "
-        "AND ?='panel-operation:'||p.operation_id||':failed'))",
-        (row["resource_id"], row["event_key"], row["event_key"]),
+_PURPOSE = "panel_operation_result"
+_OUTCOMES = {"succeeded": "succeeded", "definite_failure": "failed"}
+_ORDER_STATES = {
+    "succeeded": {"completed"},
+    "definite_failure": {"cancelled", "closed_refunded", "exception"},
+}
+
+
+def _notice(conn, row):
+    if row["thread_id"] is not None or row["purpose"] != _PURPOSE or row["resource_type"] != "operation":
+        return None
+    operation = conn.execute(
+        "SELECT p.operation_id,p.state,p.order_id,p.account_id,p.panel_id,"
+        "u.rep_id AS actor_rep_id,b.is_primary,b.rep_id AS bot_rep_id "
+        "FROM panel_operations p "
+        "JOIN bot_users u ON u.telegram_id=p.actor_tg_id AND u.is_blocked=0 "
+        "JOIN bot_registry b ON b.bot_id=p.bot_id AND b.status='active' "
+        "WHERE p.operation_id=? AND p.bot_id=? AND p.actor_tg_id=?",
+        (row["resource_id"], row["bot_id"], row["chat_id"]),
     ).fetchone()
+    if operation is None or operation["state"] not in _OUTCOMES:
+        return None
+    state = operation["state"]
+    if row["event_key"] != f"panel-operation:{operation['operation_id']}:{_OUTCOMES[state]}":
+        return None
+    rep_id = operation["bot_rep_id"]
+    if bool(operation["is_primary"]) != (rep_id is None):
+        return None
+    merchant = "root" if rep_id is None else f"rep:{rep_id}"
+    if operation["order_id"] is None:
+        account = conn.execute(
+            "SELECT id,rep_id,owner_tg_id FROM accounts "
+            "WHERE id=? AND panel_id=? AND seller_key=? AND deleted_at IS NULL",
+            (operation["account_id"], operation["panel_id"], merchant),
+        ).fetchone()
+        actor = _actor({"actor_tg_id": row["chat_id"], "rep_id": operation["actor_rep_id"]})
+        if not _authorize_row(conn, actor, account, "view_config"):
+            return None
+        return {"text": "عملیات حساب با موفقیت انجام شد." if state == "succeeded" else "عملیات حساب انجام نشد."}
 
-
-def _allowed(conn, row):
-    order = _order(conn, row)
-    return (order is not None and row["thread_id"] is None
-            and (row["chat_id"], row["bot_id"]) == (order["actor_tg_id"], order["bot_id"]))
-
-
-def _resource(conn, row):
-    order = _order(conn, row)
-    if order is None:
-        raise ValueError("completed renewal is unavailable")
+    order = conn.execute(
+        "SELECT o.order_id,o.status,o.purpose,o.payment_rail,a.id AS account_id FROM payment_orders o "
+        "LEFT JOIN accounts a ON a.id=? AND a.owner_tg_id=o.actor_tg_id "
+        "AND a.seller_key=o.merchant_key AND a.deleted_at IS NULL "
+        "WHERE o.order_id=? AND o.bot_id=? AND o.actor_tg_id=? AND o.merchant_key=? "
+        "AND o.purpose IN ('vpn_renew','vpn_addon','vpn_buy')",
+        (operation["account_id"], operation["order_id"], row["bot_id"], row["chat_id"], merchant),
+    ).fetchone()
+    if order is None or order["status"] not in _ORDER_STATES[state]:
+        return None
     if order["status"] == "closed_refunded":
         return {"text": f"مبلغ سفارش {order['order_id']} به کیف پول شما نزد همان فروشنده برگشت."}
-    if order["status"] == "cancelled":
+    if order["status"] == "cancelled" and order["payment_rail"] == "wallet":
         return {"text": f"سفارش {order['order_id']} انجام نشد و رزرو کیف پول آزاد شد."}
+    if state == "definite_failure":
+        return {"text": f"عملیات سفارش {order['order_id']} انجام نشد."}
     if order["purpose"] == "vpn_buy":
         return {"text": f"حساب سفارش {order['order_id']} ساخته شد.", "account_id": order["account_id"]}
     kind = "افزونهٔ" if order["purpose"] == "vpn_addon" else "تمدید"
     return {"text": f"{kind} سفارش {order['order_id']} تکمیل شد."}
+
+
+def _allowed(conn, row):
+    return _notice(conn, row) is not None
+
+
+def _resource(conn, row):
+    notice = _notice(conn, row)
+    if notice is None:
+        raise ValueError("panel notice route changed")
+    return notice
 
 
 def _deliver(bot_id, send, now, limit):
@@ -54,24 +89,22 @@ def _deliver(bot_id, send, now, limit):
             return
         selected = int(now())
         rows = conn.execute(
-            "SELECT d.id FROM delivery_outbox d JOIN panel_operations p "
-            "ON d.event_key='panel-operation:'||p.operation_id||':succeeded' "
-            "OR d.event_key='panel-operation:'||p.operation_id||':failed' "
-            "WHERE p.kind IN ('vpn_renew','vpn_addon','vpn_buy') AND "
-            "p.idempotency_key=(CASE p.kind WHEN 'vpn_addon' THEN 'paid-addon:' "
-            "WHEN 'vpn_buy' THEN 'paid-purchase:' ELSE 'paid-renewal:' END)||p.order_id "
-            "AND d.bot_id=? AND d.purpose='panel_operation_result' AND d.resource_type='operation' "
-            "AND ((d.state='pending' AND d.next_attempt_at<=?) OR (d.state='sending' AND d.lease_until<=?)) "
-            "ORDER BY d.next_attempt_at,d.id LIMIT ?", (bot_id, selected, selected, limit),
+            "SELECT id FROM delivery_outbox WHERE bot_id=? AND purpose=? AND resource_type='operation' "
+            "AND ((state='pending' AND next_attempt_at<=?) OR (state='sending' AND lease_until<=?)) "
+            "ORDER BY next_attempt_at,id LIMIT ?", (bot_id, _PURPOSE, selected, selected, limit),
         ).fetchall()
         for row in rows:
-            deliver_one(conn, delivery_id=row[0], now=int(now()), authorize_delivery=_allowed,
-                        resolve_resource=_resource, send=send, lease_seconds=60)
+            try:
+                deliver_one(conn, delivery_id=row[0], now=int(now()), authorize_delivery=_allowed,
+                            resolve_resource=_resource, send=send, lease_seconds=60, clock=now)
+            except StaleDeliveryLease:
+                # The expired claim is picked up as UNKNOWN on the next cycle.
+                continue
 
 
 async def deliver_pending(bot, *, clock=time.time, limit=5):
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-    from telegram.error import BadRequest, NetworkError
+    from telegram.error import BadRequest, NetworkError, RetryAfter
 
     loop = asyncio.get_running_loop()
 
@@ -86,10 +119,12 @@ async def deliver_pending(bot, *, clock=time.time, limit=5):
         result = asyncio.run_coroutine_threadsafe(bot.send_message(**message), loop)
         try:
             return result.result(timeout=30)
+        except RetryAfter:
+            raise
         except BadRequest as exc:
             raise DeliveryRejected("Telegram rejected the renewal notice") from exc
         except (NetworkError, TimeoutError) as exc:
             result.cancel()
-            raise TimeoutError("renewal notice result is unknown") from exc
+            raise TimeoutError("panel notice result is unknown") from exc
 
     await asyncio.to_thread(_deliver, int(bot.id), send, clock, limit)
