@@ -85,3 +85,63 @@ def test_dns_ownership_and_ssrf_guard(tmp_path, monkeypatch):
             ).fetchone()
             assert state["status"] == "pending"
             assert attempts == []
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_domain_rebuild_rolls_back_after_drop_and_retries(tmp_path, monkeypatch, nested):
+    import sqlite3
+
+    with _prepared(tmp_path, monkeypatch) as (database, _, _):
+        with database.get_db() as conn:
+            conn.execute(
+                "INSERT INTO sub_domains VALUES(41,202,'old.example','old-proof','active',5,6,7)"
+            )
+        with database.get_db() as conn:
+            if nested:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE representatives SET name='caller change' WHERE id=202")
+            original = tuple(conn.execute("SELECT * FROM sub_domains").fetchone())
+
+            def reject_rename(action, *_):
+                return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_ALTER_TABLE else sqlite3.SQLITE_OK
+
+            conn.set_authorizer(reject_rename)
+            try:
+                with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                    domain_service.register_domain(conn, 303, 202, "new.example", now=10)
+            finally:
+                conn.set_authorizer(None)
+            assert conn.in_transaction is nested
+            assert tuple(conn.execute("SELECT * FROM sub_domains").fetchone()) == original
+            assert {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE name LIKE 'sub_domains%'"
+            )} == {"sub_domains"}
+            if nested:
+                assert conn.execute("SELECT name FROM representatives WHERE id=202").fetchone()[0] == "caller change"
+
+            registered = domain_service.register_domain(conn, 303, 202, "new.example", now=10)
+            assert registered.domain_id != 41
+            domain_service.ensure_domain_columns(conn)
+            row = conn.execute("SELECT * FROM sub_domains WHERE domain_id=41").fetchone()
+            assert tuple(row[key] for key in (
+                "domain_id", "rep_id", "hostname", "challenge", "status",
+                "verified_at", "tls_checked_at", "created_at",
+            )) == original
+            assert {r[1] for r in conn.execute("PRAGMA index_list(sub_domains)")} >= {
+                "ux_active_rep_domain", "ux_primary_rep_domain",
+            }
+            assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_startup_upgrades_existing_domain_schema_before_first_request(tmp_path, monkeypatch):
+    with _prepared(tmp_path, monkeypatch) as (database, _, _):
+        with database.get_db() as conn:
+            conn.execute(
+                "INSERT INTO sub_domains VALUES(41,202,'old.example','old-proof','active',5,6,7)"
+            )
+        database.init_db()
+        database.init_db()
+        with database.get_db() as conn:
+            row = conn.execute("SELECT hostname,status,role,is_primary FROM sub_domains").fetchone()
+            assert tuple(row) == ("old.example", "active", "subscription", 0)
+            assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 18

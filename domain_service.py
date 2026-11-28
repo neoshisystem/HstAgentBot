@@ -12,6 +12,7 @@ import socket
 import sqlite3
 import ssl
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
@@ -88,56 +89,91 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     ).fetchone() is not None
 
 
-def ensure_domain_columns(conn: sqlite3.Connection) -> None:
-    """Add the v5.2 domain-management columns and the ``drain`` state on demand.
+_DOMAIN_COLUMNS = {
+    "role": "TEXT NOT NULL DEFAULT 'subscription' CHECK(role IN('subscription','node'))",
+    "panel_id": "INTEGER REFERENCES panels(id)",
+    "is_primary": "INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN(0,1))",
+}
+_DOMAIN_INDEXES = {
+    "ux_active_rep_domain": "ON sub_domains(rep_id) WHERE status='active'",
+    "ux_primary_rep_domain": "ON sub_domains(rep_id) WHERE is_primary=1",
+}
 
-    ``sub_domains`` is created by migration 014; a nineteenth migration file
-    would change the frozen ``schema_migrations`` count, so the schema is
-    upgraded lazily and idempotently here instead. The caller owns the commit.
-    """
-    if not _table_exists(conn, "sub_domains"):
-        return
-    info = {row[1] for row in conn.execute("PRAGMA table_info(sub_domains)")}
+
+def _domain_schema_upgrade(conn):
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='sub_domains'"
     ).fetchone()
-    table_sql = str(row[0] or "") if row is not None else ""
-    if "drain" not in table_sql:
-        # SQLite cannot ALTER a CHECK constraint in place, so the table is
-        # rebuilt once with the full v5.2 schema; existing rows are preserved.
-        conn.execute(
-            "CREATE TABLE sub_domains_v52 ("
-            " domain_id INTEGER PRIMARY KEY,"
-            " rep_id INTEGER NOT NULL REFERENCES representatives(id),"
-            " hostname TEXT NOT NULL UNIQUE COLLATE NOCASE,"
-            " challenge TEXT NOT NULL,"
-            " status TEXT NOT NULL CHECK(status IN('pending','verified','active','drain','disabled')),"
-            " role TEXT NOT NULL DEFAULT 'subscription' CHECK(role IN('subscription','node')),"
-            " panel_id INTEGER REFERENCES panels(id),"
-            " is_primary INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN(0,1)),"
-            " verified_at INTEGER, tls_checked_at INTEGER, created_at INTEGER NOT NULL)"
-        )
-        conn.execute(
-            "INSERT INTO sub_domains_v52("
-            " domain_id,rep_id,hostname,challenge,status,verified_at,tls_checked_at,created_at)"
-            " SELECT domain_id,rep_id,hostname,challenge,status,verified_at,tls_checked_at,created_at"
-            " FROM sub_domains"
-        )
-        conn.execute("DROP TABLE sub_domains")
-        conn.execute("ALTER TABLE sub_domains_v52 RENAME TO sub_domains")
-        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_active_rep_domain "
-                     "ON sub_domains(rep_id) WHERE status='active'")
-        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_primary_rep_domain "
-                     "ON sub_domains(rep_id) WHERE is_primary=1")
+    if row is None:
+        return None
+    columns = {column[1] for column in conn.execute("PRAGMA table_info(sub_domains)")}
+    indexes = {index[1] for index in conn.execute("PRAGMA index_list(sub_domains)")}
+    rebuild = "'drain'" not in (row[0] or "").lower()
+    if rebuild or _DOMAIN_COLUMNS.keys() - columns or _DOMAIN_INDEXES.keys() - indexes:
+        return rebuild, columns
+    return None
+
+
+@contextmanager
+def _domain_schema_transaction(conn):
+    if not conn.in_transaction:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield
         return
-    if "role" not in info:
-        conn.execute("ALTER TABLE sub_domains ADD COLUMN role TEXT NOT NULL DEFAULT 'subscription'")
-    if "panel_id" not in info:
-        conn.execute("ALTER TABLE sub_domains ADD COLUMN panel_id INTEGER")
-    if "is_primary" not in info:
-        conn.execute("ALTER TABLE sub_domains ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_primary_rep_domain "
-                 "ON sub_domains(rep_id) WHERE is_primary=1")
+    conn.execute("SAVEPOINT domain_schema_upgrade")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT domain_schema_upgrade")
+        raise
+    finally:
+        conn.execute("RELEASE SAVEPOINT domain_schema_upgrade")
+
+
+def ensure_domain_columns(conn: sqlite3.Connection) -> None:
+    """Upgrade migration 014 atomically, preserving an enclosing transaction."""
+    if _domain_schema_upgrade(conn) is None:
+        return
+    with _domain_schema_transaction(conn):
+        # A different connection may have upgraded the schema while we waited.
+        upgrade = _domain_schema_upgrade(conn)
+        if upgrade is None:
+            return
+        rebuild, columns = upgrade
+        if rebuild:
+            _rebuild_domains(conn, columns)
+        else:
+            for name, definition in _DOMAIN_COLUMNS.items():
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE sub_domains ADD COLUMN {name} {definition}")
+        for name, definition in _DOMAIN_INDEXES.items():
+            conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {name} {definition}")
+
+
+def _rebuild_domains(conn, columns):
+    """Replace the old status CHECK while retaining data from partial upgrades."""
+    conn.execute(
+        "CREATE TABLE sub_domains_rebuild ("
+        " domain_id INTEGER PRIMARY KEY,"
+        " rep_id INTEGER NOT NULL REFERENCES representatives(id),"
+        " hostname TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+        " challenge TEXT NOT NULL,"
+        " status TEXT NOT NULL CHECK(status IN('pending','verified','active','drain','disabled')),"
+        " role TEXT NOT NULL DEFAULT 'subscription' CHECK(role IN('subscription','node')),"
+        " panel_id INTEGER REFERENCES panels(id),"
+        " is_primary INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN(0,1)),"
+        " verified_at INTEGER, tls_checked_at INTEGER, created_at INTEGER NOT NULL)"
+    )
+    copied = ["domain_id", "rep_id", "hostname", "challenge", "status",
+              "verified_at", "tls_checked_at", "created_at"]
+    copied.extend(name for name in _DOMAIN_COLUMNS if name in columns)
+    column_list = ",".join(copied)
+    conn.execute(
+        f"INSERT INTO sub_domains_rebuild({column_list}) SELECT {column_list} FROM sub_domains"
+    )
+    conn.execute("DROP TABLE sub_domains")
+    conn.execute("ALTER TABLE sub_domains_rebuild RENAME TO sub_domains")
 
 
 def register_domain(

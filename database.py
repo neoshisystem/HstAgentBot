@@ -6,7 +6,6 @@ import asyncio
 import inspect
 import hmac
 import logging
-from concurrent.futures import ThreadPoolExecutor
 import json
 import secrets
 import time
@@ -882,6 +881,9 @@ def init_db():
                 os.path.dirname(os.path.abspath(__file__)), "migrations"
             )
             apply_migrations(conn, migration_dir, now=int(time.time()))
+
+        from domain_service import ensure_domain_columns
+        ensure_domain_columns(conn)
 
         # Objects added after the migration count was frozen at 18. They are still
         # created lazily by the code that reads them (a restored backup or an audit
@@ -2982,16 +2984,16 @@ get_user_linked_accounts = get_user_accounts
 
 def _run_panel_adapter_call(value):
     """Resolve one adapter read without ever running it under a DB write transaction."""
-    if not inspect.isawaitable(value):
-        return value
+    return asyncio.run(value) if inspect.isawaitable(value) else value
+
+
+def _require_sync_worker():
+    """Keep synchronous inventory work off an active event loop."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(value)
-    # Some legacy callers invoke this synchronous API from an asyncio handler.
-    # Run the coroutine on a dedicated thread rather than nesting asyncio.run().
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(asyncio.run, value).result()
+        return
+    raise RuntimeError("run inventory sync in a worker or use sync_all_active_reps_async()")
 
 
 def _panel_account_id(panel_id, email):
@@ -3178,9 +3180,8 @@ def _sync_panel_rows(target_reps):
                         ambiguous += 1
                         continue
                 elif prior is not None:
-                    # A previously assigned account may no longer match the current
-                    # rep scope; keep its existing owner unless a new unique scope
-                    # claimed it above.
+                    # A previously imported account may no longer match the
+                    # current representative scope.
                     unmatched += 1
                     selected_rep_id = previous_rep_id
                 else:
@@ -3223,20 +3224,18 @@ def _sync_panel_rows(target_reps):
                 # A discovered client (account_id 0) has no local row yet: pass
                 # NULL so the INTEGER PRIMARY KEY AUTOINCREMENT column assigns
                 # the real id. An already-bound client keeps its explicit id and
-                # the ON CONFLICT(panel_id,email) branch leaves it untouched.
+                # assignment through ON CONFLICT(panel_id,email).
                 insert_id = account_id if account_id > 0 else None
                 conn.execute(
                     "INSERT INTO accounts(id,rep_id,account_code,email,customer_name,sub_id_cipher,enable,"
                     "total_gb,expiry_time,owner_tg_id,panel_id,updated_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
                     "ON CONFLICT(panel_id,email COLLATE NOCASE) DO UPDATE SET "
-                    "rep_id=excluded.rep_id, "
                     "account_code=CASE WHEN accounts.account_code='' THEN excluded.account_code ELSE accounts.account_code END, "
                     "customer_name=CASE WHEN excluded.customer_name<>'' THEN excluded.customer_name ELSE accounts.customer_name END, "
                     "sub_id=CASE WHEN excluded.sub_id_cipher IS NOT NULL THEN NULL ELSE accounts.sub_id END, "
                     "sub_id_cipher=COALESCE(excluded.sub_id_cipher,accounts.sub_id_cipher), "
                     "enable=excluded.enable,total_gb=excluded.total_gb,expiry_time=excluded.expiry_time, "
-                    "owner_tg_id=CASE WHEN excluded.owner_tg_id IS NOT NULL THEN excluded.owner_tg_id ELSE accounts.owner_tg_id END, "
                     "updated_at=CURRENT_TIMESTAMP",
                     (insert_id, selected_rep_id, account_code, email, customer_name, sub_id_cipher,
                      enabled, total_gb, expiry_time, owner_tg_id, panel_id),
@@ -3367,12 +3366,10 @@ def _sync_legacy_schema(target_reps):
                 "INSERT INTO accounts(rep_id,account_code,email,customer_name,sub_id,enable,"
                 "total_gb,expiry_time,owner_tg_id,updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
-                "ON CONFLICT(email) DO UPDATE SET rep_id=excluded.rep_id,"
+                "ON CONFLICT(email) DO UPDATE SET "
                 "account_code=excluded.account_code,customer_name=excluded.customer_name,"
                 "sub_id=excluded.sub_id,enable=excluded.enable,total_gb=excluded.total_gb,"
-                "expiry_time=excluded.expiry_time,owner_tg_id=CASE "
-                "WHEN excluded.owner_tg_id IS NOT NULL THEN excluded.owner_tg_id "
-                "ELSE accounts.owner_tg_id END,updated_at=CURRENT_TIMESTAMP",
+                "expiry_time=excluded.expiry_time,updated_at=CURRENT_TIMESTAMP",
                 item,
             )
             count += 1
@@ -3383,6 +3380,7 @@ def _sync_legacy_schema(target_reps):
 
 def sync_rep_accounts(rep_code=None):
     """Refresh one representative through registered adapters or the legacy read adapter."""
+    _require_sync_worker()
     with get_db() as conn:
         if rep_code:
             rows = conn.execute(
@@ -3400,8 +3398,15 @@ def sync_rep_accounts(rep_code=None):
 
 def sync_all_active_reps_detailed() -> dict:
     """Reconcile via panel-scoped adapters; legacy databases use a read-only transition adapter."""
+    _require_sync_worker()
     reps = get_all_active_reps()
     return _sync_legacy_schema(reps) if not _has_panel_registry() else _sync_panel_rows(reps)
+
+
+async def sync_all_active_reps_async() -> dict:
+    """Run adapter reads and the ensuing SQLite work outside the bot event loop."""
+    return await asyncio.to_thread(sync_all_active_reps_detailed)
+
 
 def sync_all_active_reps() -> int:
     """Backward-compatible wrapper for callers that only need a count."""

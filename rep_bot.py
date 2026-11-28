@@ -4150,7 +4150,7 @@ async def sync_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not _is_private_super_admin(update):
         return
-    result = await asyncio.to_thread(database.sync_all_active_reps_detailed)
+    result = await database.sync_all_active_reps_async()
     if result.get("status") != "success":
         await update.message.reply_text(
             f"❌ همگام‌سازی انجام نشد: {result.get('message', 'خطای نامشخص')}"

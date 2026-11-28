@@ -1440,7 +1440,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
 
     # 7. Sync & Server Status
     elif action == "sync":
-        result = await asyncio.to_thread(database.sync_all_active_reps_detailed)
+        result = await database.sync_all_active_reps_async()
         if result.get("status") == "success":
             sync_status = (
                 f"✅ همگام‌سازی کامل شد.\n"
