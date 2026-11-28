@@ -10,6 +10,7 @@ import json
 import time
 from typing import Any, Callable, Mapping
 from urllib.parse import quote, unquote, urlsplit
+from uuid import UUID
 
 from .base import (
     AdapterUnavailable, BasePanelAdapter, CanonicalServerStatus, LookupResult,
@@ -578,6 +579,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             old = self._canonical(wire)
             payload = self._editable_payload(wire)
             payload["subId"] = candidate
+            if not self._operation_preflight(operation_id, candidate, "subscription_id"):
+                return MutationResult("definite_failure", {"network_call_made": False})
             sent = await self._post_full_client(identifier, payload)
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "write_or_preflight"})
@@ -634,7 +637,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         return settings if isinstance(settings, Mapping) else None
 
     async def _verify_inbound_credentials(
-        self, email: str, inbound_ids: list[int], candidate: Mapping[str, Any]
+        self, email: str, inbound_ids: list[int], candidate: Mapping[str, Any],
+        *, uuid_protocols_only: bool = False,
     ) -> bool:
         if not inbound_ids:
             return False
@@ -650,6 +654,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return False
         for inbound_id in inbound_ids:
             inbound = by_id[inbound_id]
+            if uuid_protocols_only and inbound.get("protocol") not in {"vless", "vmess"}:
+                return False
             settings = self._load_settings(inbound)
             clients = settings.get("clients") if settings else None
             if not isinstance(clients, list):
@@ -664,7 +670,47 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                     return False
         return True
 
-    async def rotate_connection_credentials(self, identifier: str, candidate: dict, operation_id: str) -> MutationResult:
+    async def read_rotation_snapshot(self, identifier: str, kind: str):
+        """Read the current effect and an invariant digest for independent recovery."""
+        state, wire, _ = await self._get_wire_client(identifier)
+        if state != "found" or wire is None:
+            return None
+        client = self._canonical(wire)
+        if client.enabled is None or client.quota_mode == "unknown" or client.time_mode == "unknown":
+            return None
+        inbounds = wire.get("inboundIds")
+        if (not isinstance(inbounds, list) or not inbounds
+                or any(type(item) is not int or item <= 0 for item in inbounds)
+                or len(set(inbounds)) != len(inbounds)):
+            return None
+        unchanged = self._editable_payload(wire)
+        if kind == "sub":
+            current = unchanged.pop("subId")
+            if not isinstance(current, str) or not current:
+                return None
+        elif kind == "cred":
+            current = wire.get("id") or wire.get("uuid")
+            try:
+                UUID(current)
+            except (TypeError, ValueError, AttributeError):
+                return None
+            if not await self._verify_inbound_credentials(
+                identifier, inbounds, {"id": current}, uuid_protocols_only=True,
+            ):
+                return None
+            unchanged.pop("id", None)
+            unchanged.pop("uuid", None)
+        else:
+            return None
+        digest = hashlib.sha256(json.dumps(
+            unchanged, sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        return {"ref": list(client.ref), "inbounds": sorted(inbounds), "invariants": digest}, current
+
+    async def rotate_connection_credentials(
+        self, identifier: str, candidate: dict, operation_id: str,
+        *, require_uuid_inbounds: bool = False,
+    ) -> MutationResult:
         if not isinstance(operation_id, str) or not operation_id:
             return MutationResult("definite_failure", {"reason": "invalid_operation_id"})
         try:
@@ -687,9 +733,18 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if (not isinstance(inbound_ids, list) or not inbound_ids
                 or any(isinstance(i, bool) or not isinstance(i, int) or i <= 0 for i in inbound_ids)):
             return MutationResult("unknown", {"stage": "pre_read", "reason": "inbound_scope_unavailable"})
+        if require_uuid_inbounds:
+            current = wire.get("id") or wire.get("uuid")
+            if (set(stable_candidate) != {"id"} or not isinstance(current, str)
+                    or not await self._verify_inbound_credentials(
+                        identifier, inbound_ids, {"id": current}, uuid_protocols_only=True,
+                    )):
+                return MutationResult("definite_failure", {"network_call_made": False})
         try:
             payload = self._editable_payload(wire)
             payload.update(stable_candidate)
+            if not self._operation_preflight(operation_id, stable_candidate, "connection_credentials"):
+                return MutationResult("definite_failure", {"network_call_made": False})
             sent = await self._post_full_client(identifier, payload)
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "write_or_preflight"})

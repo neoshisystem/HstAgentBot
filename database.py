@@ -3006,7 +3006,7 @@ def _panel_account_id(panel_id, email):
     return int(row["id"]) if row is not None else None
 
 
-def _get_panel_adapter(panel_id):
+def _get_panel_adapter(panel_id, *, operation_preflight=None):
     """Build the canonical adapter bound to exactly one persisted panel."""
     from panel_adapters.factory import PanelAdapterFactory
     from panel_adapters.manual_pool import ManualPoolRepository
@@ -3037,6 +3037,7 @@ def _get_panel_adapter(panel_id):
         # still rejects a caller that supplies a transaction-aware probe reporting True.
         transaction_probe=lambda: False,
         account_id_resolver=_panel_account_id,
+        operation_preflight=operation_preflight,
     )
     return factory.get_adapter(int(panel_id))
 

@@ -387,6 +387,7 @@ async def _run_multi_bot_runtime():
         asyncio.create_task(watchdog_worker(primary_app), name="central-reservation-watchdog"),
         asyncio.create_task(receipt_notification_worker(primary_app), name="central-receipt-outbox"),
         asyncio.create_task(backup_document_worker(primary_app), name="central-backup-outbox"),
+        asyncio.create_task(account_rotation_worker(), name="central-account-rotation"),
     ]
     try:
         await asyncio.Event().wait()
@@ -1492,6 +1493,37 @@ _PROFILE_CONFIRMATIONS = {
 _OWNERSHIP_CONFIRMATION = "account.ownership.transfer"
 
 
+_ROTATION_FEATURES = {"rotate_subscription_url": "multipanel",
+                      "rotate_connection_credentials": "uuid_disconnect"}
+
+
+def _v52_account_rotation(ctx, persona, row, nonce):
+    import rotation_service
+    from ui_v52 import button, render_page
+
+    with database.get_db() as conn:
+        operation = rotation_service.prepare(
+            conn, nonce=nonce, actor_id=ctx["actor_tg_id"], bot_id=ctx["bot_id"],
+        )
+    state = operation["state"]
+    notes = {
+        "prepared": "در صف پردازش پنل است.",
+        "dispatching": "در حال بررسی نتیجهٔ پنل است.",
+        "needs_reconciliation": "نتیجه هنوز قطعی نیست و با بازخوانی پنل بررسی می‌شود.",
+        "definite_failure": "چرخش انجام نشد. درخواست تازه را از کارت حساب شروع کنید.",
+        "succeeded": "اثر چرخش با بازخوانی پنل تأیید شد.",
+    }
+    body = f"{notes[state]}\nشناسهٔ عملیات: {operation['operation_id']}"
+    if state == "succeeded" and row["action"] == "rotate_connection_credentials":
+        body += "\nوضعیت قطع نشست‌های قبلی باید جداگانه بررسی شود."
+    return render_page(
+        "وضعیت چرخش حساب", body, persona=persona, page_kind="result",
+        parent_callback=f"v52:sub:{int(row['target_id'])}",
+        rows=[[button("به‌روزرسانی وضعیت", f"v52:ok:{nonce}")]]
+        if state in {"prepared", "dispatching", "needs_reconciliation"} else (),
+    )
+
+
 def _v52_apply_profile_confirmation(ctx, row, nonce):
     import subscription_ui
 
@@ -1520,6 +1552,8 @@ def _v52_consume_confirmation(ctx, persona: str, nonce: str, *, context=None):
             feature = "multibot"
         elif action in _PROFILE_CONFIRMATIONS or action == _OWNERSHIP_CONFIRMATION:
             feature = "corefinance"
+        elif action in _ROTATION_FEATURES:
+            feature = _ROTATION_FEATURES[action]
         else:
             return render_error("این عملیات هنوز مسیر اجرای تأییدشده ندارد.",
                                 persona=persona, parent_callback=parent)
@@ -1527,6 +1561,10 @@ def _v52_consume_confirmation(ctx, persona: str, nonce: str, *, context=None):
             return render_error("این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
                                 persona=persona, parent_callback=parent)
         now = int(time.time())
+        if action in _ROTATION_FEATURES:
+            if row["consumed_at"] is not None and row["operation_id"] is None:
+                return render_error("این درخواست لغو شده است.", persona=persona, parent_callback=parent)
+            return _v52_account_rotation(ctx, persona, row, nonce)
         if row["consumed_at"] is not None:
             if row["operation_id"] is None:
                 return render_error("این درخواست لغو شده است.", persona=persona, parent_callback=parent)
@@ -1741,7 +1779,9 @@ def _v52_route_feature(route):
         return "forums"
     if key == "rotate" and "cred" in route.split(":")[2:]:
         return "uuid_disconnect"
-    if key in {"rotate", "account", "profile", "profiles", "sub", "cfg", "qr", "allcfg", "grants",
+    if key == "rotate":
+        return "multipanel"
+    if key in {"account", "profile", "profiles", "sub", "cfg", "qr", "allcfg", "grants",
                "back", "home", "persona", "expiry", "subreps"}:
         return "preview"
     return "corefinance"
@@ -2512,32 +2552,14 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = access_ui.show_grants(ctx, params["account_id"], persona=persona)
             elif name == "confirm_rotation":
                 import account_actions_ui
-                import confirmation_service
+                import rotation_service
                 aid = int(params["account_id"])
                 rtype = str(params["rotation_type"])
-                actor_id = int(ctx.get("actor_tg_id") or 0)
-                bot_id = int(ctx.get("bot_id") or 0)
-                now = int(time.time())
-                action = "rotate_subscription_url" if rtype == "sub" else "rotate_connection_credentials"
+                actor_id, bot_id = _v52_confirmation_identity(ctx)
                 with database.get_db() as conn:
-                    row = conn.execute(
-                        "SELECT revision FROM accounts WHERE id=? AND deleted_at IS NULL",
-                        (aid,),
-                    ).fetchone()
-                    if row is None:
-                        raise ValueError("حساب برای چرخش پیدا نشد.")
-                    revision = int(row["revision"])
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        nonce_data = confirmation_service.create_confirmation(
-                            conn, actor_tg_id=actor_id, bot_id=bot_id,
-                            action=action, target_type=rtype, target_id=str(aid),
-                            expected_revision=revision, payload={}, now=now)
-                        conn.commit()
-                    except Exception:
-                        if conn.in_transaction:
-                            conn.rollback()
-                        raise
+                    nonce_data = rotation_service.preview(
+                        conn, kind=rtype, account_id=aid, actor_id=actor_id, bot_id=bot_id,
+                    )
                 confirmation = {
                     "callback_ok": nonce_data["callback_ok"],
                     "callback_no": nonce_data["callback_no"],
@@ -7513,6 +7535,17 @@ async def backup_document_worker(application: Application):
         await asyncio.sleep(30)
 
 
+async def account_rotation_worker():
+    from rotation_service import process_pending
+
+    while True:
+        try:
+            await asyncio.to_thread(process_pending)
+        except Exception as exc:
+            logger.warning("Account rotation cycle failed: %s", type(exc).__name__)
+        await asyncio.sleep(5)
+
+
 
 async def _sync_v52_forum_topics(bot_api, bot_id: int, group_chat_id: int, *, owner_key: str = "root") -> dict:
     """Bridge synchronous forum_manager calls to the async Telegram Bot API."""
@@ -7611,6 +7644,7 @@ def main():
         asyncio.create_task(watchdog_worker(application))
         asyncio.create_task(receipt_notification_worker(application))
         asyncio.create_task(backup_document_worker(application))
+        asyncio.create_task(account_rotation_worker())
 
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     _register_application_handlers(app)

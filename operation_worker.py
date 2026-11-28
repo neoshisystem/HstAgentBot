@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import sqlite3
+import time
 from collections.abc import Callable, Mapping
 from typing import Any, Iterator
 
@@ -76,11 +77,40 @@ def _public_evidence(value: Any, *, depth: int = 0) -> Any:
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
+
+def _time_reader(now, clock):
+    read_clock = time.time if clock is None else clock
+    if now is None:
+        return lambda: _epoch(int(read_clock()), "now")
+    start = _epoch(now, "now")
+    baseline = read_clock()
+    return lambda: start + max(0, int(read_clock() - baseline))
+
+
+def _expire_dispatch(conn, operation_id, generation, now) -> bool:
+    evidence = _json({"outcome": "unknown", "reason": "dispatch_lease_expired",
+                      "generation": generation})
+    changed = conn.execute(
+        "UPDATE panel_operations SET state='needs_reconciliation',lease_until=NULL,"
+        "evidence_json=?,updated_at=? WHERE operation_id=? AND state='dispatching' "
+        "AND generation=? AND lease_until<=?",
+        (evidence, now, operation_id, generation, now),
+    ).rowcount
+    if changed:
+        conn.execute(
+            "UPDATE operation_attempts SET finished_at=?,outcome='unknown',evidence_json=? "
+            "WHERE operation_id=? AND attempt_no=? AND finished_at IS NULL",
+            (now, evidence, operation_id, generation),
+        )
+    return changed == 1
+
+
 def claim_prepared(
-    conn: sqlite3.Connection, *, operation_id: str, now: int, lease_seconds: int = 30,
+    conn: sqlite3.Connection, *, operation_id: str, now: int | None = None,
+    lease_seconds: int = 30, clock: Callable[[], float] | None = None,
 ) -> dict[str, Any] | None:
     """Atomically claim PREPARED once; an expired DISPATCHING lease becomes UNKNOWN."""
-    operation_id, now = str(operation_id or "").strip(), _epoch(now, "now")
+    operation_id = str(operation_id or "").strip()
     if not operation_id or len(operation_id) > 200:
         raise DispatchError("operation_id is required")
     if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int) or not 1 <= lease_seconds <= 300:
@@ -89,7 +119,9 @@ def claim_prepared(
     generation = lease_until = None
     lock_key = lock_token = None
     outcome: dict[str, Any] | None = None
+    current_time = _time_reader(now, clock)
     with _atomic(conn):
+        now = current_time()
         row = conn.execute(
             "SELECT state,generation,lease_until,request_cipher,expected_effect_json,lock_key,lock_token "
             "FROM panel_operations WHERE operation_id=?", (operation_id,)
@@ -117,22 +149,7 @@ def claim_prepared(
         elif state == "dispatching":
             current_lease = int(row["lease_until"]) if row["lease_until"] is not None else None
             if current_lease is not None and current_lease <= now:
-                evidence = _json({
-                    "outcome": "unknown", "reason": "dispatch_lease_expired",
-                    "generation": int(row["generation"]),
-                })
-                changed = conn.execute(
-                    "UPDATE panel_operations SET state='needs_reconciliation',lease_until=NULL,"
-                    "evidence_json=?,updated_at=? WHERE operation_id=? AND state='dispatching' "
-                    "AND generation=? AND lease_until<=?",
-                    (evidence, now, operation_id, int(row["generation"]), now),
-                )
-                if changed.rowcount == 1:
-                    conn.execute(
-                        "UPDATE operation_attempts SET finished_at=?,outcome='unknown',evidence_json=? "
-                        "WHERE operation_id=? AND attempt_no=? AND finished_at IS NULL",
-                        (now, evidence, operation_id, int(row["generation"])),
-                    )
+                _expire_dispatch(conn, operation_id, int(row["generation"]), now)
                 outcome = {"state": "needs_reconciliation", "reason": "dispatch_lease_expired"}
             else:
                 return None
@@ -173,14 +190,17 @@ def claim_prepared(
 
 def dispatch_claimed(
     conn: sqlite3.Connection, *, claim: Mapping[str, Any],
-    dispatch: Callable[[dict[str, Any]], MutationResult], now: int,
+    dispatch: Callable[[dict[str, Any]], MutationResult], now: int | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Run the injected panel mutation after claim commit, then record only its own generation."""
-    now = _epoch(now, "now")
+    if conn.in_transaction:
+        raise DispatchError("panel network work requires a committed claim")
     if not isinstance(claim, Mapping) or claim.get("state") != "claimed":
         raise DispatchError("a successful claim_prepared result is required")
     if not callable(dispatch):
         raise TypeError("dispatch must be a callable")
+    current_time = _time_reader(now, clock)
     operation_id, generation = str(claim.get("operation_id") or ""), claim.get("generation")
     if not operation_id or isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
         raise DispatchError("claim identity is invalid")
@@ -189,7 +209,9 @@ def dispatch_claimed(
     ).fetchone()
     if (current is None or str(current["state"]) != "dispatching"
         or int(current["generation"]) != generation or current["lease_until"] is None
-        or int(current["lease_until"]) <= now):
+        or int(current["lease_until"]) <= current_time()):
+        with _atomic(conn):
+            _expire_dispatch(conn, operation_id, generation, current_time())
         raise StaleDispatchResult("claim generation or lease is no longer current")
     try:
         returned = dispatch(dict(claim["request"]))
@@ -210,17 +232,22 @@ def dispatch_claimed(
     evidence_json = _json(evidence)
     new_state = "needs_reconciliation" if result.state == "unknown" else "dispatching"
     with _atomic(conn):
+        finished = current_time()
+        if _expire_dispatch(conn, operation_id, generation, finished):
+            return {"operation_id": operation_id, "generation": generation,
+                    "dispatch_outcome": "unknown", "operation_state": "needs_reconciliation",
+                    "evidence": {"reason": "dispatch_lease_expired"}}
         changed = conn.execute(
             "UPDATE panel_operations SET state=?,lease_until=NULL,evidence_json=?,updated_at=? "
             "WHERE operation_id=? AND state='dispatching' AND generation=? AND lease_until>?",
-            (new_state, evidence_json, now, operation_id, generation, now),
+            (new_state, evidence_json, finished, operation_id, generation, finished),
         )
         if changed.rowcount != 1:
             raise StaleDispatchResult("dispatch result belongs to an expired or superseded generation")
         attempt = conn.execute(
             "UPDATE operation_attempts SET finished_at=?,outcome=?,evidence_json=? "
             "WHERE operation_id=? AND attempt_no=? AND finished_at IS NULL",
-            (now, result.state, evidence_json, operation_id, generation),
+            (finished, result.state, evidence_json, operation_id, generation),
         )
         if attempt.rowcount != 1:
             raise StaleDispatchResult("dispatch attempt is already finished or missing")

@@ -229,7 +229,7 @@ def test_global_profile_confirmation_belongs_to_issuing_bot(db):
     ("profile.pause", "subscription_profile"), ("rotate_subscription_url", "sub"),
     ("rotate_connection_credentials", "cred"),
 ])
-def test_expired_or_unwired_confirmation_has_no_effect(db, action, target):
+def test_expired_or_incomplete_confirmation_has_no_effect(db, action, target):
     with database.get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         preview = create_confirmation(
@@ -237,5 +237,5 @@ def test_expired_or_unwired_confirmation_has_no_effect(db, action, target):
             expected_revision=1, payload={}, now=int(time.time()) - 5, ttl_seconds=60 if target in {"sub", "cred"} else 1,
         )
     text = _press(preview["callback_ok"]).text
-    assert ("مهلت تأیید" if action == "profile.pause" else "هنوز مسیر اجرای تأییدشده ندارد") in text
+    assert ("مهلت تأیید" if action == "profile.pause" else "تأیید انجام نشد") in text
     assert _select("SELECT consumed_at FROM action_confirmations WHERE nonce=?", (preview["nonce"],))[0] is None

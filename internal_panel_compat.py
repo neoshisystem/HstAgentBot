@@ -678,14 +678,12 @@ def _operation_matches(binding: Mapping[str, Any], operation_id: str, *kinds: st
 
 def _dispatch_operation(binding: Mapping[str, Any], operation_id: str, dispatcher):
     """Claim and record a prepared mutation through the durable operation worker."""
-    import time as _time
     from operation_worker import claim_prepared, dispatch_claimed
     from v52_models import MutationResult as LedgerMutationResult
 
     db = _database()
-    now = int(_time.time())
     with db.get_db() as conn:
-        claim = claim_prepared(conn, operation_id=str(operation_id), now=now)
+        claim = claim_prepared(conn, operation_id=str(operation_id))
         if not isinstance(claim, Mapping) or claim.get("state") != "claimed":
             return {
                 "dispatch_outcome": "unknown",
@@ -715,7 +713,7 @@ def _dispatch_operation(binding: Mapping[str, Any], operation_id: str, dispatche
 
         try:
             return dispatch_claimed(
-                conn, claim=claim, dispatch=_safe_dispatch, now=now,
+                conn, claim=claim, dispatch=_safe_dispatch,
             )
         except Exception as exc:
             return {
