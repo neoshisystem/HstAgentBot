@@ -7588,48 +7588,17 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
         else:
             result["failed"] += 1
 
-    # Expiring services receive one early warning per Tehran day. The claim lives in
-    # ``scheduled_jobs`` (kind ``expiry_warning``), so a restart cannot repeat a
-    # warning and a missed cycle is not lost. A delivery failure is logged and never
-    # retried against the same claim, because a duplicate warning is worse than a
-    # missing one for a customer who has already been told.
     try:
+        import expiry_delivery
         with database.get_db() as conn:
             warnings = scheduler_service.due_expiry_warnings(conn, now=timestamp)
-        result["expiry_warnings"] = len(warnings)
         for warning in warnings:
-            await _notify_expiry_warning(application, warning)
+            with database.get_db() as conn:
+                queued = expiry_delivery.stage_warning(conn, warning, now=int(time.time()) if now is None else timestamp)
+            result["expiry_warnings"] += int(queued)
     except Exception:
-        logger.exception("Watchdog expiry-warning sweep failed")
+        logger.exception("Watchdog expiry-warning planning failed")
     return result
-
-
-async def _notify_expiry_warning(application: Application, warning: dict) -> None:
-    """Deliver one early expiry warning to the service owner and to the admin log."""
-    days_left = int(warning.get("days_left") or 0)
-    when = "امروز" if days_left <= 0 else f"تا {days_left} روز دیگر"
-    label = warning.get("account_code") or warning.get("email") or warning.get("account_id")
-    body = (
-        f"⏳ **هشدار نزدیک شدن پایان اعتبار سرویس:**\n\n"
-        f"• کد سرویس: {label}\n"
-        f"• اعتبار: {when}\n\n"
-        "برای جلوگیری از قطعی سرویس، از منوی «📱 سرویس‌های من» آن را تمدید کنید."
-    )
-    owner = warning.get("owner_tg_id")
-    if owner:
-        try:
-            await application.bot.send_message(
-                chat_id=int(owner), text=body, parse_mode=ParseMode.MARKDOWN)
-        except Exception:
-            logger.exception(
-                "Expiry warning delivery failed for account %s", warning.get("account_id"))
-    try:
-        await asyncio.to_thread(
-            send_admin_log,
-            f"⏳ هشدار انقضای سرویس {label} ارسال شد (تا {days_left} روز).")
-    except Exception:
-        logger.exception("Expiry warning admin log failed for account %s",
-                         warning.get("account_id"))
 
 
 async def watchdog_worker(application: Application):
@@ -7700,10 +7669,11 @@ async def paid_renewal_worker():
 
 async def paid_renewal_notice_worker(application: Application):
     import goods_delivery
+    import expiry_delivery
     import paid_renewal_delivery
 
     while True:
-        for deliver in (paid_renewal_delivery.deliver_pending, goods_delivery.deliver_pending):
+        for deliver in (paid_renewal_delivery.deliver_pending, goods_delivery.deliver_pending, expiry_delivery.deliver_pending):
             try:
                 await deliver(application.bot)
             except Exception as exc:
