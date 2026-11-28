@@ -50,34 +50,24 @@ def _legacy_test_harness_enabled() -> bool:
 
 
 @contextmanager
-def _archive_for_reading(archive_path: str):
-    """Yield a verified-format tar path; plaintext is scoped to the old test."""
-    if _legacy_test_harness_enabled():
-        yield archive_path
-        return
-    temp_fd = None
-    temp_path = None
-    try:
-        ciphertext = Path(archive_path).read_text(encoding="ascii")
-        encoded = crypto_store.decrypt_secret(ciphertext, ARCHIVE_CIPHER_LABEL)
-        raw = base64.b64decode(encoded, validate=True)
-        temp_fd, temp_path = tempfile.mkstemp(prefix="hst_archive_plain_", suffix=".tar.gz")
-        with os.fdopen(temp_fd, "wb") as stream:
-            temp_fd = None
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        yield temp_path
-    except Exception:
-        raise ValueError("Backup archive decryption failed") from None
-    finally:
-        if temp_fd is not None:
-            os.close(temp_fd)
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+def _archive_for_reading(archive_path: str, expected_hash: str):
+    """Verify the exact bytes read from disk and stage a private tar copy."""
+    data = Path(archive_path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_hash:
+        raise ValueError("Backup archive SHA-256 does not match its sidecar")
+    if not _legacy_test_harness_enabled():
+        try:
+            encoded = crypto_store.decrypt_secret(data.decode("ascii"), ARCHIVE_CIPHER_LABEL)
+            data = base64.b64decode(encoded, validate=True)
+            del encoded
+        except ValueError as exc:
+            raise ValueError("Backup archive decryption failed") from exc
+    with tempfile.TemporaryDirectory(prefix="hst_archive_plain_") as directory:
+        path = Path(directory) / "payload.tar.gz"
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(data)
+        del data
+        yield path
 
 
 def _sha256_file(path: str) -> str:
@@ -170,8 +160,9 @@ def resolve_backup_destination() -> dict:
             "reason": "BACKUPS_TOPIC_ID is not configured and no backups topic is registered"}
 
 
-def verify_backup_archive(archive_path: str) -> dict:
-    """Verify ciphertext hash, authenticated archive envelope and SQLite snapshot."""
+@contextmanager
+def _verified_archive(archive_path: str):
+    """Hold the verified archive open for readers until they finish using it."""
     archive_path = os.path.abspath(archive_path)
     if not os.path.isfile(archive_path):
         raise FileNotFoundError(f"Backup archive does not exist: {archive_path}")
@@ -182,11 +173,8 @@ def verify_backup_archive(archive_path: str) -> dict:
     sidecar = Path(sidecar_path).read_text(encoding="utf-8").strip().split()
     if not sidecar or len(sidecar[0]) != 64:
         raise ValueError("Backup SHA-256 sidecar is malformed")
-    actual_archive_hash = _sha256_file(archive_path)
-    if actual_archive_hash.lower() != sidecar[0].lower():
-        raise ValueError("Backup archive SHA-256 does not match its sidecar")
-
-    with _archive_for_reading(archive_path) as readable_path:
+    actual_archive_hash = sidecar[0].lower()
+    with _archive_for_reading(archive_path, actual_archive_hash) as readable_path:
         try:
             archive = tarfile.open(readable_path, "r:gz")
         except (tarfile.TarError, OSError) as exc:
@@ -263,7 +251,7 @@ def verify_backup_archive(archive_path: str) -> dict:
                 except FileNotFoundError:
                     pass
 
-            return {
+            verification = {
                 "archive": archive_path,
                 "sha256": actual_archive_hash,
                 "manifest": manifest,
@@ -271,6 +259,14 @@ def verify_backup_archive(archive_path: str) -> dict:
                 "payload_bytes": total_bytes,
                 "sqlite_integrity": "ok",
             }
+
+            yield verification, archive, members, root
+
+
+def verify_backup_archive(archive_path: str) -> dict:
+    """Verify ciphertext hash, authenticated archive envelope and SQLite snapshot."""
+    with _verified_archive(archive_path) as (verification, _, _, _):
+        return verification
 
 
 def _write_sha256_sidecar(archive_path: str, digest: str) -> str:
@@ -305,70 +301,67 @@ def restore_backup_archive(archive_path: str, destination_dir: str) -> dict:
     This function never starts a worker, dispatcher, bot application or network
     integration. Pending/UNKNOWN/outbox records remain inert database content.
     """
-    verification = verify_backup_archive(archive_path)
-    destination_dir = os.path.abspath(os.path.expanduser(destination_dir))
-    production_db_dir = os.path.dirname(os.path.abspath(DB_PATH))
-    configured_backup_dir = os.path.abspath(BACKUP_DIR)
-
-    if os.path.islink(destination_dir):
+    destination = Path(os.path.abspath(os.path.expanduser(destination_dir)))
+    for path, label in ((Path(DB_PATH).absolute().parent, "production database"),
+                        (Path(BACKUP_DIR).absolute(), "backup")):
+        if _is_path_overlap(destination, path):
+            raise ValueError(f"Restore destination overlaps the configured {label} directory")
+    if destination.is_symlink():
         raise ValueError("Restore destination cannot be a symlink")
-    if _is_path_overlap(destination_dir, production_db_dir):
-        raise ValueError("Restore destination overlaps the configured production database directory")
-    if _is_path_overlap(destination_dir, configured_backup_dir):
-        raise ValueError("Restore destination overlaps the configured backup directory")
+    destination_existed = destination.is_dir()
+    if destination.exists() and (not destination_existed or any(destination.iterdir())):
+        raise ValueError("Restore destination must be a new or empty directory")
 
-    destination_existed = os.path.isdir(destination_dir)
-    if os.path.exists(destination_dir):
-        if not destination_existed or os.listdir(destination_dir):
-            raise ValueError("Restore destination must be a new or empty directory")
-    else:
-        os.makedirs(destination_dir, exist_ok=False)
+    with _verified_archive(archive_path) as (verification, archive, members, root):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".hst_restore_", dir=destination.parent) as temporary:
+            stage = Path(temporary)
+            for member in members:
+                target = stage.joinpath(*_safe_member_name(member.name).parts)
+                if member.isdir():
+                    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    continue
+                # Tar permits omitted directory members. The staging root remains private.
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise ValueError(f"Cannot extract archive member: {member.name}")
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with source, os.fdopen(fd, "wb") as stream:
+                    shutil.copyfileobj(source, stream)
 
-    restored_root = None
-    try:
-        with _archive_for_reading(archive_path) as readable_path:
-            with tarfile.open(readable_path, "r:gz") as archive:
-                members, root = _archive_members(archive)
-                for member in members:
-                    safe_path = _safe_member_name(member.name)
-                    target_path = os.path.realpath(
-                        os.path.join(destination_dir, *safe_path.parts)
-                    )
-                    if not _is_path_overlap(target_path, destination_dir) or target_path == destination_dir:
-                        raise ValueError(f"Archive path escapes restore destination: {member.name}")
-                    if member.isdir():
-                        os.makedirs(target_path, exist_ok=True)
-                        continue
-                    os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                    source = archive.extractfile(member)
-                    if source is None:
-                        raise ValueError(f"Cannot extract archive member: {member.name}")
-                    with source, open(target_path, "xb") as target:
-                        shutil.copyfileobj(source, target)
+            restored = stage / root
+            _sqlite_integrity_check(str(restored / "agent_bot.db"))
+            # mkdir(parents=True) can assign default permissions to implicit parents.
+            for folder, dirs, _ in os.walk(restored):
+                for child in dirs:
+                    (Path(folder) / child).chmod(0o700)
+            restored.chmod(0o700)
 
-        restored_root = os.path.join(destination_dir, root)
-        restored_db = os.path.join(restored_root, "agent_bot.db")
-        if not os.path.isfile(restored_db):
-            raise ValueError("Restored SQLite database is missing")
-        _sqlite_integrity_check(restored_db)
-        return {
-            "status": "restored",
-            "destination": restored_root,
-            "sha256": verification["sha256"],
-            "sqlite_integrity": "ok",
-            "file_count": verification["file_count"],
-            "workers_started": 0,
-            "network_calls": 0,
-        }
-    except Exception:
-        if restored_root and os.path.isdir(restored_root):
-            shutil.rmtree(restored_root, ignore_errors=True)
-        if not destination_existed and os.path.isdir(destination_dir):
+            if destination_existed:
+                if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
+                    raise ValueError("Restore destination changed during extraction")
+            else:
+                destination.mkdir(mode=0o700)
             try:
-                os.rmdir(destination_dir)
+                restored.rename(destination / root)
             except OSError:
-                pass
-        raise
+                if not destination_existed:
+                    try:
+                        destination.rmdir()
+                    except OSError:
+                        pass
+                raise
+
+    return {
+        "status": "restored",
+        "destination": str(destination / root),
+        "sha256": verification["sha256"],
+        "sqlite_integrity": "ok",
+        "file_count": verification["file_count"],
+        "workers_started": 0,
+        "network_calls": 0,
+    }
 
 
 def prune_old_backups(backup_dir: str | None = None, keep: int = DEFAULT_RETENTION) -> list[str]:

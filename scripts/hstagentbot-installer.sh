@@ -217,6 +217,17 @@ verify_existing_checkout_is_safe() {
     dirty="$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no)"
     [[ -z "$dirty" ]] || die "Tracked files are modified; commit or restore them before updating"
 }
+stop_installed_service() {
+    # The old workers must release the DB before the financial snapshot begins.
+    local unit_load
+    unit_load="$(systemctl show "$SERVICE_NAME.service" --property=LoadState --value)" ||
+        [[ "$unit_load" == "not-found" ]] || die "Cannot check service state before cutover"
+    case "$unit_load" in
+        not-found) ;;
+        loaded|masked) systemctl stop "$SERVICE_NAME.service" || die "Cannot stop service before cutover" ;;
+        *) die "Unknown service state before cutover: $unit_load" ;;
+    esac
+}
 checkout_source() {
     step 2 "Resolve source checkout and pin actual Git objects"
     check_install_path
@@ -227,9 +238,11 @@ checkout_source() {
             confirm "Update clean checkout to '$REPO_REF'?" || die "Update was not approved"
         fi
         git -C "$INSTALL_DIR" fetch --prune origin "$REPO_REF"
+        stop_installed_service
         git -C "$INSTALL_DIR" checkout --detach --force FETCH_HEAD
         git -C "$INSTALL_DIR" reset --hard FETCH_HEAD
     else
+        stop_installed_service
         FRESH_INSTALL=1
         install -d -m 0755 "$(dirname "$INSTALL_DIR")"
         git clone --no-checkout "$REPO_URL" "$INSTALL_DIR"
@@ -535,33 +548,23 @@ resolve_database_path() {
 }
 backup_existing_database() {
     step 9 "Back up existing SQLite database, apply migrations and seed v5.2"
-    local db_path backup_file
+    local db_path
     db_path="$(resolve_database_path)"
     if [[ -f "$db_path" ]]; then
-        install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$INSTALL_DIR/backups"
-        backup_file="$INSTALL_DIR/backups/pre-migration-$(date -u +%Y%m%dT%H%M%SZ).sqlite3"
         (
             cd "$INSTALL_DIR"
-            DB_PATH="$db_path" BACKUP_FILE="$backup_file" "$VENV_DIR/bin/python" - <<'PY'
-import os
-import sqlite3
-import database
+            DB_PATH="$db_path" "$VENV_DIR/bin/python" - <<'PYBACKUP'
+from pathlib import Path
+import backup
 
-source = sqlite3.connect(database.DB_PATH, timeout=30)
-target = sqlite3.connect(os.environ["BACKUP_FILE"])
-try:
-    source.backup(target)
-    if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-        raise SystemExit("Online backup integrity_check failed")
-    target.commit()
-finally:
-    target.close()
-    source.close()
-os.chmod(os.environ["BACKUP_FILE"], 0o600)
-print("Online SQLite Backup API snapshot created")
-PY
+result = backup.run_backup(
+    source_db=backup.DB_PATH, backup_dir=Path(backup.BACKUP_DIR) / "pre-migration", upload=False,
+)
+if not result["encrypted"] or not result["verified"]:
+    raise SystemExit("Pre-migration backup must be encrypted and verified")
+print("Verified encrypted pre-migration backup created:", result["archive"])
+PYBACKUP
         )
-        chown "$SERVICE_USER:$SERVICE_GROUP" "$backup_file"
     else
         log "No existing DB; first-time initialization"
     fi
@@ -638,11 +641,20 @@ UNIT
     systemctl enable "$SERVICE_NAME.service"
 }
 apply_permissions() {
-    # All application source remains root-owned. Do not chmod venv files to 0644:
-    # pip console scripts and a copied Python interpreter must keep execute bits.
-    chown -R root:root "$INSTALL_DIR"
-    find "$INSTALL_DIR" -type d -exec chmod 0755 {} +
-    find "$INSTALL_DIR" -path "$VENV_DIR" -prune -o -type f -exec chmod 0644 {} +
+    # Adjust tracked source only. Configuration, runtime files and snapshots
+    # keep their private modes throughout the installer.
+    (
+        cd "$INSTALL_DIR"
+        git ls-tree -rdz --name-only HEAD |
+            xargs -0 -r chmod 0755 --
+        git ls-files -z |
+            while IFS= read -r -d '' tracked; do
+                if [[ -f "$tracked" && ! -L "$tracked" ]]; then
+                    printf '%s\0' "$tracked"
+                fi
+            done |
+            xargs -0 -r bash -ec 'chown --no-dereference root:root -- "$@"; chmod u=rwX,go=rX -- "$@"' _
+    )
     chmod 0755 "$INSTALL_DIR/scripts/hstagentbot-installer.sh"
     chown -R root:root "$VENV_DIR"
     find "$VENV_DIR" -type d -exec chmod 0755 {} +
@@ -655,8 +667,8 @@ apply_permissions() {
     for dir in data backups logs; do
         install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$INSTALL_DIR/$dir"
         chown -R "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/$dir"
-        find "$INSTALL_DIR/$dir" -type d -exec chmod 0750 {} +
-        find "$INSTALL_DIR/$dir" -type f -exec chmod 0640 {} +
+        find "$INSTALL_DIR/$dir" -type d -exec chmod o-rwx,g-w {} +
+        find "$INSTALL_DIR/$dir" -type f -exec chmod o-rwx,g-wx {} +
     done
     if [[ -f "$INSTALL_DIR/.env" ]]; then
         chown root:"$SERVICE_GROUP" "$INSTALL_DIR/.env"
@@ -723,15 +735,6 @@ main() {
     configure_environment
     prepare_runtime_paths
     run_project_tests
-    # The old workers must release the DB before the financial snapshot begins.
-    local unit_load
-    unit_load="$(systemctl show "$SERVICE_NAME.service" --property=LoadState --value)" ||
-        [[ "$unit_load" == "not-found" ]] || die "Cannot check service state before cutover"
-    case "$unit_load" in
-        not-found) ;;
-        loaded|masked) systemctl stop "$SERVICE_NAME.service" || die "Cannot stop service before cutover" ;;
-        *) die "Unknown service state before cutover: $unit_load" ;;
-    esac
     backup_existing_database
     set_env_value V52_UI_ENABLED "1" "$INSTALL_DIR/.env"
     step 10 "Apply ownership, install hardened systemd unit, and start service"

@@ -106,10 +106,11 @@ def test_cutover_failure_keeps_rollout_off_and_prevents_restart(tmp_path):
     source = _installer_text().rsplit('parse_args "$@"', 1)[0]
     stubs = """
 for action in print_banner require_root setup_logging_and_lock check_supported_os install_system_dependencies \
-    prompt_install_paths checkout_source verify_source_contract ensure_service_account configure_environment \
+    prompt_install_paths verify_source_contract ensure_service_account configure_environment \
     prepare_runtime_paths run_project_tests apply_permissions write_systemd_unit write_install_report print_summary sleep; do
     eval "$action() { :; }"
 done
+checkout_source() { stop_installed_service; echo CHECKOUT; }
 backup_existing_database() { echo CUTOVER; return "$CUTOVER_RC"; }
 set_env_value() { echo "env $1 $2"; }
 systemctl() { if [[ $1 == show ]]; then echo loaded; else echo "systemctl $*"; fi; }
@@ -119,8 +120,96 @@ main
         run = subprocess.run(["bash", "-c", f"CUTOVER_RC={code}\n" + source + stubs],
                              cwd=tmp_path, text=True, capture_output=True)
         assert run.returncode == code
-        assert run.stdout.index("systemctl stop") < run.stdout.index("CUTOVER")
+        assert run.stdout.index("systemctl stop") < run.stdout.index("CHECKOUT") < run.stdout.index("CUTOVER")
         if code:
             assert "systemctl restart" not in run.stdout and "env V52_UI_ENABLED 1" not in run.stdout
         else:
             assert run.stdout.index("CUTOVER") < run.stdout.index("env V52_UI_ENABLED 1") < run.stdout.index("systemctl restart")
+
+
+def test_existing_checkout_stops_service_before_writing_source(tmp_path):
+    source = _installer_text().rsplit('parse_args "$@"', 1)[0]
+    stubs = """
+check_install_path() { :; }
+verify_existing_checkout_is_safe() { :; }
+git() {
+    case "$3" in
+        rev-parse) echo "fixture-commit" ;;
+        checkout) echo CHECKOUT ;;
+        reset) echo RESET ;;
+    esac
+}
+systemctl() {
+    if [[ $1 == show ]]; then echo loaded; else echo STOP; return "$STOP_RC"; fi
+}
+checkout_source
+"""
+    for code in (1, 0):
+        run = subprocess.run(
+            ["bash", "-c", source + f'\nINSTALL_DIR="$PWD"\nUPDATE_APPROVED=1\nSTOP_RC={code}\n' + stubs],
+            cwd=tmp_path, text=True, capture_output=True,
+        )
+        assert run.returncode == code
+        if code:
+            assert "CHECKOUT" not in run.stdout and "RESET" not in run.stdout
+        else:
+            assert run.stdout.index("STOP") < run.stdout.index("CHECKOUT") < run.stdout.index("RESET")
+
+
+def test_pre_migration_backup_uses_verified_encrypted_offline_archive(tmp_path, monkeypatch):
+    import base64
+    import os
+    import sqlite3
+    import sys
+
+    db = tmp_path / "source.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE fixture (value TEXT)")
+        conn.execute("INSERT INTO fixture VALUES ('secret rehearsal row')")
+    archives = tmp_path / "archives"
+    monkeypatch.setenv("DB_PATH", str(db))
+    monkeypatch.setenv("BACKUP_DIR", str(archives))
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", base64.urlsafe_b64encode(bytes(range(32))).decode())
+    code = re.search(r"<<'PYBACKUP'\n(.*?)\nPYBACKUP", _installer_text(), re.DOTALL).group(1)
+    run = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=os.environ.copy(),
+                         text=True, capture_output=True)
+    assert run.returncode == 0, run.stderr
+    files = list((archives / "pre-migration").iterdir())
+    assert len(files) == 2 and any(path.name.endswith(".sha256") for path in files)
+    assert all(b"secret rehearsal row" not in path.read_bytes() for path in files)
+    assert not list(archives.rglob("*.sqlite3"))
+
+
+def test_install_permissions_keep_private_data_and_archives_private(tmp_path):
+    from stat import S_IMODE
+
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    for directory in ("data", "backups", "logs", ".venv", "scripts"):
+        (repo / directory).mkdir(mode=0o750)
+    script = repo / "scripts" / "hstagentbot-installer.sh"
+    script.write_text("# tracked source")
+    for name in (".env", "data/agent_bot.db", "backups/fixture.enc", "custom.sqlite3"):
+        path = repo / name
+        path.touch(mode=0o600)
+    for args in (["init", "-q"], ["add", "scripts"],
+                 ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"]):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    # The CI account has no reason to change ownership, but chmod is exercised for real.
+    for name in ("chown", "install"):
+        stub = fake_bin / name
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    source = _installer_text().rsplit('parse_args "$@"', 1)[0]
+    env = {**__import__("os").environ, "PATH": f"{fake_bin}:{__import__('os').environ['PATH']}"}
+    run = subprocess.run(
+        ["bash", "-c", source + '\nINSTALL_DIR="$PWD"\nVENV_DIR="$PWD/.venv"\napply_permissions'],
+        cwd=repo, env=env, text=True, capture_output=True,
+    )
+    assert run.returncode == 0, run.stderr
+    assert S_IMODE(script.stat().st_mode) == 0o755
+    assert S_IMODE((repo / ".env").stat().st_mode) == 0o640
+    for name in ("data/agent_bot.db", "backups/fixture.enc", "custom.sqlite3"):
+        assert S_IMODE((repo / name).stat().st_mode) == 0o600

@@ -5,6 +5,9 @@ import os
 import socket
 import sqlite3
 import tarfile
+from pathlib import Path
+
+import pytest
 
 import backup
 import crypto_store
@@ -114,3 +117,51 @@ def test_unknown_not_replayed_on_restore(tmp_path, monkeypatch):
         raise AssertionError("path traversal must be rejected")
     assert not malicious_destination.exists()
     assert not (tmp_path / "escaped.txt").exists()
+
+
+def test_restore_uses_one_verified_copy_and_private_modes(tmp_path, monkeypatch):
+    from stat import S_IMODE
+
+    _, _, archive = _prepare(tmp_path, monkeypatch)
+    read_bytes = Path.read_bytes
+    reads = []
+
+    def count_archive_reads(path):
+        if path == Path(archive):
+            reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", count_archive_reads)
+    previous_umask = os.umask(0)
+    try:
+        root = Path(backup.restore_backup_archive(archive, str(tmp_path / "output"))["destination"])
+    finally:
+        os.umask(previous_umask)
+    assert reads == [Path(archive)]
+    for path in (root, *root.rglob("*")):
+        assert S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_restore_removes_incomplete_output_on_copy_error(tmp_path, monkeypatch, existing):
+    _, _, archive = _prepare(tmp_path, monkeypatch)
+    destination = tmp_path / "restored"
+    if existing:
+        destination.mkdir()
+    original = backup.shutil.copyfileobj
+    calls = 0
+
+    def interrupted_copy(source, target, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            target.write(source.read(32))
+            raise OSError("fixture interrupted copy")
+        return original(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(backup.shutil, "copyfileobj", interrupted_copy)
+    with pytest.raises(OSError, match="interrupted copy"):
+        backup.restore_backup_archive(archive, str(destination))
+    assert destination.exists() is existing
+    assert not list(destination.glob("*"))
+    assert not list(tmp_path.glob(".hst_restore_*"))
