@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import html
 import io
+import json
 import re
 import time
 from collections.abc import Mapping
@@ -626,7 +627,7 @@ def update_client_sub_id(identifier: str, new_sub_id: str, *, account_ref=None, 
                 or int(proof["actor_tg_id"]) != int(actor_tg_id)
                 or int(proof["bot_id"]) != int(bot_id)
                 or str(proof["kind"]).casefold() not in {"subscription_id", "subscription_reset", "reset_sub"}
-                or str(proof["state"]) not in {"prepared", "dispatching"}):
+                or str(proof["state"]) not in {"prepared", "dispatching", "succeeded", "definite_failure"}):
             return None, "EVIDENCE_REQUIRED: operation confirmation does not match the account", ""
         from crypto_store import decrypt_secret
         sealed = json.loads(decrypt_secret(str(proof["request_cipher"]), "hstagent/columns/v1"))
@@ -671,56 +672,53 @@ def _operation_matches(binding: Mapping[str, Any], operation_id: str, *kinds: st
     return bool(
         row and int(row["account_id"] or 0) == int(binding["id"])
         and int(row["panel_id"]) == int(binding["panel_id"])
-        and str(row["state"]) in {"prepared", "dispatching"}
+        and str(row["state"]) in {"prepared", "dispatching", "succeeded", "definite_failure"}
         and (not kinds or str(row["kind"]).casefold() in {item.casefold() for item in kinds})
     )
 
 
 def _dispatch_operation(binding: Mapping[str, Any], operation_id: str, dispatcher):
-    """Claim and record a prepared mutation through the durable operation worker."""
+    """Send once and finalize only the durable result of this generation."""
     from operation_worker import claim_prepared, dispatch_claimed
-    from v52_models import MutationResult as LedgerMutationResult
+    from panel_compat_recovery import STAGE, normalize_result, payment_bound, recover_recorded
+    from panel_effects import account_binding
+    from v52_models import MutationResult
 
+    operation_id = str(operation_id)
+    account_id, panel_id = int(binding["id"]), int(binding["panel_id"])
     db = _database()
     with db.get_db() as conn:
-        claim = claim_prepared(conn, operation_id=str(operation_id))
-        if not isinstance(claim, Mapping) or claim.get("state") != "claimed":
-            return {
-                "dispatch_outcome": "unknown",
-                "operation_state": str(claim.get("state", "unknown")) if isinstance(claim, Mapping) else "not_claimed",
-            }
-
-        def _safe_dispatch(request_payload):
-            if (int(request_payload.get("account_id") or 0) != int(binding["id"])
-                    or int(request_payload.get("panel_id") or 0) != int(binding["panel_id"])):
-                return LedgerMutationResult(
-                    "unknown", evidence={"reason": "canonical_scope_mismatch"}
-                )
-            try:
-                adapter_result = dispatcher(request_payload, claim.get("expected_effect") or {})
-                state = getattr(adapter_result, "state", "unknown")
-                if state not in {"success", "definite_failure", "unknown"}:
-                    state = "unknown"
-                return LedgerMutationResult(
-                    state,
-                    evidence={"adapter_outcome": state, "stage": "canonical_adapter_dispatch"},
-                )
-            except Exception as exc:
-                return LedgerMutationResult(
-                    "unknown", evidence={"reason": "adapter_dispatch_exception",
-                                         "exception_type": type(exc).__name__},
-                )
-
+        state = conn.execute("SELECT * FROM panel_operations WHERE operation_id=? AND account_id=? AND panel_id=?",
+                             (operation_id, account_id, panel_id)).fetchone()
+        if state is None:
+            return {"dispatch_outcome": "unknown", "operation_state": "not_claimed"}
         try:
-            return dispatch_claimed(
-                conn, claim=claim, dispatch=_safe_dispatch,
-            )
+            if state["state"] != "prepared":
+                return recover_recorded(conn, operation_id, now=int(time.time()))
+            version = account_binding(conn, account_id, panel_id)
+            if version is None:
+                return {"dispatch_outcome": "unknown", "operation_state": "prepared"}
+            claim = claim_prepared(conn, operation_id=operation_id, dispatch_origin=STAGE)
+            if not isinstance(claim, Mapping) or claim.get("state") != "claimed":
+                return recover_recorded(conn, operation_id, now=int(time.time()))
+
+            def dispatch(request):
+                if (request.get("account_id"), request.get("panel_id")) != (account_id, panel_id) or (
+                    account_binding(conn, account_id, panel_id) != version
+                ) or not payment_bound(conn, state, before_send=True):
+                    return MutationResult("unknown", {"reason": "canonical_scope_mismatch", "stage": STAGE})
+                expected = claim["expected_effect"]
+                result = dispatcher(request, expected)
+                return normalize_result(result, expected.get("target"), version)
+
+            result = dispatch_claimed(conn, claim=claim, dispatch=dispatch)
+            if result["operation_state"] == "dispatching":
+                return recover_recorded(conn, operation_id, now=int(time.time()))
+            return result
         except Exception as exc:
-            return {
-                "dispatch_outcome": "unknown",
-                "operation_state": "needs_reconciliation",
-                "reason": type(exc).__name__,
-            }
+            latest = conn.execute("SELECT state FROM panel_operations WHERE operation_id=?", (operation_id,)).fetchone()
+            return {"dispatch_outcome": "unknown", "operation_state": latest[0] if latest else "not_claimed",
+                    "reason": type(exc).__name__}
 
 
 def _mutate(identifier: str, method: str, *, account_ref=None, panel_id=None, operation_id=None,
@@ -845,7 +843,11 @@ def allocate_pool_client(identifier: str, gb=None, days=None, *args, account_ref
                 return MutationResult("unknown", {"reason": "allocation_capability_unavailable"})
             allocation = claim(str(operation_id), int(binding["id"]))
             if allocation.state == "found" and allocation.client is not None:
-                return MutationResult("success", {"stage": "manual_pool_claim_readback"})
+                from panel_effects import client_effect
+                effect = client_effect(allocation.client, account_id=int(binding["id"]),
+                                       panel_id=int(binding["panel_id"]), identifier=binding["email"])
+                if effect is not None:
+                    return MutationResult("success", {"stage": "manual_pool_claim_readback"}, effect)
             return MutationResult("unknown", {"stage": "manual_pool_claim",
                                               "lookup_state": str(allocation.state)})
 

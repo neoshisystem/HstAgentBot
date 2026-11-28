@@ -7670,13 +7670,15 @@ async def backup_document_worker(application: Application):
 
 
 async def account_rotation_worker():
-    from rotation_service import process_pending
+    import panel_compat_recovery
+    import rotation_service
 
     while True:
-        try:
-            await asyncio.to_thread(process_pending)
-        except Exception as exc:
-            logger.warning("Account rotation cycle failed: %s", type(exc).__name__)
+        for process in (rotation_service.process_pending, panel_compat_recovery.process_pending):
+            try:
+                await asyncio.to_thread(process)
+            except Exception as exc:
+                logger.warning("Panel operation recovery failed: %s", type(exc).__name__)
         await asyncio.sleep(5)
 
 

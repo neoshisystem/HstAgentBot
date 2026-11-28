@@ -108,6 +108,7 @@ def _expire_dispatch(conn, operation_id, generation, now) -> bool:
 def claim_prepared(
     conn: sqlite3.Connection, *, operation_id: str, now: int | None = None,
     lease_seconds: int = 30, clock: Callable[[], float] | None = None,
+    dispatch_origin: str | None = None,
 ) -> dict[str, Any] | None:
     """Atomically claim PREPARED once; an expired DISPATCHING lease becomes UNKNOWN."""
     operation_id = str(operation_id or "").strip()
@@ -141,7 +142,8 @@ def claim_prepared(
             generation = int(claimed[0])
             conn.execute(
                 "INSERT INTO operation_attempts(operation_id,attempt_no,started_at,finished_at,outcome,evidence_json) "
-                "VALUES(?,?,?,NULL,NULL,NULL)", (operation_id, generation, now)
+                "VALUES(?,?,?,NULL,NULL,?)",
+                (operation_id, generation, now, _json({"stage": dispatch_origin}) if dispatch_origin else None),
             )
             cipher, expected_json = str(row["request_cipher"]), str(row["expected_effect_json"])
             lock_key, lock_token = str(row["lock_key"]), str(row["lock_token"])
