@@ -82,7 +82,7 @@ def _factory():
         db = _database()
         with db.get_db() as conn:
             row = conn.execute(
-                "SELECT account_id,panel_id,kind,state FROM panel_operations WHERE operation_id=?",
+                "SELECT account_id,panel_id,kind,state,request_cipher FROM panel_operations WHERE operation_id=?",
                 (operation_id,),
             ).fetchone()
         if row is None or str(row["state"]) not in {"prepared", "dispatching"}:
@@ -93,6 +93,15 @@ def _factory():
             if account_id is not None and int(account_id) != int(row["account_id"] or 0):
                 return False
             if panel_id is not None and int(panel_id) != int(row["panel_id"]):
+                return False
+        if operation_kind in {'client_create', 'create_client'}:
+            try:
+                from crypto_store import decrypt_secret
+                sealed = json.loads(decrypt_secret(row['request_cipher'], 'hstagent/columns/v1'))
+                params = sealed['request']['params']
+                if not isinstance(candidate, Mapping) or dict(candidate) != params:
+                    return False
+            except Exception:
                 return False
         if operation_kind:
             actual = str(row["kind"]).casefold()
@@ -666,7 +675,7 @@ def _operation_matches(binding: Mapping[str, Any], operation_id: str, *kinds: st
     db = _database()
     with db.get_db() as conn:
         row = conn.execute(
-            "SELECT account_id,panel_id,kind,state FROM panel_operations WHERE operation_id=?",
+            "SELECT account_id,panel_id,kind,state,request_cipher FROM panel_operations WHERE operation_id=?",
             (operation_id,),
         ).fetchone()
     return bool(

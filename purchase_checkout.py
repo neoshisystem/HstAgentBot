@@ -38,6 +38,7 @@ def _scope(conn, actor_id, bot_id, plan_code, panel_id=None):
     )
     choices = [dict(panel) for panel in panels
                if panel["panel_type"].lower().replace("_", "-") in XUI_TYPES
+               and panel["username_strategy"] not in {"pool_preallocated", "custom_username"}
                and can_sell_new(conn, panel_id=panel["id"], plan_code=plan_code,
                                 actor_type="rep" if is_rep else "end_user",
                                 rep_id=user["rep_id"], actor_tier=user["tier"],

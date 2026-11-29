@@ -65,7 +65,7 @@ def purchase_panel(panel, monkeypatch):
     adapter = PurchasePanel(panel.client)
     monkeypatch.setattr("requests.Session", lambda: adapter)
     with database.get_db() as conn:
-        conn.execute("UPDATE panels SET max_clients=3,default_inbound_ids_json='[9]' WHERE id=9")
+        conn.execute("UPDATE panels SET max_clients=3,default_inbound_ids_json='[9]',username_strategy='numeric_id_random' WHERE id=9")
         conn.execute("UPDATE pricing_plans SET panel_scope='all' WHERE plan_code='20gb_30d'")
     return adapter
 

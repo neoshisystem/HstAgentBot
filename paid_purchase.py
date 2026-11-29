@@ -44,7 +44,8 @@ def prepare(conn, order, quote, source, receipt_id, now):
             or len(set(inbounds)) != len(inbounds)):
         raise OperationConflict("purchase has no valid bound panel, terms or capacity reservation")
     op_id = str(uuid.uuid4())
-    email = build_client_email(dict(panel))
+    buyer = conn.execute('SELECT rep_id FROM bot_users WHERE telegram_id=?', (order['actor_tg_id'],)).fetchone()
+    email = build_client_email(dict(panel), conn=conn, rep_id=buyer['rep_id'] if buyer else None)
     account_id = conn.execute(
         "INSERT INTO accounts(account_code,email,enable,panel_id,seller_key) VALUES(?,?,0,?,?)",
         (email, email, panel_id, order["merchant_key"]),

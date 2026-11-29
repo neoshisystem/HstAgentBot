@@ -86,7 +86,8 @@ class ManualPoolRepository:
         else:
             quota_bytes = None
         if used_bytes is not None:
-            used_bytes = _positive(used_bytes, "used_bytes")
+            if type(used_bytes) is not int or used_bytes < 0:
+                raise ValueError("used_bytes must be a non-negative integer")
         if time_mode == "dated":
             expires_at = _positive(expires_at, "expires_at")
         else:

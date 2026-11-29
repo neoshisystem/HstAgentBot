@@ -599,6 +599,21 @@ class FakePanelAdapter:
     async def list_inbounds(self):
         return list(self._inbounds)
 
+    async def list_clients(self):
+        return []
+
+    async def read_created_client(self, spec):
+        from panel_adapters.models import CanonicalClient
+        with database.get_db() as conn:
+            row = conn.execute('SELECT id,panel_id FROM accounts WHERE email=?', (spec['email'],)).fetchone()
+        return CanonicalClient((row['id'],row['panel_id'],spec['email']),True,spec['quota_mode'],
+                               spec['quota_bytes'],0,'dated',spec['expires_at'],None,None,None,
+                               subscription_id='synthetic-subscription', credential_revision=None)
+
+    async def get_client_configs(self, email):
+        from panel_adapters.models import NodeConfig
+        return [NodeConfig('node','Test','vless','vless://synthetic@example.invalid:443')]
+
     async def create_client(self, spec):
         self.specs.append(spec)
         return SimpleNamespace(state=self.state, evidence={"stage": "scripted"})
@@ -771,7 +786,8 @@ def test_purchase_falls_back_to_real_panel_creation_when_the_pool_cannot_serve(s
             "INSERT INTO pricing_plans(plan_code,name,gb,days,user_price,rep_price,is_active) "
             "VALUES('P20-30','۲۰ گیگ ۱ ماهه',20,30,450000,400000,1) "
             "ON CONFLICT(plan_code) DO UPDATE SET is_active=1")
-        conn.execute("UPDATE panels SET default_inbound_ids_json='[7]' WHERE id=1")
+        conn.execute("UPDATE panels SET default_inbound_ids_json='[7]',username_strategy='numeric_id_random' WHERE id=1")
+        conn.execute("UPDATE pricing_plans SET panel_scope='all' WHERE plan_code='P20-30'")
         conn.commit()
 
     adapter = FakePanelAdapter(state="success")

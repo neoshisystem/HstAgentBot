@@ -63,11 +63,12 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
         inbound_ids = provisioning.resolve_inbound_ids(panel)
         if not inbound_ids:
             inbound_ids = await provisioning.discover_inbound_ids(adapter)
-        email = provisioning.build_client_email(panel)
+        email = None
         with database.get_db() as conn:
             outcome = await provisioning.provision_account(
                 adapter, conn,
                 panel=panel, email=email, gb=float(gb), days=int(days),
+                plan_code=plan_code, for_role=for_role,
                 owner_tg_id=int(user.id), actor_tg_id=int(user.id),
                 bot_id=int(getattr(context.bot, "id", 0) or 0),
                 seller_key="root" if rep_id is None else f"rep:{int(rep_id)}",
@@ -89,7 +90,8 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
     state = str(outcome.get("state"))
     if state == "success":
         return {"status": "ok", "state": "success", "dispatched": True,
-                "email": email, "sub_id": None, "data": {},
+                "email": outcome["ticket"]["email"], "account_code": outcome["ticket"]["email"], "sub_id": outcome["ticket"]["sub_id"],
+                "deliverable": outcome["ticket"]["deliverable"], "data": {},
                 "panel_id": int(panel["id"]), "account_id": outcome.get("account_id")}
     if state == "definite_failure":
         return {"status": "failed", "state": "definite_failure", "dispatched": True,
@@ -782,7 +784,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 return
 
             try:
-                code = xui_manager.extract_account_identifier(email) or email
+                code = alloc_res.get("account_code") or xui_manager.extract_account_identifier(email) or email
                 # The panel-provisioning path already persisted the account row
                 # before dispatch; only the pool path needs it created here.
                 if not database.account_exists_for_email(email):
@@ -832,10 +834,13 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 return
 
             sub_url = alloc_res.get("data", {}).get("sub_link") or sub_manager.get_subscription_url(sub_id or "")
+            from telegram.helpers import escape_markdown
+            direct_configs = str(alloc_res.get("deliverable") or "")
             delivered_link = (
                 f"🔗 **لینک اختصاصی شما:**\n{sub_url}\n\n"
                 if sub_url else
-                "⚠️ لینک عمومی سابسکریپشن در تنظیمات سرور تعریف نشده است. برای دریافت لینک با پشتیبانی تماس بگیرید.\n\n"
+                ("🔗 **کانفیگ اتصال:**\n" + escape_markdown(direct_configs, version=1) + "\n\n" if direct_configs else
+                 "⚠️ لینک عمومی سابسکریپشن در تنظیمات سرور تعریف نشده است. برای دریافت لینک با پشتیبانی تماس بگیرید.\n\n")
             )
             deliv_text = (
                 f"🎉 **سرویس شما با موفقیت فعال و متصل شد!**\n\n"

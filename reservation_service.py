@@ -76,6 +76,7 @@ def prepare_activation(
     reservation_lock = f"reservation-activation:{reservation_id}"
     conn.execute("BEGIN IMMEDIATE")
     try:
+        conn.execute("CREATE TABLE IF NOT EXISTS reservation_activation_claims (reservation_id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, account_token TEXT NOT NULL, reservation_token TEXT NOT NULL)")
         timestamp = _timestamp(now)
         conn.execute(
             "DELETE FROM operation_locks WHERE expires_at <= ?",
@@ -126,6 +127,8 @@ def prepare_activation(
             "INSERT INTO operation_locks(lock_key,token,expires_at) VALUES(?,?,?)",
             (reservation_lock, reservation_token, PERSISTENT_LOCK_EXPIRY),
         )
+        conn.execute("INSERT INTO reservation_activation_claims VALUES(?,?,?,?) ON CONFLICT(reservation_id) DO UPDATE SET account_id=excluded.account_id,account_token=excluded.account_token,reservation_token=excluded.reservation_token",
+                     (reservation_id, account_id, account_token, reservation_token))
         conn.commit()
         return {
             "state": "prepared",
@@ -245,6 +248,7 @@ def finish_activation(
             if cursor.rowcount != 1:
                 raise ReservationActivationError("could not release the exact activation lock pair")
 
+        conn.execute('DELETE FROM reservation_activation_claims WHERE reservation_id=?', (reservation_id,))
         conn.commit()
         final_status = "activated" if normalized == "success" else "pending"
         return {

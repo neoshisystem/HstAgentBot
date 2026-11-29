@@ -179,6 +179,17 @@ def reconcile_operation(
     else:
         return unknown("invalid_lookup_result")
 
+    kind = row['kind'] if 'kind' in row.keys() else None
+    native_observation = observation
+    if kind == 'create_client' and proof is None:
+        # A matching quota/time alone cannot prove that the sealed candidate
+        # credentials were applied to this newly created identity.
+        from panel_adapters.xui_openapi import XUIOpenAPIAdapter
+        credentials = params.get('credentials')
+        if (not isinstance(credentials, Mapping) or not isinstance(observation, CanonicalClient)
+                or not observation.subscription_id
+                or observation.credential_revision != XUIOpenAPIAdapter._credential_revision(credentials)):
+            return unknown('created_candidate_credentials_unverified')
     if isinstance(observation, CanonicalClient):
         if "account_id" in row.keys() and version is None:
             return unknown("client_binding_unavailable")
@@ -205,10 +216,13 @@ def reconcile_operation(
                 evidence={"not_applied_proven": True, "proof": "adapter_attested_nonapplication",
                           "reconciliation_state": "not_applied_proven"},
             )
+        mapping = account_projection(matched, observation)
+        if kind == 'create_client' and isinstance(native_observation, CanonicalClient):
+            mapping['sub_id'] = native_observation.subscription_id
         return finalize_success(
             conn, operation_id=operation_id, generation=generation, now=now,
             evidence={"outcome": "success", "reconciliation_state": "applied", "expected_effect": matched},
-            account_mapping=account_projection(matched, observation),
+            account_mapping=mapping,
         )
 
 

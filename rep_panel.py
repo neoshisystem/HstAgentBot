@@ -425,10 +425,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         scope_for_alloc = rep.get("scope_filter") or "all"
 
         try:
-            alloc_res = await asyncio.to_thread(
-                xui_manager.allocate_pool_client, gb, days,
-                comment=cust_name, scope=scope_for_alloc
-            )
+            from legacy_rep_issuance import issue
+            alloc_res = await issue(user, context, intent_id=intent_id, rep_id=rep['id'],
+                                    gb=gb, days=days, comment=cust_name, plan_code=intent['plan_code'])
         except Exception:
             logger.exception("Representative allocation outcome is unknown for rep %s", rep["id"])
             try:
@@ -459,8 +458,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
             sub_id = alloc_res.get("sub_id")
             try:
-                code = xui_manager.extract_account_identifier(email) or email
-                database.upsert_account_record(
+                code = alloc_res.get("account_code") or xui_manager.extract_account_identifier(email) or email
+                if not alloc_res.get("account_id"):
+                    database.upsert_account_record(
                     rep_id=rep["id"], email=email, account_code=code,
                     customer_name=cust_name, sub_id=sub_id, enable=1,
                     total_gb=gb, expiry_time=alloc_res.get("data", {}).get("expiry_time", 0)
@@ -500,6 +500,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 return
 
             deliv_text = alloc_res.get("deliverable", "")
+            if alloc_res.get('account_id'):
+                from telegram.helpers import escape_markdown
+                deliv_text = escape_markdown(deliv_text, version=1)
             deliv_text += (
                 f"\n\n🧾 **فاکتور:** `{amount:,} تومان`"
                 f" | **مانده بدهی جدید:** `{new_bal:,} تومان`"

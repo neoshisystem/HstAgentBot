@@ -126,6 +126,11 @@ def reserve_capacity(
             "WHERE panel_id=? AND state='active' AND account_id IS NULL",
             (panel_id,),
         ).fetchone()[0])
+        if "panel_id" in {r[1] for r in conn.execute("PRAGMA table_info(panel_operations)")}:
+            inflight += int(conn.execute(
+            "SELECT COUNT(*) FROM panel_operations WHERE panel_id=? AND kind='create_client' "
+            "AND state IN ('prepared','dispatching','needs_reconciliation')", (panel_id,),
+        ).fetchone()[0])
         if limit > 0 and snapshot_count + inflight >= limit:
             raise CapacityFull("panel capacity is full")
 

@@ -1835,6 +1835,18 @@ def resolve_reservation_activation(
         ).fetchone()
         if not lock:
             raise ValueError("No active activation lock exists for this reservation")
+        claim = None
+        if cur.execute("SELECT 1 FROM sqlite_master WHERE name='reservation_activation_claims'").fetchone():
+            claim = cur.execute('SELECT * FROM reservation_activation_claims WHERE reservation_id=?', (res_id,)).fetchone()
+        if claim is not None:
+            owned_account = cur.execute('SELECT token FROM operation_locks WHERE lock_key=?',
+                                        (f"account:{claim['account_id']}",)).fetchone()
+            if (str(lock['token']) != claim['reservation_token'] or owned_account is None
+                    or str(owned_account['token']) != claim['account_token']):
+                raise ValueError('Activation lock ownership changed; reconciliation cannot release another operation')
+        elif reservation.get('account_id') and cur.execute('SELECT 1 FROM operation_locks WHERE lock_key=?',
+                                                         (f"account:{reservation['account_id']}",)).fetchone():
+            raise ValueError('Legacy account lock has no ownership proof')
         if choice == "NOT_APPLIED" and reservation["status"] == "activated":
             raise ValueError("Reservation is already marked activated; NOT_APPLIED would contradict local state")
 
@@ -1854,6 +1866,12 @@ def resolve_reservation_activation(
         if cur.rowcount != 1:
             raise RuntimeError("Could not consume exact reservation activation lock")
 
+        if claim is not None:
+            cur.execute('DELETE FROM operation_locks WHERE lock_key=? AND token=?',
+                        (f"account:{claim['account_id']}", claim['account_token']))
+            if cur.rowcount != 1:
+                raise RuntimeError('Could not release owned account activation lock')
+            cur.execute('DELETE FROM reservation_activation_claims WHERE reservation_id=?', (res_id,))
         final_status = "activated" if choice == "APPLIED" else "pending"
         _insert_audit(
             cur, reservation.get("rep_id"), reservation["account_code"], reservation["email"],
