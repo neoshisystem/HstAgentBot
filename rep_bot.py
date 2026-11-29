@@ -4716,19 +4716,20 @@ async def _apply_registration_gate(
     if _is_privileged_actor(user.id, base_rep if base_rep is not None else rep):
         return False
     bot_id = _bot_id_of(context)
-    rep_id = rep.get("id") if isinstance(rep, dict) else None
-    invite_code = registration_service.parse_start_payload(getattr(context, "args", None))
+    rep_id = None
     typed_code = context.user_data.pop("referral_pending_code", "")
     try:
+        from operation_service import _atomic
+        invite_code = registration_service.parse_start_payload(getattr(context, "args", None))
         database.ensure_bot_user(user.id, user.username or "", user.full_name or "", role="end_user")
-        with database.get_db() as conn:
+        with database.get_db() as conn, _atomic(conn):
+            rep_id = registration_service.registration_tenant(conn, bot_id)
             result = registration_service.register(
                 conn, user_id=user.id, username=user.username or "",
                 full_name=user.full_name or "", bot_id=bot_id or None,
                 rep_id=rep_id, invite_code=invite_code or None,
                 typed_code=typed_code or None, now=int(time.time()),
             )
-            conn.commit()
     except registration_service.RegistrationError:
         text, markup = registration_ui.build_registration_waiting_page(
             registration_service.STATUS_AWAITING_REFERRAL)
@@ -4750,7 +4751,7 @@ async def _apply_registration_gate(
         return False
     if status == registration_service.STATUS_PENDING and result.get("changed"):
         row = database.get_bot_user_by_tg_id(user.id) or {}
-        await _notify_registration_owner(update, context, row, rep_id)
+        await _notify_registration_owner(update, context, row, result.get("rep_id", rep_id))
     if status == registration_service.STATUS_REJECTED:
         text, markup = registration_ui.build_registration_rejected_page()
     else:
@@ -4761,133 +4762,123 @@ async def _apply_registration_gate(
 
 
 async def _handle_registration_admin(update, context, *, scope: str, action: str, sub_action: str) -> bool:
-    """Shared registration-policy and approval-queue handler for admin and rep.
-
-    One implementation serves both entry points so a representative's bot can
-    never diverge from the root behaviour, and the tenant scope is what decides
-    which queue is read and written.
-    """
+    """Render tenant policy and decide only authorized, current queue entries."""
+    import confirmation_service
+    import registration_queue
     import registration_service
     import registration_ui
+    from operation_service import _atomic
 
     query = update.callback_query
     user = update.effective_user
-    prefix = "admin" if scope == "admin" else "rep"
     rep_id = None
     if scope == "rep":
         active_rep = _resolve_persona_rep(user)
         rep_id = active_rep.get("id") if isinstance(active_rep, dict) else None
-        if rep_id is None:
-            await query.answer("⛔️ میزکار نمایندگی برای حساب شما فعال نیست.", show_alert=True)
-            return True
     bot_id = _bot_id_of(context) or None
-
-    def _read_policy():
+    identity = dict(actor_id=user.id, bot_id=bot_id, scope=scope, rep_id=rep_id)
+    try:
+        if update.effective_chat.type != "private":
+            raise registration_service.RegistrationError("این عملیات فقط در گفتگوی خصوصی مجاز است.")
         with database.get_db() as conn:
-            mode = registration_service.resolve_mode(conn, bot_id=bot_id, rep_id=rep_id)
-            pending = registration_service.pending_count(conn, bot_id=bot_id, rep_id=rep_id)
-        requires = str(database.get_setting(
-            "referral_requires_approval", "0")).strip().lower() in {"1", "true", "yes", "on", "enabled"}
-        return mode, requires, pending
+            registration_queue.authorize(conn, **identity)
+    except (registration_service.RegistrationError, TypeError, ValueError):
+        await query.answer("⛔️ دسترسی به این صف مجاز نیست.", show_alert=True)
+        return True
 
-    # ``message_edit.render_page`` keeps this correct on every source message: a
-    # receipt-style photo message cannot be edited as text, and pressing the same
-    # button twice is a normal action whose «Message is not modified» is benign.
-    # A raw ``edit_message_text`` turned both into «❌ خطای غیرمنتظره رخ داد».
     async def _render_settings():
         import message_edit
-        mode, requires, pending = _read_policy()
+        with database.get_db() as conn:
+            mode = registration_service.resolve_mode(conn, bot_id=bot_id, rep_id=rep_id)
+            requires = registration_service.requires_approval(conn, bot_id=bot_id, rep_id=rep_id)
+            pending = registration_service.pending_count(conn, rep_id=rep_id)
         text, markup = registration_ui.build_registration_settings_page(
             mode=mode, requires_approval=requires, pending=pending, scope=scope)
         await message_edit.render_page(
             query, text=text, reply_markup=markup, parse_mode=ParseMode.MARKDOWN)
 
-    async def _render_queue():
+    async def _render_queue(page_number=1):
         import message_edit
+        try:
+            number = int(page_number or 1)
+        except (TypeError, ValueError):
+            number = 1
         with database.get_db() as conn:
-            pending = registration_service.list_pending(conn, bot_id=bot_id, rep_id=rep_id)
-        text, markup = registration_ui.build_pending_registrations_page(pending, scope=scope)
+            pending, number, pages, total, nonce = registration_queue.page(
+                conn, **identity, page_number=number)
+        text, markup = registration_ui.build_pending_registrations_page(
+            pending, scope=scope, page=number, pages=pages, total=total, batch_nonce=nonce)
         await message_edit.render_page(
             query, text=text, reply_markup=markup, parse_mode=ParseMode.MARKDOWN)
+
+    async def _settle_signup(target):
+        try:
+            reward = await runtime_workers.run_in_thread(
+                lambda: registration_service.pay_signup_bonus(target, actor_id=user.id))
+            await _notify_referrer_of_reward(context, reward, target)
+        except Exception as exc:
+            logger.warning("Referral reward remains durable: %s", type(exc).__name__)
 
     if action == "reg_settings":
         await _render_settings()
         await query.answer("سیاست ثبت‌نام")
         return True
 
-    if action == "reg_mode":
+    if action in {"reg_mode", "reg_toggle_approval"}:
         try:
-            with database.get_db() as conn:
-                registration_service.set_mode(
-                    conn, mode=sub_action, bot_id=bot_id, rep_id=rep_id)
-                conn.commit()
-        except registration_service.RegistrationError as exc:
-            await query.answer(f"❌ حالت نامعتبر: {exc}", show_alert=True)
+            with database.get_db() as conn, _atomic(conn):
+                registration_queue.authorize(conn, **identity)
+                if action == "reg_mode":
+                    registration_service.set_mode(conn, mode=sub_action, bot_id=bot_id, rep_id=rep_id)
+                else:
+                    current = registration_service.requires_approval(conn, bot_id=bot_id, rep_id=rep_id)
+                    registration_service.set_requires_approval(conn, not current, bot_id=bot_id, rep_id=rep_id)
+        except registration_service.RegistrationError:
+            await query.answer("❌ ذخیرهٔ سیاست ممکن نشد.", show_alert=True)
             return True
-        await _render_settings()
-        await query.answer("حالت ثبت‌نام ذخیره شد.")
-        return True
-
-    if action == "reg_toggle_approval":
-        current = str(database.get_setting(
-            "referral_requires_approval", "0")).strip().lower() in {"1", "true", "yes", "on", "enabled"}
-        database.set_setting(
-            "referral_requires_approval", "0" if current else "1",
-            actor_id=user.id, actor_name=user.full_name or "Admin")
         await _render_settings()
         await query.answer("تنظیم ذخیره شد.")
         return True
 
     if action == "pending_reg":
-        await _render_queue()
+        await _render_queue(sub_action)
         await query.answer("درخواست‌های عضویت")
         return True
 
     if action == "reg_approve_all":
-        with database.get_db() as conn:
-            pending = registration_service.list_pending(conn, bot_id=bot_id, rep_id=rep_id)
-        changed = 0
-        for item in pending:
-            target = int(item["telegram_id"])
-            try:
-                with database.get_db() as conn:
-                    outcome = registration_service.approve(conn, user_id=target, actor_id=user.id)
-                    conn.commit()
-            except Exception:
-                logger.exception("Bulk approval failed for %s", target)
-                continue
-            if outcome.get("changed"):
-                changed += 1
-                await _notify_registration_decision(context, target, approved=True)
-                registration_service.pay_signup_bonus(
-                    target, actor_id=user.id, actor_name=user.full_name or "Admin")
+        # Old unbound buttons are only a refresh; they cannot approve a fresh query.
+        if not sub_action:
+            await _render_queue()
+            await query.answer("فهرست تازه شد؛ برای تأیید، دکمهٔ همین صفحه را بزنید.")
+            return True
+        try:
+            with database.get_db() as conn:
+                changed = registration_queue.approve_page(conn, **identity, nonce=sub_action)
+        except (registration_service.RegistrationError, confirmation_service.ConfirmationError):
+            await query.answer("فهرست منقضی یا نامعتبر است؛ آن را تازه کنید.", show_alert=True)
+            return True
+        for target in changed:
+            await _settle_signup(target)
+            await _notify_registration_decision(context, target, approved=True)
         await _render_queue()
-        await query.answer(f"✅ {changed} درخواست تایید شد.")
+        await query.answer(f"✅ {len(changed)} درخواست تأیید شد.")
         return True
 
     if action in {"reg_approve", "reg_reject"}:
+        approved = action == "reg_approve"
         try:
-            target = int(str(sub_action))
-        except (TypeError, ValueError):
-            await query.answer("شناسه کاربر نامعتبر است.", show_alert=True)
-            return True
-        approve = action == "reg_approve"
-        try:
+            target = int(sub_action)
             with database.get_db() as conn:
-                decision = (registration_service.approve if approve else registration_service.reject)
-                outcome = decision(conn, user_id=target, actor_id=user.id)
-                conn.commit()
-        except registration_service.RegistrationError as exc:
-            await query.answer(f"❌ تعیین تکلیف انجام نشد: {exc}", show_alert=True)
+                outcome = registration_queue.decide(conn, **identity, user_id=target, approved=approved)
+        except (ValueError, registration_service.RegistrationError):
+            await query.answer("درخواست دیگر در صف مجاز شما نیست؛ فهرست را تازه کنید.", show_alert=True)
             return True
         if outcome.get("changed"):
-            await _notify_registration_decision(context, target, approved=approve)
-            if approve:
-                reward = registration_service.pay_signup_bonus(
-                    target, actor_id=user.id, actor_name=user.full_name or "Admin")
-                await _notify_referrer_of_reward(context, reward, target)
+            if approved:
+                await _settle_signup(target)
+            await _notify_registration_decision(context, target, approved=approved)
         await _render_queue()
-        await query.answer("✅ تایید شد." if approve else "❌ رد شد.")
+        await query.answer("✅ تأیید شد." if approved else "❌ رد شد.")
         return True
     return False
 
@@ -5844,17 +5835,43 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == "end_user" and context.user_data.get("referral_pending"):
         import registration_service
         import registration_ui
-        code = registration_service.normalize_referral_code(msg_text)
-        context.user_data.pop("referral_pending", None)
-        if code:
-            context.user_data["referral_pending_code"] = code
-            await start_cmd(update, context)
-        else:
+        draft = context.user_data.pop("referral_pending", None)
+        valid = (isinstance(draft, dict) and chat.type == "private"
+                 and draft.get("bot_id") == _bot_id_of(context)
+                 and draft.get("actor_id") == user.id and draft.get("chat_id") == chat.id
+                 and isinstance(draft.get("expires_at"), int) and draft["expires_at"] > int(time.time()))
+        if not valid:
+            await update.message.reply_text(
+                "مهلت ورود کد تمام شده است؛ دوباره «ثبت کد معرف» را انتخاب کنید.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("ثبت کد معرف", callback_data="user:referral_code")],
+                    [InlineKeyboardButton("🏠 منوی اصلی", callback_data="user:main")]]))
+            return
+        if msg_text.strip().lower() in {"cancel", "لغو", "انصراف"}:
+            await update.message.reply_text("ورود کد معرف لغو شد.",
+                                            reply_markup=build_actor_navigation_keyboard("end_user"))
+            return
+        try:
+            code = registration_service.normalize_referral_code(msg_text)
+            with database.get_db() as conn:
+                referrer = registration_service.find_referrer_by_code(conn, code)
+            if not referrer or int(referrer["telegram_id"]) == int(user.id):
+                raise registration_service.RegistrationError("invalid referral")
+        except registration_service.RegistrationError:
+            context.user_data["referral_pending"] = draft
             text, markup = registration_ui.build_referral_code_prompt()
             await update.message.reply_text(
                 "❌ کد معرف نامعتبر است.\n\n" + text,
                 parse_mode=ParseMode.MARKDOWN, reply_markup=markup,
             )
+            return
+        context.user_data["referral_pending_code"] = code
+        context.user_data["referral_pending"] = draft
+        await start_cmd(update, context)
+        with database.get_db() as conn:
+            attached = registration_service.referral_of(conn, user.id)
+        if attached:
+            context.user_data.pop("referral_pending", None)
         return
 
     # A live step-by-step wizard owns the next text message. It is consulted before
@@ -7723,9 +7740,11 @@ async def paid_renewal_worker():
     import checkout_promotions
     import paid_goods
     import paid_renewal
+    import referral_reward_pipeline
 
     while True:
-        for process in (paid_renewal.process_pending, paid_goods.process_pending, checkout_promotions.process_pending):
+        for process in (paid_renewal.process_pending, paid_goods.process_pending,
+                        checkout_promotions.process_pending, referral_reward_pipeline.process_pending):
             try:
                 await runtime_workers.run_in_thread(process)
             except Exception as exc:

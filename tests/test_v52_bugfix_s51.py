@@ -403,16 +403,24 @@ def test_signup_bonus_credits_the_referrer_wallet_once(s51):
 
 
 def test_first_purchase_reward_is_paid_once_and_recorded_in_the_ledger(s51):
+    from quote_service import create_quote
     _set_setting("referral_first_purchase_bonus", "5000")
     _set_setting("referral_purchase_reward_percent", "10")
     code = _code_of(REFERRER_TG_ID)
     with database.get_db() as conn:
         reg.register(conn, user_id=JOINER_TG_ID, bot_id=BOT_ID, invite_code=code, now=NOW)
+        quote = create_quote(conn, actor_tg_id=JOINER_TG_ID, bot_id=BOT_ID, merchant_key="root",
+                             purpose="digital_product_buy", amount_toman=450000,
+                             spec={"is_test":False}, price_edges=[], now=NOW)
+        conn.execute("INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,purpose,"
+                     "payment_rail,amount_toman,status,created_at,expires_at) "
+                     "VALUES('order-1',?,?,?,'root','digital_product_buy','wallet',450000,'completed',?,?)",
+                     (quote["quote_id"], JOINER_TG_ID, BOT_ID, NOW, NOW+1800))
         conn.commit()
     first = reg.pay_first_purchase_reward(
         JOINER_TG_ID, order_amount=450000, order_id="order-1", actor_id=ROOT_TG_ID)
     second = reg.pay_first_purchase_reward(
-        JOINER_TG_ID, order_amount=450000, order_id="order-2", actor_id=ROOT_TG_ID)
+        JOINER_TG_ID, order_amount=450000, order_id="order-1", actor_id=ROOT_TG_ID)
     assert first["status"] == "credited"
     assert first["amount_toman"] == 5000 + 45000
     assert second["status"] == "already_paid"
@@ -501,7 +509,8 @@ def test_typed_referral_code_is_captured_before_any_other_handler(s51):
     asyncio.run(rep_bot.start_cmd(update, context))
     assert _status_of(JOINER_TG_ID) == reg.STATUS_AWAITING_REFERRAL
 
-    context.user_data["referral_pending"] = True
+    prompt, _, _ = make_update(data="user:referral_code", user_id=JOINER_TG_ID)
+    asyncio.run(user_portal.handle_user_callbacks(prompt, context))
     update, _query, message = make_update(text=code, user_id=JOINER_TG_ID)
     asyncio.run(rep_bot.handle_message(update, context))
     assert _status_of(JOINER_TG_ID) == reg.STATUS_APPROVED
@@ -531,8 +540,8 @@ def test_rep_scope_approval_never_touches_the_root_queue(s51):
                      rep_id=s51["rep_id"], now=NOW)
         conn.commit()
     import rep_panel
-    update, query, _message = make_update(data=f"rep:reg_approve:{JOINER_TG_ID}")
-    context = make_context()
+    update, query, _message = make_update(data=f"rep:reg_approve:{JOINER_TG_ID}", user_id=ROOT_TG_ID+5)
+    context = make_context(bot=FakeBot(REP_BOT_ID))
     rep_row = database.get_rep_by_id(s51["rep_id"])
     asyncio.run(rep_panel.handle_rep_callbacks(update, context, rep_row))
     assert _status_of(JOINER_TG_ID) == reg.STATUS_APPROVED
@@ -748,6 +757,10 @@ def test_duplicate_identifier_is_refused(s51):
 
 def test_purchase_falls_back_to_real_panel_creation_when_the_pool_cannot_serve(s51, monkeypatch):
     """The end-to-end path: pool rejection -> real create -> delivered service."""
+    _set_setting("referral_first_purchase_bonus", "100")
+    code = _code_of(REFERRER_TG_ID)
+    with database.get_db() as conn:
+        reg.register(conn, user_id=JOINER_TG_ID, bot_id=BOT_ID, invite_code=code)
     database.record_user_payment(JOINER_TG_ID, 500000, "test credit", ROOT_TG_ID, "Root")
     intent_id = database.create_user_action_intent(
         user_id=JOINER_TG_ID, action_type="buy", plan_code="P20-30",
@@ -783,6 +796,7 @@ def test_purchase_falls_back_to_real_panel_creation_when_the_pool_cannot_serve(s
     assert int(created["total"]) == 1
     assert int(succeeded["total"]) == 1
     assert database.get_user_locked_amount(JOINER_TG_ID) == 0
+    assert database.get_user_wallet_balance(REFERRER_TG_ID) == 100
 
 
 def test_adapter_list_inbounds_normalizes_the_panel_response():

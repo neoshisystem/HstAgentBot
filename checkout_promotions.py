@@ -124,6 +124,17 @@ def complete_promotions(conn, order_id, *, now):
     order = conn.execute("SELECT status FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
     if order is None or order[0] != "completed":
         raise PromotionConflict("promotions require actual completed fulfillment")
+    if table_exists(conn, "referral_rewards"):
+        from referral_reward_pipeline import stage_purchase
+        reward_order = conn.execute(
+            "SELECT o.actor_tg_id,o.purpose,q.spec_json FROM payment_orders o "
+            "JOIN quotes q ON q.quote_id=o.quote_id WHERE o.order_id=?", (order_id,)
+        ).fetchone()
+        if reward_order and reward_order[1] in PURPOSES:
+            payload = json.loads(reward_order[2])
+            spec = payload.get("spec", payload)
+            payer = int(spec.get("payer_tg_id", payload.get("payer_tg_id", reward_order[0])))
+            stage_purchase(conn, payer, order_id, actor_id=int(reward_order[0]))
     if table_exists(conn, "first_purchase_claims"):
         conn.execute("UPDATE first_purchase_claims SET state='used' WHERE order_id=? AND state='reserved'", (order_id,))
     coupon = conn.execute("SELECT state FROM coupon_uses WHERE order_id=?", (order_id,)).fetchone() if table_exists(conn, "coupon_uses") else None

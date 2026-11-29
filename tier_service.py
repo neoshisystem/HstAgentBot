@@ -250,7 +250,7 @@ def _test_marker(spec_json: str) -> bool | None:
     return None
 
 
-def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int) -> bool:
+def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int, *, exclude_order_id=None, exclude_legacy_ref=None) -> bool:
     """Return True only when no completed non-test order or legacy debit exists.
 
     All merchants are considered. Malformed or unclassifiable completed-order
@@ -261,13 +261,31 @@ def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int) -> bool:
         raise TypeError("conn must be a sqlite3.Connection")
     actor_tg_id = _positive_id(actor_tg_id, "actor_tg_id")
     try:
+        legacy_filter=""
+        legacy_params=[]
+        has_test_flag = "is_test" in {r[1] for r in conn.execute("PRAGMA table_info(accounts)")}
+        if has_test_flag:
+            legacy_filter += (" AND NOT EXISTS (SELECT 1 FROM accounts a WHERE "
+                              "a.account_code=financial_ledger.account_code AND a.email=financial_ledger.email AND a.is_test=1)")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='referral_legacy_debits'").fetchone():
+            legacy_filter += (" AND NOT EXISTS (SELECT 1 FROM referral_legacy_debits d "
+                              "JOIN user_action_intents i ON i.intent_id=d.intent_id "
+                              "WHERE d.ledger_id=financial_ledger.id AND i.status='refunded')")
+            if has_test_flag:
+                legacy_filter += (" AND NOT EXISTS (SELECT 1 FROM referral_legacy_debits d "
+                                  "JOIN user_action_intents i ON i.intent_id=d.intent_id "
+                                  "JOIN accounts a ON a.account_code=i.account_code AND a.email=i.account_email "
+                                  "WHERE d.ledger_id=financial_ledger.id AND a.is_test=1)")
+            if exclude_legacy_ref is not None:
+                legacy_filter += " AND id NOT IN (SELECT ledger_id FROM referral_legacy_debits WHERE intent_id=?)"
+                legacy_params=[str(exclude_legacy_ref)]
         legacy = conn.execute(
             "SELECT 1 FROM financial_ledger "
             "WHERE amount>0 AND transaction_type='debit' "
             "AND ledger_scope='legacy' AND (COALESCE(account_code,'')<>'' OR COALESCE(plan_code,'')<>'') "
             "AND (user_id=? OR rep_id IN "
-            "(SELECT id FROM representatives WHERE telegram_id=?)) LIMIT 1",
-            (actor_tg_id, actor_tg_id),
+            "(SELECT id FROM representatives WHERE telegram_id=?))"+legacy_filter+" LIMIT 1",
+            (actor_tg_id, actor_tg_id,*legacy_params),
         ).fetchone()
         if legacy is not None:
             return False
@@ -276,11 +294,12 @@ def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int) -> bool:
             "SELECT o.purpose,o.amount_toman,q.spec_json,q.account_id,o.actor_tg_id,o.order_id,o.status "
             "FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
             "WHERE o.status IN ('completed','closed_refunded') AND o.amount_toman>0 "
+            "AND (? IS NULL OR o.order_id<>?) "
             "AND (CASE WHEN json_valid(q.spec_json) THEN COALESCE("
             "json_extract(q.spec_json,'$.spec.payer_tg_id'),json_extract(q.spec_json,'$.payer_tg_id'),o.actor_tg_id) "
             "ELSE o.actor_tg_id END)=? "
             "ORDER BY o.created_at,o.order_id",
-            (actor_tg_id,),
+            (exclude_order_id,exclude_order_id,actor_tg_id),
         )
         for order in orders:
             if str(order["purpose"]) not in _PURCHASE_PURPOSES:

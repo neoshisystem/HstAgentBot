@@ -928,6 +928,8 @@ def init_db():
         ensure_tier_plan_prices_table(conn)
         import checkout_promotions
         checkout_promotions.ensure_schema(conn)
+        import referral_reward_pipeline
+        referral_reward_pipeline.ensure_schema(conn)
         if os.getenv("HSTAGENTBOT_SEED_STAGING_SAMPLES", "").strip().lower() in {
             "1", "true", "yes", "on"
         }:
@@ -1550,49 +1552,36 @@ def account_exists_for_email(email: str) -> bool:
 def credit_referral_reward(
     referrer_user_id: int, referred_user_id: int, reward_type: str, amount_toman: int,
     description: str, *, order_id: str | None = None, actor_id: int = 0,
-    actor_name: str = "ReferralReward",
+    actor_name: str = "ReferralReward", conn=None,
 ) -> dict:
-    """Credit one referral reward to the referrer's wallet and ledger atomically.
-
-    The ``referral_rewards`` row is the idempotency guard: a second call for the
-    same (referrer, referred, reward_type) triple credits nothing and reports
-    ``already_paid``. The wallet credit and the ledger row are written in the same
-    transaction, so a crash cannot pay twice or pay without a ledger entry.
-    """
+    """One Root-program wallet credit and its reward marker in the caller transaction."""
+    from contextlib import nullcontext
+    from operation_service import _atomic
     import registration_service
-
-    amount = int(amount_toman)
-    if amount <= 0:
-        return {"status": "skipped", "reason": "reward_amount_is_zero"}
-    referrer = int(referrer_user_id)
-    referred = int(referred_user_id)
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        if registration_service.reward_already_paid(
-            cur, referrer_user_id=referrer, referred_user_id=referred,
-            reward_type=reward_type,
-        ):
-            return {"status": "already_paid", "amount_toman": amount}
-        new_balance = _credit_user_wallet(
-            cur, referrer, amount, description, int(actor_id), str(actor_name)
-        )
-        ledger = cur.execute(
-            "SELECT id FROM financial_ledger WHERE user_id=? ORDER BY id DESC LIMIT 1",
-            (referrer,),
-        ).fetchone()
-        ledger_id = int(ledger["id"]) if ledger is not None else None
-        recorded = registration_service.record_reward(
-            cur, referrer_user_id=referrer, referred_user_id=referred,
-            reward_type=reward_type, amount_toman=amount, ledger_id=ledger_id,
-            order_id=order_id,
-        )
-        if not recorded:
+    if type(amount_toman) is not int or amount_toman <= 0:
+        return {"status":"skipped","reason":"reward_amount_is_zero"}
+    referrer,referred=int(referrer_user_id),int(referred_user_id)
+    with (get_db() if conn is None else nullcontext(conn)) as db,_atomic(db):
+        prior=db.execute("SELECT amount_toman,ledger_id FROM referral_rewards WHERE referrer_user_id=? AND referred_user_id=? AND reward_type=?",
+                         (referrer,referred,reward_type)).fetchone()
+        if prior:
+            return {"status":"already_paid","amount_toman":int(prior[0]),"ledger_id":prior[1]}
+        columns={r[1] for r in db.execute("PRAGMA table_info(financial_ledger)")}
+        if {"ledger_scope","business_key","edge_id"} <= columns:
+            from financial_service import _wallet_balance, post_entry, _sync_projection_cache
+            ledger_order = order_id if db.execute("SELECT 1 FROM payment_orders WHERE order_id=?", (order_id,)).fetchone() else None
+            balance=_wallet_balance(db,"root",referrer)+amount_toman
+            ledger_id=post_entry(db,rep_id=None,user_id=referrer,transaction_type="credit",amount=amount_toman,
+                balance_after=balance,description=description,actor_id=int(actor_id or referred),
+                business_key=f"referral:{reward_type}:{referrer}:{referred}",merchant_key="root",ledger_scope="wallet",order_id=ledger_order)
+            _sync_projection_cache(db,ledger_scope="wallet",merchant_key="root",user_id=referrer)
+        else:
+            balance=_credit_user_wallet(db.cursor(),referrer,amount_toman,description,int(actor_id),actor_name)
+            ledger_id=db.execute("SELECT id FROM financial_ledger WHERE user_id=? ORDER BY id DESC LIMIT 1",(referrer,)).fetchone()[0]
+        if not registration_service.record_reward(db,referrer_user_id=referrer,referred_user_id=referred,
+                reward_type=reward_type,amount_toman=amount_toman,ledger_id=ledger_id,order_id=order_id):
             raise RuntimeError("referral reward could not be recorded")
-        return {
-            "status": "credited", "amount_toman": amount,
-            "new_balance": new_balance, "ledger_id": ledger_id,
-        }
+        return {"status":"credited","amount_toman":amount_toman,"new_balance":balance,"ledger_id":ledger_id}
 
 
 def list_unresolved_user_action_intents(limit: int = 30, user_id: int | None = None) -> list:
@@ -4043,6 +4032,11 @@ def begin_user_action_intent(
             int(user_id)
         ))
 
+        from referral_reward_pipeline import ensure_schema as ensure_referral_schema
+        ledger_id = cur.lastrowid
+        ensure_referral_schema(conn)
+        cur.execute("INSERT INTO referral_legacy_debits(intent_id,ledger_id) VALUES(?,?)", (key, ledger_id))
+
         lock_token = uuid.uuid4().hex
         cur.execute(
             "INSERT INTO operation_locks (lock_key, token, expires_at) VALUES (?, ?, ?)",
@@ -4086,14 +4080,32 @@ def _verify_user_action_lock(cur, intent_id: str, user_id: int, lock_key: str, t
     return intent
 
 
+def _bind_completed_user_account(cur, intent, user_id, account_code, account_email):
+    """Attach the exact locally-owned delivery before freezing its reward."""
+    if account_code is None and account_email is None:
+        return
+    if not account_code or not account_email:
+        raise ValueError("Both account identifiers are required")
+    account = cur.execute("SELECT owner_tg_id FROM accounts WHERE account_code=? AND email=?",
+                          (str(account_code), str(account_email))).fetchone()
+    if account is None or account[0] != int(user_id):
+        raise ValueError("Completed account is not owned by the intent's user")
+    if intent["account_code"] and (intent["account_code"] != account_code or intent["account_email"] != account_email):
+        raise ValueError("Completed account differs from the frozen intent")
+    cur.execute("UPDATE user_action_intents SET account_code=?,account_email=? WHERE intent_id=? AND user_id=?",
+                (str(account_code),str(account_email),intent["intent_id"],int(user_id)))
+
+
 def complete_user_action_intent(
-    intent_id: str, user_id: int, lock_key: str, token: str, result_note: str = ""
+    intent_id: str, user_id: int, lock_key: str, token: str, result_note: str = "", *,
+    account_code: str | None = None, account_email: str | None = None,
 ) -> bool:
     """Atomically mark a user action successful and release its exact owned lock."""
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        _verify_user_action_lock(cur, intent_id, user_id, lock_key, token)
+        intent = _verify_user_action_lock(cur, intent_id, user_id, lock_key, token)
+        _bind_completed_user_account(cur, intent, user_id, account_code, account_email)
         cur.execute(
             "DELETE FROM operation_locks WHERE lock_key = ? AND token = ?",
             (str(lock_key), str(token))
@@ -4109,11 +4121,14 @@ def complete_user_action_intent(
         """, (str(result_note or "")[:500], str(intent_id), int(user_id)))
         if cur.rowcount != 1:
             raise RuntimeError("Could not finalize the user action intent")
+        from referral_reward_pipeline import stage_purchase
+        stage_purchase(conn, int(user_id), str(intent_id), actor_id=int(user_id))
         return True
 
 
 def mark_user_action_intent_for_reconciliation(
-    intent_id: str, user_id: int, lock_key: str, token: str, result_note: str
+    intent_id: str, user_id: int, lock_key: str, token: str, result_note: str, *,
+    account_code: str | None = None, account_email: str | None = None,
 ) -> bool:
     """Mark an uncertain external outcome without releasing its persistent lock."""
     note = str(result_note or "").strip()
@@ -4122,7 +4137,8 @@ def mark_user_action_intent_for_reconciliation(
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        _verify_user_action_lock(cur, intent_id, user_id, lock_key, token)
+        intent = _verify_user_action_lock(cur, intent_id, user_id, lock_key, token)
+        _bind_completed_user_account(cur, intent, user_id, account_code, account_email)
         cur.execute("""
             UPDATE user_action_intents
             SET status = 'needs_reconciliation', result_note = ?,
@@ -5227,6 +5243,10 @@ def resolve_user_action_intent(
         """, (new_status, note[:500], key))
         if cur.rowcount != 1:
             raise RuntimeError("Could not finalize the user action intent resolution")
+
+        if new_status == "succeeded":
+            from referral_reward_pipeline import stage_purchase
+            stage_purchase(conn, int(intent["user_id"]), key, actor_id=int(actor_id))
 
         _insert_audit(
             cur,

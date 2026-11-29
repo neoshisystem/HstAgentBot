@@ -292,6 +292,9 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
     user = update.effective_user
     chat = update.effective_chat
 
+    # Any navigation leaves the private referral input step, including Cancel.
+    context.user_data.pop("referral_pending", None)
+
     if database.is_user_blocked(user.id):
         await query.answer("⛔️ دسترسی شما به ربات مسدود شده است.", show_alert=True)
         return
@@ -813,6 +816,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 database.complete_user_action_intent(
                     intent_id, user.id, lock_key, lock_token,
                     result_note=f"Allocated account {code}",
+                    account_code=code, account_email=email,
                 )
             except Exception:
                 logger.exception("Could not finalize successful purchase intent %s", intent_id)
@@ -820,6 +824,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                     database.mark_user_action_intent_for_reconciliation(
                         intent_id, user.id, lock_key, lock_token,
                         f"X-UI account {code} and local record exist, but intent finalization failed",
+                        account_code=code, account_email=email,
                     )
                 except Exception:
                     logger.exception("Could not mark unfinalized successful purchase for reconciliation (%s)", intent_id)
@@ -990,7 +995,12 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             return
 
         if action == "referral_code":
-            context.user_data["referral_pending"] = True
+            if chat.type != "private":
+                await query.answer("کد معرف را در گفتگوی خصوصی وارد کنید.", show_alert=True)
+                return
+            context.user_data["referral_pending"] = {
+                "bot_id": int(context.bot.id), "actor_id": int(user.id),
+                "chat_id": int(chat.id), "expires_at": int(time.time()) + 60}
             text, markup = registration_ui.build_referral_code_prompt()
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=markup)
             await query.answer("کد معرف را ارسال کنید")
@@ -998,8 +1008,15 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
         if action == "referral_list":
             with database.get_db() as conn:
-                referrals = registration_service.list_referrals(conn, user.id)
-            text, markup = registration_ui.build_referral_list_page(referrals)
+                conn.execute("BEGIN")
+                total = registration_service.referral_stats(conn, user.id)["invited"]
+                pages = max(1, (total + 9) // 10)
+                try:
+                    page = max(1, min(int(parts[2]) if len(parts) > 2 else 1, pages))
+                except ValueError:
+                    page = 1
+                referrals = registration_service.list_referrals(conn, user.id, limit=10, offset=(page-1)*10)
+            text, markup = registration_ui.build_referral_list_page(referrals, page=page, pages=pages)
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=markup)
             await query.answer("دوستان دعوت‌شده")
             return
