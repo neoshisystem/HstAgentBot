@@ -45,6 +45,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     # S62: the subscription-domain wizard step for panels.
     "panel_connection_suburl",
     "additional_payment",
+    "refund_review", "refund_reopen",
 })
 
 #: Draft states that also accept a photo attachment.
@@ -253,7 +254,14 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:transfer:([1-9][0-9]{0,17})$"), "reply_or_escalate", "root preview", lambda m: {"account_id": int(m[1]), "action": "transfer"}),
     (re.compile(r"^v52:ops$"), "show_operations", "root", lambda m: {}),
     (re.compile(r"^v52:reconcile:([A-Za-z0-9._:-]{1,36})$"), "show_operations", "root", lambda m: {"operation_id": m[1]}),
-    (re.compile(r"^v52:refund:([A-Za-z0-9._:-]{1,36})$"), "preview_refund", "payer/root", lambda m: {"refund_id": m[1]}),
+    (re.compile(r"^v52:refund:([A-Za-z0-9._:-]{1,53})$"), "preview_refund", "payer/root", lambda m: {"refund_id": m[1]}),
+    (re.compile(r"^v52:rf:([A-Za-z0-9_-]{16})$"), "review_refund", "root DM", lambda m: {"token":m[1]}),
+    (re.compile(r"^v52:refundpage:([0-9]{1,5})$"), "refund_page", "root DM", lambda m: {"page":int(m[1])}),
+    (re.compile(r"^v52:rfdec:([A-Za-z0-9_-]{16}):(settled|rejected|unknown)$"), "begin_refund_review", "root DM", lambda m: {"token":m[1],"decision":m[2]}),
+    (re.compile(r"^v52:rfreopen:([A-Za-z0-9_-]{16})$"), "reopen_refund", "root DM", lambda m: {"token":m[1]}),
+    (re.compile(r"^v52:rfok:([A-Za-z0-9_-]{24})$"), "confirm_refund_review", "root DM", lambda m: {"nonce":m[1]}),
+    (re.compile(r"^v52:claim:([A-Za-z0-9_-]{16})$"), "review_claim", "root DM", lambda m: {"token":m[1]}),
+    (re.compile(r"^v52:claimdec:([A-Za-z0-9_-]{16}):(collect|waive)$"), "begin_claim_review", "root DM", lambda m: {"token":m[1],"decision":m[2]}),
     (re.compile(r"^v52:forums:([A-Za-z0-9._:-]{1,36})$"), "sync_topics", "root", lambda m: {"owner_key": m[1]}),
     (re.compile(r"^v52:poolimport:([1-9][0-9]{0,17})$"), "begin_manual_import", "root DM", lambda m: {"panel_id": int(m[1])}),
     (re.compile(r"^v52:inventory:([1-9][0-9]{0,17})$"), "begin_digital_import", "root DM", lambda m: {"product_id": int(m[1])}),

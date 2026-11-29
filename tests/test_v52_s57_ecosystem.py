@@ -663,7 +663,13 @@ def test_the_admin_refund_flow_creates_a_request_and_a_wallet_hold(monkeypatch, 
                 "INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,"
                 "purpose,payment_rail,amount_toman,status,created_at,expires_at,revision) "
                 "VALUES('s57-order-1','s57-quote-1',6601,5,'root','vpn_buy','wallet',300000,"
-                "'accepted',?,?,1)", (NOW, NOW + 1800))
+                "'closed_refunded',?,?,1)", (NOW, NOW + 1800))
+            conn.execute("INSERT INTO financial_ledger(user_id,merchant_key,ledger_scope,transaction_type,amount,balance_after,description,actor_id,"
+                         "business_key,order_id) VALUES(6601,'root','wallet','debit',300000,200000,'Fixture paid purchase',6601,"
+                         "'order:s57-order-1:capture:buyer','s57-order-1')")
+            conn.execute("INSERT INTO financial_ledger(user_id,merchant_key,ledger_scope,transaction_type,amount,balance_after,description,actor_id,"
+                         "business_key,order_id) VALUES(6601,'root','wallet','credit',300000,500000,'Fixture confirmed compensation',6601,"
+                         "'order:s57-order-1:reverse:buyer','s57-order-1')")
             conn.commit()
 
         preview = finance_admin_ui.preview_order_refund(_root_ctx(), "s57-order-1")

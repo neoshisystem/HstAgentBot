@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import secrets
 import sqlite3
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -89,6 +90,23 @@ def _wallet_balance(conn: sqlite3.Connection, merchant_key: str, user_tg_id: int
 
 def _edge_debt(conn: sqlite3.Connection, edge_id: int) -> int:
     return _ledger_balance(conn, "edge_id=:edge", {"edge": edge_id}, scope="edge", increase="debit")
+
+
+def wallet_available_for_refund(conn, merchant_key, user_id):
+    """Historical wallet funds stay refundable when sales access is disabled."""
+    source = f"wallet:{merchant_key}:{user_id}"
+    _source(source)
+    held = _active_holds(conn, source)
+    refund_held = conn.execute("SELECT COALESCE(SUM(amount_toman),0) FROM wallet_refund_holds "
+                              "WHERE merchant_key=? AND user_tg_id=? AND state='active'",(merchant_key,user_id)).fetchone()[0]
+    return max(_wallet_balance(conn,merchant_key,user_id)-held-refund_held,0)
+
+
+def panel_reversal_blocked(conn, order_id):
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='panel_operations'").fetchone() is None:
+        return False
+    return conn.execute("SELECT 1 FROM panel_operations WHERE order_id=? "
+                        "AND state IN ('prepared','dispatching','needs_reconciliation') LIMIT 1",(order_id,)).fetchone() is not None
 
 
 def available_balance(conn: sqlite3.Connection, source_key: str) -> int | None:
@@ -610,6 +628,8 @@ def reverse_order(
     ).fetchone()
     if order is None:
         return {"order_id": order_id, "status": "blocked", "reason": "order_missing"}
+    if panel_reversal_blocked(conn,order_id):
+        return {"order_id":order_id,"status":"blocked","reason":"panel_operation_unresolved"}
     status = str(order[0])
     if status == "closed_refunded":
         return {"order_id": order_id, "status": "replayed", "reversed_ids": []}
@@ -662,7 +682,7 @@ def reverse_order(
             source_key = f"wallet:{prefix}:{int(user_id)}" if prefix == "root" else (
                 f"wallet:{prefix}:{int(user_id)}"
             )
-            available = available_balance(conn, source_key)
+            available = wallet_available_for_refund(conn,merchant_key,int(user_id))
             if available is None:
                 raise FinancialError("wallet reversal cannot use an unbounded source")
             reverse_amount = min(original_amount, max(int(available), 0))

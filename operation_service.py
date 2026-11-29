@@ -561,6 +561,17 @@ def finalize_failure(
             raise OperationConflict("operation state or generation is not finalizable")
         if not str(row["lock_token"] or ""):
             raise OperationConflict("operation lock ownership token is missing")
+        # Record the proven outcome in this same transaction before reversal.
+        # reverse_order independently rejects every still-unresolved operation.
+        evidence_json = _canonical(safe_evidence)
+        changed = conn.execute(
+            "UPDATE panel_operations SET state='definite_failure',evidence_json=?,lease_until=NULL,"
+            "updated_at=? WHERE operation_id=? AND generation=? AND lock_token=? "
+            "AND state IN ('dispatching','needs_reconciliation')",
+            (evidence_json, now, operation_id, generation, str(row["lock_token"])),
+        )
+        if changed.rowcount != 1:
+            raise OperationConflict("operation generation or lock ownership changed")
         order_id = str(row["order_id"] or "")
         release_resources = False
         if order_id:
@@ -611,15 +622,6 @@ def finalize_failure(
             conn, operation_id=operation_id, bot_id=int(row["bot_id"]),
             recipient_tg_id=int(row["actor_tg_id"]), outcome="failed",
         )
-        evidence_json = _canonical(safe_evidence)
-        changed = conn.execute(
-            "UPDATE panel_operations SET state='definite_failure',evidence_json=?,lease_until=NULL,"
-            "updated_at=? WHERE operation_id=? AND generation=? AND lock_token=? "
-            "AND state IN ('dispatching','needs_reconciliation')",
-            (evidence_json, now, operation_id, generation, str(row["lock_token"])),
-        )
-        if changed.rowcount != 1:
-            raise OperationConflict("operation generation or lock ownership changed")
         if release_resources:
             from order_service import release_order_resources
             release_order_resources(conn, order_id=order_id, now=now)

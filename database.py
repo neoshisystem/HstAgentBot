@@ -551,6 +551,14 @@ def init_db():
                 evidence_cipher TEXT NOT NULL
             )
         """)
+        cur.execute("""CREATE TABLE IF NOT EXISTS financial_review_targets(
+            token TEXT PRIMARY KEY, kind TEXT NOT NULL, resource_key TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1, UNIQUE(kind,resource_key))""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS refund_review_drafts(
+            nonce TEXT PRIMARY KEY REFERENCES action_confirmations(nonce) ON DELETE CASCADE,
+            evidence_cipher TEXT NOT NULL)""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS refund_bank_references(
+            reference_hash TEXT PRIMARY KEY, refund_id TEXT NOT NULL UNIQUE REFERENCES refund_requests(refund_id))""")
         cur.execute("""
         CREATE TABLE IF NOT EXISTS operation_locks (
             lock_key TEXT PRIMARY KEY,

@@ -3012,8 +3012,28 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 if refund is None:
                     page = render_error("درخواست بازگشت وجه یافت نشد.", persona=persona,
                                         parent_callback="v52:ops")
+                elif ctx.get("is_root"):
+                    import refund_workflows
+                    page = refund_workflows.detail(ctx,refund_id=str(params["refund_id"]))
                 else:
                     page = operations_ui.preview_refund(ctx, refund)
+            elif name in {"review_refund","refund_page","begin_refund_review","reopen_refund","confirm_refund_review","review_claim","begin_claim_review"}:
+                import refund_workflows
+                import finance_admin_ui
+                if name=="review_refund":
+                    page=refund_workflows.detail(ctx,token=params["token"])
+                elif name=="refund_page":
+                    page=finance_admin_ui.refunds_page(ctx,page=params["page"])
+                elif name=="begin_refund_review":
+                    page=refund_workflows.begin(ctx,params["token"],params["decision"])
+                elif name=="reopen_refund":
+                    page=refund_workflows.begin_reopen(ctx,params["token"])
+                elif name=="confirm_refund_review":
+                    page=refund_workflows.confirm(ctx,params["nonce"])
+                elif name=="review_claim":
+                    page=refund_workflows.claim_detail(ctx,params["token"])
+                else:
+                    page=refund_workflows.begin(ctx,params["token"],params["decision"],kind="claim")
             elif name == "begin_manual_import":
                 page = _v52_begin_manual_import(ctx, int(params["panel_id"]))
             elif name == "begin_digital_import":
@@ -3142,6 +3162,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = finance_admin_ui.delete_coupon(ctx, str(params["code"]))
             elif name == "list_refunds":
                 import finance_admin_ui
+                v52_router.DEFAULT_FSM.clear(ctx)
                 page = finance_admin_ui.refunds_page(ctx)
             elif name == "preview_order_refund":
                 import finance_admin_ui
@@ -3273,6 +3294,15 @@ async def _route_v52_fsm_text(update, context):
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     text_value = str(route.params.get("text") or "").strip()
     try:
+        if route.name in {"refund_review","refund_reopen"}:
+            import refund_workflows
+            try:
+                page=(refund_workflows.preview(ctx,payload,text_value) if route.name=="refund_review" else refund_workflows.reopen(ctx,payload,text_value))
+            except Exception:
+                v52_router.DEFAULT_FSM.set(ctx,route.name,payload=payload,parent_callback="v52:refunds",now=int(time.time()))
+                raise
+            await message.reply_text(page.text,reply_markup=page.reply_markup,parse_mode="HTML")
+            return True
         if route.name == "additional_payment":
             import finance_workflows
             try:

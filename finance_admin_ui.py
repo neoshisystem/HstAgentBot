@@ -975,10 +975,13 @@ def delete_coupon(ctx, code, *, parent_callback: str | None = None):
 # Admin-initiated order refunds
 # --------------------------------------------------------------------------- #
 
-def refunds_page(ctx, *, parent_callback: str | None = None):
+def refunds_page(ctx, *, parent_callback: str | None = None, page=0):
     """List refundable orders and the refund requests already recorded."""
     try:
         _require_root(ctx)
+        if not _private(ctx) or type(page) is not int or not 0<=page<=99999:
+            raise PermissionError("کارتابل عودت فقط در گفت‌وگوی خصوصی و صفحهٔ معتبر مجاز است.")
+        import refund_service
         placeholders = ",".join("?" for _ in REFUNDABLE_ORDER_STATES)
         with _db() as conn:
             orders = conn.execute(
@@ -987,10 +990,7 @@ def refunds_page(ctx, *, parent_callback: str | None = None):
                 "ORDER BY created_at DESC,order_id DESC LIMIT 20",
                 REFUNDABLE_ORDER_STATES,
             ).fetchall()
-            requests = conn.execute(
-                "SELECT refund_id,order_id,user_tg_id,amount_toman,state,created_at "
-                "FROM refund_requests ORDER BY created_at DESC,refund_id DESC LIMIT 10"
-            ).fetchall()
+            limits={order["order_id"]:refund_service.refundable_order_amount(conn,order["order_id"]) for order in orders}
         lines = [
             "این صفحه عودت وجه سفارش‌های پرداخت‌شده را ثبت می‌کند. ثبت درخواست، مبلغ را "
             "بلافاصله از موجودی قابل‌خرج کاربر نگه می‌دارد و تا تسویهٔ بانکی به همان "
@@ -1004,20 +1004,15 @@ def refunds_page(ctx, *, parent_callback: str | None = None):
         for order in orders:
             lines.append(
                 f"   ◦ {order['order_id']} | کاربر {int(order['actor_tg_id'])} | "
-                f"{_money(order['amount_toman'])} تومان | وضعیت {order['status']}"
+                f"قابل عودت {_money(limits[order['order_id']])} تومان | وضعیت {order['status']}"
             )
-            rows.append([button(
-                f"↩️ عودت {str(order['order_id'])[:24]} · {_money(order['amount_toman'])} ت"[:60],
-                f"v52:refundorder:{order['order_id']}")])
-        lines.append("")
-        lines.append(f"• درخواست‌های عودت ثبت‌شده (آخرین {len(requests)} مورد):")
-        if not requests:
-            lines.append("   موردی ثبت نشده است.")
-        for request in requests:
-            lines.append(
-                f"   ◦ {request['refund_id']} | کاربر {int(request['user_tg_id'])} | "
-                f"{_money(request['amount_toman'])} تومان | وضعیت {request['state']}"
-            )
+            if limits[order['order_id']]>0:
+                rows.append([button(
+                    f"↩️ عودت {str(order['order_id'])[:24]} · {_money(limits[order['order_id']])} ت"[:60],
+                    f"v52:refundorder:{order['order_id']}")])
+        import refund_workflows
+        with _db() as conn:
+            refund_workflows.append_cases(conn,lines,rows,page)
         return render_page(
             "↩️ لغو و عودت وجه سفارش", "\n".join(lines),
             persona="admin", rows=rows, parent_callback=parent_callback or "v52:home:admin")
@@ -1036,6 +1031,8 @@ def preview_order_refund(ctx, order_id, *, parent_callback: str | None = None):
             existing = conn.execute(
                 "SELECT refund_id,state,amount_toman FROM refund_requests WHERE order_id=? "
                 "ORDER BY created_at DESC", (str(order_id),)).fetchall()
+            import refund_service
+            refundable=refund_service.refundable_order_amount(conn,str(order_id))
         if order is None:
             raise ValueError("سفارش موردنظر یافت نشد.")
         if str(order["status"]) not in REFUNDABLE_ORDER_STATES:
@@ -1045,6 +1042,7 @@ def preview_order_refund(ctx, order_id, *, parent_callback: str | None = None):
             f"• پرداخت‌کننده: {int(order['actor_tg_id'])}",
             f"• فروشنده: {order['merchant_key']}",
             f"• مبلغ سفارش: {_money(order['amount_toman'])} تومان",
+            f"• مبلغ وصول و اعتبار قابل عودت: {_money(refundable)} تومان",
             f"• وضعیت سفارش: {order['status']}",
         ]
         if existing:
@@ -1062,7 +1060,7 @@ def preview_order_refund(ctx, order_id, *, parent_callback: str | None = None):
         return render_page(
             "↩️ پیش‌نمایش عودت وجه سفارش", "\n".join(lines),
             persona="admin",
-            rows=[[button("ثبت درخواست عودت", f"v52:refundstart:{order['order_id']}")]],
+            rows=[[button("ثبت یا پیگیری عودت", f"v52:refundstart:{order['order_id']}")]],
             parent_callback=parent_callback or "v52:refunds")
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(str(exc), persona="admin", parent_callback=parent_callback)
@@ -1078,10 +1076,18 @@ def begin_refund_destination(ctx, order_id, *, parent_callback: str | None = Non
             order = conn.execute(
                 "SELECT order_id,actor_tg_id,merchant_key,amount_toman,status "
                 "FROM payment_orders WHERE order_id=?", (str(order_id),)).fetchone()
+            import refund_service
+            prior=conn.execute("SELECT refund_id FROM refund_requests WHERE refund_id=?",(f"admin-refund:{order_id}",)).fetchone()
+            amount=refund_service.refundable_order_amount(conn,str(order_id))
+        if prior:
+            import refund_workflows
+            return refund_workflows.detail(ctx,refund_id=prior[0])
         if order is None:
             raise ValueError("سفارش موردنظر یافت نشد.")
         if str(order["status"]) not in REFUNDABLE_ORDER_STATES:
             raise ValueError("این سفارش در وضعیت قابل عودت نیست.")
+        if amount<=0:
+            raise ValueError("این سفارش وصول و اعتبار تأییدشدهٔ قابل عودت ندارد.")
         import time
         import v52_router
         v52_router.DEFAULT_FSM.set(
@@ -1089,7 +1095,7 @@ def begin_refund_destination(ctx, order_id, *, parent_callback: str | None = Non
             payload={"order_id": str(order["order_id"]),
                      "user_tg_id": int(order["actor_tg_id"]),
                      "merchant_key": str(order["merchant_key"]),
-                     "amount_toman": int(order["amount_toman"])},
+                     "amount_toman": amount},
             parent_callback=parent_callback or "v52:refunds", now=int(time.time()))
         return render_page(
             "↩️ مقصد عودت وجه", REFUND_DESTINATION_FORMAT,
@@ -1104,6 +1110,8 @@ def apply_refund_destination(ctx, payload, value, *, parent_callback: str | None
     """Create the refund request and its wallet hold from the typed destination."""
     try:
         _require_root(ctx)
+        if not _private(ctx):
+            raise PermissionError("ثبت عودت فقط در گفت‌وگوی خصوصی مجاز است.")
         import refund_service
         import time
         state = dict(payload or {})
@@ -1127,6 +1135,7 @@ def apply_refund_destination(ctx, payload, value, *, parent_callback: str | None
                 now=int(time.time()),
                 order_id=order_id,
             )
+            token=refund_service.review_target(conn,"refund",result["refund_id"])["token"]
         return render_page(
             "✅ درخواست عودت ثبت شد",
             f"• شناسه درخواست: {result['refund_id']}\n"
@@ -1134,9 +1143,10 @@ def apply_refund_destination(ctx, payload, value, *, parent_callback: str | None
             f"• وضعیت: {result['state']}\n"
             + ("• این درخواست قبلاً ثبت شده بود و دوباره اجرا نشد."
                if result.get("replayed") else "")
-            + "\n\nمبلغ تا تسویهٔ بانکی از موجودی قابل‌خرج کاربر نگه داشته شده است.",
+            + ("\n\nمبلغ تا تعیین نتیجهٔ بانکی مسدود است." if result["state"] in {"processing","unknown"} else
+               "\n\nدرخواست رد شده و مبلغ آزاد است." if result["state"]=="rejected" else "\n\nعودت ثبت و مبلغ برداشت شده است."),
             persona="admin", page_kind="result",
-            rows=[[button("بازگشت به فهرست عودت‌ها", parent_callback or "v52:refunds")]],
+            rows=[[button("بررسی نتیجهٔ بانکی","v52:rf:"+token)], [button("بازگشت به فهرست عودت‌ها", parent_callback or "v52:refunds")]],
             parent_callback=parent_callback or "v52:refunds")
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(str(exc), persona="admin", parent_callback=parent_callback)
