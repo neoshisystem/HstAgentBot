@@ -3814,7 +3814,8 @@ def _register_money_wizards() -> None:
         description = str(values.get("description") or "تسویه حساب نماینده")
         new_balance = database.register_rep_payment(
             rep_id=rep["id"], amount=amount, description=description,
-            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin")
+            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin",
+            edge_id=values.get("edge_id"), business_key=values.get("settlement_key"))
         return (f"واریزی ثبت شد.\n"
                 f"نماینده: {rep['name']}\n"
                 f"مبلغ تسویه‌شده: {_wz_money(amount)}\n"
@@ -4213,7 +4214,12 @@ def _admin_wizard_seed(action: str, sub_action: str, parts: list[str]) -> dict:
             return {}
         seed["rep_code"] = rep.get("rep_code") or sub_action
         seed["rep_name"] = rep.get("name") or ""
-        seed["current_debt"] = int(database.get_rep_balance(rep["id"]) or 0)
+        from settlement_service import current_edge
+        with database.get_db() as conn:
+            edge = current_edge(conn, rep["id"])
+        seed["current_debt"] = edge["debt_toman"]
+        seed["edge_id"] = edge["edge_id"]
+        seed["settlement_key"] = "manual-settlement:"+uuid.uuid4().hex
     elif action in ("prompt_edit_plan", "prompt_edit_plan_specs"):
         plan = database.get_plan(sub_action)
         if not plan:

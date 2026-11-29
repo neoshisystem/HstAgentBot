@@ -18,7 +18,7 @@ def preview(receipt_id, actor, bot_id, action, *, verified_amount=None, bank_evi
     with database.get_db() as conn, _atomic(conn):
         receipt = conn.execute("SELECT * FROM payment_receipts WHERE id=?", (receipt_id,)).fetchone()
         if (receipt is None or receipt["status"] != "pending" or receipt["bot_id"] != bot_id
-                or not payments._reviewer_authorized(conn, reviewer_tg_id=actor, merchant_key=receipt["merchant_key"])):
+                or not payments._reviewer_authorized(conn, reviewer_tg_id=actor, merchant_key=payments.review_merchant(conn, receipt["order_id"], receipt["merchant_key"]))):
             raise PermissionError("receipt is outside the current reviewer or bot scope")
         payload = {"verified_amount": verified_amount, "bank_evidence": bank_evidence}
         confirmation = create_confirmation(
@@ -38,7 +38,7 @@ def resolve_amount(conn, *, receipt_id, reviewer_tg_id, bot_id, nonce, amount, e
     with _atomic(conn):
         row = payments._receipt_context(conn, receipt_id)
         if (row is None or row[1] != "pending" or row[6] != bot_id or row[8] not in {"exception", "pending_review"}
-                or not payments._reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=row[7])):
+                or not payments._reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=payments.review_merchant(conn, row[4], row[7]))):
             raise PermissionError("receipt is not awaiting an authorized amount decision")
         confirmation = conn.execute("SELECT payload_json FROM action_confirmations WHERE nonce=?", (nonce,)).fetchone()
         if confirmation is None or json.loads(confirmation[0]) != {"verified_amount": amount, "bank_evidence": evidence}:
@@ -112,7 +112,7 @@ async def handle_callback(query, user, bot, context):
                 "ثبت مبلغ و مدرک بانکی", callback_data=f"admin_resolve_rcp_{receipt['id']}")]])
             body = "مبلغ نیازمند بررسی بانکی است. مبلغ واقعی و شناسهٔ مدرک را ثبت کنید."
         else:
-            markup = finance_manager.build_admin_reviewed_keyboard(receipt["status"], receipt["user_id"], receipt["id"])
+            markup = finance_manager.build_admin_reviewed_keyboard(receipt["status"], receipt["user_id"], receipt["id"], order_id=receipt.get("order_id"))
             body = finance_manager.format_admin_receipt_card(receipt)
         try:
             await message_edit.update_body(query, text=body, reply_markup=markup)
@@ -146,7 +146,7 @@ async def handle_callback(query, user, bot, context):
         ), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت", callback_data=f"admin_detail_rcp_{receipt['id']}")]]))
     elif receipt["status"] != "pending":
         await message_edit.update_body(query, text=finance_manager.format_admin_receipt_card(receipt),
-                                       reply_markup=finance_manager.build_admin_reviewed_keyboard(receipt["status"], receipt["user_id"], receipt["id"]))
+                                       reply_markup=finance_manager.build_admin_reviewed_keyboard(receipt["status"], receipt["user_id"], receipt["id"], order_id=receipt.get("order_id")))
     else:
         action = "approve" if prefix == prefixes[0] else "reject"
         nonce = preview(receipt["id"], user.id, bot.id, action)

@@ -169,6 +169,12 @@ def create_quote(
     payer_tg_id = clean_spec.get("payer_tg_id", actor_tg_id)
     payer_tg_id = _positive_id(payer_tg_id, "payer_tg_id")
     clean_spec["payer_tg_id"] = payer_tg_id
+    if purpose == "rep_settlement":
+        from settlement_service import freeze_quote_edge
+        clean_spec["settlement"] = freeze_quote_edge(
+            conn, actor_id=actor_tg_id, merchant_key=merchant_key, spec=clean_spec)
+        if amount_toman <= 0 or amount_toman > clean_spec["settlement"]["debt_toman"]:
+            raise QuoteError("settlement amount must not exceed this edge debt")
     if clean_spec.get("purpose", purpose) != purpose:
         raise QuoteError("spec purpose conflicts with quote purpose")
     clean_edges = _clean_json(list(price_edges))

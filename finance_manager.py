@@ -18,6 +18,21 @@ from telegram.ext import ContextTypes
 
 logger = logging.getLogger(__name__)
 
+
+def ledger_entry_label(entry):
+    scope = entry.get("ledger_scope") or "legacy"
+    kind = entry.get("transaction_type")
+    if kind == "opening_anchor":
+        return "مبنای افتتاحیهٔ " + ("یال" if scope == "edge" else "کیف پول")
+    if scope == "wallet":
+        return "بستانکاری کیف پول" if kind == "credit" else "برداشت کیف پول"
+    if scope == "edge":
+        key = entry.get("business_key") or ""
+        if kind == "credit" and (key.startswith("manual-settlement:") or key.endswith(":rep-settlement")):
+            return "تسویهٔ بدهی یال"
+        return "افزایش بدهی یال" if kind == "debit" else "کاهش بدهی یال"
+    return "ثبت قدیمی بدهکار" if kind == "debit" else "ثبت قدیمی بستانکار"
+
 # State constants for FSM
 STATE_AWAITING_RECEIPT_AMOUNT = "AWAITING_RECEIPT_AMOUNT"
 STATE_AWAITING_RECEIPT_PHOTO = "AWAITING_RECEIPT_PHOTO"
@@ -68,7 +83,7 @@ def build_admin_receipt_review_keyboard(receipt_id: int, user_id: int | None = N
 
 
 def build_admin_reviewed_keyboard(status: str, user_id: int | None = None,
-                                  receipt_id: int | None = None) -> InlineKeyboardMarkup:
+                                  receipt_id: int | None = None, *, order_id=None) -> InlineKeyboardMarkup:
     """Keyboard shown after an admin settles the receipt.
 
     The status chip is inert: pressing it must never re-run the review or query
@@ -79,6 +94,8 @@ def build_admin_reviewed_keyboard(status: str, user_id: int | None = None,
     """
     text = "✅ تایید شده" if status == "approved" else "❌ رد شده"
     rows = [[InlineKeyboardButton(text, callback_data="noop")]]
+    if status == "approved" and order_id:
+        rows.append([InlineKeyboardButton("ثبت واریز تکمیلی", callback_data=f"v52:extra:{order_id}")])
     if user_id:
         origin = f":rcp:{int(receipt_id)}" if receipt_id else ""
         rows.append([InlineKeyboardButton(
@@ -119,11 +136,11 @@ async def reply_with_receipt_detail(message, receipt: dict, text: str, reply_mar
     return sent
 
 
-def build_wallet_menu_keyboard(balance_toman: int, is_rep: bool = False) -> InlineKeyboardMarkup:
+def build_wallet_menu_keyboard(balance_toman: int, is_rep: bool = False, *, edge_id=None) -> InlineKeyboardMarkup:
     """Builds interactive wallet management keyboard."""
     if is_rep:
         buttons = [
-            [InlineKeyboardButton("💳 تسویه حساب / ثبت فیش", callback_data="rep_deposit_start")],
+            [InlineKeyboardButton("💳 تسویه حساب / ثبت فیش", callback_data=f"v52:settle:{edge_id}" if edge_id else "rep_deposit_start")],
             [InlineKeyboardButton("📊 ریز تراکنش‌های مالی", callback_data="rep_ledger_history")],
             [InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_menu")]
         ]

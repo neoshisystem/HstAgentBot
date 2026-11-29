@@ -1362,8 +1362,8 @@ def _legacy_new_coupon(raw):
 def _commit_new_bank_card(values, actor):
     import database
     number = str(values["card_number"])
-    database.update_card_info(number, str(values["card_holder"]),
-                              str(values["bank_name"]))
+    database.add_bank_card(number, str(values["card_holder"]), str(values["bank_name"]),
+                           actor_id=int(actor.get("id") or 0))
     return (f"کارت بانکی ثبت شد.\n"
             f"شماره: {_mask_card(number)}\n"
             f"دارنده: {values['card_holder']}\n"

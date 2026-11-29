@@ -632,7 +632,7 @@ async def _settle_receipt_message(query, receipt, status: str, actor) -> None:
     """
     decided_by = getattr(actor, "full_name", "") or getattr(actor, "username", "") or "Admin"
     settled_keyboard = finance_manager.build_admin_reviewed_keyboard(
-        status, receipt.get("user_id"), receipt.get("id"))
+        status, receipt.get("user_id"), receipt.get("id"), order_id=receipt.get("order_id"))
     body = finance_manager.format_admin_receipt_card(
         {**receipt, "status": status}, decided_by=decided_by)
     try:
@@ -1186,6 +1186,8 @@ def _v52_finance_page(ctx):
     with database.get_db() as conn:
         cards = conn.execute("SELECT COUNT(*) FROM bank_cards").fetchone()[0]
         plans = conn.execute("SELECT COUNT(*) FROM pricing_plans WHERE is_active=1").fetchone()[0]
+        edges = conn.execute("SELECT e.id,r.name FROM rep_edges e JOIN representatives r ON r.id=e.child_rep_id "
+                             "WHERE e.active=1 ORDER BY e.id LIMIT 12").fetchall()
     body = (
         f"کارت‌های ثبت‌شده: {int(cards)}\n"
         f"تعرفه‌های فعال: {int(plans)}\n"
@@ -1194,7 +1196,7 @@ def _v52_finance_page(ctx):
     return render_page(
         "امور مالی و تسویه‌ها", body, persona="admin",
         rows=[[button("💳 کارت‌های پرداخت", "v52:cards")],
-              [button("🏷 تعرفه‌ها", "v52:plans")]],
+              [button("🏷 تعرفه‌ها", "v52:plans")]] + [[button("تسویهٔ "+edge["name"], f"v52:settle:{edge['id']}")] for edge in edges],
         parent_callback="v52:home:admin",
     )
 
@@ -1863,6 +1865,25 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     except Exception:
         route = None
     page = None
+    if data.startswith(("v52:settle:", "v52:edgepay:", "v52:extra:", "v52:extraok:")) and isinstance(route, v52_router.Route):
+        import finance_workflows
+        from ui_v52 import render_error, wizard_render
+        try:
+            if route.handler == "preview_edge_settlement":
+                page = finance_workflows.settlement_page(ctx, route.params["edge_id"])
+            elif route.handler == "manual_edge_payment":
+                seed = finance_workflows.manual_seed(ctx, route.params["edge_id"])
+                state = admin_panel._start_admin_wizard(context, query, "admin_pay", "v52:finance", seed=seed)
+                await wizard_render(update, context, state)
+                return True
+            elif route.handler == "begin_additional_payment":
+                page = finance_workflows.begin_additional(ctx, route.params["order_id"])
+            else:
+                page = finance_workflows.confirm_additional(ctx, route.params["nonce"])
+        except Exception as exc:
+            page = render_error(str(exc), persona=persona, parent_callback="v52:finance")
+        await _send_v52_page(query, page)
+        return True
     match = re.fullmatch(r"v52:subreps:([1-9][0-9]{0,17})", data)
     if match:
         import rep_admin_ui
@@ -1945,9 +1966,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 else:
                     match = re.fullmatch(r"v52:settle:([1-9][0-9]{0,17})", data)
                     if match:
+                        import finance_workflows
                         from ui_v52 import render_error
-                        page = render_error("snapshot بدهی همان edge موجود نیست؛ هیچ posting مالی انجام نشد.",
-                                             persona=persona, parent_callback="v52:cards")
+                        try:
+                            page = finance_workflows.settlement_page(ctx, int(match.group(1)))
+                        except (ValueError, PermissionError) as exc:
+                            page = render_error(str(exc), persona=persona, parent_callback="v52:finance")
                     else:
                         match = re.fullmatch(r"v52:receipt:([0-9a-fA-F-]{16,40})", data)
                         if match:
@@ -3249,6 +3273,16 @@ async def _route_v52_fsm_text(update, context):
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     text_value = str(route.params.get("text") or "").strip()
     try:
+        if route.name == "additional_payment":
+            import finance_workflows
+            try:
+                page = finance_workflows.preview_additional(ctx, payload["order_id"], text_value)
+            except Exception:
+                v52_router.DEFAULT_FSM.set(ctx, "additional_payment", payload=payload,
+                                          parent_callback="v52:finance", now=int(time.time()))
+                raise
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
         if route.name == "addon_quantity":
             import addon_checkout
             import checkout_ui
@@ -3810,6 +3844,8 @@ async def billing_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• **مانده بدهی جاری:** **{summary['balance_toman']:,} تومان**",
         f"• کل فاکتورهای صادره (بدهکار): {summary['total_debits']:,} تومان",
         f"• کل واریزی و تسویه‌ها (بستانکار): {summary['total_credits']:,} تومان",
+        f"• مبنای افتتاحیهٔ بدهی: {summary.get('opening_debt', 0):,} تومان",
+        f"• سایر کاهش‌های بدهی: {summary.get('other_edge_credits', 0):,} تومان",
         f"• تعداد کل تراکنش‌ها: {summary['tx_count']}\n",
         "🕒 **آخرین ۵ تراکنش ثبت‌شده:**"
     ]
@@ -3817,7 +3853,7 @@ async def billing_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("• هیچ تراکنشی ثبت نشده است.")
     else:
         for tx in recent:
-            sign = "🔺" if tx["transaction_type"] == "debit" else "🟢"
+            sign = finance_manager.ledger_entry_label(tx)
             lines.append(f"{sign} `{tx['created_at'][:16]}` | **{tx['amount']:,} ت** | {tx['description']} (مانده: {tx['balance_after']:,})")
 
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
@@ -3832,7 +3868,11 @@ async def pay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     rep_code = args[0].lower()
-    amount = int(args[1])
+    try:
+        amount = int(args[1].replace(",", ""))
+    except ValueError:
+        await update.message.reply_text("مبلغ تسویه باید عدد صحیح باشد.", reply_markup=build_actor_navigation_keyboard("super_admin"))
+        return
     if amount <= 0:
         await update.message.reply_text("❌ مبلغ تسویه باید عددی مثبت باشد.")
         return
@@ -3843,13 +3883,14 @@ async def pay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ نماینده `{rep_code}` یافت نشد.", parse_mode=ParseMode.MARKDOWN)
         return
 
-    new_bal = database.register_rep_payment(
-        rep_id=rep_info["id"],
-        amount=amount,
-        description=desc,
-        actor_id=user.id,
-        actor_name=user.full_name or "Admin"
-    )
+    try:
+        new_bal = database.register_rep_payment(
+            rep_id=rep_info["id"], amount=amount, description=desc,
+            actor_id=user.id, actor_name=user.full_name or "Admin",
+            business_key=f"manual-settlement:telegram:{context.bot.id}:{update.effective_chat.id}:{update.message.message_id}")
+    except (ValueError, PermissionError) as exc:
+        await update.message.reply_text(f"ثبت تسویه انجام نشد: {exc}", reply_markup=build_actor_navigation_keyboard("super_admin"))
+        return
 
     await update.message.reply_text(
         f"✅ **واریزی نماینده با موفقیت ثبت شد.**\n\n"
@@ -3882,9 +3923,18 @@ async def wallet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• سقف اعتبار مجاز: **{limit_text}**\n"
             f"• مجموع فاکتورهای صادره: `{summary['total_debits']:,} تومان`\n"
             f"• مجموع واریزی‌های تاییدشده: `{summary['total_credits']:,} تومان`\n\n"
+            f"• مبنای افتتاحیهٔ بدهی: `{summary.get('opening_debt', 0):,} تومان`\n"
+            f"• سایر کاهش‌های بدهی: `{summary.get('other_edge_credits', 0):,} تومان`\n"
             "جهت تسویه بدهی یا ثبت فیش، از دکمه زیر استفاده فرمایید:"
         )
-        keyboard = finance_manager.build_wallet_menu_keyboard(summary['balance_toman'], is_rep=True)
+        from settlement_service import current_edge
+        try:
+            with database.get_db() as conn:
+                edge = current_edge(conn, rep["id"])
+            edge_id = edge["edge_id"]
+        except ValueError:
+            edge_id = None
+        keyboard = finance_manager.build_wallet_menu_keyboard(summary['balance_toman'], is_rep=True, edge_id=edge_id)
     else:
         balance = database.get_user_wallet_balance(user.id)
         msg = (
@@ -3908,6 +3958,17 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if role == "rep" and database.v52_feature_available():
+        import finance_workflows
+        from settlement_service import current_edge
+        try:
+            with database.get_db() as conn:
+                edge = current_edge(conn, rep["id"])
+            page = finance_workflows.settlement_page(_v52_actor_context(update, context, "rep", rep), edge["edge_id"])
+            await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+        except (ValueError, PermissionError) as exc:
+            await update.message.reply_text(str(exc), reply_markup=build_actor_navigation_keyboard("rep"))
+        return
     args = context.args or []
     amount = 0
     if args and args[0].isdigit():
@@ -6642,6 +6703,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     callback_data=f"admin:user_detail:{int(rcp['user_id'])}:rcp:{int(rcp['id'])}")],
                 [InlineKeyboardButton("👑 بازگشت به میز مدیر کل", callback_data="admin:main")],
             ]
+        if rcp["status"] == "approved" and rcp.get("order_id"):
+            btns.insert(1, [InlineKeyboardButton("ثبت واریز تکمیلی", callback_data=f"v52:extra:{rcp['order_id']}")])
         await finance_manager.reply_with_receipt_detail(
             query.message,
             rcp,
@@ -6689,6 +6752,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "⛔️ این دکمه شارژ متعلق به نقش دیگری است؛ از پنل حساب فعلی خود اقدام کنید.",
                 show_alert=True
             )
+            return
+        if expected_role == "rep" and database.v52_feature_available():
+            import finance_workflows
+            from settlement_service import current_edge
+            try:
+                with database.get_db() as conn:
+                    edge = current_edge(conn, rep["id"])
+                page = finance_workflows.settlement_page(_v52_actor_context(update, context, "rep", rep), edge["edge_id"])
+                await _send_v52_page(query, page)
+            except (ValueError, PermissionError) as exc:
+                await query.answer(str(exc), show_alert=True)
             return
         await _cleanup_deposit_amount_prompt(context, chat.id)
         context.user_data["fsm_state"] = finance_manager.STATE_AWAITING_RECEIPT_AMOUNT

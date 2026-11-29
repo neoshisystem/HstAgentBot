@@ -44,6 +44,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     "bot_register_token",
     # S62: the subscription-domain wizard step for panels.
     "panel_connection_suburl",
+    "additional_payment",
 })
 
 #: Draft states that also accept a photo attachment.
@@ -152,6 +153,10 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:card:new$"), "begin_bank_card_new", "root DM", lambda m: {}),
     (re.compile(r"^v52:plans$"), "plan_hub", "root", lambda m: {}),
     (re.compile(r"^v52:finance$"), "show_finance", "root", lambda m: {}),
+    (re.compile(r"^v52:settle:([1-9][0-9]{0,17})$"), "preview_edge_settlement", "same rep/root DM", lambda m: {"edge_id":int(m[1])}),
+    (re.compile(r"^v52:edgepay:([1-9][0-9]{0,17})$"), "manual_edge_payment", "root DM", lambda m: {"edge_id":int(m[1])}),
+    (re.compile(r"^v52:extra:([A-Za-z0-9._-]{1,36})$"), "begin_additional_payment", "root DM", lambda m: {"order_id":m[1]}),
+    (re.compile(r"^v52:extraok:([A-Za-z0-9_-]{24})$"), "confirm_additional_payment", "root DM", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:orders$"), "list_orders", "actor", lambda m: {}),
     (re.compile(r"^v52:account:([1-9][0-9]{0,17})$"), "open_account_profiles", "view_config", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:subreps:([1-9][0-9]{0,17})$"), "show_sub_reps", "root", lambda m: {"rep_id": int(m[1])}),

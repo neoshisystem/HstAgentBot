@@ -646,13 +646,15 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             f"• **سقف اعتبار مجاز:** **{limit_text}**\n",
             f"• مجموع فاکتورهای صادره: `{summary['total_debits']:,} تومان`\n",
             f"• مجموع تسویه‌حساب‌های تاییدشده: `{summary['total_credits']:,} تومان`\n",
+            f"• مبنای افتتاحیهٔ بدهی: `{summary.get('opening_debt', 0):,} تومان`\n",
+            f"• سایر کاهش‌های بدهی: `{summary.get('other_edge_credits', 0):,} تومان`\n",
             "\n🕒 **۵ تراکنش مالی اخیر شما:**"
         ]
         if not recent_tx:
             lines.append("• تراکنشی ثبت نشده است.")
         else:
             for tx in recent_tx:
-                sign = "🔺 بدهکار" if tx["transaction_type"] == "debit" else "🟢 بستانکار"
+                sign = finance_manager.ledger_entry_label(tx)
                 lines.append(f"• {sign} `{tx['created_at'][:16]}`: **{tx['amount']:,} ت** ({tx['description']})")
 
         extra_btns = [
@@ -661,6 +663,13 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 InlineKeyboardButton("📑 تاریخچه فیش‌های من", callback_data="rep:receipts_history")
             ]
         ]
+        from settlement_service import current_edge
+        try:
+            with database.get_db() as conn:
+                edge_id = current_edge(conn, rep["id"])["edge_id"]
+            extra_btns[0][0] = InlineKeyboardButton("📤 تسویهٔ بدهی و ثبت رسید", callback_data=f"v52:settle:{edge_id}")
+        except ValueError:
+            extra_btns[0].pop(0)
         keyboard = build_back_to_rep_keyboard(extra_btns)
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer("کیف پول و مالی")

@@ -374,9 +374,13 @@ def _sync_projection_cache(
             raise FinancialSourceError("edge disappeared while syncing its projection")
         conn.execute("UPDATE rep_edges SET debt_toman=? WHERE id=?", (debt, edge_id))
         if str(row[1]) == "root":
+            # Historical debt remains owed to Root after a parent/edge change.
+            root_edges = conn.execute("SELECT id FROM rep_edges WHERE child_rep_id=? AND parent_key='root'",
+                                      (int(row[0]),)).fetchall()
+            root_debt = sum(_edge_debt(conn, edge[0]) for edge in root_edges)
             conn.execute(
                 "UPDATE representatives SET balance_toman=? WHERE id=?",
-                (debt, int(row[0])),
+                (root_debt, int(row[0])),
             )
         return debt
     raise FinancialError("unsupported ledger projection")

@@ -179,6 +179,11 @@ def select_card(
     ).fetchone()[0]):
         raise AttemptExpired("payment order has expired")
     parent = _parent_merchant(conn, rep_id) if rep_id is not None else None
+    settlement = None
+    if order[3] == "rep_settlement":
+        from settlement_service import order_edge
+        settlement = order_edge(conn, order_id)
+        parent = settlement["parent_key"]
     date = _tehran_date(now)
     cards = conn.execute(
         "SELECT id,merchant_key,card_number_cipher,sheba_cipher,card_holder,bank_name,"
@@ -187,6 +192,9 @@ def select_card(
     ).fetchall()
     for card in cards:
         card_merchant = str(card[1])
+        if settlement is not None:
+            if card_merchant != parent:
+                continue
         if card_merchant not in {merchant, parent}:
             continue
         if not _scope_allowed(
@@ -524,6 +532,14 @@ def _consume_nonce(
         raise ReviewConflict("review nonce was consumed by another action")
 
 
+def review_merchant(conn, order_id, fallback):
+    purpose = conn.execute("SELECT purpose FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
+    if purpose is not None and purpose[0] == "rep_settlement":
+        from settlement_service import order_edge
+        return order_edge(conn, order_id)["parent_key"]
+    return fallback
+
+
 def _receipt_context(conn: sqlite3.Connection, receipt_id: int):
     return conn.execute(
         "SELECT r.id,r.status,r.amount_toman,r.user_id,r.order_id,r.payment_attempt_id,"
@@ -574,14 +590,9 @@ def _post_rep_settlement(
     conn: sqlite3.Connection, *, receipt_id: int, order_id: str,
     merchant_key: str, amount: int, actor_id: int,
 ) -> int:
-    rep_id = int(merchant_key.split(":", 1)[1])
-    edge = conn.execute(
-        "SELECT id,parent_key FROM rep_edges WHERE child_rep_id=? AND active=1",
-        (rep_id,),
-    ).fetchall()
-    if len(edge) != 1:
-        raise ReviewConflict("representative settlement edge is missing or ambiguous")
-    edge_id, parent_key = int(edge[0][0]), str(edge[0][1])
+    from settlement_service import order_edge
+    edge = order_edge(conn, order_id)
+    rep_id, edge_id, parent_key = edge["child_rep_id"], edge["edge_id"], edge["parent_key"]
     debt = _edge_debt(conn, edge_id)
     if amount > debt:
         raise ReviewConflict("settlement exceeds the recorded edge debt; operator review required")
@@ -711,7 +722,7 @@ def _approve_order_receipt(
         row = _receipt_context(conn, receipt_id)
         if row is None or str(row[1]) != "pending" or int(row[6]) != bot_id or row[16] != "card_to_card":
             raise ReviewConflict("receipt is missing, not pending or belongs to another bot")
-        if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=str(row[7])):
+        if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=review_merchant(conn, row[4], str(row[7]))):
             raise ReviewerNotAuthorized("reviewer is not root admin or an operator of this merchant")
         _consume_nonce(
             conn, nonce=nonce, reviewer_tg_id=reviewer_tg_id,
@@ -840,7 +851,7 @@ def _reject_order_receipt(
         row = _receipt_context(conn, receipt_id)
         if row is None or str(row[1]) != "pending" or int(row[6]) != bot_id:
             raise ReviewConflict("receipt is missing, not pending or already reviewed")
-        if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=str(row[7])):
+        if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=review_merchant(conn, row[4], str(row[7]))):
             raise ReviewerNotAuthorized("reviewer is not authorized for this merchant")
         _consume_nonce(
             conn, nonce=nonce, reviewer_tg_id=reviewer_tg_id,
@@ -898,6 +909,13 @@ def _additional_root_admin_id() -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ReviewerNotAuthorized("configured root administrator identity is unavailable")
     return value
+
+
+def additional_confirmation_payload(payment):
+    """Bind bank evidence without retaining its plaintext in public nonce data."""
+    import hashlib
+    encoded = json.dumps(payment, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return {"payment_digest": hashlib.sha256(encoded).hexdigest()}
 
 
 def handle_additional_received_payment(
@@ -979,7 +997,7 @@ def handle_additional_received_payment(
             raise ReviewConflict("confirmed destination does not match the immutable attempt card snapshot")
 
         confirmation = conn.execute(
-            "SELECT action,target_type,target_id,expected_revision,expires_at,consumed_at,bot_id,actor_tg_id "
+            "SELECT action,target_type,target_id,expected_revision,expires_at,consumed_at,bot_id,actor_tg_id,payload_json "
             "FROM action_confirmations WHERE nonce=?",
             (nonce,),
         ).fetchone()
@@ -991,6 +1009,9 @@ def handle_additional_received_payment(
             or int(confirmation[7]) != reviewer_tg_id
         ):
             raise ReviewConflict("root confirmation is invalid, stale, expired or already consumed")
+        if json.loads(confirmation[8]) != additional_confirmation_payload(
+            {"external_payment_key":reference, "destination":target, "amount_toman":amount_toman, "evidence_note":note}):
+            raise ReviewConflict("bank evidence and amount do not match the confirmation")
 
         attempt_id = str(uuid.uuid4())
         evidence = {

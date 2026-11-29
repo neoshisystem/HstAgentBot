@@ -43,7 +43,7 @@ async def refresh(bot, limit=20):
         receipt = database.get_payment_receipt(row["receipt_id"])
         body = finance_manager.format_admin_receipt_card(receipt)
         kwargs = dict(chat_id=row["chat_id"], message_id=row["message_id"], parse_mode=ParseMode.MARKDOWN,
-                      reply_markup=finance_manager.build_admin_reviewed_keyboard(receipt["status"], receipt["user_id"], receipt["id"]))
+                      reply_markup=finance_manager.build_admin_reviewed_keyboard(receipt["status"], receipt["user_id"], receipt["id"], order_id=receipt.get("order_id")))
         try:
             if row["is_photo"]:
                 await bot.edit_message_caption(caption=body, **kwargs)

@@ -546,6 +546,12 @@ def init_db():
             )
         """)
         cur.execute("""
+            CREATE TABLE IF NOT EXISTS additional_payment_drafts(
+                nonce TEXT PRIMARY KEY REFERENCES action_confirmations(nonce) ON DELETE CASCADE,
+                evidence_cipher TEXT NOT NULL
+            )
+        """)
+        cur.execute("""
         CREATE TABLE IF NOT EXISTS operation_locks (
             lock_key TEXT PRIMARY KEY,
             token TEXT NOT NULL,
@@ -2374,18 +2380,12 @@ def record_ledger_entry(rep_id, account_code, email, plan_code, tx_type, amount,
             "success"
         )
         return new_balance
-def register_rep_payment(rep_id, amount, description, actor_id, actor_name):
-    return record_ledger_entry(
-        rep_id=rep_id,
-        account_code="",
-        email="",
-        plan_code="",
-        tx_type="credit",
-        amount=amount,
-        description=description,
-        actor_id=actor_id,
-        actor_name=actor_name
-    )
+def register_rep_payment(rep_id, amount, description, actor_id, actor_name, *, edge_id=None, business_key=None):
+    from settlement_service import manual_payment
+    with get_db() as conn:
+        return manual_payment(conn, rep_id=rep_id, amount=amount, description=description,
+                              actor_id=actor_id, actor_name=actor_name, edge_id=edge_id,
+                              business_key=business_key)
 
 record_payment = register_rep_payment
 
@@ -2411,10 +2411,31 @@ def get_rep_financial_summary(rep_id):
         total_debits = cur.execute("SELECT COALESCE(SUM(amount), 0) FROM financial_ledger WHERE rep_id = ? AND transaction_type = 'debit'", (rep_id,)).fetchone()[0]
         total_credits = cur.execute("SELECT COALESCE(SUM(amount), 0) FROM financial_ledger WHERE rep_id = ? AND transaction_type = 'credit'", (rep_id,)).fetchone()[0]
         tx_count = cur.execute("SELECT COUNT(*) FROM financial_ledger WHERE rep_id = ?", (rep_id,)).fetchone()[0]
+        edges = cur.execute("SELECT id FROM rep_edges WHERE child_rep_id=?", (rep_id,)).fetchall() if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rep_edges'").fetchone() else []
+        opening_debt = other_credits = 0
+        balance = rep["balance_toman"] or 0
+        if edges:
+            from financial_service import _edge_debt
+            balance = sum(_edge_debt(conn, row[0]) for row in edges)
+            totals = cur.execute(
+                "SELECT COALESCE(SUM(CASE WHEN transaction_type='debit' THEN amount ELSE 0 END),0),"
+                "COALESCE(SUM(CASE WHEN transaction_type='credit' AND (business_key LIKE 'manual-settlement:%' "
+                "OR business_key LIKE 'receipt:%:rep-settlement') THEN amount ELSE 0 END),0),"
+                "COALESCE(SUM(CASE WHEN transaction_type='credit' AND NOT (COALESCE(business_key,'') LIKE 'manual-settlement:%' "
+                "OR COALESCE(business_key,'') LIKE 'receipt:%:rep-settlement') THEN amount ELSE 0 END),0) "
+                "FROM financial_ledger WHERE edge_id IN (SELECT id FROM rep_edges WHERE child_rep_id=?) "
+                "AND ledger_scope='edge'", (rep_id,),
+            ).fetchone()
+            total_debits, total_credits, other_credits = totals
+            opening_debt = sum((cur.execute("SELECT balance_after FROM financial_ledger WHERE edge_id=? "
+                              "AND ledger_scope='edge' AND transaction_type='opening_anchor' ORDER BY id DESC LIMIT 1",
+                              (row[0],)).fetchone() or [0])[0] for row in edges)
         return {
             "rep_name": rep["name"],
             "rep_code": rep["rep_code"],
-            "balance_toman": rep["balance_toman"] or 0,
+            "balance_toman": balance,
+            "opening_debt": opening_debt,
+            "other_edge_credits": other_credits,
             "total_debits": total_debits,
             "total_credits": total_credits,
             "tx_count": tx_count
@@ -3708,6 +3729,27 @@ def get_card_info() -> dict:
                 }
     return {"bank_card_id": None, "card_number": CARD_NUMBER_FALLBACK,
             "card_holder": "مدیریت حساب", "bank_name": "بانک ملی", "source": "default"}
+
+
+def add_bank_card(card_number, card_holder, bank_name, *, actor_id):
+    """Create a new root card without editing an existing destination."""
+    import config
+    from crypto_store import encrypt_secret
+    if actor_id != config.ADMIN_TELEGRAM_ID:
+        raise PermissionError("افزودن کارت فقط برای مدیر کل مجاز است.")
+    number = str(card_number).strip()
+    if not number.isdecimal() or not 12 <= len(number) <= 19 or not str(card_holder).strip() or not str(bank_name).strip():
+        raise ValueError("اطلاعات کارت بانکی کامل و معتبر نیست.")
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.cursor()
+        cur.execute("INSERT INTO bank_cards(merchant_key,card_number_cipher,card_holder,bank_name,target_scope,priority,daily_limit_toman,is_active) "
+                    "VALUES('root',?,?,?,'all',1,0,1)",
+                    (encrypt_secret(number, "hstagent/columns/v1"), str(card_holder).strip(), str(bank_name).strip()))
+        card_id = cur.lastrowid
+        _insert_audit(cur, None, "", "", "bank_card_created", actor_id, "Admin",
+                      {"card_id":card_id, "last_four":number[-4:]}, "recorded")
+        return card_id
 
 
 def update_card_info(card_number: str, card_holder: str, bank_name: str):
