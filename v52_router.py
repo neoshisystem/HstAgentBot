@@ -250,11 +250,13 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:refunds$"), "list_refunds", "root", lambda m: {}),
     (re.compile(r"^v52:refundorder:([A-Za-z0-9._:-]{1,36})$"), "preview_order_refund", "root", lambda m: {"order_id": m[1]}),
     (re.compile(r"^v52:refundstart:([A-Za-z0-9._:-]{1,36})$"), "begin_refund_destination", "root DM", lambda m: {"order_id": m[1]}),
-    (re.compile(r"^v52:tickets:(open|answered|closed|all)$"), "list_tickets", "actor", lambda m: {"group": m[1]}),
+    (re.compile(r"^v52:tickets:(open|answered|closed|all)(?::([1-9][0-9]{0,5}))?$"), "list_tickets", "actor", lambda m: {"group": m[1], "page": int(m[2] or 1)}),
     (re.compile(r"^v52:newticket$"), "begin_new_ticket", "actor", lambda m: {}),
     (re.compile(r"^v52:support:([0-9]{1,18})$"), "begin_ticket", "view authorized", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:abuse$"), "begin_abuse", "all actors; private root destination", lambda m: {}),
-    (re.compile(r"^v52:abuse:list$"), "list_abuse", "root", lambda m: {}),
+    (re.compile(r"^v52:abuse:list(?::([1-9][0-9]{0,5}))?$"), "list_abuse", "root", lambda m: {"page": int(m[1] or 1)}),
+    (re.compile(r"^v52:abuse:view:([A-Za-z0-9_-]{1,32})$"), "view_abuse", "root", lambda m: {"ticket_id": m[1]}),
+    (re.compile(r"^v52:ticketfile:([1-9][0-9]{0,17})$"), "support_attachment", "message scope", lambda m: {"message_id": int(m[1])}),
     (re.compile(r"^v52:close:([A-Za-z0-9_-]{1,32})$"), "close_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:reopen:([A-Za-z0-9_-]{1,32})$"), "reopen_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:ticket:([A-Za-z0-9_-]{1,32})$"), "reply_or_escalate", "ticket scope", lambda m: {"ticket_id": m[1]}),
@@ -386,6 +388,16 @@ class DraftFSM:
             return None
         self._entries.pop((entry.bot_id, entry.telegram_id, entry.chat_id), None)
         return entry
+
+    def restore(self, context: Any, entry: FSMEntry | None, *, now: int) -> bool:
+        """Restore a failed submission without extending TTL or replacing a new form."""
+        key = _identity(context)
+        if entry is None or key != (entry.bot_id, entry.telegram_id, entry.chat_id):
+            return False
+        if now >= entry.expires_at or key in self._entries:
+            return False
+        self._entries[key] = entry
+        return True
 
     def clear(self, context: Any) -> bool:
         return self._entries.pop(_identity(context), None) is not None

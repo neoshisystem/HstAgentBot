@@ -2263,7 +2263,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "list_tickets":
                 import support_ui
                 page = support_ui.tickets_page(
-                    ctx, group=str(params.get("group") or "open"),
+                    ctx, group=str(params.get("group") or "open"), page=int(params.get("page") or 1),
                     parent_callback="v52:home:" + persona,
                 )
             elif name == "begin_new_ticket":
@@ -2275,32 +2275,16 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 )
                 page = support_ui.begin_ticket(ctx, 0, submit=False, parent_callback="v52:tickets")
             elif name == "list_abuse":
-                if persona != "admin" or not ctx.get("is_root"):
-                    raise PermissionError("گزارش‌های تخلف فقط در اختیار مدیریت کل است.")
-                import abuse_service
-                from ui_v52 import render_page, button
-                reports = abuse_service.list_abuse_reports(ctx)
-                import profile_360
-                rows = []
-                for item in reports[:12]:
-                    abuse_ticket = str(item["ticket_id"])
-                    row = [button(f"🎫 {abuse_ticket[:8]} · {item['status']}",
-                                  "v52:ticket:" + abuse_ticket)]
-                    # The reporter's 360-degree card, remembering the report it was
-                    # opened from. This surface is root-only, so the button can never
-                    # be shown to a lower level.
-                    sender = int(item.get("sender_tg_id") or 0)
-                    if sender:
-                        row.append(button("👤 پروفایل", profile_360.profile_callback(
-                            "view", sender, "abuse", abuse_ticket)))
-                    rows.append(row)
-                page = render_page(
-                    "🚨 گزارش‌های تخلف",
-                    f"تعداد گزارش‌های ثبت‌شده: {len(reports)}\n"
-                    "این مسیر کاملاً جدا از تیکت‌های پشتیبانی است و فقط برای مدیریت کل "
-                    "نمایش داده می‌شود؛ هیچ نسخه‌ای به صندوق نماینده نمی‌رود.",
-                    persona="admin", rows=rows, parent_callback="v52:home:admin",
-                )
+                import support_workflows
+                page = support_workflows.abuse_queue(ctx, page=int(params.get("page") or 1))
+            elif name == "view_abuse":
+                page = _v52_abuse_page(ctx, persona, str(params["ticket_id"]))
+            elif name == "support_attachment":
+                import support_workflows
+                file_id = support_workflows.attachment(ctx, int(params["message_id"]))
+                await query.message.reply_photo(photo=file_id)
+                await query.answer("پیوست پرونده")
+                return True
             elif name == "ticket_status_settings":
                 import ticket_status_ui
                 page = ticket_status_ui.ticket_status_settings(ctx, parent_callback="v52:tickets")
@@ -2357,10 +2341,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 account_id = int(params["account_id"])
                 v52_router.DEFAULT_FSM.set(
                     ctx, "support_ticket_body",
-                    payload={"kind": "ticket", "account_id": account_id, "ticket_type": "general"},
+                    payload={"kind": "ticket", "account_id": account_id, "ticket_type": "disorder"},
                     parent_callback=data, now=int(time.time()),
                 )
-                page = support_ui.begin_ticket(ctx, account_id, submit=False, parent_callback="v52:tickets")
+                page = support_ui.begin_ticket(ctx, account_id, ticket_type="disorder", submit=False, parent_callback="v52:tickets")
             elif name == "begin_abuse":
                 import support_ui
                 v52_router.DEFAULT_FSM.set(
@@ -3213,6 +3197,7 @@ async def _route_v52_fsm_text(update, context):
     if not all((user, chat, getattr(bot_api, "id", None), message)):
         return False
     identity = {"bot_id": int(bot_api.id), "actor_tg_id": int(user.id), "chat_id": int(chat.id)}
+    support_draft = v52_router.DEFAULT_FSM.peek(identity, now=int(time.time()))
     route = v52_router.route_text(identity, message.text or "", now=int(time.time()))
     if route is False:
         return False
@@ -3449,29 +3434,12 @@ async def _route_v52_fsm_text(update, context):
             page = domain_ui.register_role_step(ctx, persona=persona, parent_callback="v52:domains")
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
-        if route.name == "support_ticket_body":
-            import support_ui
-            if payload.get("kind") == "abuse":
-                page = support_ui.begin_abuse(ctx, text_value, chat_type=chat.type, parent_callback="v52:tickets")
-            else:
-                page = support_ui.begin_ticket(
-                    ctx, int(payload.get("account_id", 0)), body=text_value,
-                    ticket_type=str(payload.get("ticket_type", "general")),
-                    submit=True, parent_callback="v52:tickets",
-                )
+        if route.name in {"support_ticket_body", "support_reply"}:
+            import support_workflows
+            page = await support_workflows.submit(ctx, route.name, payload, body=text_value)
+            if page.kind == "error":
+                v52_router.DEFAULT_FSM.restore(identity, support_draft, now=int(time.time()))
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
-            return True
-        if route.name == "support_reply":
-            import support_service
-            result = support_service.reply_ticket(
-                ctx, str(payload["ticket_id"]), text_value,
-                visibility="customer", now=int(time.time()),
-            )
-            await message.reply_text(
-                f"✅ پاسخ ثبت شد. شناسه پیام: {result['message_id']} · نمایش: {result['visibility']}",
-                reply_markup=build_v52_fsm_error_keyboard(
-                    persona, f"v52:ticket:{payload['ticket_id']}"),
-            )
             return True
         if route.name in {"ownership_transfer", "ownership_transfer_reason"}:
             from ui_v52 import render_page, button
@@ -3657,6 +3625,12 @@ async def _route_v52_fsm_text(update, context):
                 persona, route.params.get("parent_callback")),
         )
     except Exception as exc:
+        if route.name in {"support_ticket_body", "support_reply"}:
+            v52_router.DEFAULT_FSM.restore(identity, support_draft, now=int(time.time()))
+            logger.warning("Support submission failed: %s", type(exc).__name__)
+            await message.reply_text("ثبت پرونده انجام نشد؛ دوباره تلاش کنید.",
+                                     reply_markup=build_v52_fsm_error_keyboard(persona, route.params.get("parent_callback")))
+            return True
         logger.exception("v5.2 text workflow failed for state=%s", route.name)
         await message.reply_text(
             f"❌ عملیات v5.2 انجام نشد: {exc}",
@@ -3669,11 +3643,13 @@ async def _route_v52_fsm_photo(update, context):
     if _legacy_only_runtime(context):
         return False
     user, chat, bot, message = update.effective_user, update.effective_chat, getattr(context, "bot", None), update.message
-    if not all((user, chat, getattr(bot, "id", None), message, message.photo)):
+    if not all((user, chat, getattr(bot, "id", None), message, getattr(message, "photo", None))):
         return False
     if int(chat.id) <= 0:
         return False
-    route = v52_router.route_photo({"bot_id": int(bot.id), "actor_tg_id": int(user.id), "chat_id": int(chat.id)},
+    identity = {"bot_id": int(bot.id), "actor_tg_id": int(user.id), "chat_id": int(chat.id)}
+    support_draft = v52_router.DEFAULT_FSM.peek(identity, now=int(time.time()))
+    route = v52_router.route_photo(identity,
                                    str(message.photo[-1].file_id), now=int(time.time()))
     if route is False:
         return False
@@ -3683,12 +3659,23 @@ async def _route_v52_fsm_photo(update, context):
             reply_markup=build_actor_navigation_keyboard("end_user"),
         )
         return True
-    role, _rep_actor = _persona_aware_role(user, chat, getattr(message, "message_thread_id", None))
-    await message.reply_text(
-        "تصویر به draft پشتیبانی v5.2 متصل شد؛ مسیر رسید legacy اجرا نشد.",
-        reply_markup=build_v52_fsm_error_keyboard(
-            _persona_for_role(role), route.params.get("parent_callback")),
-    )
+    role, rep_actor = _persona_aware_role(user, chat, getattr(message, "message_thread_id", None))
+    persona = _persona_for_role(role)
+    ctx = _v52_actor_context(update, context, persona, rep_actor)
+    try:
+        import support_workflows
+        page = await support_workflows.submit(
+            ctx, route.name, dict(route.params.get("payload") or {}),
+            body=str(getattr(message, "caption", "") or ""), file_id=str(route.params["file_id"]))
+        if page.kind == "error":
+            v52_router.DEFAULT_FSM.restore(identity, support_draft, now=int(time.time()))
+    except Exception as exc:
+        v52_router.DEFAULT_FSM.restore(identity, support_draft, now=int(time.time()))
+        logger.warning("Support photo submission failed: %s", type(exc).__name__)
+        from ui_v52 import render_error
+        page = render_error("پیوست ذخیره نشد؛ مجوز و وضعیت پرونده را بررسی کنید.",
+                            persona=persona, parent_callback=route.params.get("parent_callback"))
+    await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
     return True
 
 async def link_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4548,7 +4535,7 @@ def _ticket_row(ticket_id: str) -> dict | None:
     try:
         with database.get_db() as conn:
             row = conn.execute(
-                "SELECT ticket_id,sender_tg_id,status,assigned_key FROM support_tickets "
+                "SELECT ticket_id,sender_tg_id,status,assigned_key,ticket_type FROM support_tickets "
                 "WHERE ticket_id=?", (str(ticket_id),)).fetchone()
         return dict(row) if row is not None else None
     except Exception:
@@ -4593,6 +4580,23 @@ def _v52_retarget_back_row(rows, callback: str, replacement: str, label: str):
     return retargeted
 
 
+def _v52_abuse_page(ctx, persona, ticket_id, *, page_parent=None):
+    import abuse_service
+    import support_service
+    import support_workflows
+    from ui_v52 import render_page
+    if not support_service._is_root(ctx):
+        raise PermissionError("گزارش تخلف فقط در اختیار مدیریت کل است.")
+    report = abuse_service.export_abuse_report(ctx, ticket_id)
+    body = "\n".join(str(item["body"])[:500] for item in report["messages"][-4:])
+    rows = support_workflows.attachment_rows(report["messages"])
+    v52_router.DEFAULT_FSM.set(ctx, "support_reply", payload={"kind": "abuse", "ticket_id": ticket_id},
+                               parent_callback="v52:abuse:view:"+ticket_id, now=int(time.time()))
+    return render_page("گزارش تخلف " + ticket_id, body + "\n\nپاسخ به شاکی را ارسال کنید.",
+                       persona="admin", page_kind="form", rows=rows,
+                       parent_callback=page_parent or "v52:abuse:list")
+
+
 def _v52_ticket_page(ctx, persona: str, ticket_id: str, *,
                      fsm_parent: str | None = None, page_parent: str | None = None):
     """The ticket card and its reply form, shared by the plain and contextual routes.
@@ -4608,6 +4612,8 @@ def _v52_ticket_page(ctx, persona: str, ticket_id: str, *,
     ticket = _ticket_row(ticket_id)
     if ticket is None:
         raise ValueError("این تیکت دیگر در دسترس نیست.")
+    if ticket.get("ticket_type") == "abuse_report":
+        return _v52_abuse_page(ctx, persona, ticket_id, page_parent=page_parent)
     messages = support_service.list_ticket_messages(ctx, ticket_id)
     summary = "\n".join(
         f"{item.get('visibility', 'customer')}: {str(item.get('body') or '')[:180]}"
@@ -4621,6 +4627,8 @@ def _v52_ticket_page(ctx, persona: str, ticket_id: str, *,
         ticket_id, ticket.get("status"),
         is_operator=is_operator, is_author=is_author,
         sender_tg_id=int(ticket.get("sender_tg_id") or 0) or None)
+    import support_workflows
+    rows += support_workflows.attachment_rows(messages)
     if page_parent:
         rows = _v52_retarget_back_row(rows, "v52:tickets", page_parent,
                                       "🔙 بازگشت به پروفایل ۳۶۰ درجه")

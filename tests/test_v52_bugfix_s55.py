@@ -314,7 +314,7 @@ def test_back_row_returns_to_the_exact_originating_surface():
     # ``v52:support:ticket:`` is not in the callback registry; the registered
     # form is ``v52:ticket:``. Emitting the unregistered one was a dead button.
     assert profile_360.back_row("ticket", "T1")[0].callback_data == "v52:ticket:T1"
-    assert profile_360.back_row("abuse", "T2")[0].callback_data == "v52:ticket:T2"
+    assert profile_360.back_row("abuse", "T2")[0].callback_data == "v52:abuse:view:T2"
 
 
 def test_every_profile_back_callback_is_registered_or_handled():

@@ -164,7 +164,7 @@ def back_row(origin: str, ref: str) -> list:
                                      callback_data=f"v52:ticket:{ref}")]
     if origin == "abuse" and ref:
         return [InlineKeyboardButton("🔙 بازگشت به گزارش تخلف",
-                                     callback_data=f"v52:ticket:{ref}")]
+                                     callback_data=f"v52:abuse:view:{ref}")]
     if origin == "reg" and ref:
         return [InlineKeyboardButton("🔙 بازگشت به صف تایید عضویت",
                                      callback_data="admin:pending_reg")]
@@ -272,7 +272,7 @@ def _count(query: str, params: tuple) -> int:
         return 0
 
 
-def _collect_counts(user_id: int, rep_row: Mapping[str, Any] | None) -> dict:
+def _collect_counts(user_id: int, rep_row: Mapping[str, Any] | None, *, include_abuse=False) -> dict:
     """Every drill-down counter, resolved in one place so the page cannot drift."""
     services = _count(
         "SELECT COUNT(*) FROM accounts WHERE owner_tg_id=? AND deleted_at IS NULL",
@@ -283,7 +283,7 @@ def _collect_counts(user_id: int, rep_row: Mapping[str, Any] | None) -> dict:
         "AND ticket_type<>'abuse_report'", (user_id,))
     abuse = _count(
         "SELECT COUNT(*) FROM support_tickets WHERE sender_tg_id=? "
-        "AND ticket_type='abuse_report'", (user_id,))
+        "AND ticket_type='abuse_report'", (user_id,)) if include_abuse else 0
     invited = _count(
         "SELECT COUNT(*) FROM bot_users WHERE referred_by_user_id=?", (user_id,))
     sub_reps = 0
@@ -398,7 +398,7 @@ def build_profile_page(
     is_blocked = int(u_info.get("is_blocked") or 0) == 1
     lifetime = database.get_profile_lifetime_totals(
         user_id, rep_row.get("id") if rep_row else None)
-    counts = _collect_counts(user_id, rep_row)
+    counts = _collect_counts(user_id, rep_row, include_abuse=allow_management and viewer_rep_id is None)
     # The scoped control set belongs to the *viewer*, so it is resolved once here and
     # reused by both the body and the keyboard: the section is only announced when
     # the representative looking at this card really is upstream of this person.
@@ -468,9 +468,10 @@ def build_profile_page(
     rows.append([InlineKeyboardButton(
         f"🎫 تیکت‌های کاربر ({counts['tickets']})",
         callback_data=profile_callback("tickets", user_id, origin, ref))])
-    rows.append([InlineKeyboardButton(
-        f"🚨 گزارش‌های تخلف ({counts['abuse']})",
-        callback_data=profile_callback("abuse", user_id, origin, ref))])
+    if allow_management and viewer_rep_id is None:
+        rows.append([InlineKeyboardButton(
+            f"🚨 گزارش‌های تخلف ({counts['abuse']})",
+            callback_data=profile_callback("abuse", user_id, origin, ref))])
     rows.append([InlineKeyboardButton(
         "🧾 سوابق واریزی‌ها و تراکنش‌ها",
         callback_data=profile_callback("tx", user_id, origin, ref))])
@@ -1164,6 +1165,9 @@ async def handle_profile_callback(update, context, *, role: str, rep) -> bool:
 
     base_role, base_rep = admin_panel._base_role_of(user, update.effective_chat, None)
     is_root = base_role == "super_admin"
+    if not is_root and (section == "abuse" or origin == "abuse"):
+        await query.answer("⛔️ گزارش تخلف فقط در اختیار مدیریت کل است.", show_alert=True)
+        return True
     if not is_root and not _rep_may_open(user_id, base_rep):
         await query.answer("⛔️ دسترسی به این پروفایل مجاز نیست.", show_alert=True)
         return True
