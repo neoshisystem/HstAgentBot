@@ -7764,9 +7764,10 @@ async def paid_renewal_notice_worker(application: Application):
     import goods_delivery
     import expiry_delivery
     import paid_renewal_delivery
+    import support_delivery
 
     while True:
-        for deliver in (paid_renewal_delivery.deliver_pending, goods_delivery.deliver_pending, expiry_delivery.deliver_pending):
+        for deliver in (paid_renewal_delivery.deliver_pending, goods_delivery.deliver_pending, expiry_delivery.deliver_pending, support_delivery.deliver_pending):
             try:
                 await deliver(application.bot)
             except Exception as exc:

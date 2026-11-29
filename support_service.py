@@ -748,7 +748,23 @@ def reply_ticket(
                 resource_type="support_message",
                 resource_id=str(message_id),
             )
+        elif selected_visibility == "customer" and sender:
+            queued = _queue_operator_update(conn, ticket, f"support-updated:{ticket_id}:{message_id}")
     return {"message_id": message_id, "visibility": selected_visibility, "delivery": queued}
+
+
+
+def _queue_operator_update(conn, ticket, event_key):
+    recipient = _root_id()
+    if str(ticket['assigned_key']).startswith('rep:'):
+        rep = conn.execute("SELECT telegram_id FROM representatives WHERE id=? AND is_active=1 AND deleted_at IS NULL",
+                           (int(str(ticket['assigned_key'])[4:]),)).fetchone()
+        if rep is None or not rep[0]:
+            raise SupportError("responsible support operator unavailable")
+        recipient = int(rep[0])
+    return enqueue_delivery(conn, event_key=event_key, bot_id=int(ticket['bot_id']),
+                            chat_id=recipient, thread_id=None, purpose='support_ticket_created',
+                            resource_type='support_ticket', resource_id=str(ticket['ticket_id']))
 
 
 def escalate_ticket(ctx: Any, ticket_id: str, *, now: int | None = None) -> dict:
@@ -770,6 +786,9 @@ def escalate_ticket(ctx: Any, ticket_id: str, *, now: int | None = None) -> dict
         ).rowcount
         if changed != 1:
             raise SupportError("ticket escalation lost a concurrent update")
+        current = dict(ticket)
+        current['assigned_key'] = 'root'
+        _queue_operator_update(conn, current, f"support-escalated:{exact}")
         return {"ticket_id": exact, "assigned_key": "root", "status": "escalated"}
 
 
