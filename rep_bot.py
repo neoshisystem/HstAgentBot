@@ -2856,6 +2856,17 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = access_ui.begin_grant(
                     ctx, int(params["account_id"]),
                     access_level=str(params.get("level") or "viewer"), persona=persona)
+            elif name in {"rep_begin","rep_edit","rep_form","rep_confirm"}:
+                import rep_lifecycle_ui
+                import rep_admin_ui
+                if name=="rep_begin":
+                    page=rep_admin_ui.begin_sub_rep(ctx,params["rep_id"],persona=persona)
+                elif name=="rep_edit":
+                    page=rep_lifecycle_ui.edit(ctx,params["rep_id"])
+                elif name=="rep_form":
+                    page=rep_lifecycle_ui.begin(ctx,params["action"],params["rep_id"],params.get("mode"))
+                else:
+                    page=rep_lifecycle_ui.confirm(ctx,params["nonce"])
             elif name == "begin_checkout_coupon":
                 import checkout_coupon_ui
                 page = checkout_coupon_ui.begin(ctx, str(params["quote_id"]))
@@ -3219,6 +3230,11 @@ async def _route_v52_fsm_text(update, context):
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     text_value = str(route.params.get("text") or "").strip()
     try:
+        if route.name == "rep_lifecycle":
+            import rep_lifecycle_ui
+            page=rep_lifecycle_ui.apply_text(ctx,payload,text_value)
+            await message.reply_text(page.text,reply_markup=page.reply_markup,parse_mode="HTML")
+            return True
         if route.name == "checkout_coupon":
             import checkout_coupon_ui
             page = checkout_coupon_ui.apply(ctx, payload, text_value)

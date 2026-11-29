@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import config
 
 import database
 import finance_manager
@@ -431,14 +432,16 @@ def test_lifetime_totals_and_notes_round_trip(monkeypatch, tmp_path):
 # --------------------------------------------------------------------------
 
 def test_promotion_creates_a_sub_rep_under_the_chosen_parent(monkeypatch, tmp_path):
+    monkeypatch.setattr(config,"ADMIN_TELEGRAM_ID",ROOT_TG_ID)
     root_path = Path(__file__).resolve().parent.parent
     with helpers.make_db(database, monkeypatch, tmp_path, filename="s55-promo.sqlite3"):
         from migrations_runner import apply_migrations
         with database.get_db() as conn:
             apply_migrations(conn, root_path / "migrations", now=1794237000)
             conn.execute(
-                "INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter) "
-                "VALUES(3,'PARENT','Parent rep',199,'')")
+                "INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter,can_create_sub_reps,max_sub_reps) "
+                "VALUES(3,'PARENT','Parent rep',199,'',1,5)")
+            conn.execute("INSERT INTO rep_edges(parent_key,child_rep_id,billing_mode,started_at) VALUES('root',3,'credit',1)")
             conn.execute(
                 "INSERT INTO bot_users(telegram_id, role, full_name, username) "
                 "VALUES(555,'end_user','New Rep','newrep')")

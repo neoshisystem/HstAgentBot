@@ -404,6 +404,11 @@ def _process(conn, order_id, *, clock, ready):
     if row["state"] == "dispatching" and row["lease_until"] is not None:
         claim_prepared(conn, operation_id=op_id, clock=clock)
         row = _load_operation(conn, op_id)
+        # An observer's leased snapshot is not a finalization snapshot. The
+        # dispatch owner can finish before _finish acquires its write lock;
+        # using this stale request would then turn a proven success UNKNOWN.
+        if row["state"] == "dispatching" and row["lease_until"] is not None:
+            return
     if row["state"] not in {"dispatching", "needs_reconciliation"}:
         return
     request = json.loads(decrypt_secret(row["request_cipher"], _DOMAIN))["request"]

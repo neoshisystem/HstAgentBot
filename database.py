@@ -2049,18 +2049,17 @@ def get_all_active_reps():
 
 def add_or_update_rep(rep_code, name, telegram_id, group_id, topic_id, scope_filter):
     with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("""
-        INSERT INTO representatives (rep_code, name, telegram_id, group_id, topic_id, scope_filter, is_active)
-        VALUES (?, ?, ?, ?, ?, ?, 1)
-        ON CONFLICT(rep_code) DO UPDATE SET
-            name = excluded.name,
-            telegram_id = excluded.telegram_id,
-            group_id = excluded.group_id,
-            topic_id = excluded.topic_id,
-            scope_filter = excluded.scope_filter
-        """, (rep_code, name, telegram_id, group_id, topic_id, scope_filter))
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO representatives(rep_code,name,telegram_id,group_id,topic_id,scope_filter,is_active) "
+                     "VALUES(?,?,?,?,?,?,1) ON CONFLICT(rep_code) DO UPDATE SET name=excluded.name,"
+                     "telegram_id=excluded.telegram_id,group_id=excluded.group_id,topic_id=excluded.topic_id,scope_filter=excluded.scope_filter",
+                     (rep_code,name,telegram_id,group_id,topic_id,scope_filter))
+        if _table_present(conn,"rep_edges"):
+            import rep_tree_service
+            row = conn.execute("SELECT * FROM representatives WHERE rep_code=?",(rep_code,)).fetchone()
+            rep_tree_service.link_rep_edge(conn,int(row["id"]),row["parent_rep_id"],
+                billing_mode=row["billing_mode"],credit_limit_toman=int(row["credit_limit_toman"] or 0))
+
 
 def get_all_bot_users():
     with get_db() as conn:
@@ -5898,14 +5897,24 @@ def get_rep_credit_limit(rep_id: int) -> int:
         return row["credit_limit_toman"] if row and row["credit_limit_toman"] is not None else 5000000
 
 def update_rep_credit_limit(rep_id: int, credit_limit: int):
+    if type(credit_limit) is not int:
+        raise ValueError("Credit limit must be an integer")
     credit_limit = int(credit_limit)
     if credit_limit < 0:
         raise ValueError("Credit limit cannot be negative; use 0 for unlimited")
     with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("UPDATE representatives SET credit_limit_toman = ? WHERE id = ?", (credit_limit, rep_id))
-        if cur.rowcount != 1:
+        conn.execute("BEGIN IMMEDIATE")
+        if _table_present(conn,"rep_edges"):
+            import rep_tree_service
+            edges = conn.execute("SELECT id,billing_mode FROM rep_edges WHERE child_rep_id=? AND active=1",(rep_id,)).fetchall()
+            if len(edges)!=1:
+                raise ValueError("Representative requires one active financial edge")
+            rep_tree_service._check_credit_limit(conn,int(edges[0][0]),str(edges[0][1]),credit_limit)
+            conn.execute("UPDATE rep_edges SET credit_limit_toman=? WHERE id=?",(credit_limit,edges[0][0]))
+        changed = conn.execute("UPDATE representatives SET credit_limit_toman=? WHERE id=?",(credit_limit,rep_id))
+        if changed.rowcount != 1:
             raise ValueError("Representative not found")
+
 def check_rep_credit_limit(rep_id: int, pending_charge: int) -> tuple[bool, int, int]:
     with get_db() as conn:
         cur = conn.cursor()
@@ -6197,19 +6206,16 @@ def set_rep_active_status(
 
 
 def delete_rep(rep_id: int) -> bool:
-    """Archive a representative instead of destroying financial/audit references."""
+    """Trusted legacy archive entry point; preserve all financial references."""
+    import rep_tree_service
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        cur.execute(
-            "UPDATE representatives SET is_active = 0 WHERE id = ?",
-            (rep_id,)
-        )
-        changed = cur.rowcount == 1
-        if changed:
-            # Kill-switch: an archived representative must not keep an active bot.
+        result = rep_tree_service.archive_record(conn,int(rep_id),int(ADMIN_TELEGRAM_ID or 0),int(time.time()))
+        if result is not None:
             _disable_rep_bots(cur, int(rep_id))
-        return changed
+        return result is not None
+
 def update_rep_full(rep_id: int, name: str, rep_code: str, telegram_id: int, group_id: int, topic_id: int, scope_filter: str):
     with get_db() as conn:
         cur = conn.cursor()

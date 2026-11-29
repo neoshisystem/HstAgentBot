@@ -143,6 +143,38 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
     assert tuple(_select("SELECT COUNT(*),SUM(state='active') FROM capacity_reservations")) == (2, 1)
 
 
+def test_observer_with_stale_dispatch_row_cannot_finalize_after_another_worker_finishes(purchase_panel,monkeypatch):
+    now=_approve_purchase()
+    order_id=_select("SELECT order_id FROM payment_orders")[0]
+    with database.get_db() as conn:
+        operation_id=paid_renewal._prepare(conn,order_id,clock=lambda:now)
+        claim=paid_renewal.claim_prepared(conn,operation_id=operation_id,clock=lambda:now,lease_seconds=120)
+    original=paid_renewal._load_operation
+    reads=[]
+    def interleave(conn,op_id):
+        row=original(conn,op_id)
+        reads.append(row["state"])
+        if len(reads)==2 and row["state"]=="dispatching" and row["lease_until"] is not None:
+            # The observer has fetched the old row. The dispatch owner now
+            # persists expiry and its successful attempt before the observer's
+            # finalization transaction can start.
+            with database.get_db() as owner:
+                owner_row=original(owner,op_id)
+                paid_renewal.dispatch_claimed(owner,claim=claim,clock=lambda:now,
+                    dispatch=lambda payload:paid_renewal._mutate(owner,owner_row,claim,payload,clock=lambda:now,ready=lambda:True))
+        return row
+    monkeypatch.setattr(paid_renewal,"_load_operation",interleave)
+    with database.get_db() as conn:
+        paid_renewal._process(conn,order_id,clock=lambda:now,ready=lambda:True)
+    assert purchase_panel.writes==1
+    assert _purchase()["state"]=="dispatching"
+    assert _select("SELECT outcome FROM operation_attempts")[0]=="success"
+    monkeypatch.setattr(paid_renewal,"_load_operation",original)
+    paid_renewal.process_pending(clock=lambda:now+1)
+    assert _state()==("complete","completed","succeeded")
+    assert purchase_panel.writes==1
+
+
 def test_recovers_created_client_without_second_create(purchase_panel):
     now = _approve_purchase()
     purchase_panel.interrupt = True

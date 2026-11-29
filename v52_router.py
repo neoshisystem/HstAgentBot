@@ -36,7 +36,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     # admin-initiated refund destination.
     "plan_category_new", "plan_category_edit",
     "tier_plan_price", "refund_destination",
-    "coupon_new", "coupon_edit", "checkout_coupon",
+    "coupon_new", "coupon_edit", "checkout_coupon", "rep_lifecycle",
     "panel_advanced",
     # S60: the private-DM answer that carries a dedicated bot's token. Without it the
     # "send me the token" form was a dead end — the state was never settable, so the
@@ -161,6 +161,11 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:orders$"), "list_orders", "actor", lambda m: {}),
     (re.compile(r"^v52:account:([1-9][0-9]{0,17})$"), "open_account_profiles", "view_config", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:subreps:([1-9][0-9]{0,17})$"), "show_sub_reps", "root", lambda m: {"rep_id": int(m[1])}),
+    (re.compile(r"^v52:repnew:([1-9][0-9]{0,17})$"), "rep_begin", "own parent/root", lambda m: {"rep_id":int(m[1])}),
+    (re.compile(r"^v52:repnew:([1-9][0-9]{0,17}):(credit|prepaid_wallet)$"), "rep_form", "own parent/root DM", lambda m: {"rep_id":int(m[1]),"action":"create","mode":m[2]}),
+    (re.compile(r"^v52:repedit:([1-9][0-9]{0,17})$"), "rep_edit", "root DM", lambda m: {"rep_id":int(m[1])}),
+    (re.compile(r"^v52:(reppar|repcredit|reparch):([1-9][0-9]{0,17})$"), "rep_form", "root DM", lambda m: {"rep_id":int(m[2]),"action":{"reppar":"parent","repcredit":"credit","reparch":"archive"}[m[1]]}),
+    (re.compile(r"^v52:repcf:([A-Za-z0-9_-]{24})$"), "rep_confirm", "actor DM", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:receipt:([0-9a-fA-F-]{16,40})$"), "open_receipt", "payer", lambda m: {"attempt_id": m[1]}),
     (re.compile(r"^v52:life:([1-9][0-9]{0,17}):(active|sold_out|hidden|drain|maintenance)$"), "preview_lifecycle", "root", lambda m: {"panel_id": int(m[1]), "lifecycle": m[2]}),
     (re.compile(r"^v52:life-confirm:([1-9][0-9]{0,17}):(active|sold_out|hidden|drain|maintenance)$"), "confirm_lifecycle", "root", lambda m: {"panel_id": int(m[1]), "lifecycle": m[2]}),

@@ -2424,12 +2424,16 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
 
     elif action == "do_del_rep":
         target_rep_id = int(sub_action)
-        archived = database.delete_rep(target_rep_id)
-        await query.answer("نماینده آرشیو شد." if archived else "نماینده یافت نشد.", show_alert=True)
+        import rep_tree_service
+        archived = rep_tree_service.soft_delete_rep({"actor_tg_id":int(update.effective_user.id)},target_rep_id)
+        await query.answer("نماینده آرشیو شد.", show_alert=True)
+        state = archived["unresolved_financial"]
         await query.edit_message_text(
-            "✅ نماینده غیرفعال شد و سوابق او حفظ شدند." if archived else "⚠️ تغییری انجام نشد.",
-            reply_markup=build_back_to_admin_keyboard(parent_cb="admin:reps")
-        )
+            f"✅ نماینده آرشیو شد؛ فرزندان و سوابق مالی حفظ شدند.\n"
+            f"تعهد نیازمند بررسی: {'بله' if state['requires_reconciliation'] else 'خیر'}\n"
+            f"ماندهٔ خالص یال‌ها: {state.get('edge_debt_toman',0):,} تومان\n"
+            f"رزرو فعال: {state.get('active_hold_count',0)}؛ عملیات باز: {state.get('unknown_operation_count',0)}",
+            reply_markup=build_back_to_admin_keyboard(parent_cb="admin:reps"))
         return
 
     elif action == "recent_tx":
@@ -2783,13 +2787,10 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
             r_tg = int(r_tg)
             r_grp = int(r_grp)
             r_top = int(r_top)
-            database.add_or_update_rep(r_code, r_name, r_tg, r_grp, r_top, r_scope)
-            database.log_audit(
-                rep_id=None, account_code=r_code, email=None, action="add_rep",
-                actor_id=update.effective_user.id, actor_name=update.effective_user.full_name or "Admin",
-                details={"name": r_name, "tg": r_tg, "grp": r_grp, "top": r_top, "scope": r_scope},
-                result_status="success"
-            )
+            import rep_tree_service
+            rep_tree_service.promote_actor(
+                {"actor_tg_id":int(update.effective_user.id)},r_tg,rep_code=r_code,name=r_name,
+                scope_filter=r_scope,group_id=r_grp,topic_id=r_top)
             await update.message.reply_text(
                 f"✅ **نماینده جدید با موفقیت ثبت شد.**\n\n"
                 f"• نام: **{r_name}** (`{r_code}`)\n"
@@ -3310,33 +3311,6 @@ def _wz_panel_choices() -> tuple[tuple[str, str], ...]:
         return ()
 
 
-def _wz_link_new_rep_edge(rep_code: str) -> str:
-    """Give a freshly created representative its single active financial edge.
-
-    ``pricing_service._rep_cost`` refuses the whole price chain when that edge is
-    missing (``BUG-TIER-001``), so a representative created without it cannot buy,
-    renew or quote. The write is best-effort: the representative row exists either
-    way, and the operator is told to finish the link from the tree page.
-    """
-    try:
-        import rep_tree_service
-        with database.get_db() as conn:
-            row = conn.execute(
-                "SELECT id FROM representatives WHERE rep_code=?", (rep_code,)).fetchone()
-            if row is None:
-                return ""
-            rep_id = int(row["id"])
-            if conn.execute("SELECT 1 FROM rep_edges WHERE child_rep_id=? AND active=1",
-                            (rep_id,)).fetchone() is not None:
-                return ""
-            rep_tree_service.link_rep_edge(conn, rep_id, None)
-            conn.commit()
-        return ""
-    except Exception as exc:
-        logger.warning("Could not link the financial edge for %s: %s", rep_code, exc)
-        return ("\n\n⚠️ اتصال مالی این نماینده ثبت نشد؛ از «درخت نمایندگان» آن را تکمیل کنید.")
-
-
 # --- the flows -------------------------------------------------------------- #
 
 def _register_rep_wizards() -> None:
@@ -3344,37 +3318,16 @@ def _register_rep_wizards() -> None:
     tier_choices = _wz_rep_tier_choices()
 
     def commit_add(values, actor):
-        rep_code = str(values["rep_code"])
-        name = str(values["name"])
-        telegram_id = int(values["telegram_id"])
-        database.add_or_update_rep(rep_code, name, telegram_id, 0, 0,
-                                   str(values.get("scope_filter") or ""))
-        database.log_audit(
-            rep_id=None, account_code=rep_code, email=None, action="add_rep",
-            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin",
-            details={"name": name, "telegram_id": telegram_id,
-                     "tier": values.get("tier"), "scope": values.get("scope_filter") or ""},
-            result_status="success")
-        extra = _wz_link_new_rep_edge(rep_code)
+        import rep_tree_service
         limit = int(values.get("credit_limit") or 0)
-        if limit or str(values.get("tier") or "normal") != "normal":
-            with database.get_db() as conn:
-                row = conn.execute("SELECT id FROM representatives WHERE rep_code=?",
-                                   (rep_code,)).fetchone()
-                if row is not None:
-                    conn.execute("UPDATE representatives SET tier=? WHERE id=?",
-                                 (str(values.get("tier") or "normal"), int(row["id"])))
-                    conn.commit()
-            if limit:
-                with database.get_db() as conn:
-                    row = conn.execute("SELECT id FROM representatives WHERE rep_code=?",
-                                       (rep_code,)).fetchone()
-                if row is not None:
-                    database.update_rep_credit_limit(int(row["id"]), limit)
-        return (f"نماینده {name} با کد {rep_code} ثبت شد.\n"
-                f"شناسه تلگرام: {telegram_id}\n"
-                f"سطح: {values.get('tier') or 'normal'}\n"
-                f"سقف اعتبار: {'نامحدود' if not limit else _wz_money(limit)}" + extra)
+        result = rep_tree_service.promote_actor(
+            {"actor_tg_id":int(actor.get("id") or 0)},int(values["telegram_id"]),
+            rep_code=str(values["rep_code"]),name=str(values["name"]),parent_rep_id=None,
+            scope_filter=str(values.get("scope_filter") or ""),tier=str(values.get("tier") or "normal"),
+            billing_mode="credit",credit_limit_toman=limit)
+        return (f"نماینده {values['name']} با کد {values['rep_code']} ثبت شد.\n"
+                f"شناسه تلگرام: {values['telegram_id']}\nیال مالی: {result['edge_id']}\n"
+                f"سقف اعتبار: {'نامحدود' if not limit else _wz_money(limit)}")
 
     ui_v52.register_flow(ui_v52.WizardFlow(
         "admin_add_rep", "افزودن نماینده جدید",

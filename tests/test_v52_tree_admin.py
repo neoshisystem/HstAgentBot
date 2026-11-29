@@ -63,6 +63,10 @@ def test_soft_delete_and_manual_tier(tmp_path, monkeypatch):
                 "credit_limit_toman,active,started_at) VALUES('rep:201',202,'credit',900,1000,1,2)"
             )
             seed_tier_defaults(conn)
+            conn.execute("INSERT INTO financial_ledger(rep_id,transaction_type,amount,balance_after,actor_id,description,"
+                         "merchant_key,ledger_scope,edge_id,business_key) "
+                         "SELECT 202,'debit',900,900,9091,'fixture edge debt','rep:201','edge',id,'fixture:edge-opening' "
+                         "FROM rep_edges WHERE child_rep_id=202")
 
         with database.get_db() as conn:
             before_ledger = int(conn.execute("SELECT COUNT(*) FROM financial_ledger").fetchone()[0])
@@ -72,7 +76,8 @@ def test_soft_delete_and_manual_tier(tmp_path, monkeypatch):
         assert deleted["blocked_new_operations"] is True
         assert deleted["preserved_children"] == 1
         assert deleted["preserved_active_edges"] == 1
-        assert deleted["unresolved_financial"] == {
+        assert {k:deleted["unresolved_financial"][k] for k in (
+            "edge_debt_toman","active_hold_count","unknown_operation_count","requires_reconciliation")} == {
             "edge_debt_toman": 900,
             "active_hold_count": 0,
             "unknown_operation_count": 0,

@@ -641,6 +641,7 @@ def _promote(monkeypatch, *, kind, parent_rep_id):
     ``database.DB_PATH`` on exit, so a helper that opened its own context would
     hand the caller a connection to the sentinel path.
     """
+    monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", ROOT_TG_ID)
     with database.get_db() as conn:
         conn.execute(
             "INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter,"
@@ -732,6 +733,7 @@ def test_moving_a_rep_to_a_new_parent_retargets_the_same_edge(monkeypatch, tmp_p
             conn.execute(
                 "INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter) "
                 "VALUES(8,'R8','والد جدید',888,'')")
+            conn.execute("UPDATE representatives SET can_create_sub_reps=1,max_sub_reps=5 WHERE id=8")
             conn.commit()
             rep_tree_service.link_rep_edge(conn, 7, None, now=NOW)
             conn.commit()
