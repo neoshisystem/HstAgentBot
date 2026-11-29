@@ -46,8 +46,10 @@ def _stage(kind, target, period, calculate, *, clock):
 
 
 def _nightly(conn, period, start, end):
-    metrics = nightly_metrics(start, end, conn=conn)
-    reconciliation = reconcile_balances(conn=conn)
+    from report_service import read_snapshot
+    with read_snapshot(conn):
+        metrics = nightly_metrics(start, end, conn=conn)
+        reconciliation = reconcile_balances(conn=conn)
     return {
         "kind": "nightly", "period": period, "metrics": metrics, "reconciliation": reconciliation,
         "text": (

@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping, Sequence
+from datetime import datetime
+import html
 import re
 import time
 import uuid
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 import config
 import database
@@ -1135,27 +1138,12 @@ def show_sales_report(ctx: Any, product_id: int, page: int = 1, *,
         _require_root(ctx)
         pid = _positive(product_id, "product_id")
         page = max(1, int(page))
-        per_page = 10
-        offset = (page - 1) * per_page
-        with database.get_db() as conn:
-            product = conn.execute(
-                "SELECT id,title FROM digital_products WHERE id=?", (pid,)).fetchone()
-            if product is None:
-                raise ValueError("محصول موردنظر یافت نشد.")
-            total = conn.execute(
-                "SELECT COUNT(*) FROM digital_inventory "
-                "WHERE product_id=? AND sold_to_tg_id IS NOT NULL",
-                (pid,),
-            ).fetchone()[0]
-            sales = conn.execute(
-                "SELECT sold_to_tg_id, sold_at FROM digital_inventory "
-                "WHERE product_id=? AND sold_to_tg_id IS NOT NULL "
-                "ORDER BY sold_at DESC LIMIT ? OFFSET ?",
-                (pid, per_page, offset),
-            ).fetchall()
-        total_pages = max(1, (total + per_page - 1) // per_page)
+        from goods_service import product_sales
+        report = product_sales(pid, page=page)
+        product, sales = report["product"], report["sales"]
+        total, page, total_pages = report["total"], report["page"], report["total_pages"]
         lines = [
-            f"🛍 گزارش فروش: #{pid} · {product['title']}",
+            f"🛍 گزارش فروش: #{pid} · {html.escape(str(product['title']))}",
             f"تعداد کل فروش: {total}",
             f"صفحهٔ {page} از {total_pages}",
             "",
@@ -1163,10 +1151,11 @@ def show_sales_report(ctx: Any, product_id: int, page: int = 1, *,
         if not sales:
             lines.append("هنوز هیچ فروشی برای این کالا ثبت نشده است.")
         for s in sales:
-            sold_at_str = time.strftime(
-                "%Y-%m-%d %H:%M", time.localtime(int(s["sold_at"]))
-            ) if s.get("sold_at") else "نامشخص"
-            lines.append(f"• خریدار: `{s['sold_to_tg_id']}` در {sold_at_str}")
+            try:
+                sold_at_str = datetime.fromtimestamp(int(s["sold_at"]), ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
+            except (TypeError, ValueError, OverflowError, OSError):
+                sold_at_str = "نامشخص"
+            lines.append(f"• خریدار: {html.escape(str(s['sold_to_tg_id']))} در {sold_at_str}")
         buttons = []
         nav = []
         if page > 1:

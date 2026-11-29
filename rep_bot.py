@@ -862,80 +862,9 @@ async def _v52_quote_page(ctx, persona: str, *, plan_code: str):
     return checkout_ui.preview_buy(ctx, plan_code, quote=quote, parent_callback="v52:shop")
 
 
-def _v52_show_renewal_menu(ctx, persona: str, account_id: int):
-    """Show the renewal plan selection menu with tier-discounted prices."""
-    import time
-    import pricing_service
-    from ui_v52 import render_page, button, render_error
-    actor_id = int(ctx.get("actor_tg_id") or 0)
-    rep_id = ctx.get("rep_id")
-    now = int(time.time())
-
-    with database.get_db() as conn:
-        # Confirm the account exists.
-        account = conn.execute(
-            "SELECT id,account_code FROM accounts WHERE id=? AND deleted_at IS NULL",
-            (account_id,),
-        ).fetchone()
-        if account is None:
-            return render_error("اکانت موردنظر یافت نشد.", persona=persona,
-                                parent_callback="v52:home:" + persona)
-
-        # Determine the actor's type and tier code.
-        role_scope, tier_code = pricing_service._actor_tier_and_scope(
-            conn, user_id=(actor_id if rep_id is None else None), rep_id=rep_id)
-
-        # Look up the tier's discount (bps → percent).
-        discount_pct = 0
-        tier_row = conn.execute(
-            "SELECT discount_bps,title_fa FROM tier_policies "
-            "WHERE actor_type=? AND tier_code=?",
-            (role_scope, tier_code),
-        ).fetchone()
-        if tier_row is not None:
-            discount_pct = int(tier_row["discount_bps"]) // 100  # bps → percent
-
-        # Load all active plans.
-        plan_rows = conn.execute(
-            "SELECT * FROM pricing_plans WHERE is_active=1 ORDER BY sort_order,plan_code"
-        ).fetchall()
-
-    lines = [f"حساب: {int(account['id'])} · {str(account['account_code'])}"]
-    if tier_row is not None:
-        lines.append(f"تخفیف رتبه ({str(tier_row['title_fa'])}): {discount_pct}٪")
-    else:
-        lines.append("تخفیف رتبه: بدون تخفیف (رتبه: عادی)")
-    body = "\n".join(lines)
-
-    # Separate quick plans from the rest.
-    base_price_col = "rep_price" if persona == "rep" else "user_price"
-    quick_plans = []
-    other_plans = []
-    for p in plan_rows:
-        plan = dict(p)
-        price = int(plan.get(base_price_col) or plan.get("rep_price") or plan.get("user_price") or 0)
-        if discount_pct > 0:
-            price = price - (price * discount_pct // 100)
-        plan["_effective_price"] = price
-        if plan.get("is_quick"):
-            quick_plans.append(plan)
-        else:
-            other_plans.append(plan)
-
-    buttons = []
-
-    # Quick-access rows (up to 5).
-    for plan in quick_plans[:5]:
-        price_str = f"{plan['_effective_price']:,}"
-        label = f"⚡ {plan['name']} · {price_str} تومان"
-        buttons.append([button(label, f"v52:renew:{account_id}:{plan['plan_code']}")])
-
-    # "All plans" button.
-    parent = f"v52:sub:{account_id}" if persona == "rep" else f"v52:home:{persona}"
-    buttons.append([button("📁 سایر تعرفه‌ها / کاتالوگ کامل", f"v52:renew:{account_id}:catalog")])
-
-    return render_page("تمدید سرویس", body, persona=persona,
-                       rows=buttons, parent_callback=parent)
+def _v52_show_renewal_menu(ctx, persona: str, account_id: int, *, show_all=False, page=1):
+    from renewal_pricing import menu
+    return menu(ctx, persona, account_id, show_all=show_all, page=page)
 
 
 async def _v52_begin_order(ctx, persona: str, quote_id: str):
@@ -1066,19 +995,9 @@ def _v52_manual_delivery_page(ctx, persona: str, order_id: str):
     )
 
 
-def _load_panel_operations(ctx, operation_id=None) -> list[dict]:
-    """Load the reconciliation queue for the acting bot (optionally one operation)."""
-    bot_id = int(ctx.get("bot_id") or 0)
-    sql = ("SELECT operation_id,order_id,actor_tg_id,bot_id,account_id,panel_id,kind,state,"
-           "created_at,updated_at FROM panel_operations WHERE bot_id=?")
-    args: list = [bot_id]
-    if operation_id:
-        sql += " AND operation_id=?"
-        args.append(str(operation_id))
-    sql += " ORDER BY updated_at DESC LIMIT 20"
-    with database.get_db() as conn:
-        rows = conn.execute(sql, tuple(args)).fetchall()
-    return [dict(row) for row in rows]
+def _load_panel_operations(ctx, operation_id=None, *, page=1) -> list[dict]:
+    from operation_reports import operation_page
+    return operation_page(ctx, operation_id, page=page)["operations"]
 
 
 def _load_refund(refund_id: str) -> dict | None:
@@ -2957,7 +2876,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 )
                 page = {"text": preview_text, "reply_markup": preview_markup}
             elif name == "show_renewal_menu":
-                page = _v52_show_renewal_menu(ctx, persona, int(params["account_id"]))
+                page = _v52_show_renewal_menu(ctx, persona, int(params["account_id"]),
+                                               show_all=params.get("show_all",False), page=params.get("page",1))
             elif name == "begin_order":
                 page = await _v52_begin_order(ctx, persona, str(params["quote_id"]))
             elif name == "preview_wallet_checkout":
@@ -3006,8 +2926,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = _v52_manual_delivery_page(ctx, persona, str(params["order_id"]))
             elif name == "show_operations":
                 import operations_ui
+                from operation_reports import operation_page
+                report = operation_page(ctx, params.get("operation_id"), page=params.get("page",1))
                 page = operations_ui.show_operations(
-                    ctx, _load_panel_operations(ctx, params.get("operation_id")))
+                    ctx, report["operations"], page=report["page"], total_pages=report["total_pages"])
             elif name == "preview_refund":
                 import operations_ui
                 from ui_v52 import render_error
@@ -5095,7 +5017,6 @@ async def _create_v52_renewal_checkout(
         raise ValueError("پاسخ پنل به این حساب متصل نیست.")
 
     from renewal_calculator import calculate_renewal
-    from pricing_service import price_chain
     from quote_service import create_quote
     from order_service import create_order
     import checkout_ui
@@ -5135,38 +5056,13 @@ async def _create_v52_renewal_checkout(
         ("quota_mode", "quota_bytes", "used_bytes", "time_mode", "expires_at", "enabled")
     }
 
-    seller_key = str(binding.get("seller_key") or (
-        f"rep:{int(binding['rep_id'])}" if binding.get("rep_id") is not None else "root"
-    ))
-    payer_tg_id = int(user.id) if root_personal or binding.get("owner_tg_id") is None else int(binding["owner_tg_id"])
+    from renewal_pricing import price_for_renewal
     with database.get_db() as conn:
-        bot = conn.execute(
-            "SELECT rep_id,is_primary,status FROM bot_registry WHERE bot_id=?", (bot_id,)
-        ).fetchone()
-        if bot is None or str(bot["status"]).lower() != "active":
-            raise ValueError("هویت این بات در registry فعال نیست.")
-        bot_seller = (
-            "root" if bool(bot["is_primary"]) and bot["rep_id"] is None
-            else f"rep:{int(bot['rep_id'])}" if bot["rep_id"] is not None else ""
+        pricing = price_for_renewal(
+            conn, binding=binding, actor_tg_id=int(user.id), bot_id=bot_id, role=role,
+            plan_code=plan_code, root_personal=root_personal, now=now,
         )
-        # The primary bot may host a representative desk; the rep's own account
-        # still prices against that representative's registered merchant edge.
-        if str(role).lower() == "rep":
-            import bot_context_service
-            route = bot_context_service.authorize_checkout_route(
-                conn, SimpleNamespace(bot=SimpleNamespace(id=bot_id)),
-                actor_tg_id=int(user.id), action="rep_renew", account_id=account_id,
-            )
-            seller_key = str(route["seller_key"])
-        elif bot_seller != seller_key:
-            raise ValueError("فروشنده حساب با هویت ثبت‌شده بات مطابقت ندارد.")
-
-        pricing = price_chain(
-            conn, plan_code=plan_code, seller_key=seller_key,
-            buyer_tg_id=payer_tg_id,
-            purpose="personal_use" if root_personal else "vpn_renew",
-            now=now,
-        )
+        seller_key, payer_tg_id = pricing["merchant_key"], pricing["payer_tg_id"]
         quote = create_quote(
             conn, actor_tg_id=int(user.id), bot_id=bot_id,
             merchant_key=seller_key, purpose="vpn_renew",

@@ -33,6 +33,38 @@ class GoodsReturnError(GoodsError):
     """Raised when an item cannot be marked as a defective return."""
 
 
+def product_sales(product_id, *, page=1, page_size=10, conn=None):
+    """Completed orders (all delivery types) plus explicit unlinked legacy sales."""
+    product_id = _integer(product_id, "product_id", minimum=1)
+    page = max(1, int(page))
+    page_size = max(1, min(int(page_size), 50))
+    from report_service import read_snapshot
+    with _database_connection(conn) as db, read_snapshot(db):
+        product = db.execute("SELECT id,title FROM digital_products WHERE id=?", (product_id,)).fetchone()
+        if product is None:
+            raise GoodsValidationError("محصول موردنظر یافت نشد.")
+        sales_sql = (
+            "WITH sales AS (SELECT o.order_id, o.merchant_key, "
+            "CASE WHEN json_valid(q.spec_json) THEN COALESCE(json_extract(q.spec_json,'$.spec.payer_tg_id'),"
+            "json_extract(q.spec_json,'$.payer_tg_id'),o.actor_tg_id) ELSE o.actor_tg_id END AS sold_to_tg_id,"
+            "COALESCE(i.sold_at,o.created_at) AS sold_at,o.amount_toman "
+            "FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
+            "LEFT JOIN digital_inventory i ON i.order_id=o.order_id AND i.product_id=q.product_id "
+            "WHERE q.product_id=? AND o.purpose='digital_product_buy' AND o.status='completed' "
+            "UNION ALL SELECT NULL,NULL,sold_to_tg_id,sold_at,NULL FROM digital_inventory "
+            "WHERE product_id=? AND status='sold' AND sold_to_tg_id IS NOT NULL "
+            "AND sold_at IS NOT NULL AND order_id IS NULL) "
+        )
+        params = (product_id, product_id)
+        total = int(db.execute(sales_sql + "SELECT COUNT(*) FROM sales", params).fetchone()[0])
+        pages = max(1, (total + page_size-1) // page_size)
+        page = min(page, pages)
+        rows = db.execute(sales_sql + "SELECT * FROM sales ORDER BY sold_at DESC,COALESCE(order_id,'') DESC,"
+                          "sold_to_tg_id LIMIT ? OFFSET ?", (*params,page_size,(page-1)*page_size)).fetchall()
+        return {"product":dict(product), "sales":[dict(row) for row in rows],
+                "total":total,"page":page,"total_pages":pages}
+
+
 @contextmanager
 def _database_connection(conn=None):
     """Use an injected connection or the application's configured SQLite DB."""

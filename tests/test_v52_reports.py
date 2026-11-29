@@ -52,8 +52,8 @@ def test_no_double_count_cascade():
         conn.executemany(
             "INSERT INTO financial_ledger(id,rep_id,edge_id,order_id,transaction_type,"
             "amount,balance_after,ledger_scope,merchant_key) "
-            "VALUES(?,NULL,?,'o-1','edge_cost',?,NULL,'rep_edge','root')",
-            [(1,1,900),(2,2,950)],
+            "VALUES(?,NULL,?,'o-1','edge_cost',?,NULL,'rep_edge',?)",
+            [(1,1,900,'rep:201'),(2,2,950,'rep:202')],
         )
         # An anchored suffix projects 20 + 10 - 5 = 25, while cache is deliberately 50.
         conn.executemany(

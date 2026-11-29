@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import sqlite3
@@ -22,12 +23,30 @@ def _mapping_rows(conn: sqlite3.Connection, sql: str, params=()) -> list[dict[st
     return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
 
+@contextmanager
+def read_snapshot(conn):
+    """Pin all report components to one snapshot without owning a caller's transaction."""
+    owns = not conn.in_transaction
+    if owns:
+        conn.execute("BEGIN")
+    try:
+        yield conn
+        if owns:
+            conn.commit()
+    except Exception:
+        if owns and conn.in_transaction:
+            conn.rollback()
+        raise
+
+
 def _run_with_connection(conn, callback):
     if conn is not None:
-        return callback(conn)
+        with read_snapshot(conn):
+            return callback(conn)
     import database
     with database.get_db() as managed:
-        return callback(managed)
+        with read_snapshot(managed):
+            return callback(managed)
 
 
 def _nightly_metrics(conn: sqlite3.Connection, start_utc: int, end_utc: int) -> dict[str, Any]:
@@ -70,12 +89,17 @@ def _nightly_metrics(conn: sqlite3.Connection, start_utc: int, end_utc: int) -> 
     refunds_total = sum(item["refund_toman"] for item in refunds_by_merchant.values())
 
     # Cost edges are disclosed in their own projection; they never inflate sales.
+    cost_predicate = (
+        "fl.edge_id IS NOT NULL AND ((fl.ledger_scope='edge' AND fl.transaction_type='debit' "
+        "AND fl.business_key='order:'||po.order_id||':capture:edge:'||fl.edge_id) "
+        "OR (fl.ledger_scope='rep_edge' AND fl.transaction_type='edge_cost'))"
+    )
     edge_rows = _mapping_rows(
         conn,
         "SELECT fl.merchant_key,fl.edge_id,COUNT(*) AS posting_count,"
         "SUM(fl.amount) AS edge_cost_toman "
         "FROM financial_ledger fl JOIN payment_orders po ON po.order_id=fl.order_id "
-        "WHERE fl.edge_id IS NOT NULL AND po.status='completed' "
+        f"WHERE {cost_predicate} AND po.status='completed' "
         "AND po.purpose IN ('vpn_buy','vpn_renew','vpn_addon','digital_product_buy') "
         "AND po.created_at>=? AND po.created_at<? "
         "GROUP BY fl.merchant_key,fl.edge_id ORDER BY fl.merchant_key,fl.edge_id",
@@ -98,14 +122,13 @@ def _nightly_metrics(conn: sqlite3.Connection, start_utc: int, end_utc: int) -> 
 
     rep_rows = _mapping_rows(
         conn,
-        "SELECT e.parent_key AS representative_key,COUNT(*) AS edge_postings,"
+        "SELECT fl.merchant_key AS representative_key,COUNT(*) AS edge_postings,"
         "SUM(fl.amount) AS edge_cost_toman "
         "FROM financial_ledger fl JOIN payment_orders po ON po.order_id=fl.order_id "
-        "JOIN rep_edges e ON e.id=fl.edge_id "
-        "WHERE po.status='completed' "
+        f"WHERE {cost_predicate} AND po.status='completed' "
         "AND po.purpose IN ('vpn_buy','vpn_renew','vpn_addon','digital_product_buy') "
         "AND po.created_at>=? AND po.created_at<? "
-        "GROUP BY e.parent_key ORDER BY SUM(fl.amount) DESC,e.parent_key LIMIT 3",
+        "GROUP BY fl.merchant_key ORDER BY SUM(fl.amount) DESC,fl.merchant_key LIMIT 3",
         (start_utc, end_utc),
     )
 

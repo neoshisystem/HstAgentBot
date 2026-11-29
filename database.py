@@ -2676,9 +2676,9 @@ def get_financial_ledger_paginated(
 ) -> tuple[list, int, int]:
     """Read a merchant/edge-scoped ledger page; root-wide access must be explicit.
 
-    scope='rep' includes that merchant's own rows, active child edges, and
+    scope='rep' includes that merchant's own historical rows and
     identifiable legacy rows. It never widens to another merchant's rows.
-    scope='edge' pins one active edge.
+    scope='edge' pins one edge's postings owned by the specified historical merchant.
     """
     page_size = max(1, min(int(page_size), 100))
     page = max(1, int(page))
@@ -2701,16 +2701,12 @@ def get_financial_ledger_paginated(
             raise PermissionError("representative cannot read another merchant")
         base_where = (
             "(l.merchant_key=? OR "
-            "l.edge_id IN (SELECT e.id FROM rep_edges e WHERE e.parent_key=? AND e.active=1) OR "
             "(l.rep_id=? AND l.ledger_scope='legacy'))"
         )
-        params.extend((selected_merchant, selected_merchant, int(rep_id)))
+        params.extend((selected_merchant, int(rep_id)))
         if edge_id is not None:
-            base_where += (
-                " AND l.edge_id=? AND EXISTS (SELECT 1 FROM rep_edges e "
-                "WHERE e.id=? AND e.parent_key=? AND e.active=1)"
-            )
-            params.extend((int(edge_id), int(edge_id), selected_merchant))
+            base_where += " AND l.edge_id=? AND l.merchant_key=?"
+            params.extend((int(edge_id), selected_merchant))
     elif selected_scope == "merchant":
         selected_merchant = str(merchant_key or "").strip()
         if not selected_merchant or len(selected_merchant) > 200:
@@ -2725,10 +2721,7 @@ def get_financial_ledger_paginated(
         selected_merchant = str(merchant_key or "").strip()
         if not selected_merchant:
             raise ValueError("edge scope requires the owning merchant_key")
-        base_where = (
-            "l.edge_id=? AND EXISTS (SELECT 1 FROM rep_edges e WHERE e.id=l.edge_id "
-            "AND e.active=1 AND e.parent_key=?)"
-        )
+        base_where = "l.edge_id=? AND l.merchant_key=?"
         params.extend((int(edge_id), selected_merchant))
 
     with get_db() as conn:
