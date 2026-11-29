@@ -1377,7 +1377,7 @@ def update_panel_connection(panel_id: int, raw_url: str, api_token: str) -> dict
             "auth_type": credential.kind}
 
 
-def set_panel_lifecycle(panel_id: int, lifecycle: str) -> dict:
+def set_panel_lifecycle(panel_id: int, lifecycle: str, *, expected_revision: int | None = None) -> dict:
     """Set the canonical lifecycle; activation requires saved connection details.
 
     The stored CHECK enum is ``('active','capacity','drain','maintenance')``, which
@@ -1394,9 +1394,12 @@ def set_panel_lifecycle(panel_id: int, lifecycle: str) -> dict:
     stored_states = {"active": "active", "sold_out": "capacity",
                      "drain": "drain", "maintenance": "maintenance"}
     with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM panels WHERE id=?", (panel_id,)).fetchone()
         if row is None:
             raise ValueError("panel does not exist")
+        if expected_revision is not None and int(row["revision"]) != int(expected_revision):
+            raise ValueError("panel configuration changed after the connection test; test again")
         keys = set(row.keys())
         # "hidden" is a visibility flag, not a lifecycle: keep the current state.
         stored = stored_states.get(state)
@@ -1872,6 +1875,21 @@ def resolve_reservation_activation(
             if cur.rowcount != 1:
                 raise RuntimeError('Could not release owned account activation lock')
             cur.execute('DELETE FROM reservation_activation_claims WHERE reservation_id=?', (res_id,))
+        if claim is not None and cur.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone():
+            operation = cur.execute('SELECT * FROM panel_operations WHERE idempotency_key=?',
+                                    (f"reservation:{res_id}:{claim['reservation_token']}",)).fetchone()
+            if operation is not None:
+                terminal = 'succeeded' if choice == 'APPLIED' else 'definite_failure'
+                if operation['state'] in {'succeeded','definite_failure'} and operation['state'] != terminal:
+                    raise ValueError('Reservation resolution contradicts its recorded panel operation')
+                if choice == 'APPLIED':
+                    from panel_effects import account_projection
+                    target = json.loads(operation['expected_effect_json'])['target']
+                    mapping = account_projection(target)
+                    for column,value in mapping.items():
+                        cur.execute(f'UPDATE accounts SET {column}=?,revision=revision+1 WHERE id=?', (value,claim['account_id']))
+                cur.execute('UPDATE panel_operations SET state=?,lease_until=NULL,evidence_json=?,updated_at=? WHERE operation_id=?',
+                            (terminal,json.dumps({'manual_resolution':choice,'reservation_id':res_id}),int(time.time()),operation['operation_id']))
         final_status = "activated" if choice == "APPLIED" else "pending"
         _insert_audit(
             cur, reservation.get("rep_id"), reservation["account_code"], reservation["email"],
@@ -3163,10 +3181,16 @@ def _sync_panel_rows(target_reps):
         return {"status": "error", "count": 0, "ambiguous": 0, "unmatched": 0,
                 "message": "No registered panels are available for adapter sync"}
 
+    versions = {}
+    panel_versions = {}
     panel_clients = {}
     skipped_panels = []
     for panel_id in panel_ids:
         try:
+            with get_db() as conn:
+                versions[panel_id] = {str(r['email']).casefold(): tuple(r) for r in conn.execute('SELECT * FROM accounts WHERE panel_id=?', (panel_id,))}
+                panel_row = conn.execute('SELECT * FROM panels WHERE id=?', (panel_id,)).fetchone()
+                panel_versions[panel_id] = tuple(panel_row) if panel_row else None
             adapter = _get_panel_adapter(panel_id)
             clients = _run_panel_adapter_call(adapter.list_clients())
             if not isinstance(clients, list):
@@ -3194,13 +3218,19 @@ def _sync_panel_rows(target_reps):
     with get_db() as conn:
         # Network reads have completed. No panel request is allowed below BEGIN IMMEDIATE.
         conn.execute("BEGIN IMMEDIATE")
+        conn.execute('CREATE TABLE IF NOT EXISTS account_sync_observations (account_id INTEGER PRIMARY KEY REFERENCES accounts(id), observed_at INTEGER NOT NULL, state_json TEXT)')
+        if 'state_json' not in {r[1] for r in conn.execute('PRAGMA table_info(account_sync_observations)')}:
+            conn.execute('ALTER TABLE account_sync_observations ADD COLUMN state_json TEXT')
         pending_sales = set()
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone():
             pending_sales = {(row["panel_id"], row["email"].casefold()) for row in conn.execute(
                 "SELECT a.panel_id,a.email FROM panel_operations p JOIN accounts a ON a.id=p.account_id "
-                "WHERE p.kind='vpn_buy' AND p.state<>'succeeded'"
+                "WHERE p.state IN ('prepared','dispatching','needs_reconciliation')"
             )}
         for panel_id, clients in panel_clients.items():
+            current_panel = conn.execute('SELECT * FROM panels WHERE id=?', (panel_id,)).fetchone()
+            if current_panel is None or tuple(current_panel) != panel_versions[panel_id]:
+                continue
             for client in clients:
                 try:
                     account_id, client_panel_id, email = _sync_client_identity(client, panel_id)
@@ -3208,6 +3238,17 @@ def _sync_panel_rows(target_reps):
                     continue
                 email_l = email.casefold()
                 if (panel_id, email_l) in pending_sales:
+                    continue
+                existing_row = conn.execute('SELECT * FROM accounts WHERE panel_id=? AND email=? COLLATE NOCASE', (panel_id,email)).fetchone()
+                before = versions[panel_id].get(email_l)
+                if (existing_row is not None and existing_row['deleted_at'] is not None
+                        or (tuple(existing_row) if existing_row else None) != before
+                        or (existing_row is not None and account_id > 0 and existing_row['id'] != account_id)):
+                    continue
+                observed_at = _sync_client_value(client, 'observed_at', 0)
+                observed_at = observed_at if type(observed_at) is int and observed_at >= 0 else 0
+                prior_observation = conn.execute('SELECT observed_at FROM account_sync_observations WHERE account_id=?', (existing_row['id'],)).fetchone() if existing_row else None
+                if prior_observation is not None and observed_at < prior_observation[0]:
                     continue
                 prior_row = conn.execute(
                     "SELECT id,rep_id,account_code,customer_name,enable,total_gb,"
@@ -3290,10 +3331,16 @@ def _sync_panel_rows(target_reps):
                     "sub_id=CASE WHEN excluded.sub_id_cipher IS NOT NULL THEN NULL ELSE accounts.sub_id END, "
                     "sub_id_cipher=COALESCE(excluded.sub_id_cipher,accounts.sub_id_cipher), "
                     "enable=excluded.enable,total_gb=excluded.total_gb,expiry_time=excluded.expiry_time, "
-                    "updated_at=CURRENT_TIMESTAMP",
+                    "revision=accounts.revision+1,updated_at=CURRENT_TIMESTAMP",
                     (insert_id, selected_rep_id, account_code, email, customer_name, sub_id_cipher,
                      enabled, total_gb, expiry_time, owner_tg_id, panel_id),
                 )
+                synced = conn.execute('SELECT id,revision FROM accounts WHERE panel_id=? AND email=? COLLATE NOCASE AND deleted_at IS NULL', (panel_id,email)).fetchone()
+                if synced is None:
+                    continue
+                metadata = {k: _sync_client_value(client,k) for k in ('quota_mode','quota_bytes','used_bytes','time_mode','expires_at','enabled')}
+                metadata['account_revision'] = synced['revision']
+                conn.execute('INSERT INTO account_sync_observations(account_id,observed_at,state_json) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET observed_at=excluded.observed_at,state_json=excluded.state_json', (synced['id'],observed_at,json.dumps(metadata,sort_keys=True)))
                 count += 1
 
     return {"status": "success", "count": count, "ambiguous": ambiguous,
@@ -3339,6 +3386,8 @@ def _sync_legacy_schema(target_reps):
     # This adapter writes the pre-v5.2 UNIQUE(email) schema. Never let it run
     # against migration-003's panel-scoped account key.
     with get_db() as schema_conn:
+        legacy_rows = schema_conn.execute("SELECT * FROM accounts").fetchall()
+        legacy_versions = {str(r["email"]).strip().lower(): tuple(r) for r in legacy_rows}
         account_columns = {
             str(row["name"])
             for row in schema_conn.execute("PRAGMA table_info(accounts)").fetchall()
@@ -3363,7 +3412,7 @@ def _sync_legacy_schema(target_reps):
                 "message": f"Legacy panel adapter read failed ({type(exc).__name__})"}
 
     with get_db() as conn:
-        rows = conn.execute("SELECT id,email,rep_id,owner_tg_id FROM accounts").fetchall()
+        rows = legacy_rows
         existing = {str(row["email"]).strip().lower(): dict(row) for row in rows}
 
     scopes = []
@@ -3416,6 +3465,11 @@ def _sync_legacy_schema(target_reps):
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         for item in records:
+            current = conn.execute('SELECT * FROM accounts WHERE email=? COLLATE NOCASE', (item[2],)).fetchone()
+            if (tuple(current) if current else None) != legacy_versions.get(item[2].lower()):
+                continue
+            if current is not None and 'deleted_at' in current.keys() and current['deleted_at'] is not None:
+                continue
             conn.execute(
                 "INSERT INTO accounts(rep_id,account_code,email,customer_name,sub_id,enable,"
                 "total_gb,expiry_time,owner_tg_id,updated_at) "

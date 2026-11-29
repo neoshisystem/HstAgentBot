@@ -109,6 +109,10 @@ def test_each_panel_and_activation_lock(monkeypatch):
     monkeypatch.setattr(reservation_service, "prepare_activation", prepare)
     monkeypatch.setattr(reservation_service, "finish_activation", finish)
 
+    async def activate(adapter, prepared, binding, target, **kwargs):
+        result=await adapter.renew_client(binding['email'],target,'durable-test-operation')
+        return result.state
+    monkeypatch.setattr('reservation_dispatch.activate', activate)
     application = SimpleNamespace(bot=SimpleNamespace())
     result = asyncio.run(rep_bot._watchdog_cycle(application, now=now))
 

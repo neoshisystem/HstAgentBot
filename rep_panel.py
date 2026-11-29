@@ -798,54 +798,17 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             return
 
         if action == "do_force_res":
-            lock_key = f"reservation-activation:{res_id}"
-            lock_token = database.acquire_operation_lock(lock_key, ttl_seconds=None)
-            if not lock_token:
-                await query.answer("⏳ این رزرو در حال فعال‌سازی است یا نتیجه عملیات قبلی نیازمند بررسی است.", show_alert=True)
-                return
-            # Re-read after acquiring the lease to close the cancel/activate race.
-            res_item = database.get_reservation_by_id(res_id)
-            if (
-                not res_item or res_item.get("status") != "pending"
-                or res_item.get("rep_id") != rep.get("id")
-                or str(res_item.get("account_code", "")).lower() != acc_code.lower()
-            ):
-                database.release_operation_lock(lock_key, lock_token)
-                await query.answer("⛔️ وضعیت رزرو تغییر کرده یا در محدوده نمایندگی شما نیست.", show_alert=True)
-                return
-            gb = res_item["gb"]
-            days = res_item["days"]
-            on_first = bool(res_item.get("on_first_connect", 0))
+            import reservation_dispatch
             try:
-                renew_result = await asyncio.to_thread(
-                    xui_manager.renew_client,
-                    res_item["email"], gb, days, comment=None, rollover=False,
-                    countdown=True if on_first else "auto",
-                    scope=rep.get("scope_filter") or "all", by_code_only=True
-                )
+                result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or 'Rep','rep_id':rep['id']})
             except Exception:
-                logger.exception("Representative force-reserve outcome is unknown: %s", res_id)
-                # Keep the lease until it expires: the panel may have renewed the account.
-                await query.answer("⚠️ پاسخ پنل نامشخص است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
+                await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
                 return
-            if classify_xui_result(renew_result) == XUIResult.FAILURE:
-                # Explicit and consistent negative response only.
-                database.release_operation_lock(lock_key, lock_token)
-                await query.answer("❌ پنل فعال‌سازی رزرو را رد کرد؛ رزرو در صف باقی ماند.", show_alert=True)
+            if result['state']!='success':
+                message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
+                if result.get('reason')=='local_finalization_failed': message='پنل بسته را فعال کرد اما ثبت محلی انجام نشد؛ قفل برای بررسی محفوظ است.'
+                await query.answer(message,show_alert=True)
                 return
-            if classify_xui_result(renew_result) != XUIResult.SUCCESS:
-                await query.answer("⚠️ پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
-                return
-            try:
-                activated = database.activate_reservation(res_id, actor_id=user.id, actor_name=user.full_name or "Rep")
-            except Exception:
-                logger.exception("Reservation state write failed after confirmed panel renewal: %s", res_id)
-                await query.answer("⚠️ پنل بسته را فعال کرد اما ثبت محلی انجام نشد؛ قفل برای بررسی محفوظ است.", show_alert=True)
-                return
-            if not activated:
-                await query.answer("⚠️ پنل عملیات را انجام داد اما ثبت فعال‌سازی ناموفق بود؛ قفل تطبیق حفظ شد.", show_alert=True)
-                return
-            database.release_operation_lock(lock_key, lock_token)
             result_msg = f"🚀 بسته رزرو اکانت {acc_code} فعال شد."
         else:
             cancel_result = database.cancel_reservation(

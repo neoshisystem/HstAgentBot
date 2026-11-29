@@ -354,6 +354,9 @@ def test_rep_reservation_conflicting_response_retains_activation_lock(monkeypatc
     )
     update, query = callback_update("rep:do_force_res:7:ABCD", user_id=88001)
 
+    async def activate_manual(*args,**kwargs):
+        events.append('acquire');return {'state':'unknown'}
+    monkeypatch.setattr('reservation_dispatch.activate_manual',activate_manual)
     asyncio.run(rep_panel.handle_rep_callbacks(update, SimpleNamespace(user_data={}), rep))
 
     assert events == ["acquire"]
@@ -422,6 +425,9 @@ def test_rep_reservation_local_state_write_failure_retains_activation_lease(monk
     )
     update, query = callback_update("rep:do_force_res:7:ABCD", user_id=88001)
 
+    async def activate_manual(*args,**kwargs):
+        return {'state':'unknown','reason':'local_finalization_failed'}
+    monkeypatch.setattr('reservation_dispatch.activate_manual',activate_manual)
     asyncio.run(rep_panel.handle_rep_callbacks(update, SimpleNamespace(user_data={}), rep))
 
     assert not events

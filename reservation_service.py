@@ -54,6 +54,7 @@ def prepare_activation(
     reservation_id: int,
     *,
     now: int | None = None,
+    requester: dict | None = None,
 ) -> dict[str, Any] | None:
     """Claim account then reservation locks and re-read one pending reservation.
 
@@ -94,7 +95,7 @@ def prepare_activation(
             return None
 
         account = _row_dict(conn.execute(
-            "SELECT id,account_code,email,deleted_at FROM accounts WHERE id=?",
+            "SELECT * FROM accounts WHERE id=?",
             (account_id,),
         ).fetchone())
         if account is None or account.get("deleted_at") is not None:
@@ -106,6 +107,11 @@ def prepare_activation(
             or _normalized(reservation.get("email")) != _normalized(account.get("email"))
         ):
             raise ReservationActivationError("reservation account identity does not match")
+
+        if requester is not None:
+            from reservation_dispatch import authorize_manual
+            if not authorize_manual(conn, requester, reservation, account):
+                raise PermissionError('reservation activation permission changed')
 
         # Both keys are checked before either is inserted; BEGIN IMMEDIATE makes
         # this pair acquisition serializable across competing scheduler workers.
@@ -132,6 +138,7 @@ def prepare_activation(
         conn.commit()
         return {
             "state": "prepared",
+            "requester": requester,
             "account_id": account_id,
             "reservation_id": reservation_id,
             "lock_order": [account_lock, reservation_lock],
@@ -240,6 +247,16 @@ def finish_activation(
         elif normalized == "definite_failure" and str(current["status"]) != "pending":
             raise ReservationActivationError("a failed activation cannot reopen an activated reservation")
 
+        from reservation_dispatch import finish_operation
+        finish_operation(conn, prepared, normalized)
+        if prepared.get('requester'):
+            import database
+            ctx=prepared['requester']
+            reservation=conn.execute('SELECT * FROM reserved_packages WHERE id=?',(reservation_id,)).fetchone()
+            database._insert_audit(conn.cursor(),reservation['rep_id'],reservation['account_code'],reservation['email'],
+                                   'activate_reservation' if normalized=='success' else 'reservation_activation_rejected',
+                                   int(ctx['actor_tg_id']),str(ctx.get('actor_name') or 'Operator'),
+                                   {'reservation_id':reservation_id,'operation_id':prepared.get('operation_id'),'outcome':normalized},'success')
         for key, token in zip(expected, tokens):
             cursor = conn.execute(
                 "DELETE FROM operation_locks WHERE lock_key=? AND token=?",

@@ -340,14 +340,15 @@ def preview_panel_config(
     )
 
 
-def lifecycle_flags(lifecycle: str) -> dict[str, bool]:
+def lifecycle_flags(lifecycle: str, *, stored_lifecycle: str | None = None) -> dict[str, bool]:
     """Derive every display flag from the single canonical lifecycle enum."""
     state = str(lifecycle or "").strip().lower()
     if state not in PANEL_LIFECYCLES:
         raise ValueError("unknown panel lifecycle")
+    effective = stored_lifecycle if state == "hidden" and stored_lifecycle else state
     return {
         "new_sales": state == "active",
-        "renewals": state in {"active", "sold_out", "hidden"},
+        "renewals": effective in {"active", "capacity", "sold_out"},
         "draining": state == "drain",
         "maintenance": state == "maintenance",
         "sellable": state == "active",
@@ -381,11 +382,16 @@ def preview_lifecycle(
             exact_id = _positive(panel_id, "panel_id")
         except ValueError as exc:
             return render_error(str(exc), persona=persona, parent_callback=parent_callback)
+    if selected_panel is None:
+        import database
+        with database.get_db() as conn:
+            row = conn.execute('SELECT * FROM panels WHERE id=?', (exact_id,)).fetchone()
+        selected_panel = dict(row) if row is not None else None
     if lifecycle is None and selected_panel is not None:
         lifecycle = selected_panel.get("lifecycle")
     try:
         state = str(lifecycle or "").strip().lower()
-        flags = lifecycle_flags(state)
+        flags = lifecycle_flags(state, stored_lifecycle=selected_panel.get("lifecycle") if selected_panel else None)
     except ValueError as exc:
         return render_error(str(exc), persona=persona, parent_callback=parent_callback)
     body = (

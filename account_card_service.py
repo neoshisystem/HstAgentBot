@@ -66,7 +66,18 @@ def _load_account(account_id: int) -> dict[str, Any] | None:
             "SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL",
             (account_id,),
         ).fetchone()
-        return dict(row) if row is not None else None
+        if row is None: return None
+        account = dict(row)
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='account_sync_observations'").fetchone():
+            columns={r[1] for r in conn.execute('PRAGMA table_info(account_sync_observations)')}
+            if 'state_json' in columns:
+                meta=conn.execute('SELECT state_json FROM account_sync_observations WHERE account_id=?',(account_id,)).fetchone()
+                if meta and meta[0]:
+                    import json
+                    value=json.loads(meta[0])
+                    if value.get('account_revision')==account.get('revision'):
+                        account['_sync_observation']=value
+        return account
 
 
 async def _await(value):
@@ -129,6 +140,16 @@ def _cached_lines(account: Mapping[str, Any], now: int) -> list[str]:
     mistakes it for a fresh panel read.
     """
     lines: list[str] = []
+    meta=account.get('_sync_observation')
+    if isinstance(meta, Mapping):
+        enabled=meta.get('enabled')
+        lines.append('وضعیت: '+('فعال' if enabled is True else 'غیرفعال' if enabled is False else 'نامعلوم'))
+        quota='نامحدود' if meta.get('quota_mode')=='unlimited' else _format_bytes(meta.get('quota_bytes')) if meta.get('quota_mode')=='finite' else 'نامعلوم'
+        lines.append('مصرف: '+_format_bytes(meta.get('used_bytes'))+' / '+quota)
+        mode=meta.get('time_mode')
+        expiry='نامحدود' if mode=='unlimited' else 'در انتظار' if mode=='on_hold' else _format_epoch(meta.get('expires_at')) if mode=='dated' else 'نامعلوم'
+        lines.append('انقضا: '+(expiry or 'نامعلوم'))
+        return lines
     enabled = account.get("enable")
     if enabled is not None:
         lines.append("وضعیت: " + ("فعال" if int(enabled) else "غیرفعال"))

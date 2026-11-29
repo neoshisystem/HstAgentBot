@@ -74,6 +74,10 @@ def _xui_operation_failed(result) -> bool:
     return classify_xui_result(result) == XUIResult.FAILURE
 
 
+def _legacy_remaining_label(value):
+    return f"{value:.2f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "نامحدود" if value == "Unlimited" else "نامعلوم"
+
+
 def _build_account_keyboard(
     account_code: str, *, user_id: int, is_enabled: bool = True,
     role: str = "rep", pending_res: dict | None = None,
@@ -2062,7 +2066,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     status = await adapter.verify_connection()
                     if not bool(getattr(status, "reachable", False)):
                         raise RuntimeError("آزمایش اتصال موفق نبود؛ پنل در وضعیت قبلی باقی ماند.")
-                result = database.set_panel_lifecycle(panel_id, state)
+                result = database.set_panel_lifecycle(panel_id, state, expected_revision=panel_record["revision"] if state == "active" else None)
                 from ui_v52 import render_page
                 page = render_page(
                     "وضعیت پنل به‌روزرسانی شد",
@@ -2099,7 +2103,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                               [button("✏️ ویرایش اتصال", f"v52:panelconfig:{panel_id}")]],
                     )
                 else:
-                    result = database.set_panel_lifecycle(panel_id, "active")
+                    result = database.set_panel_lifecycle(panel_id, "active", expected_revision=panel_record["revision"])
                     page = render_page(
                         "پنل فعال شد",
                         f"آزمایش اتصال موفق بود و پنل {panel_id} به وضعیت "
@@ -5196,6 +5200,10 @@ async def process_account_renewal(
     rollover_max_days = database.get_setting("rollover_max_days", default=2.0, cast_type=float)
     lock_ttl = database.get_setting("renewal_lock_ttl_sec", default=20, cast_type=int)
 
+    if (client_info.get('quota_mode') == 'unknown' or client_info.get('time_mode') == 'unknown'
+            or ('used_gb' in client_info and client_info['used_gb'] is None and client_info.get('quota_mode') != 'unlimited')):
+        return False, 'مصرف یا انقضای حساب نامعلوم است؛ ابتدا وضعیت پنل را دوباره بخوانید.', early_keyboard
+
     # 1. Anti-spam / duplicate click lock
     if not database.acquire_renewal_lock(account_code, ttl_seconds=lock_ttl):
         pending_res = database.get_pending_reservation(account_code)
@@ -5547,7 +5555,7 @@ async def process_account_renewal(
             f"📦 **اکانت در حال حاضر فعال است و اعتبار دارد.**\n\n"
             f"بسته **{plan_name}** به عنوان **بسته رزرو** ثبت شد و به محض اتمام حجم یا پایان تاریخ بسته فعلی، به صورت خودکار و بدون سوخت شدن اعتبار فعلی فعال خواهد شد.\n\n"
             f"📊 **وضعیت اعتبار فعلی اکانت:**\n"
-            f"• حجم باقیمانده فعلی: **{rem_gb:.2f} گیگابایت**\n"
+            f"• حجم باقیمانده فعلی: **{_legacy_remaining_label(rem_gb)} گیگابایت**\n"
             f"• زمان باقیمانده فعلی: **{rem_days:.1f} روز**\n\n"
             f"📦 **مشخصات بسته در انتظار رزرو:**\n"
             f"• پکیج: **{plan_name}** ({gb} گیگ / {days} روز)\n"
@@ -6361,7 +6369,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🛑 **اتصال اکانت قطع (غیرفعال) شد.**\n\n"
                 f"📊 **وضعیت محفوظ اکانت:** `{email}`\n"
                 f"👤 **توضیحات:** `{curr_comment or 'ثبت‌نشده'}`\n"
-                f"• **حجم باقیمانده:** **{rem_gb:.2f} گیگابایت** (محفوظ و دست‌نخورده)\n"
+                f"• **حجم باقیمانده:** **{_legacy_remaining_label(rem_gb)} گیگابایت** (محفوظ و دست‌نخورده)\n"
                 f"• **اعتبار زمانی باقیمانده:** **{exp_text}**"
             )
             on_first = modes["first_connect_mode"]
@@ -6372,7 +6380,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 action="suspend_account", actor_id=user.id, actor_name=user.full_name or user.username,
                 details={"rem_gb": rem_gb}, result_status="success"
             )
-            await asyncio.to_thread(send_admin_log, f"🛑 **قطع اتصال اکانت:** `{email}` توسط {user.full_name}\nحجم محفوظ: {rem_gb:.2f} GB")
+            await asyncio.to_thread(send_admin_log, f"🛑 **قطع اتصال اکانت:** `{email}` توسط {user.full_name}\nحجم محفوظ: {_legacy_remaining_label(rem_gb)} GB")
         else:
             await update.message.reply_text(
                 f"❌ خطا در غیرفعال‌سازی اکانت: {res.get('message')}",
@@ -6390,7 +6398,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"✅ **اتصال اکانت مجدداً فعال شد.**\n\n"
                 f"📊 **وضعیت اکانت:** `{email}`\n"
                 f"👤 **توضیحات:** `{curr_comment or 'ثبت‌نشده'}`\n"
-                f"• **حجم باقیمانده:** **{rem_gb:.2f} گیگابایت**\n"
+                f"• **حجم باقیمانده:** **{_legacy_remaining_label(rem_gb)} گیگابایت**\n"
                 f"• **اعتبار زمانی باقیمانده:** **{exp_text}**"
             )
             on_first = modes["first_connect_mode"]
@@ -7123,7 +7131,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🛑 **اتصال اکانت قطع (غیرفعال) شد.**\n\n"
                 f"📊 **وضعیت محفوظ اکانت:** `{email}`\n"
                 f"👤 **توضیحات:** `{curr_comment or 'ثبت‌نشده'}`\n"
-                f"• **حجم باقیمانده:** **{rem_gb:.2f} گیگابایت** (محفوظ و دست‌نخورده)\n"
+                f"• **حجم باقیمانده:** **{_legacy_remaining_label(rem_gb)} گیگابایت** (محفوظ و دست‌نخورده)\n"
                 f"• **اعتبار زمانی باقیمانده:** **{exp_text}**"
             )
             pending_res = database.get_pending_reservation(account_code)
@@ -7152,7 +7160,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"✅ **اتصال اکانت مجدداً فعال شد.**\n\n"
                 f"📊 **وضعیت اکانت:** `{email}`\n"
                 f"👤 **توضیحات:** `{curr_comment or 'ثبت‌نشده'}`\n"
-                f"• **حجم باقیمانده:** **{rem_gb:.2f} گیگابایت**\n"
+                f"• **حجم باقیمانده:** **{_legacy_remaining_label(rem_gb)} گیگابایت**\n"
                 f"• **اعتبار زمانی باقیمانده:** **{exp_text}**"
             )
             pending_res = database.get_pending_reservation(account_code)
@@ -7258,58 +7266,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("⚠️ رزرو در انتظار متعلق به اکانت یا نمایندگی شما نیست.", show_alert=True)
             return
 
-        lock_key = f"reservation-activation:{res_id}"
-        lock_token = database.acquire_operation_lock(lock_key, ttl_seconds=None)
-        if not lock_token:
-            await query.answer("⏳ این رزرو در حال فعال‌سازی است یا نتیجه قبلی نیازمند بررسی است.", show_alert=True)
-            return
-        # Re-check after acquiring the lease so a concurrent cancellation cannot race the X-UI call.
-        res_item = database.get_reservation_by_id(res_id)
-        if (
-            not res_item or res_item.get("status") != "pending"
-            or str(res_item.get("email", "")).lower() != str(email).lower()
-            or (rep and res_item.get("rep_id") != rep.get("id"))
-        ):
-            database.release_operation_lock(lock_key, lock_token)
-            await query.answer("⚠️ وضعیت رزرو تغییر کرده است؛ عملیات متوقف شد.", show_alert=True)
-            return
-
-        res_email = res_item["email"]
-        gb = res_item["gb"]
-        days = res_item["days"]
-        on_first_res = bool(res_item.get("on_first_connect", 0))
+        import reservation_dispatch
         try:
-            ren_res = await asyncio.to_thread(
-                xui_manager.renew_client,
-                res_email, gb, days, comment=None, rollover=False,
-                countdown=True if on_first_res else "auto",
-                scope=scope_flt, by_code_only=True
-            )
+            result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or user.username,'rep_id':rep['id'] if rep else None})
         except Exception:
-            logger.exception("Force reservation outcome is unknown: %s", res_id)
-            await query.answer("⚠️ پاسخ پنل نامشخص است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
+            await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
             return
-
-        if _xui_operation_failed(ren_res):
-            database.release_operation_lock(lock_key, lock_token)
-            await query.answer("❌ پنل فعال‌سازی رزرو را رد کرد؛ رزرو در صف باقی ماند.", show_alert=True)
+        if result['state']!='success':
+            message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
+            await query.answer(message,show_alert=True)
             return
-        if not _xui_operation_succeeded(ren_res):
-            await query.answer("⚠️ پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
-            return
-
-        try:
-            activated = database.activate_reservation(res_id, actor_id=user.id, actor_name=user.full_name or user.username)
-        except Exception:
-            logger.exception("Reservation persistence failed after confirmed panel renewal: %s", res_id)
-            await query.answer("⚠️ پنل بسته را فعال کرد اما ثبت محلی انجام نشد؛ قفل برای بررسی محفوظ است.", show_alert=True)
-            return
-        if not activated:
-            await query.answer("⚠️ پنل عملیات را انجام داد اما ثبت فعال‌سازی ناموفق بود؛ قفل تطبیق حفظ شد.", show_alert=True)
-            return
-        database.release_operation_lock(lock_key, lock_token)
-        report_text = ren_res.get("report", "")
-        report_text = f"🚀 **بسته رزرو به صورت فوری فعال شد (اعتبار قبلی صفر و دوره جدید آغاز گردید):**\n\n" + report_text
+        res_email=res_item['email']
+        report_text='🚀 بسته رزرو به صورت فوری فعال شد؛ دورهٔ جدید ثبت شد.'
         keyboard = _build_account_keyboard(account_code, user_id=user.id, is_enabled=True, role=role, pending_res=None)
         await safe_edit_message(query, report_text, reply_markup=keyboard, delete_transient_photo=True)
         await query.answer("🚀 بسته رزرو با موفقیت فعال شد.")
@@ -7597,13 +7565,11 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
                     "reset_volume_time",
                     timestamp,
                 )
-                lock_token = prepared["locks"][1]["token"]
-                mutation = await adapter.renew_client(
-                    str(binding["email"]), target,
-                    f"reservation-{reservation_id}-{lock_token[:16]}",
+                import reservation_dispatch
+                outcome = await reservation_dispatch.activate(
+                    adapter, prepared, binding, target,
+                    clock=time.time if now is None else lambda: timestamp,
                 )
-                state = getattr(mutation, "state", None)
-                outcome = state if state in {"success", "definite_failure", "unknown"} else "unknown"
         except Exception:
             logger.exception("Watchdog activation result is unknown for reservation %s", reservation_id)
             outcome = "unknown"

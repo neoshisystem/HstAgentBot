@@ -219,17 +219,17 @@ def _canonical_to_legacy(client, account=None):
     quota = client.quota_bytes
     used = client.used_bytes
     email = str(client.ref[2])
-    total_gb = round(quota / (1024 ** 3), 2) if quota is not None else 0.0
-    used_gb = round((used or 0) / (1024 ** 3), 2)
-    remaining_gb = max(0.0, round(total_gb - used_gb, 2)) if total_gb > 0 else "Unlimited"
-    is_depleted = bool(quota) and used is not None and used >= quota
+    total_gb = round(quota / (1024 ** 3), 2) if quota is not None and client.quota_mode == "finite" else 0.0 if client.quota_mode == "unlimited" else None
+    used_gb = round(used / (1024 ** 3), 2) if used is not None else None
+    remaining_gb = "Unlimited" if client.quota_mode == "unlimited" else max(0.0, round(total_gb - used_gb, 2)) if total_gb is not None and used_gb is not None else None
+    is_depleted = used >= quota if client.quota_mode == "finite" and quota is not None and used is not None else False if client.quota_mode == "unlimited" else None
 
     now_ms = int(time.time() * 1000)
     time_mode = client.time_mode
     expires_at = client.expires_at
-    expiry_ms = expires_at * 1000 if expires_at is not None else 0
+    expiry_ms = expires_at * 1000 if expires_at is not None else 0 if time_mode == "unlimited" else None
     is_relative = time_mode == "on_hold"
-    is_expired = False
+    is_expired = False if time_mode in {"unlimited", "on_hold"} else None
     days_left = None
     if is_relative:
         expiry_str = "شمارش معکوس (پس از اولین اتصال)"
@@ -238,20 +238,22 @@ def _canonical_to_legacy(client, account=None):
         diff_secs = (expiry_ms - now_ms) / 1000
         days_left = round(diff_secs / 86400, 1)
         is_expired = diff_secs <= 0
-    else:
+    elif time_mode == "unlimited":
         expiry_str = "نامحدود"
+    else:
+        expiry_str = "نامعلوم"
 
     last_connected = client.last_connected_at
     last_online = ("هرگز" if not last_connected
                    else datetime.fromtimestamp(last_connected, tz=_IRAN_TZ).strftime("%Y-%m-%d %H:%M"))
 
-    traffic = {"up": 0, "down": int(used or 0), "total": int(used or 0)}
+    traffic = {"up": 0 if used is not None else None, "down": used, "total": used}
     raw = {
         "email": email,
         "enable": client.enabled,
         "comment": getattr(client, "comment", "") or "",
         "subId": client.subscription_id,
-        "totalGB": quota if quota is not None else 0,
+        "totalGB": quota if client.quota_mode == "finite" else 0 if client.quota_mode == "unlimited" else None,
         "expiryTime": expiry_ms,
         "traffic": traffic,
     }
@@ -266,6 +268,8 @@ def _canonical_to_legacy(client, account=None):
         "used_gb": used_gb,
         "remaining_gb": remaining_gb,
         "expiry_str": expiry_str,
+        "expiry_desc": expiry_str,
+        "expiry_time": expiry_ms,
         "days_left": days_left,
         "is_relative": is_relative,
         "last_online": last_online,

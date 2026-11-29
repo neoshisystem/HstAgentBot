@@ -1858,52 +1858,16 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             await query.answer("⚠️ رزرو تغییر کرده یا دیگر در انتظار نیست.", show_alert=True)
             return
 
-        lock_key = f"reservation-activation:{res_id}"
-        lock_token = database.acquire_operation_lock(lock_key, ttl_seconds=None)
-        if not lock_token:
-            await query.answer("⏳ این رزرو در حال فعال‌سازی است یا نتیجه قبلی نیازمند بررسی است.", show_alert=True)
-            return
-        res_item = database.get_reservation_by_id(res_id)
-        if (
-            not res_item or res_item.get("status") != "pending"
-            or str(res_item.get("account_code", "")).lower() != acc_code.lower()
-        ):
-            database.release_operation_lock(lock_key, lock_token)
-            await query.answer("⚠️ وضعیت رزرو تغییر کرده است؛ عملیات متوقف شد.", show_alert=True)
-            return
-
-        email = res_item["email"]
-        gb = res_item["gb"]
-        days = res_item["days"]
-        on_first = bool(res_item.get("on_first_connect", 0))
+        import reservation_dispatch
         try:
-            ren_res = await asyncio.to_thread(
-                xui_manager.renew_client,
-                email, gb, days, comment=None, rollover=False,
-                countdown=True if on_first else "auto", scope="all", by_code_only=True
-            )
+            result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or 'Admin'})
         except Exception:
-            logger.exception("Admin force-reserve outcome is unknown: %s", res_id)
-            await query.answer("⚠️ پاسخ پنل نامشخص است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
+            await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
             return
-        if isinstance(ren_res, dict) and (
-            ren_res.get("status") in ("error", "failed", "failure")
-            or ren_res.get("success") is False
-        ):
-            database.release_operation_lock(lock_key, lock_token)
-            await query.answer("❌ پنل فعال‌سازی رزرو را رد کرد؛ رزرو در صف باقی ماند.", show_alert=True)
+        if result['state']!='success':
+            message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'نتیجه نامعلوم است؛ رزرو و قفل‌های تطبیق حفظ شدند.'
+            await query.answer(message,show_alert=True)
             return
-        if not isinstance(ren_res, dict) or not (
-            ren_res.get("status") in ("success", "ok") or ren_res.get("success") is True
-        ):
-            await query.answer("⚠️ پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
-            return
-
-        activated = database.activate_reservation(res_id, actor_id=user.id, actor_name=user.full_name or "Admin")
-        if not activated:
-            await query.answer("⚠️ پنل عملیات را انجام داد اما ثبت فعال‌سازی ناموفق بود؛ قفل تطبیق حفظ شد.", show_alert=True)
-            return
-        database.release_operation_lock(lock_key, lock_token)
         await query.answer(f"🚀 بسته رزرو اکانت {acc_code} فعال شد.", show_alert=True)
         await query.edit_message_text(
             f"✅ فعال‌سازی رزرو `{acc_code}` ثبت شد. برای مشاهده صف به‌روزشده، از دکمه زیر استفاده کنید.",

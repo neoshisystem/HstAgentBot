@@ -206,15 +206,26 @@ def dispatch_claimed(
     operation_id, generation = str(claim.get("operation_id") or ""), claim.get("generation")
     if not operation_id or isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
         raise DispatchError("claim identity is invalid")
-    current = conn.execute(
-        "SELECT state,generation,lease_until FROM panel_operations WHERE operation_id=?", (operation_id,)
-    ).fetchone()
-    if (current is None or str(current["state"]) != "dispatching"
-        or int(current["generation"]) != generation or current["lease_until"] is None
-        or int(current["lease_until"]) <= current_time()):
+    # Consume the one-shot ticket under the same writer lock as the lease check.
+    def consume_ticket():
         with _atomic(conn):
-            _expire_dispatch(conn, operation_id, generation, current_time())
-        raise StaleDispatchResult("claim generation or lease is no longer current")
+            current = conn.execute('SELECT state,generation,lease_until FROM panel_operations WHERE operation_id=?', (operation_id,)).fetchone()
+            if (current is None or current['state'] != 'dispatching' or current['generation'] != generation
+                    or current['lease_until'] is None or current['lease_until'] <= current_time()):
+                _expire_dispatch(conn, operation_id, generation, current_time())
+                return False
+            attempt = conn.execute('SELECT evidence_json,finished_at FROM operation_attempts WHERE operation_id=? AND attempt_no=?', (operation_id,generation)).fetchone()
+            marker = json.loads(attempt['evidence_json'] or '{}') if attempt else {}
+            if attempt is None or attempt['finished_at'] is not None or marker.get('dispatch_started'):
+                return False
+            marker['dispatch_started'] = True
+            changed = conn.execute('UPDATE operation_attempts SET evidence_json=? WHERE operation_id=? AND attempt_no=? AND finished_at IS NULL AND evidence_json IS ?',
+                                   (_json(marker),operation_id,generation,attempt['evidence_json']))
+            if changed.rowcount != 1:
+                return False
+        return True
+    if not consume_ticket():
+        raise StaleDispatchResult("dispatch ticket, generation or lease is no longer current")
     try:
         returned = dispatch(dict(claim["request"]))
         if not isinstance(returned, MutationResult):
