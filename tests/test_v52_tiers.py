@@ -99,8 +99,8 @@ def test_tehran_boundary_and_first_purchase(tmp_path, monkeypatch):
 
             conn.execute(
                 "INSERT INTO financial_ledger(rep_id,user_id,transaction_type,amount,balance_after,"
-                "description,actor_id,actor_name) "
-                "VALUES(204,NULL,'debit',900,900,'legacy purchase evidence',304,'synthetic rep')"
+                "description,actor_id,actor_name,plan_code) "
+                "VALUES(204,NULL,'debit',900,900,'legacy purchase evidence',304,'synthetic rep','20gb_30d')"
             )
             assert is_first_purchase(conn, 304) is False
 

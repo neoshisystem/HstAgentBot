@@ -192,11 +192,23 @@ def _quote_lines(amount: int, quote: Mapping[str, Any], edges: list) -> list[str
                 f"{edge.get('seller_key', '—')} ← {edge.get('buyer_key', '—')}: "
                 f"{_money(edge.get('price_toman', 0)):,} تومان"
             )
-    coupon = quote.get("coupon") or (quote.get("spec") or {}).get("coupon")
+    spec = quote.get("spec") or (quote.get("snapshot") or {}).get("spec", {})
+    coupon = quote.get("coupon") or spec.get("coupon")
     if isinstance(coupon, Mapping):
         # The frozen quote amount already includes the issuer-funded coupon edge.
-        lines.append(f"کوپن ثبت‌شده در snapshot: {coupon.get('code', '—')}؛ تخفیف لحاظ‌شده در quote")
+        lines.append(f"کد تخفیف: {coupon.get('code', '—')}؛ تخفیف: {coupon.get('discount_toman', 0):,} تومان")
+    if spec.get("cashback"):
+        lines.append(f"پاداش پس از تکمیل خرید: {spec['cashback']['amount_toman']:,} تومان")
     return lines
+
+
+def coupon_option(quote):
+    quote_id = quote.get("quote_id", "")
+    spec = quote.get("spec") or (quote.get("snapshot") or {}).get("spec", {})
+    if (isinstance(quote_id, str) and len(quote_id) == 32 and all(c in "0123456789abcdef" for c in quote_id)
+            and not spec.get("coupon") and quote.get("amount_toman", 0) > 0):
+        return [button("ورود کد تخفیف", f"v52:coupon:{quote_id}")]
+    return []
 
 
 def wallet_option(ctx, quote):
@@ -250,6 +262,8 @@ def preview_buy(
         rows = [[button("ادامه به انتخاب روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
         if wallet := wallet_option(ctx, quote):
             rows.append(wallet)
+        if coupon := coupon_option(quote):
+            rows.append(coupon)
         return render_page("پیش‌نمایش خرید", "\n".join(lines),
                            persona=persona or _persona(ctx), page_kind="preview",
                            parent_callback=parent_callback, rows=rows)
@@ -313,6 +327,8 @@ def preview_renew(
             rows = [[button("ادامه", callback)]]
             if wallet := wallet_option(ctx, quote):
                 rows.append(wallet)
+        if coupon := coupon_option(quote):
+            rows.append(coupon)
         return render_page("پیش‌نمایش تمدید", "\n".join(lines),
                            persona=persona or _persona(ctx), page_kind="preview",
                            parent_callback=parent_callback,

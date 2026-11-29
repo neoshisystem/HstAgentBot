@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import time
+from decimal import Decimal
 
 from goods_service import GoodsValidationError, InventoryUnavailable, reserve_inventory
 from order_payment import wallet_edge
-from pricing_service import _tier_discount
+from pricing_service import _tier_discount, round_toman
 from quote_service import _bot_context, create_quote
 
 
@@ -35,8 +36,8 @@ def make_quote(conn, ctx, product):
         raise GoodsValidationError("فایل فقط از بات ثبت‌کننده قابل خرید و تحویل است.")
     is_rep = user["role"] in _REP_ROLES
     price = product["rep_price" if is_rep else "user_price"]
-    if is_rep:
-        price -= price * _tier_discount(conn, "rep", user["tier"] or "normal") // 10000
+    price = round_toman(Decimal(price) * (10000 - _tier_discount(
+        conn, "rep" if is_rep else "end_user", user["tier"] or "normal")) / 10000)
     if price <= 0:
         raise GoodsValidationError("قیمت خرید این کالا برای نقش فعلی تنظیم نشده است.")
     quote = create_quote(

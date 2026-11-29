@@ -36,7 +36,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     # admin-initiated refund destination.
     "plan_category_new", "plan_category_edit",
     "tier_plan_price", "refund_destination",
-    "coupon_new", "coupon_edit",
+    "coupon_new", "coupon_edit", "checkout_coupon",
     "panel_advanced",
     # S60: the private-DM answer that carries a dedicated bot's token. Without it the
     # "send me the token" form was a dead end — the state was never settable, so the
@@ -235,6 +235,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:tierpriceclear:(rep|end_user):([a-z][a-z0-9_]{1,29}):([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "clear_tier_plan_price", "root", lambda m: {"actor_type": m[1], "code": m[2], "plan_code": m[3]}),
     # --- S57: coupons and admin refunds ------------------------------------- #
     (re.compile(r"^v52:coupons$"), "list_coupons", "root", lambda m: {}),
+    (re.compile(r"^v52:coupon:([0-9a-f]{32})$"), "begin_checkout_coupon", "actor DM", lambda m: {"quote_id": m[1]}),
     (re.compile(r"^v52:couponnew$"), "begin_coupon_new", "root DM", lambda m: {}),
     (re.compile(r"^v52:couponedit:([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "begin_coupon_edit", "root DM", lambda m: {"code": m[1]}),
     (re.compile(r"^v52:coupontoggle:([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "toggle_coupon", "root", lambda m: {"code": m[1]}),

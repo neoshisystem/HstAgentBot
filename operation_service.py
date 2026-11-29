@@ -498,6 +498,8 @@ def finalize_success(
                     )
             elif order_state != "completed":
                 raise OperationConflict("payment order is not capturable")
+            from checkout_promotions import complete_promotions
+            complete_promotions(conn, order_id, now=now)
         _insert_operation_notice(
             conn, operation_id=operation_id, bot_id=int(row["bot_id"]),
             recipient_tg_id=int(row["actor_tg_id"]), outcome="succeeded",

@@ -169,6 +169,9 @@ def create_quote(
     payer_tg_id = clean_spec.get("payer_tg_id", actor_tg_id)
     payer_tg_id = _positive_id(payer_tg_id, "payer_tg_id")
     clean_spec["payer_tg_id"] = payer_tg_id
+    from checkout_promotions import freeze_policy
+    freeze_policy(conn, spec=clean_spec, purpose=purpose, merchant_key=merchant_key,
+                  payer_tg_id=payer_tg_id, plan_code=plan_code, amount=amount_toman, account_id=account_id)
     if purpose == "rep_settlement":
         from settlement_service import freeze_quote_edge
         clean_spec["settlement"] = freeze_quote_edge(

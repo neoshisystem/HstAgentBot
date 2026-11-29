@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 from typing import Any
+from decimal import Decimal, ROUND_HALF_UP
 
 from financial_service import (
     FinancialError,
@@ -56,6 +57,34 @@ def _finish(conn: sqlite3.Connection, started: bool, error: bool = False) -> Non
         conn.commit()
 
 
+def coupon_snapshot(conn, *, code, seller_key, price_toman, upstream_cost=0, now):
+    """Freeze the actual discount, without spending upstream margin or held budget."""
+    price = _positive(price_toman, "price_toman")
+    code = _clean_coupon_code(code)
+    row = conn.execute(
+        "SELECT issuer_key,discount_toman,budget_toman,used_toman,max_uses,expires_at,is_active,"
+        f"{_percent_select(conn)} FROM coupons WHERE code=?", (code,),
+    ).fetchone()
+    if row is None or not row[6] or int(row[5]) <= now or row[0] != seller_key:
+        raise PromotionError("کوپن برای این فروشنده معتبر نیست یا منقضی شده است.")
+    cap, percent = int(row[1]), int(row[7])
+    discount = min(cap, int((Decimal(price) * percent / 100).quantize(
+        Decimal(1), rounding=ROUND_HALF_UP))) if percent else cap
+    held, uses = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN state='held' THEN amount_toman ELSE 0 END),0),COUNT(*) "
+        "FROM coupon_uses WHERE code=? AND state IN ('held','used')", (code,),
+    ).fetchone()
+    if discount <= 0 or discount >= price:
+        raise PromotionError("تخفیف کوپن باید مثبت و کمتر از مبلغ این خرید باشد.")
+    if discount > price - upstream_cost:
+        raise PromotionBudgetExceeded("تخفیف کوپن از سود همین فروشنده بیشتر است.")
+    if discount > int(row[2]) - int(row[3]) - int(held) or uses >= int(row[4]):
+        raise PromotionBudgetExceeded("بودجه یا تعداد مجاز کوپن کافی نیست.")
+    return {"code": code, "issuer_key": seller_key, "discount_toman": discount,
+            "price_before_coupon_toman": price, "price_after_coupon_toman": price-discount,
+            "discount_percent": percent, "cap_toman": cap}
+
+
 def hold_coupon(
     conn: sqlite3.Connection,
     *,
@@ -63,6 +92,7 @@ def hold_coupon(
     code: str,
     price_toman: int,
     now: int,
+    snapshot: dict | None = None,
 ) -> dict:
     """Reserve one issuer-funded coupon discount under a serialized SQLite write lock."""
     exact_price = _positive(price_toman, "price_toman")
@@ -93,8 +123,22 @@ def hold_coupon(
         # A percentage coupon discounts ``percent`` of the price but never more than
         # its cap (``discount_toman``); a fixed coupon's ``discount_toman`` *is* the
         # discount, which the same ``min`` then clamps to the price.
-        computed = max(1, exact_price * percent // 100) if percent else cap
+        computed = int((Decimal(exact_price) * percent / 100).quantize(
+            Decimal(1), rounding=ROUND_HALF_UP)) if percent else cap
         value = min(computed, cap, exact_price)
+        if snapshot is not None:
+            value = snapshot.get("discount_toman")
+            if (
+                snapshot.get("code") != code or snapshot.get("issuer_key") != issuer_key
+                or issuer_key != order[0] or type(value) is not int or value <= 0
+                or snapshot.get("price_before_coupon_toman") != exact_price
+                or snapshot.get("price_after_coupon_toman") != exact_price - value
+            ):
+                raise PromotionConflict("coupon hold differs from its immutable quote")
+        elif issuer_key != str(order[0]):
+            raise PromotionConflict("coupon issuer differs from the order merchant")
+        if value <= 0:
+            raise PromotionError("coupon discount rounds to zero")
         budget, used, max_uses = int(coupon[2]), int(coupon[3]), int(coupon[4])
         existing = conn.execute(
             "SELECT code,amount_toman,state FROM coupon_uses WHERE order_id=?",
@@ -217,6 +261,11 @@ def post_cashback(
         if order is None or str(order[2]) != "completed":
             raise PromotionError("cashback is only permitted for a completed order")
         user_id, merchant_key = int(order[0]), str(order[1])
+        quote = conn.execute("SELECT q.spec_json FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
+                             "WHERE o.order_id=?", (order_id,)).fetchone()
+        if quote:
+            payload = json.loads(quote[0])
+            user_id = int(payload.get("spec", {}).get("payer_tg_id", payload.get("payer_tg_id", user_id)))
         source_merchant, rep_id, source_user_id, edge_id = _issuer_source(issuer_source_key)
         if edge_id is not None:
             edge = conn.execute(
@@ -258,7 +307,16 @@ def post_cashback(
                 "wallet_ledger_id": int(existing_wallet[0]), "replayed": True,
             }
 
-        available = available_balance(conn, issuer_source_key)
+        from checkout_promotions import table_exists
+        hold = conn.execute("SELECT source_key,amount_toman,state FROM cashback_budget_holds WHERE order_id=?",
+                            (order_id,)).fetchone() if table_exists(conn, "cashback_budget_holds") else None
+        if hold and (hold[0] != issuer_source_key or int(hold[1]) != amount or hold[2] != "active"):
+            raise PromotionConflict("cashback differs from its reserved quote budget")
+        if hold and edge_id is None:
+            from financial_service import wallet_available_for_refund
+            available = wallet_available_for_refund(conn, merchant_key, source_user_id) + amount
+        else:
+            available = available_balance(conn, issuer_source_key)
         if available is None or int(available) < amount:
             raise PromotionBudgetExceeded("issuer cashback budget is insufficient or unbounded")
         if edge_id is None:

@@ -51,7 +51,8 @@ def _source(source_key: Any) -> tuple:
 
 
 def _active_holds(conn: sqlite3.Connection, source_key: str) -> int:
-    return int(conn.execute(
+    from checkout_promotions import held_cashback
+    return held_cashback(conn, source_key) + int(conn.execute(
         "SELECT COALESCE(SUM(amount_toman),0) FROM financial_holds "
         "WHERE source_key=? AND state='active'",
         (source_key,),
@@ -413,6 +414,8 @@ def _available_excluding_own_hold(
         "WHERE source_key=? AND state='active' AND order_id<>?",
         (source_key, order_id),
     ).fetchone()[0])
+    from checkout_promotions import held_cashback
+    other_holds += held_cashback(conn, source_key)
     if parsed[0] == "wallet":
         _, merchant_key, _, user_tg_id = parsed
         refund_holds = int(conn.execute(
@@ -566,6 +569,8 @@ def capture_holds(
             "WHERE order_id=? AND status='accepted'",
             (order_id,),
         )
+        from checkout_promotions import complete_promotions
+        complete_promotions(conn, order_id, now=now)
     return {
         "order_id": order_id,
         "replayed": all(item[3] == "captured" for item in prepared),
@@ -630,6 +635,11 @@ def reverse_order(
         return {"order_id": order_id, "status": "blocked", "reason": "order_missing"}
     if panel_reversal_blocked(conn,order_id):
         return {"order_id":order_id,"status":"blocked","reason":"panel_operation_unresolved"}
+    from checkout_promotions import table_exists
+    if table_exists(conn, "scheduled_jobs") and conn.execute(
+            "SELECT 1 FROM scheduled_jobs WHERE job_key=? AND kind='finalize_promotions' AND state='pending'",
+            (f"finalize-promotions:{order_id}",)).fetchone():
+        return {"order_id": order_id, "status": "blocked", "reason": "promotion_finalization_pending"}
     status = str(order[0])
     if status == "closed_refunded":
         return {"order_id": order_id, "status": "replayed", "reversed_ids": []}

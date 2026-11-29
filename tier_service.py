@@ -239,7 +239,10 @@ def _test_marker(spec_json: str) -> bool | None:
         return None
     if not isinstance(payload, dict):
         return None
-    marker = payload.get("is_test", payload.get("test"))
+    spec = payload.get("spec", payload)
+    if not isinstance(spec, dict):
+        return None
+    marker = spec.get("is_test", spec.get("test"))
     if isinstance(marker, bool):
         return marker
     if isinstance(marker, int) and marker in (0, 1):
@@ -261,22 +264,39 @@ def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int) -> bool:
         legacy = conn.execute(
             "SELECT 1 FROM financial_ledger "
             "WHERE amount>0 AND transaction_type='debit' "
-            "AND (user_id=? OR actor_id=? OR rep_id IN "
+            "AND ledger_scope='legacy' AND (COALESCE(account_code,'')<>'' OR COALESCE(plan_code,'')<>'') "
+            "AND (user_id=? OR rep_id IN "
             "(SELECT id FROM representatives WHERE telegram_id=?)) LIMIT 1",
-            (actor_tg_id, actor_tg_id, actor_tg_id),
+            (actor_tg_id, actor_tg_id),
         ).fetchone()
         if legacy is not None:
             return False
 
         orders = conn.execute(
-            "SELECT o.purpose,o.amount_toman,q.spec_json,q.account_id "
+            "SELECT o.purpose,o.amount_toman,q.spec_json,q.account_id,o.actor_tg_id,o.order_id,o.status "
             "FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
-            "WHERE o.actor_tg_id=? AND o.status='completed' AND o.amount_toman>0 "
+            "WHERE o.status IN ('completed','closed_refunded') AND o.amount_toman>0 "
+            "AND (CASE WHEN json_valid(q.spec_json) THEN COALESCE("
+            "json_extract(q.spec_json,'$.spec.payer_tg_id'),json_extract(q.spec_json,'$.payer_tg_id'),o.actor_tg_id) "
+            "ELSE o.actor_tg_id END)=? "
             "ORDER BY o.created_at,o.order_id",
             (actor_tg_id,),
-        ).fetchall()
+        )
         for order in orders:
             if str(order["purpose"]) not in _PURCHASE_PURPOSES:
+                continue
+            if order["status"] == "closed_refunded" and conn.execute(
+                    "SELECT 1 FROM panel_operations WHERE order_id=? AND state='definite_failure' LIMIT 1",
+                    (order["order_id"],)).fetchone():
+                continue
+            try:
+                payload = json.loads(order["spec_json"])
+                payer = payload.get("spec", {}).get("payer_tg_id", payload.get("payer_tg_id", order["actor_tg_id"]))
+            except (ValueError, TypeError, AttributeError):
+                if int(order["actor_tg_id"]) == actor_tg_id:
+                    return False
+                continue
+            if payer != actor_tg_id:
                 continue
             marker = _test_marker(order["spec_json"])
             if marker is True:

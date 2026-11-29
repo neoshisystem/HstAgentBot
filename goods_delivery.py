@@ -87,6 +87,8 @@ def _record(conn, order_id, state):
         )
         if moved.rowcount != 1 or fulfillment.rowcount != 1:
             raise ValueError("digital delivery acknowledgment no longer owns the order")
+        from checkout_promotions import complete_delivered_promotions
+        complete_delivered_promotions(conn, order_id, now=int(time.time()))
         _job_state(conn, order_id, "complete")
     elif state in {"delivery_unknown", "delivery_blocked"}:
         conn.execute(

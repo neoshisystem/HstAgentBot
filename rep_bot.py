@@ -2937,6 +2937,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = access_ui.begin_grant(
                     ctx, int(params["account_id"]),
                     access_level=str(params.get("level") or "viewer"), persona=persona)
+            elif name == "begin_checkout_coupon":
+                import checkout_coupon_ui
+                page = checkout_coupon_ui.begin(ctx, str(params["quote_id"]))
             elif name == "preview_buy":
                 if _v52_feature_is_blocked(context, "multipanel"):
                     raise ValueError("خرید حساب جدید در حال حاضر آماده نیست.")
@@ -3294,6 +3297,11 @@ async def _route_v52_fsm_text(update, context):
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     text_value = str(route.params.get("text") or "").strip()
     try:
+        if route.name == "checkout_coupon":
+            import checkout_coupon_ui
+            page = checkout_coupon_ui.apply(ctx, payload, text_value)
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
         if route.name in {"refund_review","refund_reopen"}:
             import refund_workflows
             try:
@@ -7800,11 +7808,12 @@ async def account_rotation_worker():
 
 
 async def paid_renewal_worker():
+    import checkout_promotions
     import paid_goods
     import paid_renewal
 
     while True:
-        for process in (paid_renewal.process_pending, paid_goods.process_pending):
+        for process in (paid_renewal.process_pending, paid_goods.process_pending, checkout_promotions.process_pending):
             try:
                 await runtime_workers.run_in_thread(process)
             except Exception as exc:

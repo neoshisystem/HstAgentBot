@@ -271,9 +271,20 @@ def create_order(
         coupon = _coupon_code(quote.get("spec", {}))
         coupon_result = None
         if coupon is not None:
+            frozen_coupon = quote["spec"].get("coupon")
+            if isinstance(frozen_coupon, Mapping):
+                if frozen_coupon.get("price_after_coupon_toman") != amount:
+                    raise OrderError("coupon snapshot differs from the order amount")
+                gross = frozen_coupon.get("price_before_coupon_toman")
+            else:
+                raise OrderError("برای کوپن قدیمی فاقد مبلغ و صادرکننده، پیش‌فاکتور تازه بگیرید.")
             coupon_result = hold_coupon(
-                conn, order_id=order_id, code=coupon, price_toman=amount, now=now
+                conn, order_id=order_id, code=coupon, price_toman=gross, now=now,
+                snapshot=frozen_coupon,
             )
+
+        from checkout_promotions import reserve_promotions
+        reserve_promotions(conn, quote, order_id)
 
         if purpose == "digital_product_buy":
             from digital_checkout import reserve_order_stock
@@ -317,6 +328,8 @@ def release_order_resources(
     if coupon is not None and str(coupon[0]) == "held":
         finalize_coupon(conn, order_id=order_id, success=False)
         coupon_released = True
+    from checkout_promotions import release_promotions
+    release_promotions(conn, order_id)
     digital = conn.execute("SELECT 1 FROM payment_orders WHERE order_id=? AND purpose='digital_product_buy'",
                            (order_id,)).fetchone()
     if digital:

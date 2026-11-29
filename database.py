@@ -926,6 +926,8 @@ def init_db():
         ensure_product_usage_guide_column(conn)
         ensure_plan_catalog_schema(conn)
         ensure_tier_plan_prices_table(conn)
+        import checkout_promotions
+        checkout_promotions.ensure_schema(conn)
         if os.getenv("HSTAGENTBOT_SEED_STAGING_SAMPLES", "").strip().lower() in {
             "1", "true", "yes", "on"
         }:
