@@ -581,7 +581,7 @@ def _is_root_actor(user) -> bool:
 #: still requires the bot's private chat, because those pages expose whole-system
 #: financial and personal records.
 _RECEIPT_TOPIC_ADMIN_PREFIXES = (
-    "admin_approve_rcp_", "admin_reject_rcp_", "admin_detail_rcp_",
+    "admin_approve_rcp_", "admin_reject_rcp_", "admin_detail_rcp_", "admin_resolve_rcp_", "rreview:",
     "admin:user_detail:", "admin:main",
 )
 
@@ -6497,6 +6497,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         or data.startswith("admin_approve_rcp_")
         or data.startswith("admin_reject_rcp_")
         or data.startswith("admin_detail_rcp_")
+        or data.startswith("admin_resolve_rcp_")
+        or data.startswith("rreview:")
     )
     if (admin_callback and (not chat or chat.type != "private")
             and not _may_use_admin_callback_in_group(user, chat, thread_id, data)):
@@ -6511,6 +6513,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "noop":
         await query.answer("این فیش قبلاً تعیین تکلیف شده است.")
         return
+
+    if data.startswith(("admin_approve_rcp_", "admin_reject_rcp_", "admin_resolve_rcp_", "rreview:")):
+        if _base_role_of(user, chat, thread_id)[0] != "super_admin":
+            await query.answer("این تصمیم به دسترسی مدیر کل نیاز دارد.", show_alert=True)
+            return
+        import receipt_review
+        try:
+            if await receipt_review.handle_callback(query, user, context.bot, context):
+                return
+        except Exception as error:
+            await query.answer(f"بررسی رسید انجام نشد: {error}", show_alert=True)
+            return
 
     # Admin Receipt Verification Callbacks
     if data.startswith("admin_approve_rcp_"):
@@ -7643,6 +7657,8 @@ async def receipt_notification_worker(application: Application):
             result = await runtime_workers.finish_on_cancel(
                 process_receipt_notification_outbox(application.bot, limit=10),
             )
+            import receipt_cards
+            await runtime_workers.finish_on_cancel(receipt_cards.refresh(application.bot))
             if result.get("attempted"):
                 logger.info(
                     "Receipt notification worker attempted=%s sent=%s",

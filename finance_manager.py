@@ -93,22 +93,30 @@ async def reply_with_receipt_detail(message, receipt: dict, text: str, reply_mar
     photo_id = receipt.get("receipt_photo_id")
     if photo_id:
         try:
-            return await message.reply_photo(
+            sent = await message.reply_photo(
                 photo=photo_id,
                 caption=text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
             )
+            if hasattr(message, "get_bot"):
+                import receipt_cards
+                receipt_cards.track(message.get_bot(), receipt["id"], sent, is_photo=True)
+            return sent
         except Exception:
             logger.exception(
                 "Could not replay stored receipt image for receipt %s; using text fallback",
                 receipt.get("id") or receipt.get("tracking_code"),
             )
-    return await message.reply_text(
+    sent = await message.reply_text(
         text=text,
         parse_mode=ParseMode.HTML,
         reply_markup=reply_markup,
     )
+    if hasattr(message, "get_bot"):
+        import receipt_cards
+        receipt_cards.track(message.get_bot(), receipt["id"], sent, is_photo=False)
+    return sent
 
 
 def build_wallet_menu_keyboard(balance_toman: int, is_rep: bool = False) -> InlineKeyboardMarkup:

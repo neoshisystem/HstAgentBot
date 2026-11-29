@@ -3040,6 +3040,26 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         context.user_data.pop("admin_state",None)
         return True
 
+    elif action == "receipt_amount_resolution":
+        try:
+            import receipt_review
+            amount_text, evidence = text.strip().split(maxsplit=1)
+            amount = int(amount_text.replace(",", ""))
+            if amount <= 0 or not 8 <= len(evidence) <= 200:
+                raise ValueError("مبلغ مثبت و شناسهٔ مدرک بین ۸ تا ۲۰۰ نویسه لازم است.")
+            nonce = receipt_review.preview(
+                int(admin_state["receipt_id"]), update.effective_user.id, context.bot.id,
+                "approve", verified_amount=amount, bank_evidence=evidence,
+            )
+            await update.message.reply_text(
+                f"مبلغ بانکی {amount:,} تومان. تصمیم را تأیید کنید.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تأیید مدرک بانکی", callback_data="rreview:"+nonce["nonce"])]]),
+            )
+            context.user_data.pop("admin_state", None)
+        except Exception as error:
+            return await _reply_fsm_validation_error(update, context, admin_state, f"ثبت مدرک انجام نشد: {error}")
+        return True
+
     elif action == "receipt_reject_reason":
         from rep_bot import build_actor_navigation_keyboard
         receipt_id = admin_state.get("receipt_id")
@@ -4253,7 +4273,7 @@ async def process_admin_text_input(update: Update, context: ContextTypes.DEFAULT
         "pay", "add_rep", "edit_plan", "transfer", "transfer_user_target",
         "inspect", "add_plan", "link_user", "search_user", "edit_user_id",
         "link_user_account", "unlink_user_account", "edit_rep", "edit_plan_specs",
-        "profile_note", "receipt_reject_reason",
+        "profile_note", "receipt_reject_reason", "receipt_amount_resolution",
     }
     state = context.user_data.get("admin_state")
     attempts_before = state.get("attempts", 0) if isinstance(state, dict) else 0

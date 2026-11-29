@@ -445,6 +445,15 @@ def submit_receipt(
                 from order_service import release_order_resources
                 release_order_resources(conn, order_id=str(attempt[1]), now=now)
 
+        card = conn.execute("SELECT daily_limit_toman FROM bank_cards WHERE id=?", (attempt[4],)).fetchone()
+        spent = conn.execute(
+            "SELECT COALESCE(SUM(amount_toman),0) FROM payment_receipts WHERE bank_card_id=? "
+            "AND submitted_tehran_date=? AND status IN ('pending','approved')", (attempt[4], submitted_date),
+        ).fetchone()[0]
+        if card is not None and card[0] > 0 and spent > card[0]:
+            _amount_exception(conn, receipt_id=receipt_id, order_id=str(attempt[1]),
+                              expected=int(attempt[5]), received=amount_toman, now=now, reason="card_daily_limit")
+
         # Resolve the finance topic destination NOW, from the live settings and
         # forum bindings. Reading the config constants captured at import time is
         # what left every receipt in the Super Admin DM while the group topic sat
@@ -465,10 +474,8 @@ def submit_receipt(
         return {
             "receipt_id": receipt_id, "tracking_code": tracking_code,
             "attempt_id": attempt_id, "status": "pending", "replayed": False,
-            "order_status": (
-                "expired" if str(attempt[10]) == "expired" or now >= int(attempt[11])
-                else "pending_review"
-            ),
+            "order_status": conn.execute("SELECT status FROM payment_orders WHERE order_id=?",
+                                         (attempt[1],)).fetchone()[0],
         }
 
 
@@ -661,11 +668,11 @@ def compensate_card_order(conn, *, order, operation_id, actor_id, bot_id):
 
 
 def _amount_exception(conn: sqlite3.Connection, *, receipt_id: int, order_id: str,
-                      expected: int, received: int, now: int) -> dict:
+                      expected: int, received: int, now: int, reason="amount_mismatch") -> dict:
     payload = json.dumps(
         {"receipt_id": receipt_id, "order_id": order_id,
          "expected_toman": expected, "received_toman": received,
-         "requires_operator_review": True},
+         "requires_operator_review": True, "reason": reason},
         sort_keys=True, separators=(",", ":"),
     )
     conn.execute(
@@ -686,7 +693,7 @@ def _amount_exception(conn: sqlite3.Connection, *, receipt_id: int, order_id: st
     }
 
 
-def approve_order_receipt(
+def _approve_order_receipt(
     conn: sqlite3.Connection,
     *,
     receipt_id: int,
@@ -760,6 +767,21 @@ def approve_order_receipt(
             if moved.rowcount != 1:
                 raise ReviewConflict("order is no longer pending review")
 
+        if late_expired and purpose in {"vpn_buy", "vpn_renew", "vpn_addon", "digital_product_buy"}:
+            entry_id = _credit_wallet_once(
+                conn, receipt_id=receipt_id, order_id=order_id,
+                user_id=int(row[3]), merchant_key=merchant_key,
+                amount=received, actor_id=reviewer_tg_id,
+            )
+            conn.execute(
+                "UPDATE payment_orders SET status='closed_refunded',received_toman=?,revision=revision+1 "
+                "WHERE order_id=?", (received, order_id),
+            )
+            return {
+                "receipt_id": receipt_id, "order_id": order_id,
+                "status": "closed_refunded", "late_payment": True,
+                "wallet_ledger_id": entry_id, "wallet_credit": received, "panel_job": False,
+            }
         if late_expired and purpose != "wallet_topup":
             return {
                 "receipt_id": receipt_id, "order_id": order_id,
@@ -800,7 +822,7 @@ def approve_order_receipt(
         raise ReviewConflict("receipt purpose is not supported by W08-B01")
 
 
-def reject_order_receipt(
+def _reject_order_receipt(
     conn: sqlite3.Connection,
     *,
     receipt_id: int,
@@ -838,20 +860,24 @@ def reject_order_receipt(
                 "WHERE attempt_id=? AND state='submitted'",
                 (str(row[5]),),
             )
-        if str(row[8]) == "pending_review" and now < int(row[12]):
+        if str(row[8]) in {"pending_review", "exception"} and now < int(row[12]):
             conn.execute(
                 "UPDATE payment_orders SET status='awaiting_payment',revision=revision+1 "
-                "WHERE order_id=? AND status='pending_review'",
+                "WHERE order_id=? AND status IN ('pending_review','exception')",
                 (str(row[4]),),
             )
-        elif str(row[8]) == "pending_review":
+        elif str(row[8]) in {"pending_review", "exception"}:
             changed = conn.execute(
                 "UPDATE payment_orders SET status='expired',revision=revision+1 "
-                "WHERE order_id=? AND status='pending_review'", (str(row[4]),),
+                "WHERE order_id=? AND status IN ('pending_review','exception')", (str(row[4]),),
             )
             if changed.rowcount:
                 from order_service import release_order_resources
                 release_order_resources(conn, order_id=str(row[4]), now=now)
+        conn.execute(
+            "UPDATE scheduled_jobs SET state='complete' WHERE job_key=? AND state='operator_review'",
+            (f"payment-amount-exception:{receipt_id}",),
+        )
         return {
             "receipt_id": receipt_id, "order_id": str(row[4]),
             "status": "rejected", "attempt_reusable": False,
@@ -1032,3 +1058,35 @@ def handle_additional_received_payment(
 
 
 __all__.append("handle_additional_received_payment")
+
+
+def _review_with_audit(conn, action, **kwargs):
+    import database
+    with _atomic(conn):
+        if action == "approve":
+            duplicate = conn.execute(
+                "SELECT other.id FROM payment_receipts current JOIN payment_receipts other "
+                "ON other.receipt_photo_id=current.receipt_photo_id AND other.bot_id=current.bot_id "
+                "WHERE current.id=? AND other.id<>current.id AND other.status='approved' LIMIT 1",
+                (kwargs["receipt_id"],),
+            ).fetchone()
+            if duplicate:
+                raise ReviewConflict("an approved receipt has this image; bank evidence review is required")
+        handler = {"approve": _approve_order_receipt, "reject": _reject_order_receipt}[action]
+        result = handler(conn, **kwargs)
+        receipt = conn.execute("SELECT * FROM payment_receipts WHERE id=?", (kwargs["receipt_id"],)).fetchone()
+        database._insert_audit(
+            conn.cursor(), receipt["rep_id"], receipt["tracking_code"], "",
+            "payment_receipt_order_reviewed", kwargs["reviewer_tg_id"], "Receipt reviewer",
+            {"receipt_id": receipt["id"], "order_id": receipt["order_id"],
+             "action": action, "result": result}, result["status"],
+        )
+        return result
+
+
+def approve_order_receipt(conn, **kwargs):
+    return _review_with_audit(conn, "approve", **kwargs)
+
+
+def reject_order_receipt(conn, **kwargs):
+    return _review_with_audit(conn, "reject", **kwargs)

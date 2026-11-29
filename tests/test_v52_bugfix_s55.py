@@ -486,6 +486,7 @@ def test_approve_handler_rewrites_the_photo_caption(monkeypatch):
     }
     monkeypatch.setattr(database, "approve_payment_receipt",
                         lambda *_a, **_k: dict(receipt))
+    monkeypatch.setattr(database, "get_payment_receipt", lambda *_a, **_k: dict(receipt))
     monkeypatch.setattr(rep_bot, "_base_role_of", lambda *_a, **_k: ("super_admin", None))
     monkeypatch.setattr(rep_bot, "_may_use_admin_callback_in_group",
                         lambda *_a, **_k: True)

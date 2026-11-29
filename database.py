@@ -526,7 +526,25 @@ def init_db():
             "ON receipt_notification_outbox(status, next_attempt_at, lease_until, id)"
         )
 
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS receipt_message_copies(
+                receipt_id INTEGER NOT NULL REFERENCES payment_receipts(id),
+                bot_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                is_photo INTEGER NOT NULL, displayed_status TEXT NOT NULL DEFAULT 'pending',
+                last_attempt_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(bot_id,chat_id,message_id)
+            )
+        """)
+        if "last_attempt_at" not in {row[1] for row in cur.execute("PRAGMA table_info(receipt_message_copies)")}:
+            cur.execute("ALTER TABLE receipt_message_copies ADD COLUMN last_attempt_at INTEGER NOT NULL DEFAULT 0")
+
         # 13. Cross-process operation locks for sensitive portal actions
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS receipt_bank_evidence(
+                reference_hash TEXT PRIMARY KEY,
+                receipt_id INTEGER NOT NULL UNIQUE REFERENCES payment_receipts(id)
+            )
+        """)
         cur.execute("""
         CREATE TABLE IF NOT EXISTS operation_locks (
             lock_key TEXT PRIMARY KEY,
@@ -5663,26 +5681,7 @@ def _approve_order_linked_receipt(receipt, admin_tg_id, admin_name, *, nonce, no
         ).fetchone()
         if updated is None:
             raise RuntimeError("approved receipt disappeared after payment-service delegation")
-        cur = conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        _insert_audit(
-            cur, receipt.get("rep_id"), receipt.get("tracking_code"), "",
-            "payment_receipt_order_reviewed", int(admin_tg_id),
-            admin_name or "Admin",
-            {
-                "receipt_id": int(receipt["id"]),
-                "order_id": str(receipt.get("order_id") or ""),
-                "amount_toman": int(receipt.get("amount_toman") or 0),
-                "payment_status": str(result.get("status") or "unknown"),
-                "wallet_credit": int(result.get("wallet_credit") or 0),
-                "panel_job": bool(result.get("panel_job")),
-            },
-            str(result.get("status") or "unknown"),
-        )
-        latest = cur.execute(
-            "SELECT * FROM payment_receipts WHERE id=?",
-            (int(receipt["id"]),),
-        ).fetchone()
+        latest = conn.execute("SELECT * FROM payment_receipts WHERE id=?", (receipt["id"],)).fetchone()
         response = dict(latest)
         response.update({
             "status": str(result.get("status") or "unknown"),
@@ -5816,8 +5815,19 @@ def cancel_payment_receipt(receipt_id_or_code, user_id: int) -> dict:
         return dict(latest) if latest else receipt
 
 
-def reject_payment_receipt(receipt_id_or_code, admin_tg_id: int, reason: str = "عدم تطابق با گردش حساب") -> dict:
+def reject_payment_receipt(receipt_id_or_code, admin_tg_id: int, reason: str = "عدم تطابق با گردش حساب", *, nonce=None, now=None) -> dict:
     """Reject a pending receipt once; repeated callbacks are read-only."""
+    receipt = get_payment_receipt(receipt_id_or_code)
+    if receipt is not None and receipt.get("order_id"):
+        if not nonce:
+            raise ValueError("Order receipt rejection requires a payment-service nonce")
+        import payment_service
+        with get_db() as conn:
+            payment_service.reject_order_receipt(
+                conn, receipt_id=receipt["id"], reviewer_tg_id=admin_tg_id,
+                bot_id=receipt["bot_id"], nonce=nonce, now=int(time.time()) if now is None else now,
+            )
+            return dict(conn.execute("SELECT * FROM payment_receipts WHERE id=?", (receipt["id"],)).fetchone())
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")

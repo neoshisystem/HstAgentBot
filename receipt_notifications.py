@@ -52,10 +52,14 @@ async def _send_card(bot, item, destination):
         ),
     }
     if not item.get("receipt_photo_id"):
-        await bot.send_message(**common, text=text)
+        sent = await bot.send_message(**common, text=text)
+        import receipt_cards
+        receipt_cards.track(bot, item["receipt_id"], sent, is_photo=False)
         return "text_fallback"
     try:
-        await bot.send_photo(**common, photo=item["receipt_photo_id"], caption=text)
+        sent = await bot.send_photo(**common, photo=item["receipt_photo_id"], caption=text)
+        import receipt_cards
+        receipt_cards.track(bot, item["receipt_id"], sent, is_photo=True)
         return "photo"
     except BadRequest as error:
         detail = str(error).lower()
@@ -68,7 +72,9 @@ async def _send_card(bot, item, destination):
             raise
         logger.warning("Receipt photo delivery failed; trying text at the same destination")
     try:
-        await bot.send_message(**common, text=text + "\n\n⚠️ ارسال تصویر ناموفق بود؛ فیش در پایگاه داده ثبت است.")
+        sent = await bot.send_message(**common, text=text + "\n\n⚠️ ارسال تصویر ناموفق بود؛ فیش در پایگاه داده ثبت است.")
+        import receipt_cards
+        receipt_cards.track(bot, item["receipt_id"], sent, is_photo=False)
     except (RetryAfter, NetworkError, TimeoutError):
         raise
     except Exception as error:
