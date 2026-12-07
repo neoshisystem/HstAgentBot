@@ -129,15 +129,17 @@ class ManualPoolRepository:
             if prior is not None:
                 if prior["panel_id"] != panel_id or prior["account_id"] != account_id:
                     raise ManualPoolConflict("operation_id is already bound to another allocation")
+                if prior["status"] != "allocated" or prior["enabled"] != 1:
+                    raise ManualPoolConflict("allocated manual client is no longer usable")
                 conn.commit()
                 return self._row(prior)
             cur = conn.execute(
                 """UPDATE manual_pool_clients
                    SET status='allocated', allocation_key=?, account_id=?, revision=revision+1
                    WHERE id=(SELECT id FROM manual_pool_clients
-                             WHERE panel_id=? AND status='available'
+                             WHERE panel_id=? AND status='available' AND enabled=1
                              ORDER BY id LIMIT 1)
-                     AND status='available'""",
+                     AND status='available' AND enabled=1""",
                 (operation_id, account_id, panel_id),
             )
             if cur.rowcount != 1:
@@ -151,20 +153,29 @@ class ManualPoolRepository:
         finally:
             conn.close()
 
-    def get_client(self, *, panel_id: int, identifier: str) -> dict[str, Any] | None:
+    def get_client(self, *, panel_id: int, identifier: str, identifier_kind: str = "legacy") -> dict[str, Any] | None:
+        # Legacy callers may omit the namespace only when the result is unique.
         panel_id = _positive(panel_id, "panel_id")
         identifier = str(identifier or "").strip()
         if not identifier:
             raise ValueError("identifier is required")
         conn = self._connect()
         try:
-            row = conn.execute(
-                """SELECT * FROM manual_pool_clients
-                   WHERE panel_id=? AND (external_identifier=? OR CAST(account_id AS TEXT)=?)
-                   ORDER BY CASE WHEN account_id IS NULL THEN 1 ELSE 0 END, id LIMIT 1""",
-                (panel_id, identifier, identifier),
-            ).fetchone()
-            return self._row(row)
+            if identifier_kind == "external":
+                predicate, params = "external_identifier=?", (identifier,)
+            elif identifier_kind == "account_id":
+                predicate, params = "CAST(account_id AS TEXT)=?", (identifier,)
+            elif identifier_kind == "legacy":
+                predicate, params = "(external_identifier=? OR CAST(account_id AS TEXT)=?)", (identifier, identifier)
+            else:
+                raise ValueError("invalid identifier_kind")
+            rows = conn.execute(
+                "SELECT * FROM manual_pool_clients WHERE panel_id=? AND " + predicate,
+                (panel_id, *params),
+            ).fetchall()
+            if len(rows) > 1:
+                raise ManualPoolConflict("ambiguous manual client identifier")
+            return self._row(rows[0]) if rows else None
         finally:
             conn.close()
 
@@ -215,9 +226,10 @@ class ManualPoolAdapter(BasePanelAdapter):
     async def verify_connection(self) -> CanonicalServerStatus:
         return CanonicalServerStatus(False, "manual-pool", None, None, None, None, int(self.clock()))
 
-    async def get_client(self, identifier: str) -> LookupResult:
+    async def get_client(self, identifier: str, *, identifier_kind: str = "external") -> LookupResult:
+        """Adapter identifiers are external, as passed by the bound account callers."""
         try:
-            row = self.repository.get_client(panel_id=self.panel_id, identifier=identifier)
+            row = self.repository.get_client(panel_id=self.panel_id, identifier=identifier, identifier_kind=identifier_kind)
             if row is None or row["status"] not in {"available", "allocated"}:
                 return LookupResult("not_found", evidence={"source": "manual_pool"})
             if row["status"] != "allocated":
@@ -237,8 +249,8 @@ class ManualPoolAdapter(BasePanelAdapter):
             if isinstance(exc, AdapterUnavailable): raise
             raise AdapterUnavailable("manual client inventory unavailable") from None
 
-    async def get_client_configs(self, identifier: str) -> list[NodeConfig]:
-        row = self.repository.get_client(panel_id=self.panel_id, identifier=identifier)
+    async def get_client_configs(self, identifier: str, *, identifier_kind: str = "external") -> list[NodeConfig]:
+        row = self.repository.get_client(panel_id=self.panel_id, identifier=identifier, identifier_kind=identifier_kind)
         if row is None or row["status"] != "allocated":
             raise AdapterUnavailable("manual client is not allocated")
         if self.decryptor is None:
@@ -258,6 +270,12 @@ class ManualPoolAdapter(BasePanelAdapter):
             label = parsed.fragment or parsed.scheme.lower() + "-" + str(index + 1)
             out.append(NodeConfig("manual-" + str(row["id"]) + "-" + str(index), label, parsed.scheme.lower(), uri))
         return out
+
+    async def get_client_by_account_id(self, account_id: int) -> LookupResult:
+        return await self.get_client(str(_positive(account_id, "account_id")), identifier_kind="account_id")
+
+    async def get_client_configs_by_account_id(self, account_id: int) -> list[NodeConfig]:
+        return await self.get_client_configs(str(_positive(account_id, "account_id")), identifier_kind="account_id")
 
     def claim_existing(self, operation_id: str, account_id: int) -> LookupResult:
         try:

@@ -248,3 +248,36 @@ def test_paid_direct_checkout_rejects_strategy_requiring_missing_input_before_pa
         conn.execute('UPDATE panels SET username_strategy=? WHERE id=1',(strategy,))
         with pytest.raises(ValueError): _scope(conn,JOINER_TG_ID,BOT_ID,'not-direct',1)
         assert conn.execute('SELECT COUNT(*) FROM payment_orders').fetchone()[0]==0
+
+
+def test_marzban_capacity_contract_blocks_before_create(s51):
+    from test_v52_marzban_contract import make_adapter, FakeTransport
+    transport=FakeTransport()
+    adapter=make_adapter(transport)
+    with pytest.raises(service.ProvisioningError,match='capacity observation unavailable'):
+        provision(adapter)
+    assert transport.calls==[]
+    assert not hasattr(adapter,'read_created_client')
+
+
+def test_marzban_missing_delivery_reader_retains_reconciliation(s51,monkeypatch):
+    from test_v52_marzban_contract import make_adapter, make_client, FakeTransport
+    transport=FakeTransport();adapter=make_adapter(transport)
+    async def capacity_stub():return []
+    monkeypatch.setattr(adapter,'list_clients',capacity_stub)
+    original=adapter.create_client
+    async def create(spec):
+        transport.queue('client.read',{'state':'not_found'},{'state':'success','data':{'client':make_client(
+            username=spec['email'],operation_id=spec['operation_id'],credentials=spec['candidate_credentials'],
+            data_limit=spec['quota_bytes'],expire=spec['expires_at']*1000)}})
+        transport.queue('client.create',{'state':'success'})
+        result=await original(spec)
+        assert result.state=='success'
+        return result
+    monkeypatch.setattr(adapter,'create_client',create)
+    out=provision(adapter)
+    assert out['state']=='unknown'
+    assert sum(c[0]=='client.create' for c in transport.calls)==1
+    with database.get_db() as conn:
+        op=conn.execute('SELECT state FROM panel_operations WHERE operation_id=?',(out['operation_id'],)).fetchone()
+        assert op['state']=='needs_reconciliation'

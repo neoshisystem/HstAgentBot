@@ -60,21 +60,26 @@ def _clean(value) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def _from_json(raw: str) -> PanelCredential | None:
-    """Return a credential from a JSON object, or ``None`` when it is not JSON."""
+def _from_json(raw: str) -> PanelCredential:
+    """Parse structured input; malformed JSON never falls back to an opaque token."""
     try:
         parsed = json.loads(raw)
     except (ValueError, TypeError):
-        return None
+        raise CredentialFormatError("JSON اعتبارنامه نامعتبر است.") from None
     if not isinstance(parsed, dict):
         raise CredentialFormatError(
             "JSON اعتبارنامه باید یک شیء باشد، نه آرایه یا مقدار ساده."
         )
-    token = _clean(parsed.get("token") or parsed.get("api_token"))
+    def value(*keys):
+        raw = next((parsed[k] for k in keys if parsed.get(k)), "")
+        if not isinstance(raw, str) or _FORBIDDEN.search(raw):
+            raise CredentialFormatError("مقدار اعتبارنامه باید متن بدون فاصله یا نویسه کنترلی باشد.")
+        return raw
+    token = value("token", "api_token")
     if token:
         return PanelCredential(BEARER, token)
-    username = _clean(parsed.get("username") or parsed.get("user"))
-    password = _clean(parsed.get("password") or parsed.get("pass"))
+    username = value("username", "user")
+    password = value("password", "pass")
     if username and password:
         return PanelCredential(PASSWORD, f"{username}:{password}", username, password)
     raise CredentialFormatError(
@@ -86,21 +91,18 @@ def classify_panel_credential(raw) -> PanelCredential:
     """Classify a submitted panel credential, or raise ``CredentialFormatError``.
 
     A single colon with non-empty sides is read as ``username:password``; every
-    other non-empty value is an opaque API token. Anything containing whitespace
-    or control characters is rejected outright, because a pasted credential with
-    a line break is a mis-paste rather than a token.
+    other non-empty value is an opaque API token. JSON structural whitespace is allowed; whitespace or control characters
+    inside credential values are rejected. Legacy outer whitespace is stripped.
     """
     text = _clean(raw)
     if not text:
         raise CredentialFormatError("اعتبارنامه خالی است؛ توکن یا نام کاربری:رمز عبور را ارسال کنید.")
+    if text.startswith(_JSON_PREFIX):
+        return _from_json(text)
     if _FORBIDDEN.search(text):
         raise CredentialFormatError(
             "اعتبارنامه نباید فاصله، خط جدید یا نویسه کنترلی داشته باشد."
         )
-    if text.startswith(_JSON_PREFIX):
-        parsed = _from_json(text)
-        if parsed is not None:
-            return parsed
     if text.count(":") == 1:
         username, password = text.split(":", 1)
         if username and password:
