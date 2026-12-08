@@ -471,12 +471,15 @@ def test_activating_a_subscription_domain_syncs_the_panel_base_url(monkeypatch, 
                 "'subscription',3,0,?,?,?)", (NOW, NOW, NOW))
             conn.commit()
 
+        from v52_helpers import verify_domain_fixture
+        with database.get_db() as conn:
+            revision=verify_domain_fixture(conn,51,monkeypatch,NOW)
         with database.get_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             from confirmation_service import create_confirmation
             confirmation = create_confirmation(
                 conn, actor_tg_id=4101, bot_id=5, action="domain.activate",
-                target_type="sub_domain", target_id=51, expected_revision=NOW,
+                target_type="sub_domain", target_id=51, expected_revision=revision,
                 payload={"domain_id": 51}, now=NOW)
         nonce = confirmation["nonce"]
         assert nonce

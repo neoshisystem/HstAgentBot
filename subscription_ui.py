@@ -140,7 +140,7 @@ def _profile_host(conn, profile, canonical_host: str | None = None) -> str | Non
         brand_id = profile["brand_rep_id"]
         if brand_id is not None:
             row = conn.execute(
-                "SELECT hostname FROM sub_domains WHERE rep_id=? AND status='active' "
+                "SELECT hostname FROM sub_domains WHERE rep_id=? AND status='active' AND role='subscription' "
                 "ORDER BY is_primary DESC, verified_at DESC, domain_id DESC LIMIT 1",
                 (int(brand_id),),
             ).fetchone()

@@ -312,6 +312,7 @@ def domain_detail_page(domain_id, *, ctx=None, persona: str = "admin",
             f"TXT value: {row['challenge']}"
         )
         keyboard = [
+            [button("✅ پیش‌نمایش فعال‌سازی", f"v52:domainactivate:{exact_id}")],
             [button("🔍 بررسی وضعیت DNS و SSL دامنه", f"v52:domainverify:{exact_id}")],
             [button("🔄 تغییر وضعیت دامنه (Active / Drain / Disabled)", f"v52:domainlife:{exact_id}")],
             [button("🗑 حذف دامنه", f"v52:domaindel:{exact_id}")],
@@ -375,7 +376,7 @@ def register_role_step(ctx, *, persona: str = "admin", parent_callback: str | No
                        parent_callback=parent_callback or "v52:domains")
 
 
-def register_panel_step(ctx, *, persona: str = "admin", parent_callback: str | None = None):
+def register_panel_step(ctx, *, rep_id=None, role="subscription", persona: str = "admin", parent_callback: str | None = None):
     """Step 3 of the register wizard: attach an active panel (or none)."""
     try:
         with _domain_db() as conn:
@@ -383,9 +384,18 @@ def register_panel_step(ctx, *, persona: str = "admin", parent_callback: str | N
                 "SELECT id,name,panel_type,lifecycle FROM panels "
                 "WHERE lifecycle='active' ORDER BY is_default DESC,id"
             ).fetchall()
+        permitted=[]
+        selected_rep=rep_id if rep_id is not None else _get(ctx,'rep_id')
+        with _domain_db() as conn:
+            for panel in panels:
+                try:domain_service.require_panel_permission(conn,selected_rep,panel['id'])
+                except domain_service.DomainPermissionError:continue
+                permitted.append(panel)
+        panels=permitted
         rows = [[button(f"پنل {int(p['id'])} · {p['name']} · {p['panel_type']}",
                         f"v52:domainpanel:{int(p['id'])}")] for p in panels]
-        rows.append([button("بدون پنل (فقط لینک)", "v52:domainpanel:none")])
+        if role != "node":
+            rows.append([button("بدون پنل (فقط لینک)", "v52:domainpanel:none")])
         rows.append([button("انصراف", parent_callback or "v52:domains")])
         body = ("گام ۳ از ۴: پنل متصل به این دامنه را انتخاب کنید.\n"
                 f"تعداد پنل‌های فعال: {len(panels)}")
@@ -420,6 +430,8 @@ def preview_domain_lifecycle(ctx, domain_id, *, state: str | None = None,
         if not _authorized_rep(ctx, int(row["rep_id"])):
             raise PermissionError("only the domain owner or root may change this domain")
         current = str(row["status"])
+        if state == "active":
+            return activation_page(ctx, exact_id)
         if current not in _LIVE_STATUSES:
             return render_error(
                 "این دامنه هنوز فعال نشده است؛ ابتدا DNS/TLS را بررسی و دامنه را فعال کنید.",
@@ -474,3 +486,12 @@ __all__ = ["begin_register", "show_verification", "preview_activation", "domains
            "domain_detail_page", "rep_picker_page", "register_hostname_prompt",
            "register_role_step", "register_panel_step", "register_primary_step",
            "preview_domain_lifecycle", "preview_domain_delete"]
+
+
+def activation_page(ctx,domain_id):
+    import time
+    from domain_proofs import activation_preview
+    with _domain_db() as conn:
+        c=activation_preview(conn,_actor_tg_id(ctx),domain_id,_get(ctx,'bot_id'),int(time.time()))
+    return render_page('تأیید فعال‌سازی دامنه','مدرک تازه و مجوز جاری بررسی شد؛ فعال‌سازی پس از تأیید انجام می‌شود.',
+        persona=_actor_persona(ctx),page_kind='preview',rows=[[button('تأیید',f"v52:domainconfirm:{c['nonce']}"),button('لغو',c['callback_no'])]],parent_callback=f"v52:domaindetail:{domain_id}")

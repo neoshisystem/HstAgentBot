@@ -93,10 +93,12 @@ _DOMAIN_COLUMNS = {
     "role": "TEXT NOT NULL DEFAULT 'subscription' CHECK(role IN('subscription','node'))",
     "panel_id": "INTEGER REFERENCES panels(id)",
     "is_primary": "INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN(0,1))",
+    "proof_revision": "INTEGER NOT NULL DEFAULT 0",
+    "proof_json": "TEXT",
 }
 _DOMAIN_INDEXES = {
-    "ux_active_rep_domain": "ON sub_domains(rep_id) WHERE status='active'",
-    "ux_primary_rep_domain": "ON sub_domains(rep_id) WHERE is_primary=1",
+    "ux_active_rep_domain": "ON sub_domains(rep_id,role) WHERE status='active'",
+    "ux_primary_rep_domain": "ON sub_domains(rep_id,role) WHERE is_primary=1",
 }
 
 
@@ -109,7 +111,8 @@ def _domain_schema_upgrade(conn):
     columns = {column[1] for column in conn.execute("PRAGMA table_info(sub_domains)")}
     indexes = {index[1] for index in conn.execute("PRAGMA index_list(sub_domains)")}
     rebuild = "'drain'" not in (row[0] or "").lower()
-    if rebuild or _DOMAIN_COLUMNS.keys() - columns or _DOMAIN_INDEXES.keys() - indexes:
+    scoped = all([r[2] for r in conn.execute(f"PRAGMA index_info({name})")] == ["rep_id", "role"] for name in _DOMAIN_INDEXES)
+    if rebuild or _DOMAIN_COLUMNS.keys() - columns or _DOMAIN_INDEXES.keys() - indexes or not scoped:
         return rebuild, columns
     return None
 
@@ -148,7 +151,8 @@ def ensure_domain_columns(conn: sqlite3.Connection) -> None:
                 if name not in columns:
                     conn.execute(f"ALTER TABLE sub_domains ADD COLUMN {name} {definition}")
         for name, definition in _DOMAIN_INDEXES.items():
-            conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {name} {definition}")
+            conn.execute(f"DROP INDEX IF EXISTS {name}")
+            conn.execute(f"CREATE UNIQUE INDEX {name} {definition}")
 
 
 def _rebuild_domains(conn, columns):
@@ -163,6 +167,7 @@ def _rebuild_domains(conn, columns):
         " role TEXT NOT NULL DEFAULT 'subscription' CHECK(role IN('subscription','node')),"
         " panel_id INTEGER REFERENCES panels(id),"
         " is_primary INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN(0,1)),"
+        " proof_revision INTEGER NOT NULL DEFAULT 0, proof_json TEXT,"
         " verified_at INTEGER, tls_checked_at INTEGER, created_at INTEGER NOT NULL)"
     )
     copied = ["domain_id", "rep_id", "hostname", "challenge", "status",
@@ -200,13 +205,16 @@ def register_domain(
     ensure_domain_columns(conn)
     with conn:
         rep = _actor(conn, actor_tg_id, rep_id)
+        require_panel_permission(conn, int(rep["id"]), panel_id)
+        if selected_role == "node" and panel_id is None:
+            raise DomainPermissionError("node domain requires an explicitly authorized panel")
         nonce = challenge or secrets.token_urlsafe(32)
         if not isinstance(nonce, str) or not 32 <= len(nonce) <= 128:
             raise DomainError("domain challenge must contain 32..128 characters")
         if is_primary:
             conn.execute(
-                "UPDATE sub_domains SET is_primary=0 WHERE rep_id=? AND is_primary=1",
-                (int(rep["id"]),),
+                "UPDATE sub_domains SET is_primary=0 WHERE rep_id=? AND role=? AND is_primary=1",
+                (int(rep["id"]),selected_role),
             )
         try:
             cur = conn.execute(
@@ -238,7 +246,7 @@ def _records(resolver, name: str, kind: str) -> list[str]:
             value = str(item.target)
         else:
             value = str(item)
-        values.append(value.strip().strip('"').rstrip(".").lower())
+        values.append(value.strip().strip('"') if kind == "TXT" else value.strip().rstrip(".").lower())
     return values
 
 
@@ -248,7 +256,7 @@ def _public_ips(values: Iterable[str]) -> set[str]:
         try:
             ip = ipaddress.ip_address(value)
         except ValueError:
-            continue
+            raise DomainProofError("DNS destination contains an invalid address") from None
         if not ip.is_global:
             raise DomainProofError("DNS destination contains a non-public address")
         output.add(str(ip))
@@ -277,94 +285,25 @@ def _tls_probe(hostname: str, addresses: set[str]) -> bool:
     return False
 
 
-def verify_domain(
-    conn: sqlite3.Connection, domain_id: int, *,
-    resolver: Callable[[str, str], Iterable[Any]] | Any | None = None,
-    tls_probe: Callable[[str, set[str]], Any] | None = None,
-    gateway_hosts: Iterable[str] | None = None,
-    now: int | None = None,
-) -> DomainResult:
-    """Verify TXT ownership, gateway routing, public DNS and SNI/TLS without credentials."""
-    row = conn.execute(
-        "SELECT domain_id,rep_id,hostname,challenge,status FROM sub_domains WHERE domain_id=?",
-        (int(domain_id),),
-    ).fetchone()
-    if row is None or row["status"] != "pending":
-        raise DomainError("only a pending domain can be verified")
-    host = normalize_hostname(row["hostname"])
-    dns = resolver or _default_resolver
-    targets = tuple(gateway_hosts or filter(None, os.getenv("HST_SUB_GATEWAY_HOSTS", "").split(",")))
-    if not targets:
-        try:
-            import config
-            targets = (config.SUB_DOMAIN,) if getattr(config, "SUB_DOMAIN", "") else ()
-        except Exception:
-            targets = ()
-    allowed_hosts = {normalize_hostname(item) for item in targets if str(item).strip()}
-    if not allowed_hosts:
-        raise DomainProofError("gateway destination allowlist is not configured")
-    if _records(dns, f"_hst-sub.{host}", "TXT") != [str(row["challenge"]).lower()]:
-        raise DomainProofError("ownership TXT proof does not match")
-    cname = _records(dns, host, "CNAME")
-    host_a = _records(dns, host, "A")
-    if cname and not any(item in allowed_hosts for item in cname):
-        raise DomainProofError("domain CNAME is outside the gateway allowlist")
-    gateway_ips = set()
-    for gateway in sorted(allowed_hosts):
-        gateway_ips |= _public_ips(_records(dns, gateway, "A"))
-    if not gateway_ips:
-        raise DomainProofError("gateway allowlist has no public A record")
-    if host_a:
-        host_ips = _public_ips(host_a)
-        if not host_ips or not host_ips.issubset(gateway_ips):
-            raise DomainProofError("domain A records do not point to the gateway")
-        destination_ips = host_ips
-    elif cname:
-        destination_ips = gateway_ips
-    else:
-        raise DomainProofError("domain has neither an allowed CNAME nor a gateway A record")
-    probe = tls_probe or _tls_probe
-    try:
-        proof = probe(host, set(destination_ips))
-    except Exception:
-        raise DomainProofError("TLS health proof failed") from None
-    if isinstance(proof, dict):
-        if not proof.get("ok") or proof.get("server_hostname", host) != host:
-            raise DomainProofError("TLS/SNI health proof is invalid")
-        peer = proof.get("peer_ip")
-        if peer and str(peer) not in destination_ips:
-            raise DomainProofError("TLS probe connected outside the verified destination")
-    elif proof is not True:
-        raise DomainProofError("TLS health proof is invalid")
-    # Resolve again after TLS: a DNS change during the probe is a rebinding attempt.
-    second_cname = _records(dns, host, "CNAME")
-    second_a = _records(dns, host, "A")
-    if second_cname != cname or second_a != host_a:
-        raise DomainProofError("DNS changed during TLS verification")
-    timestamp = int(time.time()) if now is None else int(now)
-    with conn:
-        changed = conn.execute(
-            "UPDATE sub_domains SET status='verified',verified_at=?,tls_checked_at=? "
-            "WHERE domain_id=? AND status='pending'",
-            (timestamp, timestamp, int(domain_id)),
-        ).rowcount
-        if changed != 1:
-            raise DomainError("domain state changed during verification")
-    return DomainResult(int(row["domain_id"]), int(row["rep_id"]), host,
-                        str(row["challenge"]), "verified", timestamp, timestamp)
+def verify_domain(conn, domain_id, *, resolver=None, tls_probe=None, gateway_hosts=None, now=None, actor_tg_id=None):
+    from domain_proofs import verify
+    return verify(conn, domain_id, resolver=resolver, tls_probe=tls_probe, gateway_hosts=gateway_hosts, now=now, actor_tg_id=actor_tg_id)
+
+
+def require_panel_permission(conn, rep_id, panel_id):
+    from eligibility_service import _rep_assignment
+    owner=conn.execute("SELECT 1 FROM representatives WHERE id=? AND is_active=1 AND deleted_at IS NULL",(rep_id,)).fetchone()
+    if owner is None:raise DomainPermissionError("representative is unavailable")
+    if panel_id is None:return
+    panel=conn.execute("SELECT 1 FROM panels WHERE id=? AND lifecycle='active'",(panel_id,)).fetchone()
+    grant=conn.execute("SELECT effect FROM panel_rep_assignments WHERE panel_id=? AND rep_id=?",(panel_id,rep_id)).fetchone()
+    denied,_=_rep_assignment(conn,panel_id,rep_id)
+    if owner is None or panel is None or grant is None or grant[0]!='allow' or denied:
+        raise DomainPermissionError("direct permission for this representative and panel is required")
 
 
 def _require_owner(conn, actor_tg_id: int, rep_id: int):
-    root_id = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or "0")
-    if root_id and int(actor_tg_id) == root_id:
-        return
-    row = conn.execute(
-        "SELECT 1 FROM representatives WHERE id=? AND telegram_id=? "
-        "AND is_active=1 AND deleted_at IS NULL",
-        (int(rep_id), int(actor_tg_id)),
-    ).fetchone()
-    if row is None:
-        raise DomainPermissionError("actor does not own this domain")
+    _actor(conn, actor_tg_id, rep_id)
 
 
 def activate_domain(
@@ -372,6 +311,7 @@ def activate_domain(
     nonce: str, bot_id: int, now: int, tls_max_age: int = 86400,
 ) -> DomainResult:
     """Activate a freshly verified domain using an actor/bot-bound one-use nonce."""
+    ensure_domain_columns(conn)
     with conn:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
@@ -384,15 +324,17 @@ def activate_domain(
         if row["tls_checked_at"] is None or timestamp - int(row["tls_checked_at"]) > int(tls_max_age):
             raise DomainProofError("TLS proof is stale")
         _require_owner(conn, actor_tg_id, int(row["rep_id"]))
+        from domain_proofs import validate
+        validate(conn, row, timestamp, tls_max_age)
         consume_confirmation(
             conn, nonce=nonce, actor_tg_id=int(actor_tg_id), bot_id=int(bot_id),
             action="domain.activate", target_type="sub_domain", target_id=int(domain_id),
-            expected_revision=int(row["tls_checked_at"]), now=timestamp,
+            expected_revision=int(row["proof_revision"]), now=timestamp,
         )
         changed = conn.execute(
-            "UPDATE sub_domains SET status='active',tls_checked_at=? "
+            "UPDATE sub_domains SET status='active' "
             "WHERE domain_id=? AND status='verified'",
-            (timestamp, int(domain_id)),
+            (int(domain_id),),
         ).rowcount
         if changed != 1:
             raise DomainError("domain state changed during activation")
@@ -402,7 +344,7 @@ def activate_domain(
         if linked_panel is not None:
             sync_panel_sub_base_url(conn, int(linked_panel))
         return DomainResult(int(row["domain_id"]), int(row["rep_id"]), str(row["hostname"]),
-                            str(row["challenge"]), "active", row["verified_at"], timestamp)
+                            str(row["challenge"]), "active", row["verified_at"], row["tls_checked_at"])
 
 
 def disable_domain(
@@ -446,6 +388,8 @@ def set_domain_status(
     target = str(status or "").strip().lower()
     if target not in _LIVE_STATUSES:
         raise DomainError("domain status must be active, drain or disabled")
+    if target == "active":
+        raise DomainProofError("fresh proof and one-use activation confirmation required")
     ensure_domain_columns(conn)
     with conn:
         if not conn.in_transaction:
@@ -520,7 +464,7 @@ def delete_domain(
 # --------------------------------------------------------------------------- #
 
 def panel_subscription_base(
-    conn: sqlite3.Connection, panel_id: Any, *, panel_row: Any = None,
+    conn: sqlite3.Connection, panel_id: Any, *, panel_row: Any = None, rep_id: int | None = None, account_scope: bool = False,
 ) -> str:
     """The subscription base URL for one panel.
 
@@ -542,12 +486,15 @@ def panel_subscription_base(
         raise DomainError("panel_id must be a positive integer") from exc
     if selected <= 0:
         raise DomainError("panel_id must be a positive integer")
+    if rep_id is not None:
+        require_panel_permission(conn, rep_id, selected)
     if _table_exists(conn, "sub_domains"):
+        ensure_domain_columns(conn)
         row = conn.execute(
             "SELECT hostname FROM sub_domains "
-            "WHERE panel_id=? AND status='active' AND role='subscription' "
+            "WHERE panel_id=? AND status='active' AND role='subscription' AND (?=0 OR rep_id=?) "
             "ORDER BY is_primary DESC, domain_id LIMIT 1",
-            (selected,),
+            (selected,int(account_scope or rep_id is not None),rep_id),
         ).fetchone()
         if row is not None:
             host = str(row[0] or "").strip()
@@ -562,6 +509,11 @@ def panel_subscription_base(
             panel["sub_base_url"] if hasattr(panel, "keys") else panel[0] or ""
         ).strip()
         if stored:
+            from urllib.parse import urlsplit
+            if _table_exists(conn,"sub_domains"):
+                owned=conn.execute("SELECT rep_id,panel_id,status,role FROM sub_domains WHERE hostname=?",(urlsplit(stored).hostname,)).fetchone()
+                if owned is not None and (owned['role']!='subscription' or owned['status']!='active' or owned['panel_id']!=selected or ((account_scope or rep_id is not None) and owned['rep_id']!=rep_id)):
+                    return ""
             return stored
     import config
     fallback = str(getattr(config, "SUB_DOMAIN", "") or "").strip()
@@ -647,14 +599,28 @@ def resolve_profile_host(
     brand = profile["brand_rep_id"] if hasattr(profile, "__getitem__") else getattr(profile, "brand_rep_id", None)
     is_default = bool(profile["is_default"] if hasattr(profile, "__getitem__") else getattr(profile, "is_default", False))
     if selected == canonical:
+        known=conn.execute("SELECT * FROM sub_domains WHERE hostname=?",(selected,)).fetchone()
+        if known is None:return True
+        if (_row_value(known,'role','subscription')!='subscription' or known['status']!='active'
+                or brand is None or int(known['rep_id'])!=int(brand)):return False
+        try:require_panel_permission(conn,int(brand),_row_value(known,'panel_id'))
+        except DomainPermissionError:return False
         return True
     if brand is None or is_default:
         return False
     row = conn.execute(
-        "SELECT 1 FROM sub_domains WHERE hostname=? AND rep_id=? AND status='active'",
+        "SELECT * FROM sub_domains WHERE hostname=? AND rep_id=? AND status='active'" + subscription_role_clause(conn),
         (selected, int(brand)),
     ).fetchone()
-    return row is not None
+    if row is None:return False
+    try:require_panel_permission(conn, int(brand), _row_value(row,'panel_id'))
+    except DomainPermissionError:return False
+    return True
+
+
+def subscription_role_clause(conn, alias=""):
+    columns={r[1] for r in conn.execute("PRAGMA table_info(sub_domains)")}
+    return f" AND {alias}role='subscription'" if 'role' in columns else ""
 
 
 def active_domain_rep(conn: sqlite3.Connection, host: str) -> int | None:
@@ -663,11 +629,14 @@ def active_domain_rep(conn: sqlite3.Connection, host: str) -> int | None:
     except DomainError:
         return None
     row = conn.execute(
-        "SELECT d.rep_id FROM sub_domains d JOIN representatives r ON r.id=d.rep_id "
-        "WHERE d.hostname=? AND d.status='active' AND r.is_active=1 AND r.deleted_at IS NULL",
+        "SELECT d.* FROM sub_domains d JOIN representatives r ON r.id=d.rep_id "
+        "WHERE d.hostname=? AND d.status='active' AND r.is_active=1 AND r.deleted_at IS NULL" + subscription_role_clause(conn,"d."),
         (selected,),
     ).fetchone()
-    return int(row["rep_id"]) if row else None
+    if row is None:return None
+    try:require_panel_permission(conn,int(row['rep_id']),_row_value(row,'panel_id'))
+    except DomainPermissionError:return None
+    return int(row['rep_id'])
 
 
 def set_primary_domain(
@@ -698,8 +667,8 @@ def set_primary_domain(
                                 str(row["hostname"]), str(row["challenge"]), "active",
                                 row["verified_at"], row["tls_checked_at"])
         conn.execute(
-            "UPDATE sub_domains SET is_primary=0 WHERE rep_id=? AND is_primary=1",
-            (int(row["rep_id"]),),
+            "UPDATE sub_domains SET is_primary=0 WHERE rep_id=? AND role=? AND is_primary=1",
+            (int(row["rep_id"]),row["role"]),
         )
         conn.execute(
             "UPDATE sub_domains SET is_primary=1 WHERE domain_id=?", (int(domain_id),))

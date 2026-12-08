@@ -1694,12 +1694,12 @@ def _v52_actor_rep_id(ctx) -> int:
     return selected
 
 
-def _v52_run_domain_verify(domain_id: int):
+def _v52_run_domain_verify(domain_id: int, actor_tg_id=None):
     """Blocking DNS/TLS verification; callers must run it off the event loop."""
     import domain_service
     with database.get_db() as conn:
         domain_service.ensure_domain_columns(conn)
-        return domain_service.verify_domain(conn, int(domain_id))
+        return domain_service.verify_domain(conn, int(domain_id), actor_tg_id=actor_tg_id)
 
 
 def _legacy_only_runtime(context):
@@ -2145,10 +2145,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 draft = _v52_domain_draft(context)
                 draft["role"] = str(params["role"])
                 _v52_set_domain_draft(context, draft)
-                page = domain_ui.register_panel_step(ctx, persona=persona, parent_callback="v52:domains")
+                page = domain_ui.register_panel_step(ctx, rep_id=draft.get("rep_id"), role=draft.get("role"), persona=persona, parent_callback="v52:domains")
             elif name == "domain_register_panel":
                 import domain_ui
                 draft = _v52_domain_draft(context)
+                import domain_service
+                with database.get_db() as conn:
+                    domain_service.require_panel_permission(conn,int(draft.get("rep_id") or 0),params.get("panel_id"))
                 draft["panel_id"] = params.get("panel_id")
                 _v52_set_domain_draft(context, draft)
                 page = domain_ui.register_primary_step(ctx, persona=persona, parent_callback="v52:domains")
@@ -2184,7 +2187,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 if not ctx.get("is_root") and int(row["rep_id"]) != int(ctx.get("rep_id") or 0):
                     raise PermissionError("only the domain owner or root may verify this domain")
                 try:
-                    result = await asyncio.to_thread(_v52_run_domain_verify, domain_id)
+                    result = await asyncio.to_thread(_v52_run_domain_verify, domain_id, int(ctx["actor_tg_id"]))
                     page = render_page(
                         "بررسی وضعیت DNS و SSL دامنه",
                         f"دامنه: {row['hostname']}\nبررسی DNS/TLS موفق بود.\n"
@@ -2199,38 +2202,16 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         persona=persona, page_kind="error",
                         parent_callback=f"v52:domaindetail:{domain_id}")
             elif name == "domainactivate":
-                from ui_v52 import render_page
-                import confirmation_service
+                import domain_ui
+                page = domain_ui.activation_page(ctx,int(params["domain_id"]))
+            elif name == "domain_confirm_activation":
                 import domain_service
-                domain_id = int(params["domain_id"])
-                actor = int(ctx.get("actor_tg_id") or 0)
-                bot_id = int(ctx.get("bot_id") or 0)
-                now = int(time.time())
+                from ui_v52 import render_page
                 with database.get_db() as conn:
-                    domain_service.ensure_domain_columns(conn)
-                    row = conn.execute(
-                        "SELECT domain_id,rep_id,hostname,status,tls_checked_at "
-                        "FROM sub_domains WHERE domain_id=?", (domain_id,)).fetchone()
-                    if row is None:
-                        raise ValueError("دامنهٔ موردنظر ثبت نشده است.")
-                    if not ctx.get("is_root") and int(row["rep_id"]) != int(ctx.get("rep_id") or 0):
-                        raise PermissionError("only the domain owner or root may activate this domain")
-                    if row["status"] != "verified" or row["tls_checked_at"] is None:
-                        raise domain_service.DomainProofError(
-                            "دامنه باید پیش از فعال‌سازی وضعیت verified داشته باشد.")
-                    if not conn.in_transaction:
-                        conn.execute("BEGIN IMMEDIATE")
-                    conf = confirmation_service.create_confirmation(
-                        conn, actor_tg_id=actor, bot_id=bot_id, action="domain.activate",
-                        target_type="sub_domain", target_id=domain_id,
-                        expected_revision=int(row["tls_checked_at"]), payload={}, now=now)
-                    result = domain_service.activate_domain(
-                        conn, actor, domain_id, nonce=conf["nonce"], bot_id=bot_id, now=now)
-                    conn.commit()
-                page = render_page(
-                    "دامنه فعال شد", f"دامنه {result.hostname} فعال شد.",
-                    persona=persona, page_kind="result",
-                    parent_callback=f"v52:domaindetail:{domain_id}")
+                    row=conn.execute("SELECT target_id FROM action_confirmations WHERE nonce=? AND action='domain.activate'",(params['nonce'],)).fetchone()
+                    if row is None:raise ValueError("تأیید فعال‌سازی یافت نشد.")
+                    result=domain_service.activate_domain(conn,int(ctx['actor_tg_id']),int(row[0]),nonce=params['nonce'],bot_id=int(ctx['bot_id']),now=int(time.time()))
+                page=render_page('دامنه فعال شد',result.hostname,persona=persona,parent_callback=f"v52:domaindetail:{result.domain_id}")
             elif name == "preview_domain_lifecycle":
                 import domain_ui
                 page = domain_ui.preview_domain_lifecycle(

@@ -144,6 +144,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:domainpanel:(none|[1-9][0-9]{0,17})$"), "domain_register_panel", "owner/root", lambda m: {"panel_id": None if m[1] == "none" else int(m[1])}),
     (re.compile(r"^v52:domainprimary:(0|1)$"), "domain_register_primary", "owner/root", lambda m: {"is_primary": m[1] == "1"}),
     (re.compile(r"^v52:domainverify:([1-9][0-9]{0,17})$"), "domain_verify", "owner/root", lambda m: {"domain_id": int(m[1])}),
+    (re.compile(r"^v52:domainconfirm:([A-Za-z0-9_-]{24})$"), "domain_confirm_activation", "owner/root", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:domainactivate:([1-9][0-9]{0,17})$"), "domainactivate", "owner/root", lambda m: {"domain_id": int(m[1])}),
     (re.compile(r"^v52:domainlife:([1-9][0-9]{0,17})$"), "preview_domain_lifecycle", "owner/root", lambda m: {"domain_id": int(m[1])}),
     (re.compile(r"^v52:domainlife:([1-9][0-9]{0,17}):(active|drain|disabled)$"), "preview_domain_lifecycle", "owner/root", lambda m: {"domain_id": int(m[1]), "state": m[2]}),

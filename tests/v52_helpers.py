@@ -334,3 +334,19 @@ class FakeTelegram:
             return self.result
 
         return _fake_call
+
+
+def verify_domain_fixture(conn, domain_id, monkeypatch, now):
+    """Give a domain fixture real bound evidence using only synthetic DNS/TLS."""
+    import domain_service
+    domain_service.ensure_domain_columns(conn)
+    row=conn.execute('SELECT * FROM sub_domains WHERE domain_id=?',(domain_id,)).fetchone()
+    if row['panel_id'] is not None:
+        conn.execute("INSERT OR REPLACE INTO panel_rep_assignments(panel_id,rep_id,effect,assigned_by) VALUES(?,?,'allow',1)",(row['panel_id'],row['rep_id']))
+        conn.commit()
+    monkeypatch.setenv('HST_SUB_GATEWAY_HOSTS','gateway.fixture.invalid')
+    def dns(name,kind):
+        if kind=='TXT':return [row['challenge']]
+        return ['8.8.8.8'] if kind=='A' else []
+    domain_service.verify_domain(conn,domain_id,resolver=dns,tls_probe=lambda *args:True,now=now)
+    return conn.execute('SELECT proof_revision FROM sub_domains WHERE domain_id=?',(domain_id,)).fetchone()[0]
