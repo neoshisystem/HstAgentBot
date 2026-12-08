@@ -113,15 +113,12 @@ def prepare_activation(
             if not authorize_manual(conn, requester, reservation, account):
                 raise PermissionError('reservation activation permission changed')
 
-        # Both keys are checked before either is inserted; BEGIN IMMEDIATE makes
-        # this pair acquisition serializable across competing scheduler workers.
-        for key in (account_lock, reservation_lock):
-            if conn.execute(
-                "SELECT 1 FROM operation_locks WHERE lock_key=?",
-                (key,),
-            ).fetchone() is not None:
-                conn.commit()
-                return None
+        from operation_service import account_operation_busy
+        if account_operation_busy(conn, account_id, account["account_code"], timestamp) or conn.execute(
+            "SELECT 1 FROM operation_locks WHERE lock_key=?", (reservation_lock,),
+        ).fetchone():
+            conn.commit()
+            return None
 
         account_token = secrets.token_hex(16)
         reservation_token = secrets.token_hex(16)
@@ -161,6 +158,7 @@ def finish_activation(
     prepared: dict[str, Any],
     *,
     outcome: str,
+    _record_readback=None,
 ) -> dict[str, Any]:
     """Finalize a prepared activation without charging again.
 
@@ -236,6 +234,9 @@ def finish_activation(
                 "ledger_debit_created": False,
             }
 
+        if _record_readback is not None:
+            _record_readback(conn)
+
         if normalized == "success" and str(current["status"]) == "pending":
             cursor = conn.execute(
                 "UPDATE reserved_packages SET status='activated',activated_at=CURRENT_TIMESTAMP "
@@ -249,13 +250,17 @@ def finish_activation(
 
         from reservation_dispatch import finish_operation
         finish_operation(conn, prepared, normalized)
-        if prepared.get('requester'):
+        if prepared.get('requester') or prepared.get('operation_id'):
             import database
-            ctx=prepared['requester']
+            ctx = prepared.get('requester') or {}
+            actor = ctx.get('actor_tg_id')
+            if actor is None:
+                actor = conn.execute('SELECT actor_tg_id FROM panel_operations WHERE operation_id=?',
+                                     (prepared['operation_id'],)).fetchone()[0]
             reservation=conn.execute('SELECT * FROM reserved_packages WHERE id=?',(reservation_id,)).fetchone()
             database._insert_audit(conn.cursor(),reservation['rep_id'],reservation['account_code'],reservation['email'],
                                    'activate_reservation' if normalized=='success' else 'reservation_activation_rejected',
-                                   int(ctx['actor_tg_id']),str(ctx.get('actor_name') or 'Operator'),
+                                   int(actor),str(ctx.get('actor_name') or 'Watchdog'),
                                    {'reservation_id':reservation_id,'operation_id':prepared.get('operation_id'),'outcome':normalized},'success')
         for key, token in zip(expected, tokens):
             cursor = conn.execute(

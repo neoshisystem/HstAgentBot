@@ -98,7 +98,8 @@ def _expire_dispatch(conn, operation_id, generation, now) -> bool:
     ).rowcount
     if changed:
         conn.execute(
-            "UPDATE operation_attempts SET finished_at=?,outcome='unknown',evidence_json=? "
+            "UPDATE operation_attempts SET finished_at=?,outcome='unknown',"
+            "evidence_json=json_patch(COALESCE(evidence_json,'{}'),?) "
             "WHERE operation_id=? AND attempt_no=? AND finished_at IS NULL",
             (now, evidence, operation_id, generation),
         )
@@ -235,6 +236,7 @@ def dispatch_claimed(
         if result.expected_effect is not None:
             evidence["expected_effect"] = _public_evidence(result.expected_effect)
         evidence["generation"], evidence["outcome"] = generation, result.state
+        evidence["dispatch_started"] = True
     except Exception as exc:
         result = MutationResult(
             state="unknown",
@@ -242,6 +244,7 @@ def dispatch_claimed(
         )
         evidence = _public_evidence(result.evidence)
         evidence["outcome"] = "unknown"
+        evidence["dispatch_started"] = True
     evidence_json = _json(evidence)
     new_state = "needs_reconciliation" if result.state == "unknown" else "dispatching"
     with _atomic(conn):

@@ -2,18 +2,20 @@
 from __future__ import annotations
 import asyncio
 import json
+import logging
 import time
 import uuid
-from collections.abc import Mapping
 
 import database
 import config
-from crypto_store import encrypt_secret
+from crypto_store import decrypt_secret, encrypt_secret
 from operation_service import _atomic
-from operation_worker import claim_prepared, dispatch_claimed
-from panel_effects import account_projection, exact_effect
+from operation_worker import _expire_dispatch, claim_prepared, dispatch_claimed
+from panel_effects import account_binding, account_projection, client_effect, exact_effect
 from runtime_workers import run_in_thread
 from v52_models import MutationResult
+
+logger = logging.getLogger(__name__)
 
 
 def authorize_manual(conn, ctx, reservation, account):
@@ -54,9 +56,12 @@ def prepare(conn, ticket, binding, target, *, now):
         bot = conn.execute("SELECT bot_id FROM bot_registry WHERE is_primary=1 AND status='active' ORDER BY bot_id LIMIT 1").fetchone()
         if bot is None: raise ValueError('primary bot unavailable')
         operation_id = str(uuid.uuid4())
-        effect = {k: target[k] for k in ('quota_bytes','expires_at','used_bytes')}
+        effect = {k: target[k] for k in ('quota_mode', 'quota_bytes', 'time_mode', 'expires_at', 'used_bytes')}
         request = {'candidate_id': binding['email'], 'account_id': account['id'], 'panel_id': binding['panel_id'],
-                   'request': {'binding': {'email': binding['email']}, 'params': dict(target)}}
+                   'request': {'binding': {'email': binding['email'],
+                                            'version': account_binding(conn, account['id'], binding['panel_id'])},
+                               'params': dict(target), 'reservation_id': ticket['reservation_id'],
+                               'locks': ticket['locks']}}
         expected = {'snapshot': {'account_id': account['id'], 'panel_id': binding['panel_id']}, 'target': effect}
         conn.execute("INSERT INTO panel_operations(operation_id,actor_tg_id,bot_id,account_id,panel_id,kind,request_cipher,expected_effect_json,state,lock_key,lock_token,idempotency_key,generation,created_at,updated_at) VALUES(?,?,?,?,?,'renew_client',?,?,'prepared',?,?,?,0,?,?)",
                      (operation_id,int((ticket.get('requester') or {}).get('actor_tg_id') or config.ADMIN_TELEGRAM_ID),bot[0],account['id'],binding['panel_id'],
@@ -87,7 +92,16 @@ def _dispatch(ticket, binding, target, send, clock):
             state=getattr(result,'state','unknown')
             actual=getattr(result,'expected_effect',None)
             if state=='success':
-                matched=exact_effect(expected,actual)
+                # Older adapter receipts attest the numeric fields; the recovery
+                # lookup also verifies the explicit canonical modes.
+                matched = exact_effect({key: expected[key] for key in
+                                        ("quota_bytes", "expires_at", "used_bytes")}, actual)
+                if matched is not None:
+                    modes = {key: expected[key] for key in ("quota_mode", "time_mode")}
+                    for key, value in modes.items():
+                        if actual.get(key, value) != value:
+                            return MutationResult("unknown", {"reason": "reservation_modes_mismatch"})
+                    matched.update(modes)
                 if matched is None: return MutationResult('unknown',{'reason':'reservation_effect_unverified'})
                 return MutationResult('success',{},matched)
             return MutationResult(state if state in {'unknown','definite_failure'} else 'unknown',{})
@@ -132,12 +146,19 @@ def finish_operation(conn,ticket,outcome):
     if row['lease_until'] is not None or evidence.get('outcome')!=outcome:
         raise ValueError('reservation has no recorded definitive dispatch result')
     if outcome=='success':
-        target=json.loads(row['expected_effect_json'])['target']
+        expected = json.loads(row['expected_effect_json'])
+        target = expected['target']
+        sealed = json.loads(decrypt_secret(row['request_cipher'], "hstagent/columns/v1"))
+        version = sealed['request']['binding'].get('version')
+        if version and version != account_binding(conn, row['account_id'], row['panel_id']):
+            raise ValueError('reservation account binding changed before finalization')
         if exact_effect(target,evidence.get('expected_effect')) is None:
             raise ValueError('reservation target was not verified')
         mapping=account_projection(target)
-        for column,value in mapping.items():
-            conn.execute(f'UPDATE accounts SET {column}=?,revision=revision+1 WHERE id=?',(value,ticket['account_id']))
+        if mapping:
+            assignments = ','.join(f'{column}=?' for column in mapping)
+            conn.execute(f'UPDATE accounts SET {assignments},revision=revision+1 WHERE id=?',
+                         (*mapping.values(), ticket['account_id']))
     conn.execute('UPDATE panel_operations SET state=?,updated_at=? WHERE operation_id=? AND generation=?',
                  ('succeeded' if outcome=='success' else 'definite_failure',int(time.time()),row['operation_id'],row['generation']))
 
@@ -170,3 +191,125 @@ async def activate_manual(reservation_id, ctx):
     except Exception:
         # A committed operation or effect may already exist; keep exact locks.
         return {'state':'unknown','reason':'local_finalization_failed' if outcome=='success' else 'dispatch_unknown'}
+
+
+def _recovery_ticket(conn, row, now):
+    """Restore only the original operation and exact reservation lock pair."""
+    if (row["generation"] <= 0 or row["lease_until"] is not None
+            or row["state"] not in {"dispatching", "needs_reconciliation"}):
+        return None
+    attempt = conn.execute(
+        "SELECT evidence_json FROM operation_attempts WHERE operation_id=? AND attempt_no=?",
+        (row["operation_id"], row["generation"]),
+    ).fetchone()
+    if not attempt or json.loads(attempt[0] or "{}").get("dispatch_started") is not True:
+        return None
+    request = json.loads(decrypt_secret(row["request_cipher"], "hstagent/columns/v1"))
+    body = request["request"]
+    binding, rid, locks = body["binding"], body["reservation_id"], body["locks"]
+    aid, pid = row["account_id"], row["panel_id"]
+    expected = json.loads(row["expected_effect_json"])
+    target = expected["target"]
+    keys = {"quota_mode", "quota_bytes", "time_mode", "expires_at", "used_bytes"}
+    if (type(rid) is not int or rid <= 0 or set(target) != keys
+            or exact_effect(target, body["params"]) is None
+            or request["account_id"] != aid or request["panel_id"] != pid
+            or expected["snapshot"] != {"account_id": aid, "panel_id": pid}
+            or not binding["version"] or binding["version"] != account_binding(conn, aid, pid)
+            or [lock["key"] for lock in locks] != [f"account:{aid}", f"reservation-activation:{rid}"]
+            or row["lock_key"] != locks[0]["key"] or row["lock_token"] != locks[0]["token"]
+            or row["idempotency_key"] != f"reservation:{rid}:{locks[1]['token']}"):
+        return None
+    account = conn.execute("SELECT email,account_code FROM accounts WHERE id=?", (aid,)).fetchone()
+    reservation = conn.execute("SELECT * FROM reserved_packages WHERE id=?", (rid,)).fetchone()
+    claim = conn.execute("SELECT * FROM reservation_activation_claims WHERE reservation_id=?", (rid,)).fetchone()
+    if (account["email"] != binding["email"]
+            or reservation is None or reservation["status"] != "pending"
+            or reservation["account_id"] not in (None, aid)
+            or reservation["email"].strip().casefold() != binding["email"].strip().casefold()
+            or reservation["account_code"].strip().casefold() != account["account_code"].strip().casefold()
+            or claim is None or claim["account_id"] != aid
+            or claim["account_token"] != locks[0]["token"] or claim["reservation_token"] != locks[1]["token"]):
+        return None
+    for lock in locks:
+        if not conn.execute("SELECT 1 FROM operation_locks WHERE lock_key=? AND token=? AND expires_at>?",
+                            (lock["key"], lock["token"], now)).fetchone():
+            return None
+    return {"account_id": aid, "reservation_id": rid, "operation_id": row["operation_id"],
+            "generation": row["generation"], "locks": locks}, binding, target
+
+
+async def recover(operation_id, *, now):
+    """Recover from GET evidence only. Keep held locks on every ambiguous result."""
+    from reservation_service import finish_activation
+    with database.get_db() as conn, _atomic(conn):
+        row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,)).fetchone()
+        if row is None:
+            return False
+        if row["state"] == "dispatching" and row["lease_until"] is not None:
+            if row["lease_until"] > now:
+                return False
+            _expire_dispatch(conn, operation_id, row["generation"], now)
+            row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,)).fetchone()
+        try:
+            restored = _recovery_ticket(conn, row, now)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            restored = None
+    if restored is None:
+        return False
+    ticket, binding, target = restored
+    try:
+        adapter = database.get_panel_adapter_for_account(ticket["account_id"])
+        lookup = await asyncio.wait_for(adapter.get_client(binding["email"]), timeout=30)
+        if lookup.state != "found" or getattr(lookup.client, "ref", None) != (
+            ticket["account_id"], row["panel_id"], binding["email"],
+        ):
+            return False
+        actual = client_effect(lookup.client, account_id=ticket["account_id"],
+                               panel_id=row["panel_id"], identifier=binding["email"])
+    except Exception:
+        return False
+    matched = exact_effect(target, actual)
+    if matched is None:
+        return False
+
+    def record(conn):
+        current = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,)).fetchone()
+        if (dict(current) != dict(row) or _recovery_ticket(conn, current, now) != restored):
+            raise ValueError("reservation operation changed during readback")
+        evidence = {"outcome": "success", "expected_effect": matched, "source": "watchdog_readback"}
+        conn.execute("UPDATE panel_operations SET evidence_json=? WHERE operation_id=?",
+                     (json.dumps(evidence, sort_keys=True), operation_id))
+
+    with database.get_db() as conn:
+        return finish_activation(conn, ticket, outcome="success", _record_readback=record)["state"] == "success"
+
+
+async def recover_pending(*, now):
+    """Sweep expired or unresolved dispatches, and skip locked reservations in the normal pass."""
+    with database.get_db() as conn:
+        tables = conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone()
+        if tables is None:
+            return set(), 0
+        locked = {int(row[0].split(":")[1]) for row in conn.execute(
+            "SELECT lock_key FROM operation_locks WHERE lock_key GLOB 'reservation-activation:[0-9]*' "
+            "AND expires_at>?", (now,)) if row[0].split(":")[1].isdigit()}
+        operations = []
+        for row in conn.execute(
+            "SELECT operation_id,idempotency_key,state,lease_until FROM panel_operations "
+            "WHERE idempotency_key LIKE 'reservation:%' AND state IN "
+            "('prepared','dispatching','needs_reconciliation') ORDER BY created_at,operation_id",
+        ):
+            key = row["idempotency_key"].split(":")
+            if len(key) == 3 and key[1].isdigit():
+                locked.add(int(key[1]))
+            lease = row["lease_until"]
+            if row["state"] != "prepared" and (lease is None or lease <= now):
+                operations.append(row["operation_id"])
+    recovered = 0
+    for operation_id in operations:
+        try:
+            recovered += int(await recover(operation_id, now=now))
+        except Exception as exc:
+            logger.warning("Reservation recovery deferred: %s", type(exc).__name__)
+    return locked, recovered

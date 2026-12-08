@@ -271,7 +271,7 @@ class MarzbanAdapter(BasePanelAdapter):
         return request,expected
 
     async def _update_and_verify(self,identifier:str,capability:str,payload:Mapping[str,Any],operation_id:str,
-                                 expected:Mapping[str,Any],preserve:tuple[str,...]=())->MutationResult:
+                                 expected:Mapping[str,Any],preserve:tuple[str,...]=(), *, before_write=None)->MutationResult:
         if not isinstance(operation_id,str) or not operation_id:
             return MutationResult("definite_failure",{"reason":"invalid_operation_id","network_call_made":False})
         state,before_wire=await self._read_wire(identifier)
@@ -279,6 +279,8 @@ class MarzbanAdapter(BasePanelAdapter):
         try:
             before=self._canonical(before_wire)
             request={"identifier":identifier,**dict(payload),"operation_id":operation_id}
+            if before_write is not None and not before_write():
+                return MutationResult("definite_failure", {"network_call_made": False})
             written=await self._invoke(capability,request,operation_id)
         except (AdapterUnavailable,UnsupportedCapability,ValueError):
             return MutationResult("definite_failure",{"stage":"preflight","network_call_made":False})
@@ -443,7 +445,7 @@ class MarzbanAdapter(BasePanelAdapter):
         return await self._update_and_verify(identifier,"set_client_enabled",{"enabled":enabled},operation_id,{"enabled":enabled},
             ("quota_mode","quota_bytes","used_bytes","time_mode","expires_at","subscription_id"))
 
-    async def set_traffic(self,identifier:str,mode:str,value:int|None,operation_id:str)->MutationResult:
+    async def set_traffic(self,identifier:str,mode:str,value:int|None,operation_id:str, *, before_write=None)->MutationResult:
         if mode=="unlimited": qm,qb="unlimited",None
         elif mode=="set_quota_bytes":
             if isinstance(value,bool) or not isinstance(value,int) or value<0:
@@ -453,13 +455,15 @@ class MarzbanAdapter(BasePanelAdapter):
         try: wire_q=self._volume_to_panel(qb)
         except (AdapterUnavailable,ValueError): return MutationResult("definite_failure",{"reason":"invalid_quota_units","network_call_made":False})
         return await self._update_and_verify(identifier,"set_traffic",{"quota_mode":qm,"quota_bytes":wire_q},operation_id,
-            {"quota_mode":qm,"quota_bytes":qb},("enabled","used_bytes","time_mode","expires_at","subscription_id"))
+            {"quota_mode":qm,"quota_bytes":qb},("enabled","used_bytes","time_mode","expires_at","subscription_id"),
+            before_write=before_write)
 
-    async def set_expiry(self,identifier:str,expires_at:int|None,operation_id:str)->MutationResult:
+    async def set_expiry(self,identifier:str,expires_at:int|None,operation_id:str, *, before_write=None)->MutationResult:
         try: mode="unlimited" if expires_at is None else "dated"; wire_expiry=self._expiry_from_seconds(expires_at)
         except (AdapterUnavailable,ValueError): return MutationResult("definite_failure",{"reason":"invalid_expiry","network_call_made":False})
         return await self._update_and_verify(identifier,"set_expiry",{"time_mode":mode,"expires_at":wire_expiry},operation_id,
-            {"time_mode":mode,"expires_at":expires_at},("enabled","quota_mode","quota_bytes","used_bytes","subscription_id"))
+            {"time_mode":mode,"expires_at":expires_at},("enabled","quota_mode","quota_bytes","used_bytes","subscription_id"),
+            before_write=before_write)
 
     async def delete_client(self,identifier:str,operation_id:str)->MutationResult:
         if not isinstance(operation_id,str) or not operation_id: return MutationResult("definite_failure",{"reason":"invalid_operation_id","network_call_made":False})

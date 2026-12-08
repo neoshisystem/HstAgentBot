@@ -2232,6 +2232,17 @@ def reassign_account(account_code, new_rep_id=None, new_owner_tg_id=None, to_poo
             'success',
         )
         return {'status': 'ok', 'account_code': row['account_code'], 'destination': destination}
+def _legacy_account_renewal_busy(conn, lock_key, now):
+    """Fence legacy renewal aliases against the canonical account lock."""
+    if not lock_key.startswith("account-renewal:"):
+        return False
+    from operation_service import account_operation_busy
+
+    code = lock_key.removeprefix("account-renewal:")
+    rows = conn.execute("SELECT id FROM accounts WHERE LOWER(account_code)=?", (code,)).fetchall()
+    return any(account_operation_busy(conn, row[0], code, now) for row in rows)
+
+
 def acquire_operation_lock(lock_key: str, ttl_seconds: int | None = 300) -> str | None:
     """Acquire a DB-backed operation lease.
 
@@ -2253,7 +2264,7 @@ def acquire_operation_lock(lock_key: str, ttl_seconds: int | None = 300) -> str 
         row = cur.execute(
             "SELECT token FROM operation_locks WHERE lock_key = ?", (key,)
         ).fetchone()
-        if row:
+        if row or _legacy_account_renewal_busy(conn, key, now):
             return None
         cur.execute(
             "INSERT INTO operation_locks (lock_key, token, expires_at) VALUES (?, ?, ?)",
@@ -4085,7 +4096,7 @@ def begin_user_action_intent(
         existing = cur.execute(
             "SELECT 1 FROM operation_locks WHERE lock_key = ?", (lock_key,)
         ).fetchone()
-        if existing:
+        if existing or _legacy_account_renewal_busy(conn, lock_key, now):
             cur.execute(
                 "UPDATE user_action_intents SET status = 'cancelled', result_note = ?, "
                 "updated_at = CURRENT_TIMESTAMP WHERE intent_id = ? AND status = 'pending'",
@@ -4329,7 +4340,7 @@ def begin_rep_renewal_intent(
             )
         if cur.execute(
             "SELECT 1 FROM operation_locks WHERE lock_key=?", (lock_key,)
-        ).fetchone():
+        ).fetchone() or _legacy_account_renewal_busy(conn, lock_key, now):
             return {"status": "busy"}
 
         new_balance = _record_rep_ledger_entry(
@@ -4393,8 +4404,10 @@ def begin_admin_renewal_confirmation(
             plan_code, plan_name, gb, days, amount,
             confirmation_rep_id=confirmation_rep_id,
         )
-        cur.execute("DELETE FROM operation_locks WHERE expires_at <= ?", (time.time(),))
-        if cur.execute("SELECT 1 FROM operation_locks WHERE lock_key=?", (lock_key,)).fetchone():
+        now = time.time()
+        cur.execute("DELETE FROM operation_locks WHERE expires_at <= ?", (now,))
+        if (cur.execute("SELECT 1 FROM operation_locks WHERE lock_key=?", (lock_key,)).fetchone()
+                or _legacy_account_renewal_busy(conn, lock_key, now)):
             return {"status": "busy"}
         cur.execute(
             "INSERT INTO operation_locks (lock_key, token, expires_at) VALUES (?, ?, ?)",

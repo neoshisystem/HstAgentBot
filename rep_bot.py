@@ -1722,7 +1722,7 @@ def _v52_route_feature(route):
         return "support"
     if key.startswith("domain"):
         return "subgateway"
-    if key.startswith("panel") or key in {"poolimport", "poolok", "poolno", "inventory_manual_batch"}:
+    if key.startswith("panel") or key in {"poolimport", "poolok", "poolno", "inventory_manual_batch", "root_adjustment"}:
         return "multipanel"
     if key.startswith("bot"):
         return "multibot"
@@ -2819,6 +2819,17 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 import subscription_ui
                 page = subscription_ui.begin_rename(
                     ctx, int(params["profile_id"]), chat_type=ctx.get("chat_type"))
+            elif name == "root_adjustment":
+                import root_account_adjustment as adjustment
+
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("تنظیم حساب روی پنل در حال حاضر آماده نیست.")
+                aid, mode = int(params["account_id"]), params["mode"]
+                now = int(time.time())
+                if mode in adjustment.PROMPTS:
+                    page = adjustment.begin(ctx, aid, mode, now=now)
+                else:
+                    page = await adjustment.preview(ctx, aid, mode, now=now)
             elif name == "begin_traffic":
                 import account_actions_ui
                 page = account_actions_ui.begin_traffic(
@@ -2973,7 +2984,20 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "consume_and_dispatch":
                 nonce = str(params["nonce"])
                 row = _load_confirmation(nonce)
-                if row is not None and row["action"] == "wallet.checkout":
+                if row is not None and row["action"] == "account.adjust":
+                    import root_account_adjustment as adjustment
+                    from ui_v52 import render_page
+                    row = _v52_bound_confirmation(ctx, nonce)
+                    if _v52_feature_is_blocked(context, "multipanel"):
+                        raise ValueError("تنظیم حساب روی پنل در حال حاضر آماده نیست.")
+                    state = await adjustment.confirm(ctx, nonce)
+                    messages = {
+                        "succeeded": "تغییر در پنل بازخوانی و در گزارش ممیزی ثبت شد.",
+                        "definite_failure": "تغییر اعمال نشد.",
+                    }
+                    page = render_page("نتیجهٔ تنظیم حساب", messages.get(state, "نتیجه نامطمئن است؛ قفل حساب حفظ شد."),
+                                       persona=persona, parent_callback=f"v52:account:{row['target_id']}")
+                elif row is not None and row["action"] == "wallet.checkout":
                     import checkout_ui
                     import wallet_checkout
                     row = _v52_bound_confirmation(ctx, nonce)
@@ -3215,6 +3239,23 @@ async def _route_v52_fsm_text(update, context):
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     text_value = str(route.params.get("text") or "").strip()
     try:
+        if route.name == "root_adjustment":
+            import root_account_adjustment as adjustment
+            try:
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("تنظیم حساب روی پنل در حال حاضر آماده نیست.")
+                page = await adjustment.preview(ctx, payload["account_id"], payload["mode"],
+                                                text_value, now=int(time.time()))
+            except Exception as exc:
+                v52_router.DEFAULT_FSM.restore(ctx, support_draft, now=int(time.time()))
+                await message.reply_text(
+                    str(exc) if isinstance(exc, (ValueError, PermissionError))
+                    else "پیش‌نمایش ساخته نشد. فرم را دوباره تکمیل کنید.",
+                    reply_markup=build_v52_fsm_error_keyboard(persona, route.params.get("parent_callback")),
+                )
+                return True
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
         if route.name == "rep_lifecycle":
             import rep_lifecycle_ui
             page=rep_lifecycle_ui.apply_text(ctx,payload,text_value)
@@ -7479,6 +7520,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _watchdog_cycle(application: Application, *, now: int | None = None) -> dict:
     """One panel-scoped reservation sweep; all panel I/O occurs outside DB transactions."""
+    import reservation_dispatch
     import reservation_service
     import scheduler_service
     from renewal_calculator import calculate_renewal
@@ -7489,9 +7531,13 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
     result = {"read": 0, "triggered": 0, "activated": 0, "maintenance_skipped": 0,
               "unknown": 0, "failed": 0, "expiry_warnings": 0}
     period = str(timestamp // 300)
+    locked, recovered = await reservation_dispatch.recover_pending(now=timestamp)
+    result["activated"] += recovered
 
     for reservation in pending:
         reservation_id = int(reservation["id"])
+        if reservation_id in locked:
+            continue
         binding = database.get_account_panel_binding(
             account_id=reservation.get("account_id"),
             email=reservation.get("email"),
@@ -7569,7 +7615,6 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
                     "reset_volume_time",
                     timestamp,
                 )
-                import reservation_dispatch
                 outcome = await reservation_dispatch.activate(
                     adapter, prepared, binding, target,
                     clock=time.time if now is None else lambda: timestamp,

@@ -108,6 +108,20 @@ def _operation_result(conn: sqlite3.Connection, row: sqlite3.Row, *, replayed: b
         "replayed": replayed,
     }
 
+def account_operation_busy(conn, account_id, account_code, now):
+    """Check both lock formats under the caller's account-write transaction."""
+    key = f"account:{account_id}"
+    legacy = f"account-renewal:{str(account_code or '').strip().lower()}"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='operation_locks'").fetchone() and conn.execute(
+        "SELECT 1 FROM operation_locks WHERE lock_key IN (?,?) AND expires_at>?", (key, legacy, now),
+    ).fetchone():
+        return True
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone() is not None and conn.execute(
+        "SELECT 1 FROM panel_operations WHERE lock_key=? "
+        "AND state IN ('prepared','dispatching','needs_reconciliation')", (key,),
+    ).fetchone() is not None
+
+
 def prepare_operation(
     conn: sqlite3.Connection, *, confirmation_nonce: str, actor_tg_id: int,
     bot_id: int, order_id: str, account_id: int, kind: str,
@@ -269,12 +283,7 @@ def prepare_operation(
             return _operation_result(conn, linked_row, replayed=True)
 
         lock_key = f"account:{account_id}"
-        locked = conn.execute(
-            "SELECT operation_id,idempotency_key,state FROM panel_operations "
-            "WHERE lock_key=? AND state IN ('prepared','dispatching','needs_reconciliation') "
-            "ORDER BY created_at DESC LIMIT 1", (lock_key,)
-        ).fetchone()
-        if locked is not None:
+        if account_operation_busy(conn, account_id, account["account_code"], now):
             raise OperationBusy("account has an unresolved operation; reconciliation is required")
 
         operation_id, candidate_id = str(uuid.uuid4()), str(uuid.uuid4())

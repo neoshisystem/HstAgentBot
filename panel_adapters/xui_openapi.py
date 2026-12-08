@@ -799,9 +799,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             {"existing_sessions_disconnected": False},
         )
 
-    async def set_traffic(self, identifier: str, mode: str, value: int | None, operation_id: str) -> MutationResult:
+    async def set_traffic(self, identifier: str, mode: str, value: int | None, operation_id: str, *, before_write=None) -> MutationResult:
         if not isinstance(operation_id, str) or not operation_id:
             return MutationResult("definite_failure", {"reason": "invalid_operation_id"})
+        if mode == "unlimited" and value is None:
+            mode = "set_quota_bytes"
         if mode not in {"set_quota_bytes", "reset_usage"}:
             return MutationResult("definite_failure", {"reason": "unsupported_traffic_mode"})
         state, wire, _ = await self._get_wire_client(identifier)
@@ -815,6 +817,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 payload = self._editable_payload(wire)
                 # This API's totalGB field is byte-counted despite its legacy name.
                 payload["totalGB"] = 0 if value is None else value
+                if before_write is not None and not before_write():
+                    return MutationResult("definite_failure", {"network_call_made": False})
                 sent = await self._post_full_client(identifier, payload)
                 if not self._api_ok(sent):
                     state = self._update_failure_state(sent)
@@ -837,6 +841,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                                        "expiry_preserved": after.time_mode == before.time_mode and after.expires_at == before.expires_at},
                                       {"quota_bytes": value, "usage_reset": False})
 
+            if before_write is not None and not before_write():
+                return MutationResult("definite_failure", {"network_call_made": False})
             sent = await self._request("POST", f"clients/resetTraffic/{quote(identifier, safe='')}")
             if not self._api_ok(sent):
                 state = "definite_failure" if self._explicit_failure(sent) else "unknown"
@@ -867,7 +873,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         except Exception:
             return MutationResult("unknown", {"stage": "normalization"})
 
-    async def set_expiry(self, identifier: str, expires_at: int | None, operation_id: str) -> MutationResult:
+    async def set_expiry(self, identifier: str, expires_at: int | None, operation_id: str, *, before_write=None) -> MutationResult:
         if not isinstance(operation_id, str) or not operation_id:
             return MutationResult("definite_failure", {"reason": "invalid_operation_id"})
         try:
@@ -881,6 +887,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             before = self._canonical(wire)
             payload = self._editable_payload(wire)
             payload["expiryTime"] = panel_ms
+            if before_write is not None and not before_write():
+                return MutationResult("definite_failure", {"network_call_made": False})
             sent = await self._post_full_client(identifier, payload)
             if not self._api_ok(sent):
                 state = "definite_failure" if self._explicit_failure(sent) else "unknown"

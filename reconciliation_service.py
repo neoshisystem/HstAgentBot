@@ -125,6 +125,9 @@ def reconcile_operation(
     row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,)).fetchone()
     if row is None or row["state"] not in {"dispatching", "needs_reconciliation"}:
         raise ReconciliationError("operation is not awaiting reconciliation")
+    if ("idempotency_key" in row.keys() and str(row["idempotency_key"]).startswith("reservation:")
+            or "kind" in row.keys() and row["kind"] == "root_account_adjustment"):
+        raise ReconciliationError("operation requires its workflow-specific lock and audit finalizer")
     generation = row["generation"]
     if row["state"] == "dispatching" and row["lease_until"] is not None:
         if row["lease_until"] > now:
