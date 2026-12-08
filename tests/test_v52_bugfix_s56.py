@@ -392,6 +392,8 @@ def test_the_picker_offers_every_active_status_and_marks_the_current_one(
 
 def test_changing_a_status_moves_the_ticket_header_to_the_dynamic_label(
         monkeypatch, tmp_path):
+    import config
+    monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", _root_ctx()["actor_tg_id"])
     with _migrated_db(monkeypatch, tmp_path, filename="s56-set-status.sqlite3"):
         with database.get_db() as conn:
             _apply_migrations(conn)
@@ -420,6 +422,8 @@ def test_changing_a_status_moves_the_ticket_header_to_the_dynamic_label(
 
 
 def test_an_inactive_status_cannot_be_applied(monkeypatch, tmp_path):
+    import config
+    monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", _root_ctx()["actor_tg_id"])
     with _migrated_db(monkeypatch, tmp_path, filename="s56-inactive.sqlite3"):
         with database.get_db() as conn:
             _apply_migrations(conn)

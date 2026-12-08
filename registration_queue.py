@@ -13,6 +13,9 @@ _FIELDS = ("telegram_id", "registration_status", "origin_bot_id", "assigned_rep_
 
 def authorize(conn, *, actor_id, bot_id, scope, rep_id):
     import config
+    blocked = conn.execute("SELECT is_blocked FROM bot_users WHERE telegram_id=?", (actor_id,)).fetchone()
+    if blocked is not None and blocked[0]:
+        raise reg.RegistrationError("اپراتور مسدود است.")
     owner = reg.registration_tenant(conn, bot_id)
     if scope == "admin":
         if int(actor_id) != int(config.ADMIN_TELEGRAM_ID) or rep_id is not None:

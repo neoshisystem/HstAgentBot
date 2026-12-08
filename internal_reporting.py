@@ -121,6 +121,25 @@ def _html_chunks(text, limit=140):
     return result or [""]
 
 
+def _plain_html_with_links(text):
+    from html.parser import HTMLParser
+    class Visible(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.parts, self.links = [], []
+        def handle_starttag(self, tag, attrs):
+            if tag == "a": self.links.append(dict(attrs).get("href", ""))
+        def handle_endtag(self, tag):
+            if tag == "a" and self.links:
+                url = self.links.pop()
+                if url: self.parts.append(" (" + url + ")")
+        def handle_data(self, data): self.parts.append(data)
+    parser = Visible()
+    parser.feed(text)
+    parser.close()
+    return "".join(parser.parts)
+
+
 def send_telegram_message(target_topic, text=None, parse_mode=None, *,
                           logical_key: str | None = None, rep_id: int | None = None,
                           actor_tg_id: int | None = None, **_ignored):
@@ -136,8 +155,15 @@ def send_telegram_message(target_topic, text=None, parse_mode=None, *,
     # resource_id is capped at 240 characters by the outbox schema. Store the
     # JSON envelope for a bounded piece of text, never a truncated full report.
     safe_message = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", safe_message)
-    chunks = (_html_chunks(safe_message) if parse_mode == "HTML" else
-              [safe_message[index:index + 80] for index in range(0, len(safe_message), 80)] or [""])
+    if parse_mode == "HTML":
+        try:
+            chunks = _html_chunks(safe_message)
+        except ValueError:
+            safe_message = _plain_html_with_links(safe_message)
+            parse_mode = None
+            chunks = [safe_message[i:i+64] for i in range(0, len(safe_message), 64)] or [""]
+    else:
+        chunks = [safe_message[i:i+80] for i in range(0, len(safe_message), 80)] or [""]
     deliveries = []
     try:
         for index, chunk in enumerate(chunks):

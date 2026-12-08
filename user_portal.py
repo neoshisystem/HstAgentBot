@@ -157,13 +157,6 @@ def ensure_portal_customer_rows(user) -> None:
         return
     try:
         database.ensure_bot_user(user.id, user.username or "", user.full_name or "", role="end_user")
-        with database.get_db() as conn:
-            conn.execute(
-                "INSERT INTO user_wallets(user_id,balance_toman) VALUES(?,0) "
-                "ON CONFLICT(user_id) DO NOTHING",
-                (int(user.id),),
-            )
-            conn.commit()
     except Exception:
         logger.exception("user portal customer-row guarantee failed")
 

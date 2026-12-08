@@ -1072,13 +1072,8 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
     # 3. Users Management (CRUD Paginated & Detail)
     elif action == "users":
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
-        users = database.get_all_bot_users()
-        total_users = len(users)
         page_size = 10
-        total_pages = max(1, (total_users + page_size - 1) // page_size)
-        page = min(max(1, page), total_pages)
-        offset = (page - 1) * page_size
-        current_users = users[offset:offset + page_size]
+        current_users, total_users, page, total_pages = database.get_bot_users_page(page, page_size)
 
         lines = [
             f"👤 **مدیریت کاربران نهایی (صفحه {page} از {total_pages}):**\n",

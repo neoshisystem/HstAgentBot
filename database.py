@@ -2086,6 +2086,26 @@ def add_or_update_rep(rep_code, name, telegram_id, group_id, topic_id, scope_fil
                 billing_mode=row["billing_mode"],credit_limit_toman=int(row["credit_limit_toman"] or 0))
 
 
+def get_bot_users_page(page=1, page_size=10):
+    """Count and read one deterministic page from the same SQLite snapshot."""
+    size = max(1, min(int(page_size), 100))
+    with get_db() as conn:
+        conn.execute("BEGIN")
+        total = int(conn.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0])
+        pages = max(1, (total + size - 1) // size)
+        selected = max(1, min(int(page), pages))
+        rows = conn.execute("""
+            WITH page AS (
+                SELECT * FROM bot_users ORDER BY created_at DESC,telegram_id DESC LIMIT ? OFFSET ?
+            )
+            SELECT u.*, r.name AS rep_name,
+                (SELECT COUNT(*) FROM accounts a WHERE a.owner_tg_id=u.telegram_id) AS linked_accounts_count
+            FROM page u LEFT JOIN representatives r ON u.rep_id=r.id
+            ORDER BY u.created_at DESC,u.telegram_id DESC
+        """, (size, (selected-1)*size)).fetchall()
+        return [dict(row) for row in rows], total, selected, pages
+
+
 def get_all_bot_users():
     with get_db() as conn:
         cur = conn.cursor()
@@ -6026,6 +6046,7 @@ def check_rep_credit_limit(rep_id: int, pending_charge: int) -> tuple[bool, int,
 
 def ensure_bot_user(user_id: int, username: str = "", full_name: str = "", role: str = "end_user", rep_id: int = None) -> dict:
     with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
         cur.execute("""
         INSERT INTO bot_users (telegram_id, role, rep_id, username, full_name, is_blocked)
@@ -6034,6 +6055,8 @@ def ensure_bot_user(user_id: int, username: str = "", full_name: str = "", role:
             username = CASE WHEN excluded.username != '' THEN excluded.username ELSE bot_users.username END,
             full_name = CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE bot_users.full_name END
         """, (user_id, role, rep_id, username or "", full_name or ""))
+        cur.execute("INSERT INTO user_wallets(user_id,balance_toman) VALUES(?,0) "
+                    "ON CONFLICT(user_id) DO NOTHING", (int(user_id),))
         conn.commit()
         row = cur.execute("SELECT * FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
         return dict(row) if row else {}
