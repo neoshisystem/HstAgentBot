@@ -252,6 +252,7 @@ class WizardFlow:
     #: successful commit, for work the synchronous ``commit`` cannot do — sending a
     #: message, or syncing forum topics. Its return value is appended to the notice.
     after_commit: Any = None
+    prepare_confirmation: Any = None
 
 
 #: Flows registered by the module that owns the domain (``admin_panel``,
@@ -475,11 +476,18 @@ def render_wizard_preview(state: dict, *, error: str | None = None) -> RenderedP
     if error:
         parts.append(f"⚠️ <b>{escape(str(error), quote=True)}</b>")
     parts.append("تا زمانی که «✅ تایید و ثبت نهایی» را نزنید، هیچ تغییری در پایگاه داده ثبت نمی‌شود.")
-    rows = [
-        [button(WIZARD_CONFIRM_LABEL, f"{WIZARD_CALLBACK_PREFIX}confirm")],
-        [button(WIZARD_EDIT_LABEL, f"{WIZARD_CALLBACK_PREFIX}edit")],
-        [button(WIZARD_CANCEL_LABEL, f"{WIZARD_CALLBACK_PREFIX}cancel")],
-    ]
+    durable = state.get("durable_confirmation")
+    if flow.prepare_confirmation:
+        rows = ([[button(WIZARD_CONFIRM_LABEL, durable["callback_ok"])],
+                 [button(WIZARD_CANCEL_LABEL, durable["callback_no"])]]
+                if durable else [[button(WIZARD_EDIT_LABEL, f"{WIZARD_CALLBACK_PREFIX}edit")],
+                                 [button(WIZARD_CANCEL_LABEL, f"{WIZARD_CALLBACK_PREFIX}cancel")]])
+    else:
+        rows = [
+            [button(WIZARD_CONFIRM_LABEL, f"{WIZARD_CALLBACK_PREFIX}confirm")],
+            [button(WIZARD_EDIT_LABEL, f"{WIZARD_CALLBACK_PREFIX}edit")],
+            [button(WIZARD_CANCEL_LABEL, f"{WIZARD_CALLBACK_PREFIX}cancel")],
+        ]
     return RenderedPage("\n\n".join(parts), InlineKeyboardMarkup(rows), kind="wizard")
 
 
@@ -732,11 +740,28 @@ def _wizard_actor(update: Any) -> dict:
             "username": getattr(user, "username", None) or ""}
 
 
+def _wizard_context(update: Any, context: Any) -> dict:
+    chat = getattr(update, "effective_chat", None)
+    return {
+        "actor_tg_id": _wizard_actor(update).get("id"),
+        "bot_id": getattr(getattr(context, "bot", None), "id", None),
+        "chat_id": getattr(chat, "id", None),
+        "chat_type": getattr(chat, "type", None),
+    }
+
+
 async def _wizard_render(update: Any, context: Any, state: dict, *,
                          error: str | None = None, notice: str | None = None) -> None:
     """Render whichever card the state now calls for."""
     flow = flow_by_key(state["flow"])
     if flow is not None and int(state["step"]) >= len(flow.steps):
+        if flow.prepare_confirmation and not state.get("durable_confirmation") and not error:
+            try:
+                state["durable_confirmation"] = flow.prepare_confirmation(
+                    dict(state["values"]), _wizard_context(update, context),
+                )
+            except (ValueError, PermissionError) as exc:
+                error = str(exc)
         page = render_wizard_preview(state, error=error)
     else:
         page = render_wizard_step(state, error=error, notice=notice)
@@ -774,9 +799,22 @@ async def wizard_handle_text(update: Any, context: Any) -> bool:
 
 async def wizard_cancel(update: Any, context: Any) -> bool:
     """Abandon the live wizard and return to the surface that started it."""
-    state = clear_wizard(context.user_data)
+    state = wizard_state(context.user_data)
     if state is None:
         return False
+    durable = state.get("durable_confirmation")
+    if durable:
+        import database
+        from confirmation_service import cancel_confirmation
+        from operation_service import _atomic
+
+        actor = _wizard_context(update, context)
+        if actor["chat_type"] != "private" or actor["chat_id"] != actor["actor_tg_id"]:
+            return False
+        with database.get_db() as conn, _atomic(conn):
+            cancel_confirmation(conn, nonce=durable["nonce"], actor_tg_id=actor["actor_tg_id"],
+                                bot_id=actor["bot_id"], now=_wizard_now(None))
+    clear_wizard(context.user_data)
     parent = state.get("return_callback") or None
     page = render_page("لغو شد", "❌ عملیات فرم لغو شد و هیچ تغییری ثبت نشد.",
                        persona=state.get("persona") or "admin", parent_callback=parent)
@@ -797,6 +835,9 @@ async def wizard_handle_callback(update: Any, context: Any, action: str,
             await query.answer()
         except Exception:
             pass
+    if state.get("durable_confirmation"):
+        # Only the buttons tied to the persisted confirmation can act on it.
+        return False
     if action == "cancel":
         return await wizard_cancel(update, context)
     if action == "prev":

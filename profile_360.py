@@ -634,12 +634,15 @@ def _tickets_page(user_id: int, origin: str, ref: str, *, abuse: bool = False):
 def _transactions_page(user_id: int, origin: str, ref: str, rep_row=None):
     rows_raw = []
     try:
+        from telegram_identity import family, placeholders
+
         with database.get_db() as conn:
+            users = family(conn, user_id)
             rows_raw = conn.execute(
                 "SELECT transaction_type, amount, description, created_at "
-                "FROM financial_ledger WHERE (user_id=? OR (? > 0 AND rep_id=?)) "
+                f"FROM financial_ledger WHERE (user_id IN ({placeholders(users)}) OR (? > 0 AND rep_id=?)) "
                 "ORDER BY id DESC LIMIT 10",
-                (int(user_id), int(rep_row["id"]) if rep_row else 0,
+                (*users, int(rep_row["id"]) if rep_row else 0,
                  int(rep_row["id"]) if rep_row else 0),
             ).fetchall()
     except Exception:

@@ -8,6 +8,8 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+import telegram_identity as identities
+
 
 class FinancialError(ValueError):
     """Base financial source or reservation error."""
@@ -50,12 +52,26 @@ def _source(source_key: Any) -> tuple:
     raise FinancialSourceError("unsupported financial source_key")
 
 
+def canonical_source_key(conn, source_key):
+    source = _source(source_key)
+    if source[0] == "wallet":
+        return f"wallet:{source[1]}:{identities.current(conn, source[3])}"
+    return source_key
+
+
+def _source_keys(conn, key):
+    source = _source(key)
+    if source[0] == "wallet":
+        return tuple(f"wallet:{source[1]}:{uid}" for uid in identities.family(conn, source[3]))
+    return (key,)
+
+
 def _active_holds(conn: sqlite3.Connection, source_key: str) -> int:
     from checkout_promotions import held_cashback
-    return held_cashback(conn, source_key) + int(conn.execute(
-        "SELECT COALESCE(SUM(amount_toman),0) FROM financial_holds "
-        "WHERE source_key=? AND state='active'",
-        (source_key,),
+    keys = _source_keys(conn, source_key)
+    return sum(held_cashback(conn, key) for key in keys) + int(conn.execute(
+        f"SELECT COALESCE(SUM(amount_toman),0) FROM financial_holds "
+        f"WHERE source_key IN ({identities.placeholders(keys)}) AND state='active'", keys,
     ).fetchone()[0])
 
 
@@ -84,8 +100,9 @@ def _ledger_balance(
 
 def _wallet_balance(conn: sqlite3.Connection, merchant_key: str, user_tg_id: int) -> int:
     return _ledger_balance(
-        conn, "merchant_key=:merchant AND user_id=:user AND edge_id IS NULL",
-        {"merchant": merchant_key, "user": user_tg_id}, scope="wallet", increase="credit",
+        conn, "merchant_key=:merchant AND user_id IN (SELECT value FROM json_each(:users)) AND edge_id IS NULL",
+        {"merchant": merchant_key, "users": json.dumps(identities.family(conn, user_tg_id))},
+        scope="wallet", increase="credit",
     )
 
 
@@ -95,6 +112,7 @@ def _edge_debt(conn: sqlite3.Connection, edge_id: int) -> int:
 
 def wallet_available_for_refund(conn, merchant_key, user_id):
     """Historical wallet funds stay refundable when sales access is disabled."""
+    user_id = identities.current(conn, user_id)
     source = f"wallet:{merchant_key}:{user_id}"
     _source(source)
     held = _active_holds(conn, source)
@@ -121,6 +139,7 @@ def available_balance(conn: sqlite3.Connection, source_key: str) -> int | None:
     parsed = _source(source_key)
     if parsed[0] == "wallet":
         _, merchant_key, rep_id, user_tg_id = parsed
+        user_tg_id = identities.current(conn, user_tg_id)
         if rep_id:
             merchant = conn.execute(
                 "SELECT is_active,deleted_at FROM representatives WHERE id=?",
@@ -198,23 +217,27 @@ def reserve_holds(
 
     conn.execute("BEGIN IMMEDIATE")
     try:
+        normalized = {}
+        for source_key, amount in requested.items():
+            key = canonical_source_key(conn, source_key)
+            if key in normalized:
+                raise HoldConflict("the same wallet family appears twice in one order")
+            normalized[key] = amount
+        requested = dict(sorted(normalized.items()))
         order = conn.execute(
             "SELECT status FROM payment_orders WHERE order_id=?",
             (order_id,),
         ).fetchone()
         if order is None:
             raise FinancialError("payment order does not exist")
-        if str(order[0]) in {"completed", "cancelled", "expired", "closed_refunded"}:
-            raise FinancialError("payment order is not eligible for new holds")
-
         existing_rows = conn.execute(
             "SELECT source_key,amount_toman,state FROM financial_holds "
             "WHERE order_id=? ORDER BY source_key",
             (order_id,),
         ).fetchall()
         if existing_rows:
-            existing = {str(row[0]): int(row[1]) for row in existing_rows}
-            if existing != requested:
+            existing = {canonical_source_key(conn, row[0]): int(row[1]) for row in existing_rows}
+            if len(existing) != len(existing_rows) or existing != requested:
                 raise HoldConflict("order replay differs from its original source/amount set")
             conn.commit()
             return {
@@ -230,6 +253,8 @@ def reserve_holds(
                 ],
             }
 
+        if str(order[0]) in {"completed", "cancelled", "expired", "closed_refunded"}:
+            raise FinancialError("payment order is not eligible for new holds")
         for source_key, amount in requested.items():
             available = available_balance(conn, source_key)
             if available is not None and amount > available:
@@ -311,6 +336,9 @@ def post_entry(
     if user_id is not None and (isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0):
         raise FinancialError("user_id must be a positive integer")
 
+    if ledger_scope == "wallet" and user_id is not None:
+        user_id = identities.current(conn, user_id)
+
     prior = conn.execute(
         "SELECT id,rep_id,user_id,transaction_type,amount,balance_after,merchant_key,"
         "ledger_scope,edge_id,order_id,operation_id,reversal_of "
@@ -322,8 +350,10 @@ def post_entry(
         ledger_scope, edge_id, order_id, operation_id, reversal_of,
     )
     if prior is not None:
-        actual = tuple(prior[index] for index in range(1, 12))
-        if actual != expected:
+        actual = list(prior[index] for index in range(1, 12))
+        if ledger_scope == "wallet" and actual[6] == "wallet" and actual[1] is not None:
+            actual[1] = identities.current(conn, actual[1])
+        if tuple(actual) != expected:
             raise LedgerConflict("business_key already belongs to a different ledger posting")
         return int(prior[0])
 
@@ -366,6 +396,7 @@ def _sync_projection_cache(
     if ledger_scope == "wallet":
         if user_id is None:
             raise FinancialError("wallet projection requires user_id")
+        user_id = identities.current(conn, user_id)
         balance = _wallet_balance(conn, merchant_key, user_id)
         if merchant_key == "root":
             conn.execute(
@@ -409,15 +440,17 @@ def _available_excluding_own_hold(
     conn: sqlite3.Connection, source_key: str, order_id: str, amount: int
 ) -> int | None:
     parsed = _source(source_key)
+    keys = _source_keys(conn, source_key)
     other_holds = int(conn.execute(
-        "SELECT COALESCE(SUM(amount_toman),0) FROM financial_holds "
-        "WHERE source_key=? AND state='active' AND order_id<>?",
-        (source_key, order_id),
+        f"SELECT COALESCE(SUM(amount_toman),0) FROM financial_holds "
+        f"WHERE source_key IN ({identities.placeholders(keys)}) AND state='active' AND order_id<>?",
+        (*keys, order_id),
     ).fetchone()[0])
     from checkout_promotions import held_cashback
-    other_holds += held_cashback(conn, source_key)
+    other_holds += sum(held_cashback(conn, key) for key in keys)
     if parsed[0] == "wallet":
         _, merchant_key, _, user_tg_id = parsed
+        user_tg_id = identities.current(conn, user_tg_id)
         refund_holds = int(conn.execute(
             "SELECT COALESCE(SUM(amount_toman),0) FROM wallet_refund_holds "
             "WHERE merchant_key=? AND user_tg_id=? AND state='active'",
@@ -675,6 +708,8 @@ def reverse_order(
         rep_id, user_id = row[1], row[2]
         original_type, original_amount = str(row[3]), int(row[4])
         merchant_key, scope, edge_id = str(row[6]), str(row[7]), row[8]
+        if scope == "wallet" and user_id is not None:
+            user_id = identities.current(conn, user_id)
         business_key = f"order:{order_id}:reverse:{original_id}"
         existing = conn.execute(
             "SELECT id FROM financial_ledger WHERE business_key=?", (business_key,)

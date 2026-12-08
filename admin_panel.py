@@ -2923,22 +2923,8 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         return True
 
     elif action == "edit_user_id":
-        old_id = int(admin_state["target_user_id"])
-        try:
-            new_id = int(text)
-            if new_id <= 0:
-                raise ValueError("Telegram ID must be positive")
-            database.change_user_tg_id(old_id, new_id)
-            notice = (
-                f"✅ شناسه کاربر از `{old_id}` به `{new_id}` تغییر کرد؛ "
-                "سوابق و مالکیت‌های مرتبط منتقل شدند."
-            )
-        except ValueError as exc:
-            return await _reply_fsm_validation_error(update,context,admin_state,f"تغییر شناسه انجام نشد: {exc}")
-        context.user_data.pop("admin_state",None)
-        # The identity changed, so the card is re-rendered for the NEW id: the old
-        # one no longer resolves and would render an empty page.
-        await _reply_profile_after_action(update, admin_state, new_id, notice)
+        context.user_data.pop("admin_state", None)
+        await update.message.reply_text("فرم تغییر شناسه قدیمی است. از کارت کاربر پیش‌نمایش تازه بسازید.")
         return True
 
     elif action == "link_user_account":
@@ -3807,11 +3793,11 @@ def _register_money_wizards() -> None:
     ))
 
     def commit_user_id(values, actor):
-        old_id = int(values["user_id"])
-        new_id = int(values["new_id"])
-        database.change_user_tg_id(old_id, new_id)
-        return (f"شناسه کاربر از {old_id} به {new_id} تغییر کرد؛ "
-                "سوابق و مالکیت‌های مرتبط منتقل شدند.")
+        raise ValueError("تأیید از دکمهٔ یک‌بارمصرف پیش‌نمایش انجام می‌شود.")
+
+    def prepare_user_id(values, actor):
+        from user_identity_transfer import preview
+        return preview(actor, int(values["user_id"]), int(values["new_id"]))
 
     ui_v52.register_flow(ui_v52.WizardFlow(
         "admin_edit_user_id", "تغییر شناسه تلگرام کاربر",
@@ -3825,6 +3811,7 @@ def _register_money_wizards() -> None:
         ]),
         commit=commit_user_id,
         legacy=_legacy_edit_user_id,
+        prepare_confirmation=prepare_user_id,
     ))
 
     def commit_link_account(values, actor):

@@ -4,6 +4,8 @@ import json
 import logging
 import time
 
+from telegram_identity import current, family, placeholders
+
 logger = logging.getLogger(__name__)
 
 
@@ -27,7 +29,8 @@ def ensure_schema(conn):
 
 def _stage(conn,user_id,kind,amount,order_id,actor_id):
     import registration_service as reg
-    referrer=reg.referral_of(conn,user_id)
+    user_id = current(conn, user_id)
+    referrer = current(conn, reg.referral_of(conn, user_id))
     if not referrer or referrer==user_id:
         return None
     conn.execute("INSERT INTO referral_reward_intents(referred_user_id,reward_type,referrer_user_id,amount_toman,order_id,actor_id,state) "
@@ -40,6 +43,7 @@ def stage_signup(conn,user_id,*,actor_id=0):
     """Freeze the entitlement inside the admission decision transaction."""
     import registration_service as reg
     ensure_schema(conn)
+    user_id = current(conn, user_id)
     row=conn.execute("SELECT registration_status FROM bot_users WHERE telegram_id=?",(user_id,)).fetchone()
     if row is None or row[0]!="approved":
         return None
@@ -55,7 +59,7 @@ def _candidate(conn,user_id,order_id):
         if row[1]!="completed" or row[2] not in {"vpn_buy","vpn_renew","vpn_addon","digital_product_buy"} or int(row[0])<=0:
             raise reg.RegistrationError("خرید هنوز با موفقیت تکمیل نشده است.")
         payload=json.loads(row[4]);spec=payload.get("spec",payload)
-        if int(spec.get("payer_tg_id",payload.get("payer_tg_id",row[3])))!=user_id:
+        if current(conn, int(spec.get("payer_tg_id",payload.get("payer_tg_id",row[3])))) != user_id:
             raise reg.RegistrationError("خرید متعلق به این پرداخت‌کننده نیست.")
         marker = _test_marker(row[4])
         if marker is True:
@@ -67,8 +71,10 @@ def _candidate(conn,user_id,order_id):
         elif marker is not False and row[2] != "digital_product_buy":
             return None
         return "order",int(row[0])
+    users = family(conn, user_id)
     legacy=conn.execute("SELECT amount,account_code,account_email FROM user_action_intents "
-                        "WHERE intent_id=? AND user_id=? AND status='succeeded' AND amount>0",(str(order_id),user_id)).fetchone() if reg._table_exists(conn,"user_action_intents") else None
+                        f"WHERE intent_id=? AND user_id IN ({placeholders(users)}) AND status='succeeded' AND amount>0",
+                        (str(order_id), *users)).fetchone() if reg._table_exists(conn,"user_action_intents") else None
     if not legacy:
         raise reg.RegistrationError("سابقهٔ خرید موفق قابل تأیید نیست.")
     if "is_test" not in {row[1] for row in conn.execute("PRAGMA table_info(accounts)")}:
@@ -87,6 +93,7 @@ def stage_purchase(conn,user_id,order_id,*,actor_id=0):
     import registration_service as reg
     from tier_service import is_first_purchase
     ensure_schema(conn)
+    user_id = current(conn, user_id)
     candidate=_candidate(conn,user_id,order_id)
     if candidate is None:
         return {"status":"test_purchase"}
@@ -115,6 +122,7 @@ def pay(user_id,kind,*,actor_id=0,order_id=None,order_amount=None,conn=None):
         raise reg.RegistrationError("نوع پاداش معتبر نیست.")
     with (database.get_db() if conn is None else nullcontext(conn)) as db,_atomic(db):
         ensure_schema(db)
+        user_id = current(db, user_id)
         frozen=db.execute("SELECT * FROM referral_reward_intents WHERE referred_user_id=? AND reward_type=?",(user_id,kind)).fetchone()
         if frozen is not None and kind=="first_purchase":
             if str(order_id)!=frozen["order_id"]:

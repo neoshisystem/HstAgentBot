@@ -519,8 +519,10 @@ def pending_count(
 
 
 def referral_stats(conn: sqlite3.Connection, user_id: int) -> dict[str, Any]:
-    """Invite totals and paid rewards for one referrer."""
-    actor = int(user_id)
+    """Invite totals and paid rewards for one identity family."""
+    from telegram_identity import current
+
+    actor = current(conn, int(user_id))
     invited = conn.execute(
         "SELECT COUNT(*) AS total, "
         "SUM(CASE WHEN registration_status='approved' THEN 1 ELSE 0 END) AS approved "
@@ -567,6 +569,9 @@ def reward_plan(conn: sqlite3.Connection, *, order_amount: int = 0) -> dict[str,
 
 def referral_of(conn: sqlite3.Connection, user_id: int) -> int | None:
     """The referrer of one actor, if any."""
+    from telegram_identity import current
+
+    user_id = current(conn, user_id)
     row = conn.execute(
         "SELECT referred_by_user_id FROM bot_users WHERE telegram_id=?", (int(user_id),)
     ).fetchone()
@@ -579,6 +584,10 @@ def referral_of(conn: sqlite3.Connection, user_id: int) -> int | None:
 def reward_already_paid(
     conn: sqlite3.Connection, *, referrer_user_id: int, referred_user_id: int, reward_type: str
 ) -> bool:
+    from telegram_identity import current
+
+    referrer_user_id = current(conn, referrer_user_id)
+    referred_user_id = current(conn, referred_user_id)
     row = conn.execute(
         "SELECT 1 FROM referral_rewards WHERE referrer_user_id=? AND "
         "referred_user_id=? AND reward_type=?",

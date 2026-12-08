@@ -266,6 +266,10 @@ def _insert_profile(
     conn: sqlite3.Connection, *, owner_tg_id: int, name: str, is_default: bool,
     brand_rep_id: int | None, created_bot_id: int, now: int,
 ) -> tuple[int, str]:
+    from telegram_identity import retired
+
+    if retired(conn, owner_tg_id):
+        raise PermissionError("a retired Telegram identity cannot create a profile")
     token, token_hash, token_cipher = _new_token_material()
     cursor = conn.execute(
         "INSERT INTO subscription_profiles("

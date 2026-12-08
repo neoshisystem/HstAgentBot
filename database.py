@@ -1570,7 +1570,11 @@ def credit_referral_reward(
     if type(amount_toman) is not int or amount_toman <= 0:
         return {"status":"skipped","reason":"reward_amount_is_zero"}
     referrer,referred=int(referrer_user_id),int(referred_user_id)
+    from telegram_identity import current
     with (get_db() if conn is None else nullcontext(conn)) as db,_atomic(db):
+        referrer, referred = current(db, referrer), current(db, referred)
+        if referrer == referred:
+            raise ValueError("referrer and referred must belong to different identities")
         prior=db.execute("SELECT amount_toman,ledger_id FROM referral_rewards WHERE referrer_user_id=? AND referred_user_id=? AND reward_type=?",
                          (referrer,referred,reward_type)).fetchone()
         if prior:
@@ -3894,9 +3898,11 @@ def update_card_info(card_number: str, card_holder: str, bank_name: str):
         conn.commit()
 
 def get_user_wallet_balance(user_id: int) -> int:
+    from telegram_identity import current
+
     with get_db() as conn:
-        cur = conn.cursor()
-        row = cur.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
+        row = conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?",
+                           (current(conn, user_id),)).fetchone()
         return row["balance_toman"] if row else 0
 
 
@@ -6080,11 +6086,22 @@ def ensure_bot_user(user_id: int, username: str = "", full_name: str = "", role:
         row = cur.execute("SELECT * FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
         return dict(row) if row else {}
 
-def is_user_blocked(user_id: int) -> bool:
+def is_retired_user(user_id: int) -> bool:
+    from telegram_identity import retired
+
     with get_db() as conn:
-        cur = conn.cursor()
-        row = cur.execute("SELECT is_blocked FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
+        return retired(conn, user_id)
+
+
+def is_user_blocked(user_id: int) -> bool:
+    from telegram_identity import retired
+
+    with get_db() as conn:
+        if retired(conn, user_id):
+            return True
+        row = conn.execute("SELECT is_blocked FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
         return bool(row["is_blocked"]) if row else False
+
 
 def toggle_user_block(user_id: int) -> int:
     with get_db() as conn:
@@ -6214,39 +6231,6 @@ def unlink_account_owner(account_code_or_email: str, user_tg_id: int | None = No
             params.append(int(user_tg_id))
         cur.execute(sql, tuple(params))
         return cur.rowcount > 0
-def change_user_tg_id(old_tg_id: int, new_tg_id: int) -> bool:
-    old_tg_id, new_tg_id = int(old_tg_id), int(new_tg_id)
-    if old_tg_id <= 0 or new_tg_id <= 0:
-        raise ValueError("Telegram IDs must be positive")
-    if old_tg_id == new_tg_id:
-        return True
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        existing = cur.execute(
-            "SELECT 1 FROM bot_users WHERE telegram_id = ?", (new_tg_id,)
-        ).fetchone()
-        wallet_exists = cur.execute(
-            "SELECT 1 FROM user_wallets WHERE user_id = ?", (new_tg_id,)
-        ).fetchone()
-        settings_exists = cur.execute(
-            "SELECT 1 FROM user_settings WHERE user_id = ?", (new_tg_id,)
-        ).fetchone()
-        owned_exists = cur.execute(
-            "SELECT 1 FROM accounts WHERE owner_tg_id = ? LIMIT 1", (new_tg_id,)
-        ).fetchone()
-        if existing or wallet_exists or settings_exists or owned_exists:
-            raise ValueError("The new Telegram ID is already present in the system")
-        changed = cur.execute("SELECT 1 FROM bot_users WHERE telegram_id = ?", (old_tg_id,)).fetchone()
-        if not changed:
-            raise ValueError("Original Telegram user was not found")
-        cur.execute("UPDATE bot_users SET telegram_id = ? WHERE telegram_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE accounts SET owner_tg_id = ? WHERE owner_tg_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE user_wallets SET user_id = ? WHERE user_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE user_settings SET user_id = ? WHERE user_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE financial_ledger SET user_id = ? WHERE user_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE payment_receipts SET user_id = ? WHERE user_id = ?", (new_tg_id, old_tg_id))
-        return True
 def delete_bot_user(tg_id: int) -> bool:
     """Remove portal profile and links while retaining financial history and wallet records."""
     with get_db() as conn:

@@ -247,6 +247,9 @@ def post_cashback(
     policy_version: str = "v1.0",
 ) -> dict:
     """Debit a finite issuer budget and credit the completed order's merchant wallet once."""
+    from financial_service import canonical_source_key
+    from telegram_identity import current
+
     amount = _positive(amount_toman, "amount_toman")
     if not isinstance(issuer_source_key, str) or not issuer_source_key:
         raise PromotionError("issuer_source_key is required")
@@ -266,6 +269,8 @@ def post_cashback(
         if quote:
             payload = json.loads(quote[0])
             user_id = int(payload.get("spec", {}).get("payer_tg_id", payload.get("payer_tg_id", user_id)))
+        user_id = current(conn, user_id)
+        issuer_source_key = canonical_source_key(conn, issuer_source_key)
         source_merchant, rep_id, source_user_id, edge_id = _issuer_source(issuer_source_key)
         if edge_id is not None:
             edge = conn.execute(
@@ -282,22 +287,25 @@ def post_cashback(
             raise PromotionError("buyer wallet cannot fund its own cashback")
         source_key = f"order:{order_id}:cashback:source:{issuer_source_key}"
         wallet_key = f"order:{order_id}:cashback:wallet:{merchant_key}:{user_id}"
-        existing_source = conn.execute(
-            "SELECT id,amount,merchant_key,ledger_scope,edge_id FROM financial_ledger WHERE business_key=?",
-            (source_key,),
-        ).fetchone()
-        existing_wallet = conn.execute(
-            "SELECT id,amount,merchant_key,ledger_scope,user_id FROM financial_ledger WHERE business_key=?",
-            (wallet_key,),
-        ).fetchone()
-        if existing_source is not None or existing_wallet is not None:
-            if existing_source is None or existing_wallet is None:
+        source_prefix = f"order:{order_id}:cashback:source:"
+        wallet_prefix = f"order:{order_id}:cashback:wallet:"
+        prior = conn.execute(
+            "SELECT id,amount,merchant_key,ledger_scope,user_id,business_key FROM financial_ledger "
+            "WHERE order_id=? AND (substr(business_key,1,?)=? OR substr(business_key,1,?)=?)",
+            (order_id, len(source_prefix), source_prefix, len(wallet_prefix), wallet_prefix),
+        ).fetchall()
+        if prior:
+            sources = [row for row in prior if row[5].startswith(source_prefix)]
+            wallets = [row for row in prior if row[5].startswith(wallet_prefix)]
+            if len(sources) != 1 or len(wallets) != 1:
                 raise PromotionConflict("cashback pair is partially persisted")
+            existing_source, existing_wallet = sources[0], wallets[0]
             if (
                 int(existing_source[1]) != amount or str(existing_source[2]) != merchant_key
                 or str(existing_source[3]) != ("edge" if edge_id is not None else "wallet")
+                or canonical_source_key(conn, existing_source[5][len(source_prefix):]) != issuer_source_key
                 or int(existing_wallet[1]) != amount or str(existing_wallet[2]) != merchant_key
-                or str(existing_wallet[3]) != "wallet" or int(existing_wallet[4]) != user_id
+                or str(existing_wallet[3]) != "wallet" or current(conn, existing_wallet[4]) != user_id
             ):
                 raise PromotionConflict("cashback replay changed its immutable posting snapshot")
             _finish(conn, started)
@@ -310,7 +318,7 @@ def post_cashback(
         from checkout_promotions import table_exists
         hold = conn.execute("SELECT source_key,amount_toman,state FROM cashback_budget_holds WHERE order_id=?",
                             (order_id,)).fetchone() if table_exists(conn, "cashback_budget_holds") else None
-        if hold and (hold[0] != issuer_source_key or int(hold[1]) != amount or hold[2] != "active"):
+        if hold and (canonical_source_key(conn, hold[0]) != issuer_source_key or int(hold[1]) != amount or hold[2] != "active"):
             raise PromotionConflict("cashback differs from its reserved quote budget")
         if hold and edge_id is None:
             from financial_service import wallet_available_for_refund

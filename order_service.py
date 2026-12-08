@@ -134,8 +134,16 @@ def _reserve_wallet_holds(
     conn: sqlite3.Connection, *, order_id: str, holds: Mapping[str, int],
     now: int, expires_at: int,
 ) -> list[str]:
+    from financial_service import canonical_source_key
+
+    sources = {}
+    for source, amount in holds.items():
+        key = canonical_source_key(conn, source)
+        if key in sources:
+            raise OrderConflict("quote repeats a wallet family")
+        sources[key] = amount
     inserted: list[str] = []
-    for source_key, amount in sorted(holds.items()):
+    for source_key, amount in sorted(sources.items()):
         available = available_balance(conn, source_key)
         if available is not None and amount > available:
             raise InsufficientFunds(
@@ -186,7 +194,11 @@ def create_order(
     if rail not in _ALLOWED_RAILS:
         raise OrderError("payment rail is not enabled in W08-B01")
 
+    from telegram_identity import current, retired
+
     with _atomic(conn):
+        if retired(conn, actor_tg_id):
+            raise OrderConflict("a retired Telegram identity cannot create an order")
         prior = conn.execute(
             "SELECT order_id,actor_tg_id,bot_id,merchant_key,purpose,payment_rail,"
             "amount_toman,status,received_toman,created_at,expires_at,revision "
@@ -195,7 +207,7 @@ def create_order(
         ).fetchone()
         if prior is not None:
             if (
-                int(prior[1]) != actor_tg_id or int(prior[2]) != bot_id
+                current(conn, prior[1]) != actor_tg_id or int(prior[2]) != bot_id
                 or str(prior[5]) != rail
             ):
                 raise OrderConflict("quote is already bound to a different order request")

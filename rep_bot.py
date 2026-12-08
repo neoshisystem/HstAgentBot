@@ -195,7 +195,12 @@ def _onboard_v52_start(user, bot_id: int) -> tuple[str, dict | None]:
     actor_id = int(user.id)
     is_root = actor_id == int(ADMIN_TELEGRAM_ID)
     now = int(time.time())
+    from telegram_identity import retired
+
     with database.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if retired(conn, actor_id):
+            raise PermissionError("شناسهٔ تلگرام بازنشسته شده است.")
         prior_settings = conn.execute(
             "SELECT active_persona FROM user_settings WHERE user_id=?", (actor_id,)
         ).fetchone()
@@ -396,6 +401,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     thread_id = update.message.message_thread_id if update.message else None
 
     await _cleanup_deposit_amount_prompt(context, chat.id)
+    if database.is_retired_user(user.id):
+        await update.message.reply_text("⛔️ دسترسی شما به این بات مسدود شده است.")
+        return
     _reset_all_conversation_states(user.id, _bot_id_of(context), context)
 
     if (_runtime_flag("v52_multi_bot_enabled") and chat and chat.type == "private"
@@ -865,7 +873,9 @@ def _v52_show_renewal_menu(ctx, persona: str, account_id: int, *, show_all=False
 
 async def _v52_begin_order(ctx, persona: str, quote_id: str):
     """Create (or reuse) the payment order for a locked quote and offer the enabled rail."""
+    import checkout_ui
     import order_service
+    from telegram_identity import current, retired
     from ui_v52 import render_page, button, render_error
     actor_id = int(ctx.get("actor_tg_id") or 0)
     bot_id = int(ctx.get("bot_id") or 0)
@@ -873,10 +883,12 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
     try:
         with database.get_db() as conn:
             existing = conn.execute(
-                "SELECT order_id,status,payment_rail,amount_toman FROM payment_orders "
-                "WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
-                (str(quote_id), actor_id, bot_id),
+                "SELECT order_id,actor_tg_id,status,payment_rail,amount_toman FROM payment_orders "
+                "WHERE quote_id=? AND bot_id=?",
+                (str(quote_id), bot_id),
             ).fetchone()
+            if retired(conn, actor_id) or (existing and current(conn, existing["actor_tg_id"]) != actor_id):
+                raise PermissionError("سفارش به این هویت تعلق ندارد.")
             purpose = conn.execute(
                 "SELECT purpose FROM quotes WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
                 (quote_id, actor_id, bot_id),
@@ -885,7 +897,7 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
             _v52_confirmation_identity(ctx)
         if existing is not None:
             order_id, status = str(existing["order_id"]), str(existing["status"])
-            if existing["payment_rail"] != "card_to_card":
+            if existing["payment_rail"] != "card_to_card" or status in {"completed", "closed_refunded", "expired", "cancelled"}:
                 return checkout_ui.show_order(ctx, {**dict(existing), "actor_tg_id": actor_id})
         else:
             if purpose is not None and purpose[0] == "vpn_buy":
@@ -1056,14 +1068,18 @@ def _v52_orders_page(ctx, persona: str):
     from payment_service import _reviewer_authorized
     from quote_service import QuoteError, _bot_context
     from ui_v52 import button, render_page
+    from telegram_identity import family, placeholders, retired
     actor_id = int(ctx.get("actor_tg_id") or 0)
     bot_id = ctx.get("bot_id")
     tasks = []
     with database.get_db() as conn:
+        if retired(conn, actor_id):
+            raise PermissionError("شناسهٔ تلگرام بازنشسته شده است.")
+        users = family(conn, actor_id)
         rows = conn.execute(
             "SELECT order_id,status,purpose,amount_toman,created_at FROM payment_orders "
-            "WHERE actor_tg_id=? ORDER BY created_at DESC, order_id LIMIT 12",
-            (actor_id,),
+            f"WHERE actor_tg_id IN ({placeholders(users)}) ORDER BY created_at DESC, order_id LIMIT 12",
+            users,
         ).fetchall()
         if ctx.get("chat_type") == "private" and ctx.get("chat_id") == actor_id and bot_id:
             try:
@@ -2984,7 +3000,21 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "consume_and_dispatch":
                 nonce = str(params["nonce"])
                 row = _load_confirmation(nonce)
-                if row is not None and row["action"] == "account.adjust":
+                if row is not None and row["action"] == "identity.transfer":
+                    from ui_v52 import render_page, wizard_state, clear_wizard
+                    from user_identity_transfer import confirm
+
+                    row = _v52_bound_confirmation(ctx, nonce)
+                    transfer = confirm(ctx, nonce)
+                    active = wizard_state(context.user_data)
+                    if active and (active.get("durable_confirmation") or {}).get("nonce") == nonce:
+                        clear_wizard(context.user_data)
+                    old_id, new_id = transfer["old_id"], transfer["new_id"]
+                    page = render_page("تغییر شناسه ثبت شد",
+                                       f"شناسهٔ {old_id} به {new_id} منتقل شد.",
+                                       persona="admin", page_kind="result",
+                                       parent_callback=f"admin:user_detail:{new_id}")
+                elif row is not None and row["action"] == "account.adjust":
                     import root_account_adjustment as adjustment
                     from ui_v52 import render_page
                     row = _v52_bound_confirmation(ctx, nonce)
@@ -3008,7 +3038,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 else:
                     page = _v52_consume_confirmation(ctx, persona, nonce, context=context)
             elif name == "cancel_confirmation":
-                page = _v52_cancel_confirmation(ctx, persona, str(params["nonce"]))
+                from ui_v52 import wizard_state, clear_wizard
+
+                nonce = str(params["nonce"])
+                page = _v52_cancel_confirmation(ctx, persona, nonce)
+                state = wizard_state(context.user_data)
+                if page.kind == "result" and state and (state.get("durable_confirmation") or {}).get("nonce") == nonce:
+                    clear_wizard(context.user_data)
             elif name == "plan_hub":
                 import finance_admin_ui
                 page = finance_admin_ui.tariff_hub(ctx)

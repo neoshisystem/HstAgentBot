@@ -135,17 +135,21 @@ def _reserve_bank_reference(conn,reference,refund_id):
 
 
 def refundable_order_amount(conn, order_id, *, exclude_refund=None):
+    from telegram_identity import family, placeholders
+
     order=conn.execute("SELECT actor_tg_id,merchant_key FROM payment_orders WHERE order_id=?",(order_id,)).fetchone()
     if order is None:
         return 0
     user,merchant=order
+    users = family(conn, user)
+    marks = placeholders(users)
     paid=conn.execute("SELECT COALESCE(SUM(amount_toman),0) FROM payment_receipts WHERE order_id=? AND status='approved'",(order_id,)).fetchone()[0]
     paid+=conn.execute("SELECT COALESCE(SUM(amount_toman),0) FROM payment_attempts WHERE order_id=? AND state='succeeded' AND external_payment_key IS NOT NULL",(order_id,)).fetchone()[0]
-    paid+=conn.execute("SELECT COALESCE(SUM(amount),0) FROM financial_ledger WHERE order_id=? AND user_id=? AND merchant_key=? "
+    paid+=conn.execute(f"SELECT COALESCE(SUM(amount),0) FROM financial_ledger WHERE order_id=? AND user_id IN ({marks}) AND merchant_key=? "
                        "AND ledger_scope='wallet' AND transaction_type='debit' AND business_key LIKE ?",
-                       (order_id,user,merchant,f"order:{order_id}:capture:%")).fetchone()[0]
-    credited=conn.execute("SELECT COALESCE(SUM(amount),0) FROM financial_ledger WHERE order_id=? AND user_id=? AND merchant_key=? "
-                          "AND ledger_scope='wallet' AND transaction_type='credit'",(order_id,user,merchant)).fetchone()[0]
+                       (order_id,*users,merchant,f"order:{order_id}:capture:%")).fetchone()[0]
+    credited=conn.execute(f"SELECT COALESCE(SUM(amount),0) FROM financial_ledger WHERE order_id=? AND user_id IN ({marks}) AND merchant_key=? "
+                          "AND ledger_scope='wallet' AND transaction_type='credit'",(order_id,*users,merchant)).fetchone()[0]
     reserved=conn.execute("SELECT COALESCE(SUM(amount_toman),0) FROM refund_requests WHERE order_id=? "
                           "AND state IN ('processing','unknown','settled') AND (? IS NULL OR refund_id<>?)",
                           (order_id,exclude_refund,exclude_refund)).fetchone()[0]
@@ -167,6 +171,8 @@ def request_bank_refund(
     expected_revision: int | None = None,
 ) -> dict:
     """Create a processing request and an active hold without changing posted balance."""
+    from telegram_identity import current, retired
+
     user_tg_id = _positive(user_tg_id, "user_tg_id")
     requester_tg_id = _positive(requester_tg_id, "requester_tg_id")
     amount_toman = _positive(amount_toman, "amount_toman")
@@ -180,14 +186,14 @@ def request_bank_refund(
     if not destination:
         raise RefundError("bank destination is required")
     wallet_prefix, _ = _merchant(merchant_key)
-    source_key = f"{wallet_prefix}:{user_tg_id}"
     details_json = json.dumps(dict(bank_details), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     details_cipher = encrypt_secret(details_json, "hstagent/columns/v1")
     hold_key = f"refund:{refund_id}:wallet"
-    if requester_tg_id != user_tg_id and requester_tg_id != _root_admin_id():
-        raise RefundUnauthorized("only the wallet owner or configured root may request this refund")
-
     with _atomic(conn):
+        user_tg_id = current(conn, user_tg_id)
+        if retired(conn, requester_tg_id) or requester_tg_id not in {user_tg_id, _root_admin_id()}:
+            raise RefundUnauthorized("only the current wallet owner or configured root may request this refund")
+        source_key = f"{wallet_prefix}:{user_tg_id}"
         target=review_target(conn,"refund",refund_id)
         if expected_revision is not None and target["revision"]!=expected_revision:
             raise RefundConflict("refund form revision is stale")
@@ -214,7 +220,7 @@ def request_bank_refund(
                 "SELECT actor_tg_id,merchant_key,status FROM payment_orders WHERE order_id=?",
                 (order_id,),
             ).fetchone()
-            if order is None or int(order[0]) != user_tg_id or str(order[1]) != merchant_key:
+            if order is None or current(conn, order[0]) != user_tg_id or str(order[1]) != merchant_key:
                 raise RefundError("refund order does not belong to this payer and merchant")
             if str(order[2]) not in {"accepted", "completed", "exception", "closed_refunded"}:
                 raise RefundError("only a previously paid or failed-paid order can be refunded")

@@ -260,6 +260,10 @@ def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int, *, exclude_ord
     if not isinstance(conn, sqlite3.Connection):
         raise TypeError("conn must be a sqlite3.Connection")
     actor_tg_id = _positive_id(actor_tg_id, "actor_tg_id")
+    from telegram_identity import family, placeholders
+
+    users = family(conn, actor_tg_id)
+    marks = placeholders(users)
     try:
         legacy_filter=""
         legacy_params=[]
@@ -283,9 +287,9 @@ def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int, *, exclude_ord
             "SELECT 1 FROM financial_ledger "
             "WHERE amount>0 AND transaction_type='debit' "
             "AND ledger_scope='legacy' AND (COALESCE(account_code,'')<>'' OR COALESCE(plan_code,'')<>'') "
-            "AND (user_id=? OR rep_id IN "
-            "(SELECT id FROM representatives WHERE telegram_id=?))"+legacy_filter+" LIMIT 1",
-            (actor_tg_id, actor_tg_id,*legacy_params),
+            f"AND (user_id IN ({marks}) OR rep_id IN "
+            f"(SELECT id FROM representatives WHERE telegram_id IN ({marks})))"+legacy_filter+" LIMIT 1",
+            (*users, *users, *legacy_params),
         ).fetchone()
         if legacy is not None:
             return False
@@ -297,9 +301,9 @@ def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int, *, exclude_ord
             "AND (? IS NULL OR o.order_id<>?) "
             "AND (CASE WHEN json_valid(q.spec_json) THEN COALESCE("
             "json_extract(q.spec_json,'$.spec.payer_tg_id'),json_extract(q.spec_json,'$.payer_tg_id'),o.actor_tg_id) "
-            "ELSE o.actor_tg_id END)=? "
+            f"ELSE o.actor_tg_id END) IN ({marks}) "
             "ORDER BY o.created_at,o.order_id",
-            (exclude_order_id,exclude_order_id,actor_tg_id),
+            (exclude_order_id, exclude_order_id, *users),
         )
         for order in orders:
             if str(order["purpose"]) not in _PURCHASE_PURPOSES:
@@ -312,10 +316,10 @@ def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int, *, exclude_ord
                 payload = json.loads(order["spec_json"])
                 payer = payload.get("spec", {}).get("payer_tg_id", payload.get("payer_tg_id", order["actor_tg_id"]))
             except (ValueError, TypeError, AttributeError):
-                if int(order["actor_tg_id"]) == actor_tg_id:
+                if int(order["actor_tg_id"]) in users:
                     return False
                 continue
-            if payer != actor_tg_id:
+            if payer not in users:
                 continue
             marker = _test_marker(order["spec_json"])
             if marker is True:

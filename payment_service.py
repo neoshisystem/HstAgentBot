@@ -360,6 +360,8 @@ def submit_receipt(
     except ValueError as exc:
         raise PaymentError("attempt UUID is invalid") from exc
 
+    from telegram_identity import current
+
     with _atomic(conn):
         attempt = conn.execute(
             "SELECT a.attempt_id,a.order_id,a.rail,a.merchant_key,a.assigned_card_id,"
@@ -369,7 +371,7 @@ def submit_receipt(
             "WHERE a.attempt_id=?",
             (attempt_id,),
         ).fetchone()
-        if attempt is None or int(attempt[8]) != actor_tg_id or int(attempt[9]) != bot_id:
+        if attempt is None or current(conn, attempt[8]) != actor_tg_id or int(attempt[9]) != bot_id:
             raise PaymentError("payment attempt is missing or belongs to another actor/bot")
         if attempt[2] != attempt[14] or attempt[2] != "card_to_card" or str(attempt[3]) != str(attempt[13]):
             raise PaymentError("payment attempt rail/merchant binding is invalid")
@@ -556,6 +558,9 @@ def _credit_wallet_once(
     user_id: int, merchant_key: str, amount: int,
     actor_id: int, policy_version: str = "v1.0",
 ) -> int:
+    from telegram_identity import current
+
+    user_id = current(conn, user_id)
     existing = conn.execute(
         "SELECT id,amount,merchant_key,ledger_scope,user_id FROM financial_ledger "
         "WHERE business_key=?",
@@ -565,7 +570,7 @@ def _credit_wallet_once(
         if (
             int(existing[1]) != amount or str(existing[2]) != merchant_key
             or str(existing[3]) != "wallet" or existing[4] is None
-            or int(existing[4]) != user_id
+            or current(conn, existing[4]) != user_id
         ):
             raise ReviewConflict("receipt wallet posting key belongs to another posting")
         return int(existing[0])
@@ -631,6 +636,8 @@ def _queue_fulfillment(conn: sqlite3.Connection, *, order_id: str, receipt_id: i
 
 def approved_card_receipts(conn, order):
     """Return exact, successful receipts for this order's paid card attempt."""
+    from telegram_identity import current
+
     return conn.execute(
         "SELECT r.id FROM payment_receipts r JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id "
         "WHERE r.order_id=? AND a.order_id=r.order_id "
@@ -638,7 +645,7 @@ def approved_card_receipts(conn, order):
         "AND r.status='approved' AND a.state='succeeded' AND a.rail='card_to_card' "
         "AND r.amount_toman=? AND a.amount_toman=r.amount_toman "
         "AND a.verified_at>=? AND a.verified_at<?",
-        (order["order_id"], order["actor_tg_id"], order["bot_id"],
+        (order["order_id"], current(conn, order["actor_tg_id"]), order["bot_id"],
          order["merchant_key"], order["amount_toman"], order["created_at"], order["expires_at"]),
     ).fetchall()
 

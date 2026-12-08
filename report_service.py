@@ -163,6 +163,10 @@ class _LedgerTotal:
 
 
 def _ledger_totals(conn):
+    from telegram_identity import current, has_lineage
+
+    lineage_exists = has_lineage(conn)
+    wallet_ids = {}
     totals = defaultdict(_LedgerTotal)
     rows = conn.execute(
         "SELECT id,rep_id,user_id,edge_id,merchant_key,ledger_scope,transaction_type,amount,"
@@ -173,7 +177,9 @@ def _ledger_totals(conn):
             key = f"edge:{edge}"
             increase = "debit"
         elif edge is None and user is not None and scope in ("wallet", "legacy"):
-            key = f"wallet:{merchant}:{user}"
+            if lineage_exists and user not in wallet_ids:
+                wallet_ids[user] = current(conn, user)
+            key = f"wallet:{merchant}:{wallet_ids.get(user, user)}"
             increase = "credit"
         elif edge is None and user is None and rep is not None and scope in (
             "opening_anchor", "legacy_anchor", "rep_edge", "legacy"
