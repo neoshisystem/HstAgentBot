@@ -7679,6 +7679,7 @@ def _start_application_workers(application, *, central=True):
         factories.extend([
             ("watchdog", lambda: watchdog_worker(application)),
             ("backup-notices", lambda: backup_document_worker(application)),
+            ("inventory-staging-cleanup", inventory_staging_cleanup_worker),
             ("account-rotation", account_rotation_worker),
             ("paid-fulfillment", paid_renewal_worker),
             ("operational-reports", operational_report_worker),
@@ -7688,6 +7689,17 @@ def _start_application_workers(application, *, central=True):
 
 async def _stop_application_workers(application):
     await runtime_workers.stop(application)
+
+
+async def inventory_staging_cleanup_worker():
+    import inventory_import_service
+
+    while True:
+        try:
+            await runtime_workers.run_in_thread(inventory_import_service.cleanup)
+        except Exception as error:
+            logger.warning("Inventory staging cleanup deferred: %s", type(error).__name__)
+        await asyncio.sleep(300)
 
 
 async def operational_report_worker():

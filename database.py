@@ -11,7 +11,7 @@ import json
 import secrets
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 
 logger = logging.getLogger("Database")
@@ -24,6 +24,8 @@ from config import (
     OPERATIONAL_LOGS_TOPIC_ID,
     BACKUPS_TOPIC_ID,
     ADMIN_DM_LOGS_TOPIC_ID,
+    INVENTORY_STAGING_RETENTION_KEY,
+    parse_inventory_staging_retention,
 )
 from private_db_paths import ensure_db_parent
 MY_PROJECT_GROUP_ID = int(MAIN_GROUP_ID)
@@ -132,6 +134,8 @@ DEFAULT_STORE_SAMPLES: tuple[tuple[str, str, str, str, str, int, int, str, tuple
 )
 
 DEFAULT_SETTINGS = [
+    (INVENTORY_STAGING_RETENTION_KEY, "inherit", "نگهداری staging موجودی (ثانیه)",
+     "مدت نگهداری پس از پایان معتبر. inherit از ENV می‌خواند. صفر یعنی بدون انتظار اضافه پس از انقضای پیش‌نمایش."),
     ("rollover_max_gb", "2.0", "سقف رول‌اوور حجم (GB)", "سقف حجم مجاز باقیمانده برای تمدید مستقیم تجمیعی به گیگابایت"),
     ("rollover_max_days", "2.0", "سقف رول‌اوور زمان (روز)", "سقف زمان مجاز باقیمانده برای تمدید مستقیم تجمیعی به روز (معادل ۴۸ ساعت)"),
     ("reserve_trigger_gb", "0.15", "آستانه فعال‌سازی رزرو (GB)", "آستانه اتمام حجم جهت فعال‌سازی خودکار بسته رزرو به گیگابایت"),
@@ -1427,12 +1431,12 @@ def set_panel_lifecycle(panel_id: int, lifecycle: str, *, expected_revision: int
 
 # --- Dynamic System Settings Management ---
 
-def get_setting(key: str, default=None, cast_type=None):
-    with get_db() as conn:
+def get_setting(key: str, default=None, cast_type=None, *, conn=None):
+    with (get_db() if conn is None else nullcontext(conn)) as conn:
         row = conn.cursor().execute("SELECT value FROM system_settings WHERE key = ?", (key,)).fetchone()
-        if not row or row["value"] is None:
+        if not row or row[0] is None:
             return default
-        val = row["value"]
+        val = row[0]
         if cast_type is not None:
             try:
                 if cast_type is bool:
@@ -1479,6 +1483,8 @@ def v52_feature_available(feature=None) -> bool:
 
 def set_setting(key: str, value, actor_id=0, actor_name="admin"):
     str_val = str(value).strip()
+    if key == INVENTORY_STAGING_RETENTION_KEY and str_val != "inherit":
+        str_val = str(parse_inventory_staging_retention(str_val))
     if key in GROUP_ID_SETTING_KEYS:
         # A bare ``100…`` id is a supergroup id missing its minus; storing it raw
         # makes every send target a chat that does not exist.

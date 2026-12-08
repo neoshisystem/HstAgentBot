@@ -238,7 +238,8 @@ def test_backup_closes_source_if_opening_destination_fails(tmp_path, monkeypatch
     opened = []
 
     def broken_destination(path, *args, **kwargs):
-        if Path(path) == source:
+        if path == source.as_uri() + "?mode=ro":
+            assert kwargs.get("uri") is True
             connection = connect(path, *args, **kwargs)
             opened.append(connection)
             return connection

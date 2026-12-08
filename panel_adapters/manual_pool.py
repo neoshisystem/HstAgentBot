@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
@@ -67,7 +68,8 @@ class ManualPoolRepository:
                       config_uris: Any, actor_is_root: bool, quota_mode: str = "unknown",
                       quota_bytes: int | None = None, used_bytes: int | None = None,
                       time_mode: str = "unknown", expires_at: int | None = None,
-                      enabled: bool = True, created_at: int | None = None) -> dict[str, Any]:
+                      enabled: bool = True, created_at: int | None = None,
+                      conn: sqlite3.Connection | None = None) -> dict[str, Any]:
         if actor_is_root is not True:
             raise PermissionError("manual pool import requires root/operator authority")
         panel_id = _positive(panel_id, "panel_id")
@@ -93,29 +95,24 @@ class ManualPoolRepository:
         else:
             expires_at = None
         created_at = int(time.time()) if created_at is None else _positive(created_at, "created_at")
-        conn = self._connect()
+        from operation_service import _atomic
+
+        connection = closing(self._connect()) if conn is None else nullcontext(conn)
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute(
-                """INSERT INTO manual_pool_clients
-                   (panel_id,external_identifier,account_id,status,config_cipher,
-                    quota_mode,quota_bytes,used_bytes,time_mode,expires_at,enabled,
-                    allocation_key,revision,created_at)
-                   VALUES(?,?,NULL,'available',?,?,?,?,?,?,?,NULL,1,?)""",
-                (panel_id, external_identifier, config_cipher, quota_mode, quota_bytes,
-                 used_bytes, time_mode, expires_at, int(enabled), created_at),
-            )
-            row = conn.execute("SELECT * FROM manual_pool_clients WHERE id=?", (cur.lastrowid,)).fetchone()
-            conn.commit()
-            return self._row(row)
+            with connection as conn, _atomic(conn):
+                cur = conn.execute(
+                    """INSERT INTO manual_pool_clients
+                       (panel_id,external_identifier,account_id,status,config_cipher,
+                        quota_mode,quota_bytes,used_bytes,time_mode,expires_at,enabled,
+                        allocation_key,revision,created_at)
+                       VALUES(?,?,NULL,'available',?,?,?,?,?,?,?,NULL,1,?)""",
+                    (panel_id, external_identifier, config_cipher, quota_mode, quota_bytes,
+                     used_bytes, time_mode, expires_at, int(enabled), created_at),
+                )
+                row = conn.execute("SELECT * FROM manual_pool_clients WHERE id=?", (cur.lastrowid,)).fetchone()
+                return self._row(row)
         except sqlite3.IntegrityError as exc:
-            conn.rollback()
             raise ManualPoolConflict("manual pool identifier already exists") from exc
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def claim_client(self, *, panel_id: int, operation_id: str, account_id: int) -> dict[str, Any]:
         panel_id, account_id = _positive(panel_id, "panel_id"), _positive(account_id, "account_id")

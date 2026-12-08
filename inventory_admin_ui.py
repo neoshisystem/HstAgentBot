@@ -10,12 +10,15 @@ confirmation callback wired back to the entry handler silently dropped the batch
 from __future__ import annotations
 
 import json
+import sqlite3
+import time
 from collections.abc import Mapping, Sequence
 from html import escape as _html_escape
 from typing import Any, Callable
 
 import config
 import inventory_import_service
+from operation_service import _atomic
 from inventory_parser import (
     InventoryParseError,
     describe_batch,
@@ -153,6 +156,7 @@ def begin_manual_import(
     stager: Callable[..., dict[str, Any]] | None = None,
     now: int | None = None,
     parent_callback: str | None = None,
+    conn=None,
 ):
     """Validate/mask a batch first; only root DM confirmation invokes the repository."""
     try:
@@ -221,6 +225,7 @@ def begin_manual_import(
             config_uris=list(validated), actor_is_root=True, quota_mode=quota_mode,
             quota_bytes=quota_bytes, used_bytes=used_bytes, time_mode=time_mode,
             expires_at=expires_at, created_at=now,
+            **({"conn": conn} if conn is not None else {}),
         )
         return render_page(
             "ورود Pool ثبت شد",
@@ -229,6 +234,8 @@ def begin_manual_import(
             persona="admin", page_kind="result", parent_callback=parent_callback,
         )
     except (TypeError, ValueError, PermissionError, InventoryParseError) as exc:
+        if conn is not None:
+            raise
         return render_error(str(exc), persona="admin", parent_callback=parent_callback)
 
 
@@ -247,29 +254,28 @@ def confirm_manual_import(
             raise PermissionError("manual pool import is root-only")
         if not _private(ctx):
             raise PermissionError("manual pool import is private-DM only")
-        with _db() as conn:
+        from database import DB_PATH
+        from panel_adapters.manual_pool import ManualPoolRepository
+
+        with _db() as conn, _atomic(conn):
+            timestamp = int(time.time()) if now is None else now
             staged = inventory_import_service.consume(
                 conn, token=token, actor_tg_id=_actor(ctx), bot_id=_bot(ctx),
-                kind="manual_pool", target_id=_staged_target(conn, token), now=now,
+                kind="manual_pool", target_id=_staged_target(conn, token), now=timestamp,
             )
-            conn.commit()
-        meta = staged["meta"]
-        return begin_manual_import(
-            ctx,
-            int(staged["target_id"]),
-            str(meta.get("external_identifier") or ""),
-            staged["items"],
-            quota_mode=str(meta.get("quota_mode") or "unknown"),
-            quota_bytes=meta.get("quota_bytes"),
-            used_bytes=meta.get("used_bytes"),
-            time_mode=str(meta.get("time_mode") or "unknown"),
-            expires_at=meta.get("expires_at"),
-            confirm=True,
-            repository=repository,
-            encryptor=encryptor,
-            now=now,
-            parent_callback=parent_callback,
-        )
+            meta = staged["meta"]
+            page = begin_manual_import(
+                ctx, int(staged["target_id"]), str(meta.get("external_identifier") or ""), staged["items"],
+                quota_mode=str(meta.get("quota_mode") or "unknown"), quota_bytes=meta.get("quota_bytes"),
+                used_bytes=meta.get("used_bytes"), time_mode=str(meta.get("time_mode") or "unknown"),
+                expires_at=meta.get("expires_at"), confirm=True, repository=repository or ManualPoolRepository(DB_PATH),
+                encryptor=encryptor, now=timestamp, parent_callback=parent_callback, conn=conn,
+            )
+            finished_at = max(timestamp, int(time.time())) if now is None else timestamp
+            inventory_import_service.finish_consumed(conn, token=token, now=finished_at)
+        return page
+    except sqlite3.Error:
+        return render_error("ورود موجودی ثبت نشد. دوباره تلاش کنید.", persona="admin", parent_callback=parent_callback)
     except (TypeError, ValueError, PermissionError, InventoryParseError) as exc:
         return render_error(str(exc), persona="admin", parent_callback=parent_callback)
 
@@ -280,13 +286,17 @@ def cancel_manual_import(ctx: Any, token: str, *, now: int | None = None,
     try:
         if not _root(ctx):
             raise PermissionError("manual pool import is root-only")
+        if not _private(ctx):
+            raise PermissionError("لغو ورود موجودی فقط در گفت‌وگوی خصوصی مجاز است.")
         with _db() as conn:
-            inventory_import_service.cancel(
-                conn, token=token, actor_tg_id=_actor(ctx), bot_id=_bot(ctx), now=now)
-            conn.commit()
+            result = inventory_import_service.cancel(
+                conn, token=token, actor_tg_id=_actor(ctx), bot_id=_bot(ctx), now=now, kind="manual_pool")
+        if not result["cancelled"]:
+            return render_error("این پیش‌نمایش دیگر قابل لغو نیست.", persona="admin",
+                                parent_callback=parent_callback)
         return render_page(
             "ورود Pool لغو شد",
-            "هیچ رکوردی درج نشد و پیش‌نمایش ذخیره‌شده پاک شد.",
+            "لغو ثبت شد و هیچ موجودی درج نشد.",
             persona="admin", page_kind="result",
             parent_callback=parent_callback or "v52:panels",
         )
@@ -309,6 +319,7 @@ def begin_digital_import(
     stager: Callable[..., dict[str, Any]] | None = None,
     now: int | None = None,
     parent_callback: str | None = None,
+    conn=None,
 ):
     """Preview a bounded digital-inventory batch; confirmed inserts go through goods_service.
 
@@ -352,7 +363,8 @@ def begin_digital_import(
             )
         if import_fn is None:
             from goods_service import import_inventory as import_fn
-        inserted = import_fn(pid, values, notes=str(notes or ""), now=now)
+        inserted = import_fn(pid, values, notes=str(notes or ""), now=now,
+                             **({"conn": conn} if conn is not None else {}))
         if not isinstance(inserted, Sequence) or len(inserted) != len(values):
             raise ValueError("inventory import did not return one receipt per input item")
         return render_page(
@@ -362,6 +374,8 @@ def begin_digital_import(
             persona="admin", page_kind="result", parent_callback=parent_callback,
         )
     except (TypeError, ValueError, PermissionError, InventoryParseError) as exc:
+        if conn is not None:
+            raise
         return render_error(str(exc), persona="admin", parent_callback=parent_callback)
 
 
@@ -384,24 +398,23 @@ def confirm_digital_import(
             raise PermissionError("digital inventory import is root-only")
         if not _private(ctx):
             raise PermissionError("digital inventory secrets must be entered in private DM")
-        with _db() as conn:
+        with _db() as conn, _atomic(conn):
+            timestamp = int(time.time()) if now is None else now
             staged = inventory_import_service.consume(
                 conn, token=token, actor_tg_id=_actor(ctx), bot_id=_bot(ctx),
-                kind="digital_inventory", target_id=_staged_target(conn, token), now=now,
+                kind="digital_inventory", target_id=_staged_target(conn, token), now=timestamp,
             )
-            conn.commit()
-        meta = staged["meta"]
-        return begin_digital_import(
-            ctx,
-            int(staged["target_id"]),
-            staged["items"],
-            notes=str(meta.get("notes") or ""),
-            mode=str(meta.get("mode") or "line"),
-            confirm=True,
-            import_fn=import_fn,
-            now=now,
-            parent_callback=parent_callback,
-        )
+            meta = staged["meta"]
+            page = begin_digital_import(
+                ctx, int(staged["target_id"]), staged["items"],
+                notes=str(meta.get("notes") or ""), mode=str(meta.get("mode") or "line"),
+                confirm=True, import_fn=import_fn, now=timestamp, parent_callback=parent_callback, conn=conn,
+            )
+            finished_at = max(timestamp, int(time.time())) if now is None else timestamp
+            inventory_import_service.finish_consumed(conn, token=token, now=finished_at)
+        return page
+    except sqlite3.Error:
+        return render_error("ورود موجودی ثبت نشد. دوباره تلاش کنید.", persona="admin", parent_callback=parent_callback)
     except (TypeError, ValueError, PermissionError, InventoryParseError) as exc:
         return render_error(str(exc), persona="admin", parent_callback=parent_callback)
 
@@ -412,13 +425,17 @@ def cancel_digital_import(ctx: Any, token: str, *, now: int | None = None,
     try:
         if not _root(ctx):
             raise PermissionError("digital inventory import is root-only")
+        if not _private(ctx):
+            raise PermissionError("لغو ورود موجودی فقط در گفت‌وگوی خصوصی مجاز است.")
         with _db() as conn:
-            inventory_import_service.cancel(
-                conn, token=token, actor_tg_id=_actor(ctx), bot_id=_bot(ctx), now=now)
-            conn.commit()
+            result = inventory_import_service.cancel(
+                conn, token=token, actor_tg_id=_actor(ctx), bot_id=_bot(ctx), now=now, kind="digital_inventory")
+        if not result["cancelled"]:
+            return render_error("این پیش‌نمایش دیگر قابل لغو نیست.", persona="admin",
+                                parent_callback=parent_callback)
         return render_page(
             "ورود موجودی لغو شد",
-            "هیچ رکوردی درج نشد و پیش‌نمایش ذخیره‌شده پاک شد.",
+            "لغو ثبت شد و هیچ موجودی درج نشد.",
             persona="admin", page_kind="result",
             parent_callback=parent_callback or "v52:shop",
         )

@@ -450,6 +450,22 @@ def _build_manifest(temp_dir: str, created_at: str) -> dict:
     }
 
 
+def _filter_inventory_staging(snapshot):
+    """Apply retention only to the private copy, then compact removed payloads."""
+    from inventory_import_service import purge_expired
+
+    with closing(sqlite3.connect(snapshot)) as conn:
+        if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+            raise ValueError("Backup snapshot journal could not be made self-contained")
+        conn.execute("PRAGMA secure_delete=ON")
+        removed = purge_expired(conn)
+        # A runtime sweep may already have deleted rows, leaving bytes in free
+        # pages that the SQLite Backup API copies. Compact even if this pass found none.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_import_staging'").fetchone():
+            conn.execute("VACUUM")
+        return removed
+
+
 def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
     source_db = DB_PATH if source_db is None else source_db
     backup_dir = BACKUP_DIR if backup_dir is None else backup_dir
@@ -461,16 +477,19 @@ def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     created_at = datetime.now(timezone.utc).isoformat()
     temp_dir = tempfile.mkdtemp(prefix="hst_bot_backup_")
-    stage_dir = tempfile.mkdtemp(prefix="hst_archive_stage_")
+    stage_dir = None
 
     try:
+        stage_dir = tempfile.mkdtemp(prefix=".hst_archive_stage_", dir=backup_dir)
         # 1. Create a consistent SQLite snapshot; missing DB is a hard failure.
         temp_db = os.path.join(temp_dir, "agent_bot.db")
         if not os.path.isfile(source_db):
             raise FileNotFoundError(f"Configured SQLite database does not exist: {source_db}")
-        with closing(sqlite3.connect(source_db, timeout=30)) as src, closing(sqlite3.connect(temp_db)) as dst:
+        source_uri = Path(source_db).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(source_uri, uri=True, timeout=30)) as src, closing(sqlite3.connect(temp_db)) as dst:
             src.backup(dst)
             dst.commit()
+        pruned_staging_rows = _filter_inventory_staging(temp_db)
         _sqlite_integrity_check(temp_db)
 
         # 2. Copy source files and optional document registry.
@@ -498,24 +517,34 @@ def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
             archive.add(temp_dir, arcname=f"backup_{timestamp}")
 
         suffix = ARCHIVE_SUFFIX if legacy_harness else ENCRYPTED_ARCHIVE_SUFFIX
-        archive_path = os.path.join(backup_dir, f"{ARCHIVE_PREFIX}{timestamp}{suffix}")
+        filename = f"{ARCHIVE_PREFIX}{timestamp}{suffix}"
+        archive_path = os.path.join(backup_dir, filename)
+        candidate = os.path.join(stage_dir, filename)
         if legacy_harness:
             # Compatibility is available only to the exact historical test file.
-            os.replace(staged_plain_archive, archive_path)
+            os.replace(staged_plain_archive, candidate)
         else:
             with open(staged_plain_archive, "rb") as source:
                 payload_b64 = base64.b64encode(source.read()).decode("ascii")
             envelope = crypto_store.encrypt_secret(payload_b64, ARCHIVE_CIPHER_LABEL)
-            fd = os.open(archive_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="ascii") as target:
                 target.write(envelope)
 
-        size_kb = round(os.path.getsize(archive_path) / 1024, 2)
-        sha256_hash = _sha256_file(archive_path)
-        _write_sha256_sidecar(archive_path, sha256_hash)
+        size_kb = round(os.path.getsize(candidate) / 1024, 2)
+        sha256_hash = _sha256_file(candidate)
+        candidate_sidecar = _write_sha256_sidecar(candidate, sha256_hash)
 
-        # 4. Reopen and validate the exact artifact before upload or pruning.
-        verification = verify_backup_archive(archive_path)
+        # Verify the exact bytes under a private directory before making the
+        # archive visible. The checksum is present when the archive appears.
+        verification = verify_backup_archive(candidate)
+        sidecar = archive_path + ".sha256"
+        os.link(candidate_sidecar, sidecar)
+        try:
+            os.link(candidate, archive_path)
+        except BaseException:
+            Path(sidecar).unlink(missing_ok=True)
+            raise
 
         caption = (
             f"📦 <b>بکاپ کامل دیتابیس و تنظیمات ربات (@HstAgent_bot)</b>\n\n"
@@ -593,10 +622,12 @@ def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
             "telegram_message_id": message_id,
             "telegram_upload_error": upload_error,
             "pruned_archives": pruned,
+            "pruned_staging_rows": pruned_staging_rows,
         }
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

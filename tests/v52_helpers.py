@@ -86,6 +86,12 @@ def load_database_module(product_root: str | Path, monkeypatch, tmp_path):
         raise FileNotFoundError(source)
 
     sentinel = str((Path(tmp_path) / "DO_NOT_OPEN_PRODUCTION_DB.sqlite3").resolve())
+    from config import (
+        INVENTORY_STAGING_RETENTION_KEY,
+        inventory_staging_retention_seconds,
+        parse_inventory_staging_retention,
+    )
+
     config = types.ModuleType("config")
     config.DB_PATH = sentinel
     config.REPRESENTATIVES = {}
@@ -94,6 +100,9 @@ def load_database_module(product_root: str | Path, monkeypatch, tmp_path):
     config.OPERATIONAL_LOGS_TOPIC_ID = 10
     config.BACKUPS_TOPIC_ID = 20
     config.ADMIN_DM_LOGS_TOPIC_ID = 0
+    config.INVENTORY_STAGING_RETENTION_KEY = INVENTORY_STAGING_RETENTION_KEY
+    config.parse_inventory_staging_retention = parse_inventory_staging_retention
+    config.inventory_staging_retention_seconds = inventory_staging_retention_seconds
 
     class OfflineIntegration:
         def __getattr__(self, name):

@@ -26,6 +26,7 @@ import time
 from typing import Any
 
 from crypto_store import decrypt_secret, encrypt_secret
+from operation_service import _atomic
 
 _COLUMNS_LABEL = "hstagent/columns/v1"
 _TOKEN_RE_LENGTH = 24
@@ -45,7 +46,9 @@ CREATE TABLE IF NOT EXISTS inventory_import_staging (
     meta_json TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    consumed_at INTEGER
+    consumed_at INTEGER,
+    terminal_state TEXT CHECK (terminal_state IN ('consumed','cancelled')),
+    finalized_at INTEGER
 )
 """
 
@@ -81,11 +84,21 @@ def ensure_staging_table(conn: sqlite3.Connection) -> None:
     fixture or an audit clone predates that call. Every accessor here guarantees
     it first, so a clone can never raise ``OperationalError: no such table``.
     """
-    conn.execute(_STAGING_DDL)
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_import_staging_expiry "
-        "ON inventory_import_staging(expires_at)"
-    )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(inventory_import_staging)")}
+    if {"terminal_state", "finalized_at"} <= columns:
+        return
+    with _atomic(conn):
+        conn.execute(_STAGING_DDL)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(inventory_import_staging)")}
+        if "terminal_state" not in columns:
+            conn.execute("ALTER TABLE inventory_import_staging ADD COLUMN terminal_state TEXT "
+                         "CHECK (terminal_state IN ('consumed','cancelled'))")
+        if "finalized_at" not in columns:
+            conn.execute("ALTER TABLE inventory_import_staging ADD COLUMN finalized_at INTEGER")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_import_staging_expiry "
+            "ON inventory_import_staging(expires_at)"
+        )
 
 
 def _positive(value: Any, label: str) -> int:
@@ -211,7 +224,7 @@ def consume(
     now: int | None = None,
     decryptor=None,
 ) -> dict[str, Any]:
-    """Compare-and-swap the staged batch and return its decrypted items.
+    """Claim the staged batch and return its decrypted items without recording completion.
 
     A replay of the same token after a successful consume raises
     :class:`StagingConsumed` rather than inserting the batch twice.
@@ -273,6 +286,21 @@ def consume(
     }
 
 
+def finish_consumed(conn: sqlite3.Connection, *, token: str, now: int) -> None:
+    """Record completion in the same transaction as the inventory inserts."""
+    if not conn.in_transaction:
+        raise StagingError("Inventory completion requires the import transaction")
+    timestamp = _timestamp(now)
+    cursor = conn.execute(
+        "UPDATE inventory_import_staging SET terminal_state='consumed',finalized_at=? "
+        "WHERE token=? AND terminal_state IS NULL AND finalized_at IS NULL "
+        "AND consumed_at IS NOT NULL AND consumed_at>=created_at AND consumed_at<=? AND consumed_at<expires_at",
+        (timestamp, token, timestamp),
+    )
+    if cursor.rowcount != 1:
+        raise StagingError("پایان ورود موجودی قابل ثبت نیست.")
+
+
 def cancel(
     conn: sqlite3.Connection,
     *,
@@ -280,8 +308,9 @@ def cancel(
     actor_tg_id: int,
     bot_id: int,
     now: int | None = None,
+    kind: str | None = None,
 ) -> dict[str, Any]:
-    """Drop a staged batch without importing it. Idempotent for the owner."""
+    """Record cancellation without importing the batch. Idempotent for the owner."""
     if not isinstance(conn, sqlite3.Connection):
         raise TypeError("conn must be a sqlite3.Connection")
     actor = _positive(actor_tg_id, "actor_tg_id")
@@ -290,33 +319,56 @@ def cancel(
     if not isinstance(token, str) or len(token) != _TOKEN_RE_LENGTH:
         raise StagingNotFound("پیش‌نمایش ورود موجودی یافت نشد.")
     ensure_staging_table(conn)
-    row = conn.execute(
-        "SELECT actor_tg_id,bot_id,consumed_at FROM inventory_import_staging WHERE token=?",
-        (token,),
-    ).fetchone()
-    if row is None or int(row[0]) != actor or int(row[1]) != bot:
-        raise StagingNotFound("پیش‌نمایش ورود موجودی یافت نشد.")
-    if row[2] is not None:
-        return {"token": token, "cancelled": False, "already_consumed": True}
-    conn.execute(
-        "UPDATE inventory_import_staging SET consumed_at=? "
-        "WHERE token=? AND consumed_at IS NULL",
-        (timestamp, token),
-    )
+    with _atomic(conn):
+        row = conn.execute(
+            "SELECT actor_tg_id,bot_id,kind,consumed_at,terminal_state,finalized_at,created_at "
+            "FROM inventory_import_staging WHERE token=?", (token,),
+        ).fetchone()
+        if (row is None or int(row[0]) != actor or int(row[1]) != bot
+                or (kind is not None and row[2] != _kind(kind))):
+            raise StagingNotFound("پیش‌نمایش ورود موجودی یافت نشد.")
+        if any(value is not None for value in row[3:6]):
+            return {"token": token, "cancelled": row[4] == "cancelled", "already_consumed": True}
+        if timestamp < row[6]:
+            raise StagingError("زمان لغو از زمان ساخت پیش‌نمایش قدیمی‌تر است.")
+        conn.execute(
+            "UPDATE inventory_import_staging SET consumed_at=?,terminal_state='cancelled',finalized_at=? "
+            "WHERE token=?", (timestamp, timestamp, token),
+        )
     return {"token": token, "cancelled": True, "already_consumed": False}
 
 
 def purge_expired(conn: sqlite3.Connection, *, now: int | None = None) -> int:
-    """Delete expired, never-confirmed batches. Returns the number removed."""
-    if not isinstance(conn, sqlite3.Connection):
-        raise TypeError("conn must be a sqlite3.Connection")
+    """Prune only expiry plus retention plus proven terminal completion."""
+    from config import inventory_staging_retention_seconds
+
     timestamp = _timestamp(int(time.time()) if now is None else now)
-    ensure_staging_table(conn)
-    cursor = conn.execute(
-        "DELETE FROM inventory_import_staging WHERE expires_at<=? AND consumed_at IS NULL",
-        (timestamp,),
-    )
-    return int(cursor.rowcount or 0)
+    with _atomic(conn):
+        retention = inventory_staging_retention_seconds(conn)
+        if retention is None or not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_import_staging'"
+        ).fetchone():
+            return 0
+        ensure_staging_table(conn)
+        cursor = conn.execute(
+            "DELETE FROM inventory_import_staging "
+            "WHERE terminal_state IN ('consumed','cancelled') AND typeof(finalized_at)='integer' "
+            "AND typeof(consumed_at)='integer' AND typeof(created_at)='integer' "
+            "AND typeof(expires_at)='integer' AND consumed_at>=created_at AND created_at>=0 "
+            "AND finalized_at>=consumed_at AND expires_at>created_at "
+            "AND (terminal_state='cancelled' OR consumed_at<expires_at) "
+            "AND finalized_at<=? AND expires_at<=?",
+            (timestamp - retention, timestamp),
+        )
+        return cursor.rowcount
+
+
+def cleanup() -> int:
+    """Run one cleanup pass against the runtime database."""
+    import database
+
+    with database.get_db() as conn:
+        return purge_expired(conn)
 
 
 __all__ = [
@@ -328,8 +380,10 @@ __all__ = [
     "StagingExpired",
     "StagingNotFound",
     "cancel",
+    "cleanup",
     "consume",
     "ensure_staging_table",
+    "finish_consumed",
     "purge_expired",
     "stage",
 ]

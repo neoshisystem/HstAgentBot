@@ -38,6 +38,33 @@ REPRESENTATIVES = {}
 DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "data" / "agent_bot.db"))
 BACKUP_DIR = os.getenv("BACKUP_DIR", str(BASE_DIR / "backups"))
 
+# Inventory staging uses the same dynamic DB-over-ENV precedence as v5.2 UI.
+INVENTORY_STAGING_RETENTION_KEY = "inventory_staging_retention_seconds"
+MAX_INVENTORY_STAGING_RETENTION = 2**63 - 1
+
+
+def parse_inventory_staging_retention(value):
+    raw = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,19}", raw) or int(raw) > MAX_INVENTORY_STAGING_RETENTION:
+        raise ValueError("Inventory staging retention requires integer seconds from 0 to 9223372036854775807")
+    return int(raw)
+
+
+def inventory_staging_retention_seconds(conn):
+    """Resolve the policy against the exact database being pruned or archived."""
+    from database import get_setting
+
+    raw = None
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_settings'").fetchone():
+        raw = get_setting(INVENTORY_STAGING_RETENTION_KEY, conn=conn)
+    if raw is None or raw == "inherit":
+        raw = os.getenv(INVENTORY_STAGING_RETENTION_KEY.upper())
+    try:
+        return parse_inventory_staging_retention(raw)
+    except ValueError:
+        return None
+
+
 # Public subscription URL configuration. No live-domain fallback is embedded in code.
 SUB_DOMAIN = os.getenv("SUB_DOMAIN", "").strip()
 def _read_subscription_port():
