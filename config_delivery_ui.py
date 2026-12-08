@@ -290,7 +290,15 @@ async def deliver_config_qr(
         return QRDelivery(aid, index, None, None, None, page.reply_markup, "invalid_index")
 
     uri = _uri(items[index])
-    image = _qr_bytes(uri, qr_factory)
+    from qrcode.exceptions import DataOverflowError
+    try:
+        image = _qr_bytes(uri, qr_factory)
+    except DataOverflowError:
+        if message is not None:
+            await _await(message.reply_document(
+                document=BytesIO(uri.encode("utf-8")), filename=f"account-{aid}-config.txt",
+                caption="داده از ظرفیت QR بیشتر است؛ کانفیگ کامل در فایل UTF-8 تحویل شد."))
+        return QRDelivery(aid, index, uri, None, None, page.reply_markup, "document")
 
     # --- Caption (MarkdownV2) ---
     label = account.get("account_code") or f"#{aid}"
@@ -306,6 +314,9 @@ async def deliver_config_qr(
         f"```\n{uri}\n```"
     )
     caption = _escape_markdown_v2(raw_caption)
+    long_caption = len(caption.encode("utf-16-le")) // 2 > 1024
+    if long_caption:
+        caption = "QR کانفیگ؛ متن کامل در فایل UTF-8 پیوست ارسال می‌شود."
 
     # --- Inline buttons ---
     rows: list[list[Any]] = [
@@ -323,6 +334,9 @@ async def deliver_config_qr(
             photo=BytesIO(image), caption=caption,
             reply_markup=markup, parse_mode="MarkdownV2",
         ))
+        if long_caption:
+            await _await(message.reply_document(document=BytesIO(uri.encode("utf-8")),
+                filename=f"account-{aid}-config.txt"))
     return result
 
 

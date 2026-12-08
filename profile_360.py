@@ -94,14 +94,14 @@ _CALLBACK_BYTES_LIMIT = 64
 def escape_markdown(value: Any) -> str:
     """Escape untrusted dynamic text before interpolation into legacy Markdown."""
     text = str(value if value is not None else "")
-    for token in ("_", "*", "`", "["):
+    for token in ("\\", "_", "*", "`", "["):
         text = text.replace(token, "\\" + token)
     return text
 
 
 def escape_markdown_code(value: Any) -> str:
     """Escape a value that will be rendered inside a code span."""
-    return str(value if value is not None else "").replace("`", "'")
+    return str(value if value is not None else "").replace("\\", "\\\\").replace("`", "\\`")
 
 
 # --------------------------------------------------------------------------

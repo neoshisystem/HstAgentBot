@@ -1821,7 +1821,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 result = await config_delivery_ui.deliver_config_qr(
                     ctx, int(match.group(1)), int(match.group(2)),
                     adapter_factory=admin_panel._get_admin_panel_adapter_factory(context), message=query.message)
-                await query.answer("QR کانفیگ ارسال شد." if result.status == "ok" else "شماره کانفیگ معتبر نیست.")
+                await query.answer("QR کانفیگ ارسال شد." if result.status == "ok" else
+                                   "کانفیگ کامل به‌صورت فایل ارسال شد؛ QR ساخته نشد." if result.status == "document" else
+                                   "شماره کانفیگ معتبر نیست.")
                 return True
             match = re.fullmatch(r"v52:allcfg:([1-9][0-9]{0,17})", data)
             if match:
@@ -2796,8 +2798,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 import subscription_ui
                 page = subscription_ui.show_link(ctx, int(params["profile_id"]))
             elif name == "show_qr":
+                from io import BytesIO
                 import subscription_ui
                 page = subscription_ui.show_qr(ctx, int(params["profile_id"]))
+                await query.message.reply_photo(
+                    photo=BytesIO(page["image"]), caption="QR لینک پروفایل",
+                    reply_markup=page["reply_markup"],
+                )
             elif name in {"preview_rotate", "preview_delete", "preview_clear", "preview_enabled"}:
                 import subscription_ui
                 actions = {"preview_rotate": "rotate", "preview_delete": "delete", "preview_clear": "clear"}

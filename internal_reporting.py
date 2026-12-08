@@ -93,6 +93,34 @@ def _queue(logical_key: str, *, purpose: str, resource_type: str,
     }
 
 
+def _html_chunks(text, limit=140):
+    """Close/reopen markup at boundaries and keep entities atomic."""
+    tokens = re.findall(r"<[^>]*>|&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);|[^<&]|[<&]", text)
+    stack, chunk, result = [], "", []
+    def closing():
+        return "".join("</" + name + ">" for name, tag in reversed(stack))
+    for token in tokens:
+        old = list(stack)
+        if token.startswith("</"):
+            name = token[2:-1].strip().lower()
+            if not stack or stack[-1][0] != name:
+                raise ValueError("unbalanced report HTML")
+            stack.pop()
+        elif token.startswith("<") and token.endswith(">"):
+            name = token[1:-1].split()[0].lower()
+            stack.append((name, token))
+        if len(json.dumps(chunk + token + closing(), ensure_ascii=False)) > limit:
+            result.append(chunk + "".join("</"+name+">" for name,tag in reversed(old)))
+            chunk = "".join(tag for name,tag in old)
+            if len(json.dumps(chunk + token + closing(), ensure_ascii=False)) > limit:
+                raise ValueError("report HTML wrapper exceeds queue capacity")
+        chunk += token
+    if stack:
+        raise ValueError("unbalanced report HTML")
+    if chunk: result.append(chunk)
+    return result or [""]
+
+
 def send_telegram_message(target_topic, text=None, parse_mode=None, *,
                           logical_key: str | None = None, rep_id: int | None = None,
                           actor_tg_id: int | None = None, **_ignored):
@@ -108,7 +136,8 @@ def send_telegram_message(target_topic, text=None, parse_mode=None, *,
     # resource_id is capped at 240 characters by the outbox schema. Store the
     # JSON envelope for a bounded piece of text, never a truncated full report.
     safe_message = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", safe_message)
-    chunks = [safe_message[index:index + 80] for index in range(0, len(safe_message), 80)] or [""]
+    chunks = (_html_chunks(safe_message) if parse_mode == "HTML" else
+              [safe_message[index:index + 80] for index in range(0, len(safe_message), 80)] or [""])
     deliveries = []
     try:
         for index, chunk in enumerate(chunks):
