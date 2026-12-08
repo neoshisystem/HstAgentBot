@@ -32,7 +32,7 @@ def _bound_order(conn, claim):
         "JOIN digital_products p ON p.id=q.product_id JOIN goods_fulfillments f ON f.order_id=o.order_id "
         "JOIN bot_users u ON u.telegram_id=o.actor_tg_id AND u.is_blocked=0 "
         "JOIN bot_registry b ON b.bot_id=o.bot_id AND b.status='active' "
-        "WHERE o.order_id=? AND o.bot_id=? AND o.actor_tg_id=? AND o.status='accepted' AND f.state='ready' "
+        "WHERE o.order_id=? AND o.bot_id=? AND o.actor_tg_id=? AND o.status IN ('accepted','completed') AND f.state='ready' "
         "AND o.purpose='digital_product_buy' AND o.amount_toman>0 "
         "AND ((o.payment_rail='card_to_card' AND o.received_toman=o.amount_toman) OR o.payment_rail='wallet') "
         "AND ((b.is_primary=1 AND b.rep_id IS NULL AND o.merchant_key='root') "
@@ -58,7 +58,7 @@ def _resource(conn, claim):
     if order is None:
         raise ValueError("digital delivery route changed")
     terms = json.loads(order["spec_json"]).get("spec", {})
-    kind = terms.get("delivery_type", order["delivery_type"])
+    kind = terms.get("delivery_type")
     if (kind == "auto_inventory") != (order["inventory_id"] is not None):
         raise ValueError("digital delivery inventory binding changed")
     if kind == "file_document":
@@ -78,7 +78,7 @@ def _resource(conn, claim):
 def _record(conn, order_id, state):
     if state == "sent":
         moved = conn.execute(
-            "UPDATE payment_orders SET status='completed',revision=revision+1 WHERE order_id=? AND status='accepted'",
+            "UPDATE payment_orders SET status='completed',revision=revision+1 WHERE order_id=? AND status IN ('accepted','completed')",
             (order_id,),
         )
         fulfillment = conn.execute(

@@ -8,7 +8,7 @@ import time
 import database
 from digital_checkout import product_terms
 from financial_service import capture_holds
-from goods_fulfillment import FulfillmentError, _prepare_file, _prepare_inventory
+from goods_fulfillment import FulfillmentError, FulfillmentEvidenceMissing, _prepare_file, _prepare_inventory
 from goods_service import reserve_inventory
 from operation_service import _atomic
 from order_payment import cancel_unstarted_wallet, valid_payment
@@ -54,10 +54,9 @@ def _prepare(conn, job, now):
     product = conn.execute("SELECT * FROM digital_products WHERE id=?", (quote["product_id"],)).fetchone()
     if product is None:
         raise FulfillmentError("paid product is unavailable")
-    terms = product_terms(product)
-    if ("delivery_type" in quote["spec"] and any(quote["spec"].get(k) != v for k, v in terms.items())
-            or terms.get("file_bot_id", order["bot_id"]) != order["bot_id"]):
-        raise FulfillmentError("paid delivery terms have changed")
+    terms = quote["spec"]
+    if "delivery_type" not in terms:
+        raise FulfillmentEvidenceMissing("legacy order lacks frozen delivery evidence")
     kind = terms["delivery_type"]
     existing = conn.execute("SELECT state,payload_cipher FROM goods_fulfillments WHERE order_id=?",
                             (order_id,)).fetchone()
@@ -134,7 +133,7 @@ def process_pending(*, limit=10, clock=time.time):
             with database.get_db() as conn, _atomic(conn):
                 if not conn.execute("SELECT 1 FROM delivery_outbox WHERE event_key=? AND purpose=?",
                                     (EVENT_PREFIX + job["order_id"], PURPOSE)).fetchone():
-                    cancelled = cancel_unstarted_wallet(conn, job["order_id"], now)
+                    cancelled = False if isinstance(exc,FulfillmentEvidenceMissing) else cancel_unstarted_wallet(conn, job["order_id"], now)
                     _job_state(conn, job["order_id"], "complete" if cancelled else "operator_review")
             logger.info("Digital order %s requires review: %s", job["order_id"], type(exc).__name__)
         except Exception as exc:

@@ -189,6 +189,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:receipt:(approve|reject):([A-Za-z0-9._:-]{1,36})$"), "preview_receipt", "reviewer/root", lambda m: {"decision": m[1], "receipt_id": m[2]}),
     (re.compile(r"^v52:shop$"), "show_catalog", "actor", lambda m: {}),
     (re.compile(r"^v52:goods:([1-9][0-9]{0,17})$"), "preview_product", "actor+seller", lambda m: {"product_id": int(m[1])}),
+    (re.compile(r"^v52:goodsresend:([A-Za-z0-9._:-]{1,36})$"), "goods_resend_preview", "seller/root DM", lambda m: {"order_id":m[1]}),
+    (re.compile(r"^v52:goodsresendok:([A-Za-z0-9_-]{24})$"), "goods_resend_confirm", "seller/root DM", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:fulfill:([A-Za-z0-9._:-]{1,36})$"), "prepare_manual_delivery", "assigned seller/root", lambda m: {"order_id": m[1]}),
     # Admin shop-management surface. Every callback emitted by goods_ui's admin
     # pages must resolve here or the button dead-ends in the "W18 bridge" error.

@@ -291,8 +291,8 @@ def prepare_manual_delivery(
         actor = _actor(ctx)
         seller = str(order.get("merchant_key") or "root")
         is_payer = int(order.get("actor_tg_id", -1)) == actor
-        is_assigned_operator = _root(ctx) or _merchant(ctx) == seller
-        if not (is_payer or is_assigned_operator):
+        is_assigned_operator = _root(ctx) or (not is_payer and _merchant(ctx) == seller)
+        if not is_assigned_operator:
             raise PermissionError("only the payer or an authorized fulfillment operator may view this order")
         if not _root(ctx) and not is_payer and _merchant(ctx) != seller:
             raise PermissionError("manual fulfillment is restricted to the assigned seller/root")
@@ -362,7 +362,7 @@ _DELIVERY_LABELS = {
     "file_document": "فایل / سند دیجیتال",
 }
 _AUDIENCE_LABELS = {"all": "همه", "rep": "فقط نمایندگان", "user": "فقط کاربران"}
-_WIZARD_STEPS = ("title", "category", "delivery", "price", "description", "audience")
+_WIZARD_STEPS = ("title", "category", "delivery", "file", "price", "description", "audience")
 
 
 def _now() -> int:
@@ -393,6 +393,8 @@ def _category_id(conn, title: str) -> int:
 
 
 def _available_stock(conn, product_id: int) -> int:
+    from goods_service import reclaim_expired_stock
+    reclaim_expired_stock(conn)
     row = conn.execute(
         "SELECT COUNT(*) FROM digital_inventory WHERE product_id=? AND status='available'",
         (int(product_id),),
@@ -419,6 +421,8 @@ def admin_shop_page(ctx: Any, *, parent_callback: str | None = "v52:home:admin")
     try:
         _require_root(ctx)
         with database.get_db() as conn:
+            from goods_service import reclaim_expired_stock
+            reclaim_expired_stock(conn)
             product_rows = conn.execute(
                 "SELECT p.*, c.title AS category_title FROM digital_products p "
                 "LEFT JOIN digital_categories c ON c.id=p.category_id "
@@ -554,8 +558,11 @@ def _render_wizard_step(ctx: Any, step: str, answers: Mapping[str, Any],
         return "گام ۳ از ۶ — نوع تحویل را انتخاب کنید." + summary, [
             [button("تحویل خودکار از موجودی انبار / کد دیجیتال", "v52:shop:wiz:delivery:auto_inventory")],
             [button("تحویل دستی توسط ادمین", "v52:shop:wiz:delivery:manual_fulfill")],
+            [button("فایل / سند دیجیتال", "v52:shop:wiz:delivery:file_document")],
             [button("لغو", parent_callback or "v52:shop")],
         ]
+    if step == "file":
+        return "فایل محصول را به‌صورت Document در همین گفت‌وگوی خصوصی ارسال کنید." + summary, cancel
     if step == "audience":
         return "گام ۴ از ۶ — گروه مخاطب مجاز را انتخاب کنید." + summary, [
             [button("همه", "v52:shop:wiz:audience:all")],
@@ -593,12 +600,19 @@ def _persist_wizard_product(ctx: Any, answers: Mapping[str, Any], parent_callbac
     base = _money(answers.get("base_price", 0), "base_price")
     description = str(answers.get("description") or "")
     audience = str(answers.get("audience") or "all")
-    if not title or not category_title or delivery not in {"auto_inventory", "manual_fulfill"}:
+    if not title or not category_title or delivery not in {"auto_inventory", "manual_fulfill", "file_document"}:
         raise ValueError("اطلاعات ویزارد ناقص است؛ لطفاً از ابتدا شروع کنید.")
     rep_price, user_price = _audience_prices(audience, base)
     with database.get_db() as conn:
         category_id = _category_id(conn, category_title)
         conn.commit()
+    file_fields = {}
+    if delivery == "file_document":
+        from crypto_store import decrypt_secret
+        import json
+        file_fields = json.loads(decrypt_secret(answers["file_reference"],"hstagent/columns/v1"))
+        if file_fields["file_bot_id"] != _bot_id(ctx):
+            raise ValueError("فایل از بات دیگری ثبت شده است.")
     saved = goods_service.save_product({
         "product_code": "PRD-" + str(random.randint(1000, 9999)),
         "category_id": category_id,
@@ -608,6 +622,7 @@ def _persist_wizard_product(ctx: Any, answers: Mapping[str, Any], parent_callbac
         "rep_price": rep_price,
         "user_price": user_price,
         "is_active": True,
+        **file_fields,
     })
     pid = int(saved["id"])
     lines = ["✅ محصول ثبت شد.", f"شناسه: {pid}", f"نام: {title}",
@@ -694,9 +709,13 @@ def build_product_wizard_step(ctx: Any, payload: Mapping[str, Any], *, value: An
                     answers["category_title"] = raw
                     answers.pop("_wz_cat_pending_new", None)
             elif current == "delivery":
-                if str(value) not in {"auto_inventory", "manual_fulfill"}:
+                if str(value) not in {"auto_inventory", "manual_fulfill", "file_document"}:
                     raise ValueError("نوع تحویل نامعتبر است.")
                 answers["delivery_type"] = str(value)
+            elif current == "file":
+                if not isinstance(value, dict) or not value.get("file_reference"):
+                    raise ValueError("Document معتبر را در همین بات ارسال کنید.")
+                answers.update(value)
             elif current == "price":
                 answers["base_price"] = _money(str(value).replace(",", "").strip(), "base_price")
             elif current == "description":
@@ -710,6 +729,8 @@ def build_product_wizard_step(ctx: Any, payload: Mapping[str, Any], *, value: An
                 current = "preview"
             else:
                 current = _WIZARD_STEPS[index + 1]
+                if current == "file" and answers.get("delivery_type") != "file_document":
+                    current = "price"
         return _render_wizard_step(ctx, current, answers, parent_callback)
     except (TypeError, ValueError, PermissionError) as exc:
         return str(exc), [[button("بازگشت به مدیریت فروشگاه", parent_callback or "v52:shop")]]
@@ -1078,6 +1099,8 @@ def show_admin_product_catalog_page(ctx: Any, page: int, *,
         per_page = 10
         offset = (page - 1) * per_page
         with database.get_db() as conn:
+            from goods_service import reclaim_expired_stock
+            reclaim_expired_stock(conn)
             total = conn.execute(
                 "SELECT COUNT(*) FROM digital_products"
             ).fetchone()[0]

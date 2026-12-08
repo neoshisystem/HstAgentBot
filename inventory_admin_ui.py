@@ -365,11 +365,12 @@ def begin_digital_import(
             from goods_service import import_inventory as import_fn
         inserted = import_fn(pid, values, notes=str(notes or ""), now=now,
                              **({"conn": conn} if conn is not None else {}))
-        if not isinstance(inserted, Sequence) or len(inserted) != len(values):
+        duplicates = getattr(inserted,"duplicate_count",0)
+        if not isinstance(inserted, Sequence) or len(inserted) + duplicates != len(values):
             raise ValueError("inventory import did not return one receipt per input item")
         return render_page(
             "ورود موجودی انجام شد",
-            f"محصول: {pid}\nتعداد رکوردهای رمزنگاری‌شده: {len(inserted)}\n"
+            f"محصول: {pid}\nتعداد رکوردهای رمزنگاری‌شده: {len(inserted)}\nتکراری: {duplicates}\n"
             "فروش فقط پس از commit سرویس inventory امکان‌پذیر است.",
             persona="admin", page_kind="result", parent_callback=parent_callback,
         )

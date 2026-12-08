@@ -39,6 +39,7 @@ def test_two_operators_one_payload(tmp_path, monkeypatch):
                 "INSERT INTO bot_registry(bot_id,is_primary,username,status,verified_at,revision) "
                 "VALUES(9001,1,'w13-manual','active',1794237000,1)"
             )
+            conn.executemany("INSERT INTO bot_users(telegram_id,role) VALUES(?,'admin')",[(7001,),(7002,)])
             conn.execute("INSERT INTO digital_categories(id,title) VALUES(13031,'Manual')")
         product = save_product(
             product_code="W13-MANUAL",
@@ -55,7 +56,7 @@ def test_two_operators_one_payload(tmp_path, monkeypatch):
                 INSERT INTO quotes(
                     quote_id,actor_tg_id,bot_id,merchant_key,purpose,product_id,amount_toman,
                     spec_json,price_edges_json,policy_version,created_at,expires_at,fingerprint
-                ) VALUES(?,101,9001,'root','digital_product_buy',?,0,'{}','[]','v1.0',1794237000,1794238800,'fp-manual')
+                ) VALUES(?,101,9001,'root','digital_product_buy',?,0,'{"spec":{"delivery_type":"manual_fulfill"}}','[]','v1.0',1794237000,1794238800,'fp-manual')
                 """,
                 (quote_id, product["id"]),
             )

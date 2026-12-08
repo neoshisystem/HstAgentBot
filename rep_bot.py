@@ -340,6 +340,7 @@ def _register_application_handlers(application: Application, bot_id: int | None 
     application.add_handler(CommandHandler("resolveadminrenewal", resolve_admin_renewal_cmd))
     application.add_handler(CommandHandler("stats", stats_cmd))
     application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
+    application.add_handler(MessageHandler(filters.Document.ALL & ~filters.Document.IMAGE, handle_goods_document))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(CallbackQueryHandler(handle_callback))
     application.add_error_handler(_v52_error_handler)
@@ -781,6 +782,8 @@ def _load_digital_products() -> list[dict]:
 def _load_digital_stock_counts() -> dict[int, int]:
     """Available inventory count per product, so the catalogue reports real stock."""
     with database.get_db() as conn:
+        from goods_service import reclaim_expired_stock
+        reclaim_expired_stock(conn)
         rows = conn.execute(
             "SELECT p.id AS product_id, COUNT(i.id) AS count FROM digital_products p "
             "LEFT JOIN digital_inventory i ON i.product_id=p.id AND i.status='available' "
@@ -925,7 +928,7 @@ def _v52_manual_order(ctx, order_id):
 
     actor_id, bot_id = _v52_confirmation_identity(ctx)
     order = _load_v52_order(order_id)
-    if (order is None or order["status"] != "accepted" or order["purpose"] != "digital_product_buy"
+    if (order is None or order["status"] not in {"accepted","completed"} or order["purpose"] != "digital_product_buy"
             or order["bot_id"] != bot_id or order.get("delivery_type") != "manual_fulfill"):
         raise PermissionError("این سفارش برای تحویل دستی در این بات در دسترس نیست.")
     with database.get_db() as conn:
@@ -948,9 +951,15 @@ def _v52_manual_delivery_page(ctx, persona: str, order_id: str):
     with database.get_db() as conn:
         state = conn.execute("SELECT state FROM goods_fulfillments WHERE order_id=?", (order_id,)).fetchone()
     if state is not None and state[0] in {"ready", "delivered", "exception"}:
+        from goods_fulfillment import delivery_status
+        from ui_v52 import button
+        status = delivery_status(ctx,order_id)
         return render_page(
-            "وضعیت تحویل", "محتوای این سفارش قبلاً ثبت شده است. وضعیت ارسال در صف تحویل پیگیری می‌شود.",
+            "وضعیت تحویل", f"سفارش: {order_id}\nتحویل: {status['fulfillment_state']}\n"
+            f"صف ارسال: {status['outbox_state']}\nشناسه پیام: {status.get('message_id')}",
             persona=persona, parent_callback="v52:shop",
+            rows=[[button("پیش‌نمایش ارسال مجدد",f"v52:goodsresend:{order_id}")]] if status["outbox_state"]
+                  in {"sent","delivery_unknown","delivery_blocked"} else [],
         )
     entry = v52_router.DEFAULT_FSM.peek(ctx, now=now)
     if (entry is not None and entry.state == "goods_manual_secret"
@@ -962,6 +971,8 @@ def _v52_manual_delivery_page(ctx, persona: str, order_id: str):
         if page.kind == "result":
             v52_router.DEFAULT_FSM.clear(ctx)
         return page
+    if entry is not None and entry.state == "goods_manual_secret" and entry.payload.get("order_id") != order_id:
+        raise ValueError("پیش‌نویس سفارش دیگری باز است. ابتدا آن را تعیین تکلیف یا لغو کنید.")
     v52_router.DEFAULT_FSM.set(ctx, "goods_manual_secret", payload={"order_id": order_id},
                               parent_callback="v52:shop", now=now)
     return render_page(
@@ -1754,6 +1765,23 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         await query.answer("این قابلیت هنوز شواهد لازم برای فعال‌سازی را ندارد یا خاموش است.", show_alert=True)
         return True
     user = update.effective_user
+    if data.startswith(("v52:goodsresend:","v52:goodsresendok:")):
+        from goods_fulfillment import resend_delivery
+        from ui_v52 import render_page,render_error,button
+        ctx = _v52_actor_context(update,context,"admin" if role=="super_admin" else "rep",rep)
+        try:
+            _v52_confirmation_identity(ctx)
+            if data.startswith("v52:goodsresendok:"):
+                result=resend_delivery(ctx,nonce=data.split(":",2)[2])
+                page=render_page("ارسال مجدد",f"وضعیت: {result['state']}",persona="admin",parent_callback="v52:shop")
+            else:
+                result=resend_delivery(ctx,order_id=data.split(":",2)[2])
+                page=render_page("پیش‌نمایش ارسال مجدد","همان محتوای ثبت‌شده به خریدار همان سفارش دوباره ارسال شود؟",
+                     persona="admin",parent_callback="v52:shop",rows=[[button("تأیید ارسال مجدد","v52:goodsresendok:"+result["nonce"])]])
+        except (ValueError,PermissionError) as exc:
+            page=render_error(str(exc),persona="admin",parent_callback="v52:shop")
+        await _send_v52_page(query,page)
+        return True
     selected_role = role or "user"
     if selected_role == "rep" and rep is None:
         current_role, current_rep = database.get_user_role(
@@ -2763,6 +2791,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     if product is None:
                         raise ValueError("کالای موردنظر یافت نشد.")
                     product = dict(product)
+                    from goods_service import reclaim_expired_stock
+                    reclaim_expired_stock(conn)
                     count = conn.execute("SELECT COUNT(*) FROM digital_inventory WHERE product_id=? AND status='available'",
                                          (pid,)).fetchone()[0]
                     quote = digital_checkout.make_quote(conn, ctx, product)
@@ -5726,7 +5756,31 @@ def build_panel_wizard_keyboard(panel_id: int, *, reachable: bool = False) -> In
     ])
 
 
+async def handle_goods_document(update, context):
+    from crypto_store import encrypt_secret
+    import goods_ui
+    import json
+    user,chat,message=update.effective_user,update.effective_chat,update.message
+    if (not message or not getattr(message,"document",None) or not chat or chat.type!="private"
+            or not getattr(getattr(context,"bot",None),"id",None)):
+        return False
+    ctx=_v52_actor_context(update,context,"admin")
+    entry=v52_router.DEFAULT_FSM.peek(ctx,now=int(time.time()))
+    if (not message or not getattr(message,"document",None) or not chat or chat.type!="private"
+            or database.is_user_blocked(user.id) or not goods_ui._root(ctx)
+            or entry is None or entry.state!="goods_product_draft" or entry.payload.get("step")!="file"):
+        return False
+    ref=encrypt_secret(json.dumps({"file_telegram_id":message.document.file_id,"file_bot_id":context.bot.id}),
+                       "hstagent/columns/v1")
+    text,rows=goods_ui.build_product_wizard_step(ctx,entry.payload,value={"file_reference":ref})
+    from telegram import InlineKeyboardMarkup
+    await message.reply_text(text,reply_markup=InlineKeyboardMarkup(rows))
+    return True
+
+
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await handle_goods_document(update,context):
+        return
     if not update.message:
         return
 
