@@ -102,21 +102,12 @@ def test_soft_delete_and_manual_tier(tmp_path, monkeypatch):
 
         with pytest.raises(tree.RootApprovalRequired):
             tree.set_actor_tier(non_root_actor, 202, "vip", now=2100)
-        with pytest.raises(ValueError, match="tier_policies"):
-            tree.set_actor_tier(root_actor, 202, "unknown-tier", now=2100)
-        changed = tree.set_actor_tier(root_actor, 202, "vip", now=2200)
-        assert changed == {
-            "rep_id": 202, "previous_tier": "normal", "tier": "vip", "changed": True,
-        }
+        # The legacy writer cannot bypass a private, bot-bound preview.
+        with pytest.raises(PermissionError):
+            tree.set_actor_tier(root_actor, 202, "vip", now=2200)
         with database.get_db() as conn:
-            assert conn.execute(
-                "SELECT tier FROM representatives WHERE id=202"
-            ).fetchone()[0] == "vip"
-            audit = conn.execute(
-                "SELECT action,actor_id FROM audit_logs "
-                "WHERE rep_id=202 AND action='representative_tier_changed'"
-            ).fetchone()
-            assert tuple(audit) == ("representative_tier_changed", 9091)
+            assert conn.execute("SELECT tier FROM representatives WHERE id=202").fetchone()[0] == "normal"
+            assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='representative_tier_changed'").fetchone()[0] == 0
 
         with pytest.raises(tree.RootApprovalRequired):
             tree.soft_delete_rep(non_root_actor, 202, now=2300)

@@ -3056,6 +3056,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 import finance_admin_ui
                 page = finance_admin_ui.apply_plan_kind(
                     ctx, str(params["plan_code"]), str(params["kind"]))
+            elif name == "confirm_tier_assignment":
+                import tier_assignment
+                page = tier_assignment.confirm(ctx,params["nonce"])
+            elif name == "follow_tier_price_link":
+                import tier_admin_ui
+                page = tier_admin_ui.follow_matrix_link(ctx,params["action"],params["nonce"])
             elif name == "tier_price_matrix":
                 import tier_admin_ui
                 page = tier_admin_ui.tier_price_matrix(

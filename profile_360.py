@@ -987,37 +987,7 @@ async def _apply_scoped_tier(update, context, user_id: int, tier_code: str,
     cannot go through it; the tier code is validated against ``tier_policies`` here
     instead, because the picker is not the only way to reach this section.
     """
-    query = update.callback_query
-    rep_row = _rep_row_for(user_id)
-    if not rep_row:
-        await query.answer(
-            "⚠️ این شخص هنوز نماینده نیست؛ ابتدا او را به زیرنمایندگی ارتقاء دهید.",
-            show_alert=True)
-        return True
-    try:
-        with database.get_db() as conn:
-            policy = conn.execute(
-                "SELECT 1 FROM tier_policies WHERE actor_type='rep' AND tier_code=?",
-                (str(tier_code),),
-            ).fetchone()
-            if policy is None:
-                await query.answer("⚠️ این سطح تعرفه برای نمایندگان تعریف نشده است.",
-                                   show_alert=True)
-                return True
-            conn.execute("UPDATE representatives SET tier=? WHERE id=?",
-                         (str(tier_code), int(rep_row["id"])))
-            conn.commit()
-    except Exception:
-        logger.exception("Scoped tier change failed for %s", user_id)
-        await query.answer("❌ تغییر سطح ناموفق بود.", show_alert=True)
-        return True
-    title = _tier_title("rep", str(tier_code))
-    await query.answer(f"✅ سطح زیرنماینده به «{title}» تغییر یافت.", show_alert=True)
-    text, rows = build_profile_page(user_id, origin=origin, ref=ref,
-                                    allow_management=False, viewer_rep_id=viewer_rep_id)
-    await message_edit.render_page(
-        query, text=text, parse_mode=ParseMode.MARKDOWN,
-        reply_markup=InlineKeyboardMarkup(rows))
+    await update.callback_query.answer("تغییر سطح نماینده فقط با تأیید خصوصی مدیر کل مجاز است.", show_alert=True)
     return True
 
 
@@ -1351,6 +1321,16 @@ async def _begin_note_input(update, context, user_id: int, origin: str, ref: str
 async def _apply_tier(update, context, user_id: int, tier_code: str, origin: str, ref: str) -> bool:
     query = update.callback_query
     rep_row = _rep_row_for(user_id)
+    if rep_row:
+        import tier_assignment
+        ctx = {"actor_tg_id":update.effective_user.id,"bot_id":context.bot.id,
+               "chat_type":update.effective_chat.type,"chat_id":update.effective_chat.id}
+        try:
+            page=tier_assignment.preview(ctx,int(rep_row['id']),tier_code)
+            await message_edit.render_page(query,text=page.text,parse_mode='HTML',reply_markup=page.reply_markup)
+        except (ValueError,PermissionError) as exc:
+            await query.answer(str(exc),show_alert=True)
+        return True
     try:
         with database.get_db() as conn:
             if rep_row:

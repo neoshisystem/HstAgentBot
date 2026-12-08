@@ -429,7 +429,7 @@ def parse_int(value: Any, label: str, *, minimum: int = 0, maximum: int | None =
 
 def parse_percent_bps(value: Any, label: str) -> int:
     """Convert an operator-typed percentage (``2.5``) into basis points (``250``)."""
-    text = str(value if value is not None else "").strip()
+    text = str(value if value is not None else "").strip().replace("٫", ".").replace(",", ".")
     if not text:
         raise TierServiceError(f"{label} نمی‌تواند خالی باشد.")
     try:
@@ -706,6 +706,8 @@ def clear_tier_plan_price(
     """Remove one fixed tier price, returning the plan to the discount ladder."""
     actor, code = _require_tier(conn, actor_type, tier_code)
     plan = str(plan_code or "").strip()
+    if conn.execute("SELECT 1 FROM pricing_plans WHERE plan_code=?", (plan,)).fetchone() is None:
+        raise TierServiceError("تعرفهٔ موردنظر یافت نشد.")
     cursor = conn.execute(
         "DELETE FROM tier_plan_prices WHERE tier_key=? AND role_scope=? AND plan_code=?",
         (code, actor, plan),

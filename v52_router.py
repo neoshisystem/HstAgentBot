@@ -236,6 +236,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:pp:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):([1-9][0-9]{0,17})$"), "toggle_plan_panel", "root", lambda m: {"plan_code": m[1], "panel_id": int(m[2])}),
     (re.compile(r"^v52:pa:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):(end_user|rep)$"), "toggle_plan_audience", "root", lambda m: {"plan_code": m[1], "audience": m[2]}),
     (re.compile(r"^v52:pk:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):(fixed|unlimited|custom)$"), "set_plan_kind", "root", lambda m: {"plan_code": m[1], "kind": m[2]}),
+    (re.compile(r"^v52:tassign:([A-Za-z0-9_-]{24})$"), "confirm_tier_assignment", "root DM", lambda m: {"nonce":m[1]}),
+    (re.compile(r"^v52:tpl:(edit|clear):([A-Za-z0-9_-]{24})$"), "follow_tier_price_link", "root DM", lambda m: {"action":m[1],"nonce":m[2]}),
     # --- S57: tier-specific plan price matrix ------------------------------- #
     (re.compile(r"^v52:tierprices:(rep|end_user):([a-z][a-z0-9_]{1,29})$"), "tier_price_matrix", "root", lambda m: {"actor_type": m[1], "code": m[2]}),
     (re.compile(r"^v52:tierprice:(rep|end_user):([a-z][a-z0-9_]{1,29}):([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "begin_tier_plan_price", "root DM", lambda m: {"actor_type": m[1], "code": m[2], "plan_code": m[3]}),

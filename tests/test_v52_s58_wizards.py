@@ -116,7 +116,10 @@ def test_tier_wizard_previews_then_creates_only_on_confirm(wizard_env):
     assert _choose_and_text(state, "v52:wz:pick:0:0")[0] == "step"
     assert ui_v52.wizard_apply_text(state, "کاربر الماس")[0] == "step"
     state["values"]["tier_code"] = "diamond_user"
-    assert _choose_and_text(state, "v52:wz:pick:2:2")[0] == "preview"
+    assert _choose_and_text(state, "v52:wz:pick:2:2")[0] == "step"
+    for value in ("0", "0", "1", "0", "0"):
+        outcome = ui_v52.wizard_apply_text(state, value)
+    assert outcome[0] == "preview"
     preview = ui_v52.render_wizard_preview(state)
     assert "پیش‌نمایش" in preview.text
     assert "الماس" in preview.text

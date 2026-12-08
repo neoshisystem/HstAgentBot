@@ -605,37 +605,8 @@ def soft_delete_rep(ctx, rep_id: int, *, now: int | None = None, conn=None) -> d
         return result
 
 
-def set_actor_tier(ctx, rep_id: int, tier_code: str, *, now: int | None = None) -> dict:
-    """Set an existing representative tier after root approval and audit the change."""
-    actor = _actor(ctx)
-    _require_root(actor)
-    exact_id = _positive_id(rep_id, "rep_id")
-    code = str(tier_code).strip().lower()
-    timestamp = _timestamp(now)
-
-    with database.get_db() as conn:
-        with _atomic(conn):
-            rep = _rep_row(conn, exact_id)
-            if rep is None or str(rep["rep_code"]) == "root_admin_rep":
-                raise TreeValidationError("representative does not exist or is not tier-manageable")
-            if not bool(rep["is_active"]) or rep["deleted_at"] is not None:
-                raise TreeValidationError("deleted or inactive representatives cannot change tier")
-            policy = conn.execute(
-                "SELECT 1 FROM tier_policies WHERE actor_type='rep' AND tier_code=?",
-                (code,),
-            ).fetchone()
-            if policy is None:
-                raise ValueError("tier_code is not present in tier_policies for representatives")
-            previous = str(rep["tier"])
-            if previous != code:
-                conn.execute("UPDATE representatives SET tier=? WHERE id=?", (code, exact_id))
-                _audit(
-                    conn, exact_id, actor["id"], "representative_tier_changed",
-                    {"from": previous, "to": code, "changed_at": timestamp},
-                )
-            return {
-                "rep_id": exact_id,
-                "previous_tier": previous,
-                "tier": code,
-                "changed": previous != code,
-            }
+def set_actor_tier(ctx, rep_id: int, tier_code: str, *, now: int | None = None):
+    """Legacy entry now previews only; assignment requires the bound confirmation."""
+    _require_root(_actor(ctx))
+    from tier_assignment import preview
+    return preview(ctx, _positive_id(rep_id, "rep_id"), str(tier_code).strip().lower(), now=now)
