@@ -72,6 +72,12 @@ The X-UI and backup helpers are server-side integrations and are not included in
 
 Set `SUB_DOMAIN`, `SUB_PORT` and `SUB_PATH` to the public subscription endpoint. The application does not invent a default public subscription domain.
 
+## Receipt file comparison (E002)
+
+The previous receipt review compared Telegram file IDs and could block an approval on an ID match. Receipt review now uses SHA-256 of the photo bytes downloaded by the submitting bot. An exact match is advisory. Reviewers check the destination account before deciding, even when the file has no visible match.
+
+The current limits in `receipt_file_evidence.py` for the next ENV review are 20 MiB per photo, 8 seconds for the complete Telegram lookup and download, and 5 history entries after permission filtering.
+
 ## Validation and operation recovery
 
 Run the automated checks locally with:

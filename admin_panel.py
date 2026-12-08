@@ -2986,72 +2986,36 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         context.user_data.pop("admin_state",None)
         return True
 
-    elif action == "receipt_amount_resolution":
-        try:
-            import receipt_review
-            amount_text, evidence = text.strip().split(maxsplit=1)
-            amount = int(amount_text.replace(",", ""))
-            if amount <= 0 or not 8 <= len(evidence) <= 200:
-                raise ValueError("مبلغ مثبت و شناسهٔ مدرک بین ۸ تا ۲۰۰ نویسه لازم است.")
-            nonce = receipt_review.preview(
-                int(admin_state["receipt_id"]), update.effective_user.id, context.bot.id,
-                "approve", verified_amount=amount, bank_evidence=evidence,
-            )
-            await update.message.reply_text(
-                f"مبلغ بانکی {amount:,} تومان. تصمیم را تأیید کنید.",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تأیید مدرک بانکی", callback_data="rreview:"+nonce["nonce"])]]),
-            )
-            context.user_data.pop("admin_state", None)
-        except Exception as error:
-            return await _reply_fsm_validation_error(update, context, admin_state, f"ثبت مدرک انجام نشد: {error}")
-        return True
+    elif action in {"receipt_amount_resolution", "receipt_reject_reason"}:
+        import receipt_review
 
-    elif action == "receipt_reject_reason":
-        from rep_bot import build_actor_navigation_keyboard
-        receipt_id = admin_state.get("receipt_id")
-        reason = text.strip()
-        if not reason or len(reason) > 500:
-            return await _reply_fsm_validation_error(
-                update, context, admin_state,
-                "دلیل رد باید بین ۱ تا ۵۰۰ نویسه باشد.")
         try:
-            rcp = database.reject_payment_receipt(receipt_id, update.effective_user.id, reason)
-        except Exception as exc:
-            return await _reply_fsm_validation_error(
-                update, context, admin_state,
-                f"خطا در رد فیش: {exc}")
-        if rcp.get("status") != "rejected":
+            actor, bot = update.effective_user.id, context.bot.id
+            if (admin_state.get("review_actor_id"), admin_state.get("review_bot_id")) != (actor, bot):
+                raise PermissionError("فرم بررسی رسید را دوباره در همین بات باز کنید.")
+            if action == "receipt_amount_resolution":
+                amount_text, evidence = text.strip().split(maxsplit=1)
+                amount = int(amount_text.replace(",", ""))
+                if amount <= 0 or not 8 <= len(evidence) <= 200:
+                    raise ValueError("مبلغ مثبت و شناسهٔ مدرک بین ۸ تا ۲۰۰ نویسه لازم است.")
+                draft = receipt_review.preview(
+                    int(admin_state["receipt_id"]), actor, bot, "approve",
+                    verified_amount=amount, bank_evidence=evidence,
+                )
+                header = f"مبلغ بانکی {amount:,} تومان. تصمیم را تأیید کنید."
+                label = "تأیید مدرک بانکی"
+            else:
+                draft = receipt_review.preview(int(admin_state["receipt_id"]), actor, bot, "reject", reason=text)
+                header = "پس از بررسی حساب مقصد، رد رسید را تأیید کنید."
+                label = "تأیید رد رسید"
             await update.message.reply_text(
-                f"⚠️ فیش قبلاً بررسی شده است؛ وضعیت فعلی: {rcp.get('status', 'نامشخص')}")
-            context.user_data.pop("admin_state", None)
-            return True
-        from rep_bot import _settle_receipt_message
-        # Simulate callback query for _settle_receipt_message
-        from types import SimpleNamespace
-        fake_query = SimpleNamespace(
-            message=update.message,
-            answer=lambda *a, **kw: None,
-            data=f"admin_reject_rcp_{receipt_id}",
-        )
-        await _settle_receipt_message(fake_query, rcp, "rejected", update.effective_user)
-        notify_txt = (
-            f"⚠️ **رد فیش پرداختی:**\n\n"
-            f"• کد رهگیری: `{rcp['tracking_code']}`\n"
-            f"• مبلغ: **{int(rcp['amount_toman']):,} تومان**\n"
-            f"• وضعیت: **رد شد** (علت: {reason})"
-        )
-        try:
-            await context.bot.send_message(
-                chat_id=rcp["user_id"], text=notify_txt, parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_actor_navigation_keyboard(
-                    "rep" if rcp["role"] == "rep" else "end_user"),
+                header + "\n" + receipt_review.warning_lines(draft["matches"]),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    label, callback_data=receipt_review.CONFIRM + draft["nonce"])]]),
             )
-        except Exception as e:
-            logger.warning("Failed to notify user of receipt rejection: %s", e)
-        context.user_data.pop("admin_state", None)
-        await update.message.reply_text(
-            f"✅ فیش {rcp.get('tracking_code', '?')} با موفقیت رد شد.\n"
-            f"علت ثبت‌شده: {reason}")
+            context.user_data.pop("admin_state", None)
+        except (ValueError, PermissionError) as error:
+            return await _reply_fsm_validation_error(update, context, admin_state, f"ثبت بررسی انجام نشد: {error}")
         return True
 
     return False

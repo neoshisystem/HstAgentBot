@@ -481,38 +481,54 @@ def test_promotion_refuses_a_person_who_is_already_a_representative(monkeypatch)
 # 7. The receipt approve handler redraws the caption (BUG-FIN-005 end to end)
 # --------------------------------------------------------------------------
 
-def test_approve_handler_rewrites_the_photo_caption(monkeypatch):
-    receipt = {
-        "id": 42, "tracking_code": "RCP-51064524", "role": "end_user",
-        "user_id": 8537282592, "amount_toman": 450000, "receipt_note": "n",
-        "created_at": "2026-11-15 20:00:00", "status": "approved",
-    }
-    monkeypatch.setattr(database, "approve_payment_receipt",
-                        lambda *_a, **_k: dict(receipt))
-    monkeypatch.setattr(database, "get_payment_receipt", lambda *_a, **_k: dict(receipt))
-    monkeypatch.setattr(rep_bot, "_base_role_of", lambda *_a, **_k: ("super_admin", None))
-    monkeypatch.setattr(rep_bot, "_may_use_admin_callback_in_group",
-                        lambda *_a, **_k: True)
+def test_approve_handler_rewrites_the_photo_caption(tmp_path, monkeypatch):
+    import receipt_cards
+
+    group, thread = -1004377897090, 7
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "receipt-caption.sqlite3")
+    monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", ROOT_TG_ID)
+    monkeypatch.setattr(rep_bot, "ADMIN_TELEGRAM_ID", ROOT_TG_ID)
+    monkeypatch.setattr("forum_manager.resolve_topic_destination", lambda *a, **kw: (group, thread))
+    database.init_db()
 
     bot = FakeBot()
-    photo = FakeMessage(photo=True, caption=finance_manager.format_admin_receipt_card(
-        {**receipt, "status": "pending"}), chat_id=-1004377897090, thread_id=7)
-    query = FakeQuery(photo, bot, data="admin_approve_rcp_42")
-    update = SimpleNamespace(
-        callback_query=query,
-        effective_user=SimpleNamespace(id=ROOT_TG_ID, full_name="Root Admin"),
-        effective_chat=SimpleNamespace(id=-1004377897090, type="supergroup"),
-        effective_message=SimpleNamespace(message_thread_id=7),
+    bot.id = 9001
+    receipt = database.submit_payment_receipt(
+        801, "end_user", 450000, "fixture-photo", source_bot_id=bot.id,
     )
-    monkeypatch.setattr(rep_bot.database, "is_user_blocked", lambda _uid: False)
-    monkeypatch.setattr(rep_bot, "_persona_aware_role",
-                        lambda *_a, **_k: ("super_admin", None))
-    monkeypatch.setattr(rep_bot, "build_actor_navigation_keyboard", lambda *_a, **_k: None)
-    monkeypatch.setattr(rep_bot, "_reset_all_conversation_states", lambda *_a, **_k: None)
-    monkeypatch.setattr(rep_bot, "_bot_id_of", lambda *_a, **_k: 1)
+    photo = FakeMessage(photo=True, caption=finance_manager.format_admin_receipt_card(receipt),
+                        chat_id=group, thread_id=thread)
+    query = FakeQuery(photo, bot, data=f"admin_approve_rcp_{receipt['id']}")
+    receipt_cards.track(bot, receipt["id"], photo, is_photo=True)
 
-    asyncio.run(rep_bot.handle_callback(update, SimpleNamespace(user_data={}, bot=bot)))
+    async def edit_caption(*, chat_id, message_id, caption, **kwargs):
+        assert (chat_id, message_id) == (group, photo.message_id)
+        await query.edit_message_caption(caption, **kwargs)
+
+    bot.edit_message_caption = edit_caption
+    actor = SimpleNamespace(id=ROOT_TG_ID, full_name="Root Admin")
+    update = SimpleNamespace(
+        callback_query=query, effective_user=actor,
+        effective_chat=SimpleNamespace(id=group, type="supergroup"),
+        effective_message=SimpleNamespace(message_thread_id=thread),
+    )
+    context = SimpleNamespace(user_data={}, bot=bot)
+    asyncio.run(rep_bot.handle_callback(update, context))
+
+    assert not query.caption_edits
+    assert database.get_payment_receipt(receipt["id"])["status"] == "pending"
+    private = bot.sent[-1]
+    assert private["chat_id"] == ROOT_TG_ID
+    callback = private["reply_markup"].inline_keyboard[0][0].callback_data
+    private_query = FakeQuery(FakeMessage(chat_id=ROOT_TG_ID), bot, data=callback)
+    private_update = SimpleNamespace(
+        callback_query=private_query, effective_user=actor,
+        effective_chat=SimpleNamespace(id=ROOT_TG_ID, type="private"),
+        effective_message=private_query.message,
+    )
+    asyncio.run(rep_bot.handle_callback(private_update, context))
 
     assert query.caption_edits, "the caption was never rewritten"
     assert "✅ تایید شده" in query.caption_edits[0][0]
     assert "⏳ در انتظار بررسی" not in query.caption_edits[0][0]
+    assert database.get_user_wallet_balance(receipt["user_id"]) == receipt["amount_toman"]

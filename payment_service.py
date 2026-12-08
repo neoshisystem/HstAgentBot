@@ -341,6 +341,7 @@ def submit_receipt(
     receipt_photo_id: str,
     now: int,
     media_group_id: str | None = None,
+    photo_fingerprint: bytes | None = None,
 ) -> dict:
     """Insert one receipt for one active attempt with cross-bot cooldown under a write lock."""
     actor_tg_id = _positive(actor_tg_id, "actor_tg_id")
@@ -431,6 +432,10 @@ def submit_receipt(
             ),
         )
         receipt_id = int(cur.lastrowid)
+        if photo_fingerprint is not None:
+            from receipt_file_evidence import remember
+            remember(conn, receipt_id=receipt_id, bot_id=bot_id, fingerprint=photo_fingerprint,
+                     merchant_key=review_merchant(conn, attempt[1], str(attempt[13])))
         conn.execute(
             "UPDATE payment_attempts SET state='submitted' "
             "WHERE attempt_id=? AND state='pending'",
@@ -492,17 +497,30 @@ def submit_receipt(
 def _reviewer_authorized(
     conn: sqlite3.Connection, *, reviewer_tg_id: int, merchant_key: str,
 ) -> bool:
+    import config
+    from telegram_identity import retired
+
+    if retired(conn, reviewer_tg_id):
+        return False
     row = conn.execute(
         "SELECT role,rep_id,is_blocked FROM bot_users WHERE telegram_id=?",
         (reviewer_tg_id,),
     ).fetchone()
-    if row is None or bool(row[2]):
+    if row is not None and bool(row[2]):
+        return False
+    if reviewer_tg_id == config.ADMIN_TELEGRAM_ID:
+        return True
+    if row is None:
         return False
     role = str(row[0]).strip().lower()
     if role in {"admin", "super_admin"}:
         return True
     match = re.fullmatch(r"rep:([1-9][0-9]*)", merchant_key)
-    return role == "rep" and match is not None and row[1] is not None and int(row[1]) == int(match.group(1))
+    return (role == "rep" and match is not None and row[1] is not None
+            and int(row[1]) == int(match.group(1)) and conn.execute(
+                "SELECT 1 FROM representatives WHERE id=? AND telegram_id=? AND is_active=1 AND deleted_at IS NULL",
+                (int(row[1]), reviewer_tg_id),
+            ).fetchone() is not None)
 
 
 def _consume_nonce(
@@ -1091,15 +1109,6 @@ __all__.append("handle_additional_received_payment")
 def _review_with_audit(conn, action, **kwargs):
     import database
     with _atomic(conn):
-        if action == "approve":
-            duplicate = conn.execute(
-                "SELECT other.id FROM payment_receipts current JOIN payment_receipts other "
-                "ON other.receipt_photo_id=current.receipt_photo_id AND other.bot_id=current.bot_id "
-                "WHERE current.id=? AND other.id<>current.id AND other.status='approved' LIMIT 1",
-                (kwargs["receipt_id"],),
-            ).fetchone()
-            if duplicate:
-                raise ReviewConflict("an approved receipt has this image; bank evidence review is required")
         handler = {"approve": _approve_order_receipt, "reject": _reject_order_receipt}[action]
         result = handler(conn, **kwargs)
         receipt = conn.execute("SELECT * FROM payment_receipts WHERE id=?", (kwargs["receipt_id"],)).fetchone()

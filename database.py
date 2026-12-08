@@ -498,6 +498,28 @@ def init_db():
         )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_receipts_status ON payment_receipts(status)")
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS receipt_file_fingerprints (
+            receipt_id INTEGER PRIMARY KEY REFERENCES payment_receipts(id) ON DELETE CASCADE,
+            source_bot_id INTEGER NOT NULL CHECK(source_bot_id>0),
+            merchant_key TEXT NOT NULL,
+            sha256 BLOB NOT NULL CHECK(typeof(sha256)='blob' AND length(sha256)=32)
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_receipt_file_fingerprints_hash "
+                    "ON receipt_file_fingerprints(sha256,receipt_id)")
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS legacy_receipt_confirmations (
+            nonce TEXT PRIMARY KEY,
+            receipt_id INTEGER NOT NULL REFERENCES payment_receipts(id) ON DELETE CASCADE,
+            actor_tg_id INTEGER NOT NULL,
+            bot_id INTEGER NOT NULL,
+            action TEXT NOT NULL CHECK(action IN ('approve','reject')),
+            reason TEXT,
+            expires_at INTEGER NOT NULL,
+            consumed_at INTEGER
+        )
+        """)
 
         # Durable delivery state for each submitted receipt's admin notification.
         cur.execute("""
@@ -5549,6 +5571,7 @@ def submit_payment_receipt(
     sender_name: str = "",
     sender_username: str = "",
     source_bot_id: int | None = None,
+    photo_fingerprint: bytes | None = None,
 ) -> dict:
     """Persist a submitted receipt and its admin notification in one SQLite transaction.
 
@@ -5636,7 +5659,7 @@ def submit_payment_receipt(
         if not stored or stored["status"] != "pending" or not stored["receipt_photo_id"]:
             raise RuntimeError("Submitted receipt could not be verified after persistence")
 
-        _insert_receipt_notification_outbox_cur(
+        route = _insert_receipt_notification_outbox_cur(
             cur,
             receipt_id=receipt_id,
             recipient_chat_id=recipient_chat_id,
@@ -5645,6 +5668,11 @@ def submit_payment_receipt(
             sender_username=sender_username,
             source_bot_id=source_bot_id,
         )
+        if photo_fingerprint is not None and source_bot_id is not None and route["source_bot_id"] == source_bot_id:
+            from receipt_file_evidence import remember
+            # Legacy deposits and settlements both display the global bank card.
+            remember(cur, receipt_id=receipt_id, bot_id=source_bot_id,
+                     merchant_key="root", fingerprint=photo_fingerprint)
         return dict(stored)
 
 
@@ -5871,6 +5899,73 @@ def _approve_order_linked_receipt(receipt, admin_tg_id, admin_name, *, nonce, no
         return response
 
 
+def _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, *, action, reason=None):
+    """Apply a legacy decision inside the caller's locked review transaction."""
+    cur = conn.cursor()
+    if receipt.get("order_id"):
+        raise ValueError("An order receipt cannot use the legacy decision writer")
+    if receipt["status"] != "pending":
+        return receipt
+    if action == "reject":
+        cur.execute(
+            "UPDATE payment_receipts SET status='rejected',rejection_reason=?,reviewed_by=?,"
+            "reviewed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'",
+            (reason, admin_tg_id, receipt["id"]),
+        )
+        _insert_audit(
+            cur, receipt.get("rep_id"), receipt["tracking_code"], "", "payment_receipt_rejected",
+            admin_tg_id, admin_name, {"receipt_id": receipt["id"], "reason": reason}, "rejected",
+        )
+        return dict(_receipt_row(cur, receipt["id"]))
+    if action != "approve":
+        raise ValueError("Unsupported legacy receipt decision")
+    amount = int(receipt["amount_toman"])
+    if amount <= 0:
+        raise ValueError("Receipt has an invalid amount")
+    receipt_columns = {
+        column[1] for column in cur.execute("PRAGMA table_info(payment_receipts)")
+    }
+    invoice_guard = " AND order_id IS NULL" if "order_id" in receipt_columns else ""
+    changed = cur.execute(
+        "UPDATE payment_receipts "
+        "SET status='approved',reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP "
+        "WHERE id=? AND status='pending'" + invoice_guard,
+        (int(admin_tg_id), int(receipt["id"])),
+    )
+    if changed.rowcount != 1:
+        latest = _receipt_row(cur, receipt["id"])
+        return dict(latest) if latest else receipt
+    if receipt["role"] == "rep":
+        if receipt.get("rep_id") is None:
+            raise ValueError("Representative receipt has no representative account")
+        _record_rep_ledger_entry(
+            cur, receipt["rep_id"], "", "", "", "credit", amount,
+            f"تسویه فیش کارت‌به‌کارت {receipt['tracking_code']}",
+            int(admin_tg_id), admin_name,
+        )
+    elif receipt["role"] == "end_user":
+        _credit_user_wallet(
+            cur, receipt["user_id"], amount,
+            f"شارژ کیف پول با فیش {receipt['tracking_code']}",
+            int(admin_tg_id), admin_name,
+        )
+    else:
+        raise ValueError("Receipt role is invalid")
+    _insert_audit(
+        cur, receipt.get("rep_id"), receipt.get("tracking_code"), "",
+        "payment_receipt_approved", int(admin_tg_id), admin_name or "Admin",
+        {
+            "receipt_id": int(receipt["id"]),
+            "tracking_code": str(receipt["tracking_code"]),
+            "amount_toman": amount,
+            "role": str(receipt["role"]),
+        },
+        "approved",
+    )
+    updated = _receipt_row(cur, receipt["id"])
+    return dict(updated)
+
+
 def approve_payment_receipt(
     receipt_id_or_code, admin_tg_id: int, admin_name: str = "Admin",
     *, nonce: str | None = None, now: int | None = None,
@@ -5898,53 +5993,7 @@ def approve_payment_receipt(
         if receipt.get("order_id"):
             conn.rollback()
         else:
-            if receipt["status"] != "pending":
-                return receipt
-            amount = int(receipt["amount_toman"])
-            if amount <= 0:
-                raise ValueError("Receipt has an invalid amount")
-            receipt_columns = {
-                column[1] for column in cur.execute("PRAGMA table_info(payment_receipts)")
-            }
-            invoice_guard = " AND order_id IS NULL" if "order_id" in receipt_columns else ""
-            changed = cur.execute(
-                "UPDATE payment_receipts "
-                "SET status='approved',reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP "
-                "WHERE id=? AND status='pending'" + invoice_guard,
-                (int(admin_tg_id), int(receipt["id"])),
-            )
-            if changed.rowcount != 1:
-                latest = _receipt_row(cur, receipt["id"])
-                return dict(latest) if latest else receipt
-            if receipt["role"] == "rep":
-                if receipt.get("rep_id") is None:
-                    raise ValueError("Representative receipt has no representative account")
-                _record_rep_ledger_entry(
-                    cur, receipt["rep_id"], "", "", "", "credit", amount,
-                    f"تسویه فیش کارت‌به‌کارت {receipt['tracking_code']}",
-                    int(admin_tg_id), admin_name,
-                )
-            elif receipt["role"] == "end_user":
-                _credit_user_wallet(
-                    cur, receipt["user_id"], amount,
-                    f"شارژ کیف پول با فیش {receipt['tracking_code']}",
-                    int(admin_tg_id), admin_name,
-                )
-            else:
-                raise ValueError("Receipt role is invalid")
-            _insert_audit(
-                cur, receipt.get("rep_id"), receipt.get("tracking_code"), "",
-                "payment_receipt_approved", int(admin_tg_id), admin_name or "Admin",
-                {
-                    "receipt_id": int(receipt["id"]),
-                    "tracking_code": str(receipt["tracking_code"]),
-                    "amount_toman": amount,
-                    "role": str(receipt["role"]),
-                },
-                "approved",
-            )
-            updated = _receipt_row(cur, receipt["id"])
-            return dict(updated)
+            return _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, action="approve")
 
     # The receipt was linked while this call waited for the SQLite write lock.
     with get_db() as conn:
@@ -6010,23 +6059,13 @@ def reject_payment_receipt(receipt_id_or_code, admin_tg_id: int, reason: str = "
             )
             return dict(conn.execute("SELECT * FROM payment_receipts WHERE id=?", (receipt["id"],)).fetchone())
     with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        if isinstance(receipt_id_or_code, int) or str(receipt_id_or_code).isdigit():
-            row = cur.execute("SELECT * FROM payment_receipts WHERE id = ?", (int(receipt_id_or_code),)).fetchone()
-        else:
-            row = cur.execute("SELECT * FROM payment_receipts WHERE tracking_code = ?", (str(receipt_id_or_code),)).fetchone()
-        if not row:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _receipt_row(conn.cursor(), receipt_id_or_code)
+        if row is None:
             raise ValueError("Receipt not found")
-        if row["status"] != "pending":
-            return dict(row)
-        cur.execute("""
-            UPDATE payment_receipts
-            SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND status = 'pending'
-        """, (reason, admin_tg_id, row["id"]))
-        latest = cur.execute("SELECT * FROM payment_receipts WHERE id = ?", (row["id"],)).fetchone()
-        return dict(latest) if latest else dict(row)
+        return _review_legacy_receipt(conn, dict(row), admin_tg_id, "Receipt reviewer",
+                                      action="reject", reason=reason)
+
 def get_rep_credit_limit(rep_id: int) -> int:
     with get_db() as conn:
         cur = conn.cursor()

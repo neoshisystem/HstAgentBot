@@ -919,39 +919,6 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
     )
 
 
-def _v52_receipt_review_page(ctx, persona: str, receipt_id: str):
-    """Render the receipt/attempt/order preview for a reviewer or the payer."""
-    import checkout_ui
-    import payment_service
-    from ui_v52 import render_error
-    with database.get_db() as conn:
-        receipt = conn.execute(
-            "SELECT id,order_id,payment_attempt_id FROM payment_receipts "
-            "WHERE CAST(id AS TEXT)=? OR tracking_code=?", (str(receipt_id), str(receipt_id))
-        ).fetchone()
-        if receipt is None or not receipt["payment_attempt_id"]:
-            return render_error("رسید موردنظر یافت نشد.", persona=persona, parent_callback="v52:shop")
-        attempt_row = conn.execute(
-            "SELECT attempt_id,order_id,assigned_card_id,state,evidence_cipher,created_at "
-            "FROM payment_attempts WHERE attempt_id=?", (str(receipt["payment_attempt_id"]),)
-        ).fetchone()
-        if attempt_row is None:
-            return render_error("درخواست پرداخت این رسید یافت نشد.", persona=persona,
-                                parent_callback="v52:shop")
-        attempt = payment_service._open_attempt_result(conn, attempt_row)
-        order_row = conn.execute(
-            "SELECT order_id,actor_tg_id,bot_id,merchant_key,purpose,payment_rail,amount_toman,"
-            "status,received_toman,created_at,expires_at,revision FROM payment_orders WHERE order_id=?",
-            (str(attempt_row["order_id"]),)).fetchone()
-    if order_row is None:
-        return render_error("سفارش این رسید یافت نشد.", persona=persona, parent_callback="v52:shop")
-    order = {"order_id": str(order_row[0]), "actor_tg_id": int(order_row[1]), "bot_id": int(order_row[2]),
-             "merchant_key": str(order_row[3]), "purpose": str(order_row[4]), "payment_rail": str(order_row[5]),
-             "amount_toman": int(order_row[6]), "status": str(order_row[7]), "received_toman": int(order_row[8]),
-             "created_at": int(order_row[9]), "expires_at": int(order_row[10]), "revision": int(order_row[11])}
-    return checkout_ui.preview_receipt(ctx, attempt, order=order)
-
-
 def _v52_manual_order(ctx, order_id):
     from payment_service import _reviewer_authorized
     from quote_service import _bot_context
@@ -2935,7 +2902,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         persona=persona, parent_callback=f"v52:addon:{aid}", page_kind="form",
                     )
             elif name == "preview_receipt":
-                page = _v52_receipt_review_page(ctx, persona, str(params.get("receipt_id") or ""))
+                import receipt_review
+                prefix = receipt_review.APPROVE if params["decision"] == "approve" else receipt_review.REJECT
+                await _handle_receipt_review_callback(update, context, prefix + params["receipt_id"])
+                return True
             elif name == "prepare_manual_delivery":
                 if _v52_feature_is_blocked(context, "digital"):
                     raise ValueError("تحویل کالا در حال حاضر آماده نیست.")
@@ -3222,11 +3192,14 @@ async def _submit_v52_order_receipt(update, context, role):
         return True
     try:
         import payment_service
+        from receipt_file_evidence import fingerprint_photo
+        photo = message.photo[-1]
+        fingerprint = None if message.media_group_id else await fingerprint_photo(context.bot, photo)
         with database.get_db() as conn:
             result = payment_service.submit_receipt(conn, attempt_id=str(attempt_id),
                 actor_tg_id=int(user.id), bot_id=int(context.bot.id), amount_toman=int(amount),
-                receipt_photo_id=str(message.photo[-1].file_id), now=int(time.time()),
-                media_group_id=message.media_group_id)
+                receipt_photo_id=str(photo.file_id), now=int(time.time()),
+                media_group_id=message.media_group_id, photo_fingerprint=fingerprint)
     except Exception:
         logger.exception("Order-bound v5.2 receipt submission failed")
         await message.reply_text(
@@ -5837,6 +5810,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     admin_dm_top = database.get_setting("admin_dm_topic_id", default=ADMIN_DM_LOGS_TOPIC_ID, cast_type=int)
     try:
         # Receipt submission and durable admin-notification enqueue share one DB transaction.
+        from receipt_file_evidence import fingerprint_photo
+        fingerprint = await fingerprint_photo(context.bot, update.message.photo[-1])
         receipt = database.submit_payment_receipt(
             user_id=user.id,
             role=dep_role,
@@ -5850,6 +5825,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sender_name=user.full_name or "",
             sender_username=user.username or "",
             source_bot_id=int(context.bot.id),
+            photo_fingerprint=fingerprint,
         )
         tr_code = receipt["tracking_code"]
     except PermissionError:
@@ -5997,7 +5973,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # A scoped representative's own 360-profile note form is the one admin form
     # action they may complete, and it is recognised by its explicit marker.
     if chat.type == "private" and (role == "super_admin"
-                                   or _p360_scoped_note_pending(context)):
+                                   or _p360_scoped_note_pending(context)
+                                   or (context.user_data.get("admin_state") or {}).get("action")
+                                   in {"receipt_amount_resolution", "receipt_reject_reason"}):
         if await admin_panel.process_admin_text_input(update, context):
             return
 
@@ -6565,12 +6543,36 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- Interactive Callback Handler ---
 
+async def _handle_receipt_review_callback(update, context, data):
+    import receipt_review
+
+    query, user, chat = update.callback_query, update.effective_user, update.effective_chat
+    thread_id = update.effective_message.message_thread_id if update.effective_message else None
+    in_topic = not chat or chat.type != "private"
+    if in_topic and not _may_use_admin_callback_in_group(user, chat, thread_id, data):
+        await query.answer("⛔️ بررسی رسید فقط در گفت‌وگوی خصوصی بات یا تاپیک مالی مجاز است.", show_alert=True)
+        return
+    try:
+        await receipt_review.handle_callback(query, user, context.bot, context, in_topic=in_topic, data=data)
+    except (PermissionError, ValueError):
+        await query.answer("بررسی رسید در محدودهٔ دسترسی این بات و کاربر نیست.", show_alert=True)
+    except Exception:
+        logger.exception("Receipt callback failed")
+        await query.answer("بررسی رسید انجام نشد. دوباره تلاش کنید.", show_alert=True)
+
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user = update.effective_user
     chat = update.effective_chat
     thread_id = update.effective_message.message_thread_id if update.effective_message else None
-    
+
+    import receipt_review
+    data = str(query.data or "")
+    if data.startswith(receipt_review.CALLBACKS):
+        await _handle_receipt_review_callback(update, context, data)
+        return
+
     role, rep = _persona_aware_role(user, chat, thread_id)
     if role == "unauthorized_group":
         await query.answer("⛔️ دسترسی غیرمجاز در این تاپیک.", show_alert=True)
@@ -6619,11 +6621,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # from an otherwise authorized group topic.
     admin_callback = (
         data.startswith("admin:")
-        or data.startswith("admin_approve_rcp_")
-        or data.startswith("admin_reject_rcp_")
-        or data.startswith("admin_detail_rcp_")
-        or data.startswith("admin_resolve_rcp_")
-        or data.startswith("rreview:")
     )
     if (admin_callback and (not chat or chat.type != "private")
             and not _may_use_admin_callback_in_group(user, chat, thread_id, data)):
@@ -6637,145 +6634,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # re-run the review or query the panel again.
     if data == "noop":
         await query.answer("این فیش قبلاً تعیین تکلیف شده است.")
-        return
-
-    if data.startswith(("admin_approve_rcp_", "admin_reject_rcp_", "admin_resolve_rcp_", "rreview:")):
-        if _base_role_of(user, chat, thread_id)[0] != "super_admin":
-            await query.answer("این تصمیم به دسترسی مدیر کل نیاز دارد.", show_alert=True)
-            return
-        import receipt_review
-        try:
-            if await receipt_review.handle_callback(query, user, context.bot, context):
-                return
-        except Exception as error:
-            await query.answer(f"بررسی رسید انجام نشد: {error}", show_alert=True)
-            return
-
-    # Admin Receipt Verification Callbacks
-    if data.startswith("admin_approve_rcp_"):
-        if _base_role_of(user, chat, thread_id)[0] != "super_admin":
-            await query.answer("⛔️ این عملیات فقط برای ادمین کل سیستم مجاز است.", show_alert=True)
-            return
-        raw_id = data.replace("admin_approve_rcp_", "")
-        target_rcp = int(raw_id) if raw_id.isdigit() else raw_id
-        try:
-            rcp = database.approve_payment_receipt(target_rcp, user.id, user.full_name or "Admin")
-            if rcp.get("status") != "approved":
-                status = rcp.get("status", "unknown")
-                await _settle_receipt_message(query, rcp, status, user)
-                await query.answer(
-                    f"⚠️ این فیش قبلاً بررسی شده است؛ وضعیت فعلی: {status}",
-                    show_alert=True
-                )
-                return
-            await _settle_receipt_message(query, rcp, "approved", user)
-            await query.answer(f"✅ فیش {rcp['tracking_code']} تایید شد.")
-            
-            try:
-                role_fa = "نماینده" if rcp["role"] == "rep" else "کاربر"
-                notify_txt = (
-                    f"🎉 **تایید فیش پرداختی ({role_fa}):**\n\n"
-                    f"• کد رهگیری: `{rcp['tracking_code']}`\n"
-                    f"• مبلغ: **{rcp['amount_toman']:,} تومان**\n"
-                    f"• وضعیت: **تایید شد و حساب شما شارژ/تسویه گردید.**"
-                )
-                await context.bot.send_message(
-                    chat_id=rcp["user_id"], text=notify_txt, parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=build_actor_navigation_keyboard(
-                        "rep" if rcp["role"] == "rep" else "end_user"),
-                )
-            except Exception as e:
-                logger.error(f"Failed to notify user of receipt approval: {e}")
-        except Exception as e:
-            await query.answer(f"❌ خطا در تایید: {e}", show_alert=True)
-        return
-
-    if data.startswith("admin_reject_rcp_"):
-        if _base_role_of(user, chat, thread_id)[0] != "super_admin":
-            await query.answer("⛔️ این عملیات فقط برای ادمین کل سیستم مجاز است.", show_alert=True)
-            return
-        raw_id = data.replace("admin_reject_rcp_", "")
-        target_rcp = int(raw_id) if raw_id.isdigit() else raw_id
-        # First check if receipt is still pending
-        rcp = database.get_payment_receipt(target_rcp)
-        if not rcp:
-            await query.answer("❌ فیش یافت نشد.", show_alert=True)
-            return
-        if rcp.get("status") != "pending":
-            await query.answer(f"⚠️ این فیش قبلاً بررسی شده است؛ وضعیت فعلی: {rcp.get('status', 'نامشخص')}", show_alert=True)
-            await _settle_receipt_message(query, rcp, rcp["status"], user)
-            return
-        # Store pending rejection state and ask for reason
-        context.user_data["admin_state"] = {
-            "action": "receipt_reject_reason",
-            "receipt_id": target_rcp,
-            "receipt_code": rcp.get("tracking_code", "?"),
-            "ts": time.time(),
-            "return_callback": f"admin_detail_rcp_{raw_id}",
-        }
-        await query.edit_message_text(
-            "❌ **رد فیش**\n\n"
-            f"• کد رهگیری: `{rcp.get('tracking_code', '?')}`\n"
-            f"• مبلغ: **{int(rcp.get('amount_toman', 0)):,} تومان**\n\n"
-            "لطفاً دلیل رد فیش را در پیام بعدی ارسال کنید.\n"
-            "مثال: تصویر ناخواناست، مبلغ مغایرت دارد، شماره کارت اشتباه است\n\n"
-            "💡 برای انصراف، «لغو» را ارسال کنید.",
-            parse_mode=ParseMode.MARKDOWN,
-        )
-        await query.answer("لطفاً دلیل رد را ارسال کنید.")
-        return
-
-    if data.startswith("admin_detail_rcp_"):
-        if _base_role_of(user, chat, thread_id)[0] != "super_admin":
-            await query.answer("⛔️ این عملیات فقط برای ادمین کل سیستم مجاز است.", show_alert=True)
-            return
-        raw_id = data.replace("admin_detail_rcp_", "")
-        target_rcp = int(raw_id) if raw_id.isdigit() else raw_id
-        rcp = database.get_payment_receipt(target_rcp)
-        if not rcp:
-            await query.answer("❌ فیش یافت نشد.", show_alert=True)
-            return
-        
-        status_fa = "⏳ در انتظار بررسی" if rcp["status"] == "pending" else ("✅ تایید شده" if rcp["status"] == "approved" else "❌ رد شده")
-        role_fa = "نماینده" if rcp["role"] == "rep" else "کاربر نهایی"
-        note_txt = html.escape(str(rcp.get("receipt_note") or "ندارد")[:400])
-        text = (
-            f"🧾 <b>شناسنامه و جزئیات فیش پرداختی:</b>\n\n"
-            f"• کد پیگیری: <code>{html.escape(str(rcp['tracking_code']))}</code>\n"
-            f"• نقش: <b>{html.escape(role_fa)}</b>\n"
-            f"• شناسه کاربر: <code>{int(rcp['user_id'])}</code>\n"
-            f"• مبلغ واریزی: <b>{int(rcp['amount_toman']):,} تومان</b>\n"
-            f"• وضعیت فعلی: <b>{html.escape(status_fa)}</b>\n"
-            f"• تاریخ ارسال: <code>{html.escape(str(rcp['created_at'])[:19])}</code>\n"
-            f"• توضیحات فرستنده: <i>{note_txt}</i>\n"
-        )
-        if rcp["status"] == "pending":
-            btns = [
-                [
-                    InlineKeyboardButton("✅ تایید فیش", callback_data=f"admin_approve_rcp_{rcp['id']}"),
-                    InlineKeyboardButton("❌ رد فیش", callback_data=f"admin_reject_rcp_{rcp['id']}")
-                ],
-                [InlineKeyboardButton(
-                    "👤 مشاهده پروفایل کاربر",
-                    callback_data=f"admin:user_detail:{int(rcp['user_id'])}:rcp:{int(rcp['id'])}")],
-            ]
-        else:
-            btns = [
-                [InlineKeyboardButton(status_fa, callback_data="noop")],
-                [InlineKeyboardButton(
-                    "👤 مشاهده پروفایل کاربر",
-                    callback_data=f"admin:user_detail:{int(rcp['user_id'])}:rcp:{int(rcp['id'])}")],
-                [InlineKeyboardButton("👑 بازگشت به میز مدیر کل", callback_data="admin:main")],
-            ]
-        if rcp["status"] == "approved" and rcp.get("order_id"):
-            btns.insert(1, [InlineKeyboardButton("ثبت واریز تکمیلی", callback_data=f"v52:extra:{rcp['order_id']}")])
-        await finance_manager.reply_with_receipt_detail(
-            query.message,
-            rcp,
-            text,
-            reply_markup=InlineKeyboardMarkup(btns),
-        )
-        await query.answer()
         return
 
     if data.startswith("send_receipt_"):

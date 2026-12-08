@@ -116,13 +116,11 @@ def test_amount_exception_has_a_bounded_bank_evidence_resolution(panel, verified
     assert _select("SELECT state FROM scheduled_jobs WHERE kind='payment_amount_exception'")[0] == "complete"
 
 
-def test_exact_duplicate_image_requires_bank_review_and_reference_is_unique(panel):
+def test_bank_reference_is_unique_independently_of_the_receipt_image(panel):
     first, _, _ = _receipt(amount=150)
     _confirm(first)
     _confirm(first, verified_amount=200, bank_evidence="BANK-SAME-REFERENCE")
     second, _, _ = _receipt(actor=102, photo="fixture-receipt")
-    with pytest.raises(payment_service.ReviewConflict, match="image"):
-        _confirm(second)
     with pytest.raises(Exception):
         _confirm(second, verified_amount=200, bank_evidence="BANK-SAME-REFERENCE")
     assert _select("SELECT status FROM payment_receipts WHERE id=?", (second,))[0] == "pending"
