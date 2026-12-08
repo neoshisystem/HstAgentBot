@@ -129,6 +129,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     # shadow ``^v52:bot:(<id>)$`` above because none of them is all-digits after
     # ``v52:bot:``.
     (re.compile(r"^v52:bot:view:([1-9][0-9]{0,17})$"), "bot_view", "root", lambda m: {"bot_id": int(m[1])}),
+    (re.compile(r"^v52:bot:pending:([1-9][0-9]{0,17})$"), "bot_pending_preview", "root DM", lambda m: {"bot_id": int(m[1])}),
     (re.compile(r"^v52:bot:enable:([1-9][0-9]{0,17})$"), "bot_enable", "root DM", lambda m: {"bot_id": int(m[1])}),
     (re.compile(r"^v52:bot:disable:([1-9][0-9]{0,17})$"), "bot_disable", "root DM", lambda m: {"bot_id": int(m[1])}),
     (re.compile(r"^v52:bot:reassign:([1-9][0-9]{0,17})$"), "bot_reassign_pick", "root DM", lambda m: {"bot_id": int(m[1])}),

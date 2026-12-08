@@ -341,18 +341,17 @@ def _register_application_handlers(application: Application, bot_id: int | None 
 
 
 async def _run_multi_bot_runtime():
-    """Verify primary getMe, then start all registry-owned bots with one shared scheduler."""
+    """Reconcile registry polling every five seconds on this event loop."""
     import hmac
     import multi_bot_runtime
     from crypto_store import decrypt_secret
 
     with database.get_db() as conn:
         primary = conn.execute(
-            "SELECT bot_id,token_cipher,status FROM bot_registry "
-            "WHERE is_primary=1 ORDER BY bot_id"
+            "SELECT bot_id,token_cipher,status FROM bot_registry WHERE is_primary=1"
         ).fetchall()
-    if len(primary) != 1 or str(primary[0]["status"]).lower() != "active":
-        raise RuntimeError("multi-bot rollout requires exactly one active primary registry identity")
+    if len(primary) != 1:
+        raise RuntimeError("multi-bot rollout requires exactly one primary registry identity")
     primary_id = int(primary[0]["bot_id"])
     try:
         registered_token = decrypt_secret(str(primary[0]["token_cipher"]), "hstagent/columns/v1")
@@ -361,41 +360,34 @@ async def _run_multi_bot_runtime():
     if not hmac.compare_digest(str(BOT_TOKEN), str(registered_token)):
         raise RuntimeError("BOT_TOKEN does not match the encrypted primary registry credential")
 
-    preflight = Application.builder().token(BOT_TOKEN).build()
-    try:
-        await preflight.initialize()
-        actual = await preflight.bot.get_me()
-    finally:
-        try:
-            await preflight.shutdown()
-        except Exception:
-            pass
-    if int(getattr(actual, "id", 0) or 0) != primary_id:
-        raise RuntimeError("Telegram getMe primary identity does not match bot_registry")
-
-    # One scheduler object is shared with every isolated Application. The
-    # reservation and receipt workers start once, against the verified primary.
+    # Keep this singleton across primary stop/recovery. initialize on each owned
+    # Application verifies Telegram identity before polling; no preflight poller.
     scheduler = {"owner_bot_id": primary_id, "watchdog_interval_seconds": 300}
-    with database.get_db() as conn:
-        runtime = await multi_bot_runtime.run_registered_bots(
-            conn, database=database, scheduler=scheduler,
-            handler_factory=lambda app, selected_bot_id: _register_application_handlers(app, selected_bot_id),
-        )
-    primary_app = runtime.get("applications", {}).get(primary_id)
-    if primary_app is None:
-        await multi_bot_runtime.stop_registered_bots(runtime)
-        raise RuntimeError("verified primary bot failed to start in multi-bot runtime")
-    if runtime.get("failed_bot_ids"):
-        logger.error("Some registered bots failed to start: %s", runtime["failed_bot_ids"])
+    runtime = {}
+
+    def start_workers(app, bot_id):
+        _start_application_workers(app, central=bot_id == primary_id)
 
     try:
-        for bot_id, app in runtime["applications"].items():
-            _start_application_workers(app, central=bot_id == primary_id)
-        await asyncio.Event().wait()
+        while True:
+            with database.get_db() as conn:
+                runtime = await multi_bot_runtime.run_registered_bots(
+                    conn, database=database, scheduler=scheduler, runtime=runtime,
+                    handler_factory=lambda app, bot_id: _register_application_handlers(app, bot_id),
+                    worker_start=start_workers, worker_stop=runtime_workers.stop,
+                )
+            if runtime.get("failed_bot_ids"):
+                logger.error("Registered bot lifecycle retry required: %s", runtime["failed_bot_ids"])
+            await asyncio.sleep(multi_bot_runtime.RECONCILE_SECONDS)
     finally:
-        for app in runtime["applications"].values():
-            await runtime_workers.stop(app)
-        await multi_bot_runtime.stop_registered_bots(runtime)
+        # Failed stop keeps ownership and retries on this loop, never constructing
+        # a second Application while the old updater may still be alive.
+        while True:
+            result = await multi_bot_runtime.stop_registered_bots(runtime)
+            if not result["failed"]:
+                break
+            logger.error("Registered bot stop retry required: %s", list(result["failed"]))
+            await asyncio.sleep(multi_bot_runtime.RECONCILE_SECONDS)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1405,12 +1397,15 @@ def _v52_load_bot(bot_id: int):
 
 
 def _v52_prepare_bot_action(ctx, name: str, bot_id: int, new_rep_id=None):
-    """Run the matching ``prepare_*`` preview: a nonce is created, nothing changes."""
+    """Prepare a bound lifecycle preview; recovery also advances its preview version."""
     import bot_registry_service
     actor, source_bot = _v52_confirmation_identity(ctx)
     request = {"actor_tg_id": actor, "bot_id": int(bot_id), "source_bot_id": source_bot,
                "now": int(time.time())}
     with database.get_db() as conn:
+        if name == "bot_pending_preview":
+            return bot_registry_service.prepare_pending_activation(
+                conn, chat_id=ctx["chat_id"], chat_type=ctx["chat_type"], **request)
         if name == "bot_enable":
             return bot_registry_service.prepare_bot_enable(
                 conn, **request)
@@ -1431,6 +1426,8 @@ def _v52_apply_bot_action(conn, ctx, action: str, row, nonce: str, now: int):
     import bot_registry_service
     request = {"actor_tg_id": ctx["actor_tg_id"], "bot_id": int(row["target_id"]),
                "source_bot_id": ctx["bot_id"], "nonce": nonce, "now": now}
+    if str(action) == "bot.activate":
+        request.update(chat_id=ctx["chat_id"], chat_type=ctx["chat_type"])
     if str(action) == "bot.reassign":
         payload = json.loads(str(row["payload_json"] or "{}") or "{}")
         target = payload.get("new_rep_id")
@@ -2546,7 +2543,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = (bot_admin_ui.build_bot_detail_page(ctx, bot) if bot is not None
                         else ui_v52.render_error("این بات در فهرست ثبت نشده است.",
                                                  persona="admin", parent_callback="v52:bots"))
-            elif name in ("bot_enable", "bot_disable", "bot_delete"):
+            elif name in ("bot_pending_preview", "bot_enable", "bot_disable", "bot_delete"):
                 import bot_admin_ui
                 bot_id = int(params["bot_id"])
                 bot = _v52_load_bot(bot_id)
@@ -2554,7 +2551,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     page = ui_v52.render_error("این بات در فهرست ثبت نشده است.",
                                                persona="admin", parent_callback="v52:bots")
                 else:
-                    action = {"bot_enable": "bot.enable", "bot_disable": "bot.disable",
+                    action = {"bot_pending_preview": "bot.activate", "bot_enable": "bot.enable", "bot_disable": "bot.disable",
                               "bot_delete": "bot.delete"}[name]
                     prepared = _v52_prepare_bot_action(ctx, name, bot_id)
                     page = bot_admin_ui.build_bot_action_preview(

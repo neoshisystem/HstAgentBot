@@ -1,6 +1,8 @@
 """Root-controlled dedicated Telegram bot registry."""
 from __future__ import annotations
 import hmac
+import hashlib
+import json
 import inspect
 import sqlite3
 from contextlib import contextmanager
@@ -173,15 +175,66 @@ async def verify_bot_registration(
     }
 
 
-def activate_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
-                 nonce: str, now: int, source_bot_id: int | None = None) -> dict[str, Any]:
-    """Consume root preview and activate one pending identity exactly once."""
+def _activation_snapshot(row):
+    return {"bot_id": int(row["bot_id"]), "rep_id": row["rep_id"],
+            "is_primary": bool(row["is_primary"]), "username": row["username"],
+            "auth_digest": hashlib.sha256(str(row["token_cipher"]).encode()).hexdigest()}
+
+
+def _activation_owner(conn, row):
+    if row["rep_id"] is not None and conn.execute(
+        "SELECT 1 FROM representatives WHERE id=? AND is_active=1 AND deleted_at IS NULL",
+        (row["rep_id"],),
+    ).fetchone() is None:
+        raise BotRegistryConflict("representative is inactive or unavailable")
+    _assert_slot_free(conn, int(row["bot_id"]), row["rep_id"], bool(row["is_primary"]))
+
+
+def prepare_pending_activation(conn, *, actor_tg_id, bot_id, source_bot_id,
+                               chat_id, chat_type, now, ttl_seconds=300):
+    """Recover a preview from the encrypted, previously verified registry identity.
+
+    No Telegram request is made here. Increment the resource revision even when two
+    previews share a timestamp so only the latest preview can activate the bot.
+    """
     actor, selected, now = _root(actor_tg_id), _positive(bot_id, "bot_id"), _now(now)
+    if chat_type != "private" or chat_id != actor:
+        raise BotRegistryPermissionError("bot activation requires the root private chat")
+    with _atomic(conn):
+        row = conn.execute("SELECT * FROM bot_registry WHERE bot_id=?", (selected,)).fetchone()
+        if row is None or row["status"] != "pending":
+            raise BotRegistryConflict("only a pending bot can be recovered")
+        _activation_owner(conn, row)
+        try:
+            stored = decrypt_secret(row["token_cipher"], "hstagent/columns/v1")
+            if not stored:
+                raise BotRegistryError("stored bot credential is unavailable")
+        except (CryptoStoreError, TypeError, ValueError):
+            raise BotRegistryError("stored bot credential is unavailable") from None
+        revision = int(row["revision"]) + 1
+        conn.execute("UPDATE bot_registry SET revision=? WHERE bot_id=?", (revision, selected))
+        snapshot = _activation_snapshot(row)
+        confirmation = create_confirmation(
+            conn, actor_tg_id=actor, bot_id=source_bot_id, action="bot.activate",
+            target_type="bot_registry", target_id=selected, expected_revision=revision,
+            payload={**snapshot, "private_chat_id": actor, "revision": revision},
+            now=now, ttl_seconds=ttl_seconds,
+        )
+        return {k: snapshot[k] for k in ("bot_id", "rep_id", "is_primary", "username")} | {
+            "status": "pending", "revision": revision, "confirmation": confirmation,
+        }
+
+
+def activate_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
+                 nonce: str, now: int, source_bot_id: int | None = None,
+                 chat_id: int | None = None, chat_type: str = "private") -> dict[str, Any]:
+    """Consume a current root preview and activate a pending identity exactly once."""
+    actor, selected, now = _root(actor_tg_id), _positive(bot_id, "bot_id"), _now(now)
+    if chat_type != "private" or (chat_id is not None and chat_id != actor):
+        raise BotRegistryPermissionError("bot activation requires the root private chat")
     try:
         with _atomic(conn):
-            row = conn.execute(
-                "SELECT status,revision FROM bot_registry WHERE bot_id=?", (selected,)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM bot_registry WHERE bot_id=?", (selected,)).fetchone()
             if row is None:
                 raise BotRegistryError("bot registration does not exist")
             status, revision = str(row["status"]), int(row["revision"])
@@ -197,18 +250,26 @@ def activate_bot(conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int,
                 action="bot.activate", target_type="bot_registry", target_id=selected,
                 expected_revision=expected, now=now,
             )
+            preview = conn.execute("SELECT payload_json FROM action_confirmations WHERE nonce=?",
+                                   (nonce,)).fetchone()
+            payload = json.loads(preview[0])
+            if "private_chat_id" in payload:
+                if chat_id != actor or payload["private_chat_id"] != actor:
+                    raise BotRegistryPermissionError("activation preview belongs to another private chat")
+                if any(payload.get(k) != v for k, v in _activation_snapshot(row).items()):
+                    raise BotRegistryConflict("registered identity changed after activation preview")
             if consumed["replayed"]:
                 return {"bot_id": selected, "status": status, "revision": revision, "replayed": True}
-            if status == "active":
-                return {"bot_id": selected, "status": "active",
-                        "revision": revision, "replayed": bool(consumed["replayed"])}
-            # Contractual compare-and-set transition from pending to active.
-            conn.execute(
+            _activation_owner(conn, row)
+            if status != "pending":
+                raise BotRegistryConflict("activation preview is no longer pending")
+            updated = conn.execute(
                 "UPDATE bot_registry SET status='active',verified_at=?,revision=revision+1 "
-                "WHERE bot_id=? AND status='pending'", (now, selected),
+                "WHERE bot_id=? AND status='pending' AND revision=?", (now, selected, revision),
             )
-            return {"bot_id": selected, "status": "active",
-                    "revision": revision + 1, "replayed": False}
+            if updated.rowcount != 1:
+                raise BotRegistryConflict("bot changed before activation")
+            return {"bot_id": selected, "status": "active", "revision": revision + 1, "replayed": False}
     except sqlite3.IntegrityError:
         raise BotRegistryConflict("primary slot or active representative uniqueness was violated") from None
     except ConfirmationError as exc:
@@ -576,7 +637,7 @@ def disable_bots_for_rep(conn: sqlite3.Connection, *, rep_id: int, now: int) -> 
 
 __all__ = [
     "BotRegistryError", "BotRegistryPermissionError", "BotVerificationError",
-    "BotRegistryConflict", "verify_bot_registration", "activate_bot",
+    "BotRegistryConflict", "verify_bot_registration", "activate_bot", "prepare_pending_activation",
     "prepare_bot_disable", "disable_bot", "prepare_bot_enable", "enable_bot",
     "prepare_bot_reassign", "reassign_bot", "prepare_bot_delete", "delete_bot",
     "disable_bots_for_rep",

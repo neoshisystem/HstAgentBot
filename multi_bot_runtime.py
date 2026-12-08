@@ -1,7 +1,10 @@
-"""Isolated multi-Application Telegram runtime for W10.3."""
+"""Registry-driven, isolated Telegram Applications on one lifecycle event loop."""
 from __future__ import annotations
+import asyncio
+import hashlib
 import inspect
 import sqlite3
+from weakref import WeakKeyDictionary
 from typing import Any, Callable
 from telegram.ext import Application
 from crypto_store import CryptoStoreError, decrypt_secret
@@ -12,183 +15,193 @@ class MultiBotRuntimeError(RuntimeError):
 
 
 _ACTIVE: dict[int, dict[str, Any]] = {}
+_LOCKS = WeakKeyDictionary()
+RECONCILE_SECONDS = 5
 
 
-async def _await(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
+def _lock():
+    loop = asyncio.get_running_loop()
+    return _LOCKS.setdefault(loop, asyncio.Lock())
 
 
-def build_bot_application(
-    token: str, *, bot_id: int, database: Any, scheduler: Any,
-    handler_factory: Callable[..., Any],
-    application_factory: Callable[[str], Any] | None = None,
-):
-    """Construct a bot-scoped PTB Application with injected shared singletons."""
+async def _await(value):
+    return await value if inspect.isawaitable(value) else value
+
+
+def _construct(token, application_factory):
     if not isinstance(token, str) or not token:
         raise MultiBotRuntimeError("decrypted bot token is empty")
+    return (Application.builder().token(token).build() if application_factory is None
+            else application_factory(token))
+
+
+def _configure(application, *, bot_id, database, scheduler, handler_factory):
     if isinstance(bot_id, bool) or not isinstance(bot_id, int) or bot_id <= 0:
         raise MultiBotRuntimeError("bot_id must be a positive integer")
-    application = (
-        Application.builder().token(token).build()
-        if application_factory is None else application_factory(token)
-    )
-    bot_data = getattr(application, "bot_data", None)
-    if not isinstance(bot_data, dict):
+    if not isinstance(getattr(application, "bot_data", None), dict):
         raise MultiBotRuntimeError("Application has no independent bot_data mapping")
-    bot_data["bot_id"] = bot_id
-    bot_data["database"] = database
-    bot_data["scheduler"] = scheduler
-
+    application.bot_data.update(bot_id=bot_id, database=database, scheduler=scheduler)
     handlers = handler_factory(application, bot_id)
     if handlers is not None:
         selected = handlers if isinstance(handlers, (list, tuple, set)) else (handlers,)
-        add_handler = getattr(application, "add_handler", None)
-        if not callable(add_handler):
-            raise MultiBotRuntimeError("Application does not support handler registration")
         for handler in selected:
-            add_handler(handler)
+            application.add_handler(handler)
+
+
+def build_bot_application(token, *, bot_id, database, scheduler, handler_factory,
+                          application_factory=None):
+    """Construct and configure an Application (the runtime owns it before configuration)."""
+    application = _construct(token, application_factory)
+    _configure(application, bot_id=bot_id, database=database, scheduler=scheduler,
+               handler_factory=handler_factory)
     return application
 
 
-async def _cleanup_failed(application: Any, flags: dict[str, bool]) -> None:
-    updater = getattr(application, "updater", None)
-    if flags.get("polling") and updater is not None:
-        try:
+async def _stop(bot_id, record):
+    """Clear each phase only after successful cleanup; retain ownership on uncertainty."""
+    if record.get("stopped"):
+        return
+    if record["loop"] is not asyncio.get_running_loop():
+        raise MultiBotRuntimeError("Application lifecycle must stay on its owning event loop")
+    record["cleanup_pending"] = True
+    app, flags = record["application"], record["flags"]
+    updater = getattr(app, "updater", None)
+    if flags.get("polling"):
+        if updater is not None and getattr(updater, "running", None) is not False:
             await _await(updater.stop())
-        except Exception:
-            pass
         flags["polling"] = False
+    if flags.get("workers"):
+        await _await(record["worker_stop"](app))
+        flags["workers"] = False
     if flags.get("started"):
-        try:
-            await _await(application.stop())
-        except Exception:
-            pass
+        if getattr(app, "running", None) is not False:
+            await _await(app.stop())
         flags["started"] = False
     if flags.get("initialized"):
-        try:
-            await _await(application.shutdown())
-        except Exception:
-            pass
+        # PTB Application.shutdown returns early when initialize failed part-way.
+        partial = getattr(app, "_initialized", None) is False
+        await _await(app.shutdown())
+        if partial:
+            bot = getattr(app, "bot", None)
+            # PTB 21/22 can return early from Bot.shutdown too if request
+            # initialization failed. Close those partially initialized transports.
+            requests_ready = getattr(bot, "_requests_initialized",
+                                     getattr(bot, "_initialized", False))
+            requests = () if requests_ready else getattr(bot, "_request", ())
+            for component in (getattr(app, "update_processor", None), updater, bot, *requests):
+                shutdown = getattr(component, "shutdown", None)
+                if callable(shutdown):
+                    await _await(shutdown())
         flags["initialized"] = False
+    record["stopped"] = True
+    if _ACTIVE.get(bot_id) is record:
+        del _ACTIVE[bot_id]
 
 
 async def run_registered_bots(
     conn: sqlite3.Connection, *, database: Any, scheduler: Any,
-    handler_factory: Callable[..., Any],
-    application_factory: Callable[[str], Any] | None = None,
+    handler_factory: Callable[..., Any], application_factory=None,
+    runtime=None, worker_start=None, worker_stop=None,
 ) -> dict[str, Any]:
-    """Start every active bot independently; a failed bot cannot stop another."""
-    rows = conn.execute(
-        "SELECT bot_id,token_cipher FROM bot_registry WHERE status='active' ORDER BY bot_id"
-    ).fetchall()
-    runtime: dict[str, Any] = {
-        "applications": {}, "records": {}, "started_bot_ids": [],
-        "failed_bot_ids": [], "failures": {}, "scheduler": scheduler,
-        "database": database, "stopped": False,
-    }
-    application_ids: set[int] = set()
-    for row in rows:
-        bot_id = int(row["bot_id"])
-        current = _ACTIVE.get(bot_id)
-        if current is not None and not current.get("stopped", False):
-            runtime["applications"][bot_id] = current["application"]
-            runtime["records"][bot_id] = current
-            runtime["started_bot_ids"].append(bot_id)
-            continue
+    """Reconcile active status and current credential under the lifecycle lock."""
+    async with _lock():
+        if runtime is None:
+            runtime = {}
+        runtime.update(applications={}, records=dict(_ACTIVE), started_bot_ids=[], failed_bot_ids=[],
+                       failures={}, scheduler=scheduler, database=database, stopped=False)
+        desired = {int(row["bot_id"]): row["token_cipher"] for row in conn.execute(
+            "SELECT bot_id,token_cipher FROM bot_registry WHERE status='active' ORDER BY bot_id"
+        ).fetchall()}
+        for bot_id in sorted(set(desired) | set(_ACTIVE)):
+            current = _ACTIVE.get(bot_id)
+            token = fingerprint = None
+            error = None
+            if bot_id in desired:
+                try:
+                    token = decrypt_secret(desired[bot_id], "hstagent/columns/v1")
+                    if not isinstance(token, str) or not token:
+                        raise MultiBotRuntimeError("registered credential is empty")
+                    fingerprint = hashlib.sha256(token.encode()).digest()
+                except (CryptoStoreError, TypeError, ValueError, MultiBotRuntimeError):
+                    error = "MultiBotRuntimeError"
+            if current is not None:
+                if current["loop"] is not asyncio.get_running_loop():
+                    raise MultiBotRuntimeError("Application lifecycle must stay on its owning event loop")
+                if (current.get("cleanup_pending") or bot_id not in desired or error
+                        or current["fingerprint"] != fingerprint):
+                    try:
+                        await _stop(bot_id, current)
+                        runtime["records"].pop(bot_id, None)
+                        current = None
+                    except Exception as exc:
+                        error = type(exc).__name__
+            if bot_id in desired and error is None and current is None:
+                record = None
+                try:
+                    app = _construct(token, application_factory)
+                    if any(r["application"] is app for r in _ACTIVE.values()):
+                        raise MultiBotRuntimeError("application factory reused an owned Application")
+                    record = dict(application=app, flags={"initialized": True}, stopped=False, cleanup_pending=False,
+                                  fingerprint=fingerprint, loop=asyncio.get_running_loop(),
+                                  worker_stop=worker_stop)
+                    # Own the instance before handlers or any asynchronous startup phase.
+                    _ACTIVE[bot_id] = record
+                    runtime["records"][bot_id] = record
+                    _configure(app, bot_id=bot_id, database=database, scheduler=scheduler,
+                               handler_factory=handler_factory)
+                    if getattr(app, "user_data", None) is None or getattr(app, "updater", None) is None:
+                        raise MultiBotRuntimeError("Application lacks isolated state or polling updater")
+                    flags = record["flags"]
+                    flags["initialized"] = True
+                    await _await(app.initialize())
+                    if int(app.bot.id) != bot_id:
+                        raise MultiBotRuntimeError("initialized Telegram identity differs from registry")
+                    flags["started"] = True
+                    await _await(app.start())
+                    flags["polling"] = True
+                    await _await(app.updater.start_polling(drop_pending_updates=False))
+                    if worker_start is not None:
+                        if worker_stop is None:
+                            raise MultiBotRuntimeError("worker lifecycle requires a stop hook")
+                        flags["workers"] = True
+                        await _await(worker_start(app, bot_id))
+                    current = record
+                except BaseException as exc:
+                    error = type(exc).__name__
+                    if record is not None:
+                        try:
+                            await _stop(bot_id, record)
+                            runtime["records"].pop(bot_id, None)
+                        except Exception:
+                            pass  # The record and phase flags remain owned for the next retry.
+                    if not isinstance(exc, Exception):
+                        raise
+            owned = _ACTIVE.get(bot_id)
+            if owned is not None:
+                runtime["records"][bot_id] = owned
+            if error is not None:
+                runtime["failed_bot_ids"].append(bot_id)
+                runtime["failures"][bot_id] = error
+            elif current is not None and bot_id in desired:
+                runtime["applications"][bot_id] = current["application"]
+                runtime["started_bot_ids"].append(bot_id)
+        return runtime
 
-        application = None
-        flags = {"initialized": False, "started": False, "polling": False}
-        try:
-            cipher = row["token_cipher"]
-            if not isinstance(cipher, str) or not cipher:
-                raise MultiBotRuntimeError("registered bot has no encrypted token")
+
+async def stop_registered_bots(runtime):
+    """Stop owned applications, including partial starts; retry failed phases in place."""
+    async with _lock():
+        stopped, failed, replayed = [], {}, True
+        for bot_id, record in list(runtime.get("records", {}).items()):
+            replayed = replayed and bool(record.get("stopped"))
             try:
-                token = decrypt_secret(cipher, "hstagent/columns/v1")
-            except CryptoStoreError:
-                raise MultiBotRuntimeError("registered bot credential could not be decrypted") from None
-            application = build_bot_application(
-                token, bot_id=bot_id, database=database, scheduler=scheduler,
-                handler_factory=handler_factory, application_factory=application_factory,
-            )
-            if id(application) in application_ids:
-                raise MultiBotRuntimeError("application factory reused an Application instance")
-            application_ids.add(id(application))
-            if getattr(application, "user_data", None) is None:
-                raise MultiBotRuntimeError("Application has no bot-scoped user_data mapping")
-            updater = getattr(application, "updater", None)
-            if updater is None:
-                raise MultiBotRuntimeError("Application has no polling updater")
-
-            await _await(application.initialize())
-            flags["initialized"] = True
-            await _await(application.start())
-            flags["started"] = True
-            # Pending updates are intentionally retained at startup.
-            await _await(updater.start_polling(drop_pending_updates=False))
-            flags["polling"] = True
-
-            record = {"application": application, "flags": flags, "stopped": False}
-            _ACTIVE[bot_id] = record
-            runtime["applications"][bot_id] = application
-            runtime["records"][bot_id] = record
-            runtime["started_bot_ids"].append(bot_id)
-        except Exception as exc:
-            if application is not None:
-                await _cleanup_failed(application, flags)
-            runtime["failed_bot_ids"].append(bot_id)
-            # Keep exception messages private: only a safe type name is exposed.
-            runtime["failures"][bot_id] = type(exc).__name__
-    return runtime
+                await _stop(bot_id, record)
+                stopped.append(bot_id)
+            except Exception as exc:
+                failed[bot_id] = type(exc).__name__
+        runtime["stopped"] = not failed
+        return {"stopped_bot_ids": stopped, "failed": failed, "replayed": replayed}
 
 
-async def stop_registered_bots(runtime: dict[str, Any]) -> dict[str, Any]:
-    """Stop each bot's updater and Application once; repeated calls are no-ops."""
-    applications = runtime.get("applications", {})
-    records = runtime.setdefault("records", {})
-    stopped: list[int] = []
-    failed: dict[int, str] = {}
-    replayed = True
-    for raw_bot_id, application in list(applications.items()):
-        bot_id = int(raw_bot_id)
-        record = records.get(bot_id) or _ACTIVE.get(bot_id)
-        if record is None:
-            record = {
-                "application": application,
-                "flags": {"initialized": True, "started": True, "polling": True},
-                "stopped": False,
-            }
-            records[bot_id] = record
-        if record.get("stopped", False):
-            stopped.append(bot_id)
-            continue
-        replayed = False
-        flags = record["flags"]
-        try:
-            updater = getattr(application, "updater", None)
-            if flags.get("polling") and updater is not None:
-                await _await(updater.stop())
-                flags["polling"] = False
-            if flags.get("started"):
-                await _await(application.stop())
-                flags["started"] = False
-            if flags.get("initialized"):
-                await _await(application.shutdown())
-                flags["initialized"] = False
-            record["stopped"] = True
-            if _ACTIVE.get(bot_id) is record:
-                _ACTIVE.pop(bot_id, None)
-            stopped.append(bot_id)
-        except Exception as exc:
-            failed[bot_id] = type(exc).__name__
-    runtime["stopped"] = not failed and all(
-        record.get("stopped", False) for record in records.values()
-    )
-    return {"stopped_bot_ids": stopped, "failed": failed, "replayed": replayed}
-
-
-__all__ = [
-    "MultiBotRuntimeError", "build_bot_application",
-    "run_registered_bots", "stop_registered_bots",
-]
+__all__ = ["MultiBotRuntimeError", "build_bot_application", "run_registered_bots",
+           "stop_registered_bots", "RECONCILE_SECONDS"]

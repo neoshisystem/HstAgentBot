@@ -283,7 +283,9 @@ def build_bot_detail_page(ctx, bot, *, parent_callback: str = "v52:bots"):
         username = str(_get(bot, "username") or "").strip().lstrip("@")
         revision = int(_get(bot, "revision") or 1)
         rows = []
-        if status == "disabled":
+        if status == "pending":
+            rows.append([button("✅ بازیابی پیش‌نمایش فعال‌سازی", f"v52:bot:pending:{bot_id}")])
+        elif status == "disabled":
             rows.append([button("▶️ فعال‌سازی مجدد بات", f"v52:bot:enable:{bot_id}")])
         elif status == "active":
             rows.append([button("⏸ توقف موقت بات", f"v52:bot:disable:{bot_id}")])
@@ -351,6 +353,9 @@ def build_bot_action_preview(ctx, bot, prepared, *, action,
             f"مالک فعلی: {_owner_label(bot)}",
             f"وضعیت فعلی: {_STATUS_FA.get(status, '—')}",
         ]
+        if str(action) == "bot.activate":
+            username = str(prepared.get("username") or "").lstrip("@")
+            lines.append("هویت ثبت‌شده: " + ("@" + username if username else str(bot_id)))
         if str(action) == "bot.reassign":
             new_rep = prepared.get("new_rep_id")
             lines.append("مالک جدید: " + ("مدیریت کل (root)" if new_rep is None

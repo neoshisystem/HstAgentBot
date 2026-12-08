@@ -37,6 +37,7 @@ class _Updater:
 class _Application:
     def __init__(self, token):
         self.token = token
+        self.bot = SimpleNamespace(id=9001 if token == "W18_PRIMARY_TOKEN" else 9002)
         self.bot_data = {}
         self.user_data = {}
         self.handlers = []
@@ -136,17 +137,19 @@ def test_onboarding_and_single_scheduler(tmp_path, monkeypatch):
 
         with database.get_db() as conn:
             scheduler = object()
-            runtime = asyncio.run(multi_bot_runtime.run_registered_bots(
-                conn, database=database, scheduler=scheduler,
-                handler_factory=lambda _app, bot_id: [("handler", bot_id)],
-                application_factory=_Application,
-            ))
-            assert runtime["started_bot_ids"] == [9001, 9002]
-            apps = runtime["applications"]
-            assert apps[9001].bot_data["scheduler"] is scheduler
-            assert apps[9002].bot_data["scheduler"] is scheduler
-            assert apps[9001].updater.drop_pending_updates is False
-            asyncio.run(multi_bot_runtime.stop_registered_bots(runtime))
+            async def lifecycle():
+                runtime = await multi_bot_runtime.run_registered_bots(
+                    conn, database=database, scheduler=scheduler,
+                    handler_factory=lambda _app, bot_id: [("handler", bot_id)],
+                    application_factory=_Application,
+                )
+                assert runtime["started_bot_ids"] == [9001, 9002]
+                apps = runtime["applications"]
+                assert apps[9001].bot_data["scheduler"] is scheduler
+                assert apps[9002].bot_data["scheduler"] is scheduler
+                assert apps[9001].updater.drop_pending_updates is False
+                await multi_bot_runtime.stop_registered_bots(runtime)
+            asyncio.run(lifecycle())
 
         assert "run_registered_bots" in __import__("inspect").getsource(rep_bot._run_multi_bot_runtime)
         assert "_start_application_workers(app, central=bot_id == primary_id)" in __import__("inspect").getsource(rep_bot._run_multi_bot_runtime)
