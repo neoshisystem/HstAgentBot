@@ -852,14 +852,14 @@ def _v52_edit_plan(ctx, persona: str, plan_code: str, *, confirm_all: bool):
         confirm_all_explicit=bool(confirm_all), parent_callback="v52:plans")
 
 
-async def _v52_quote_page(ctx, persona: str, *, plan_code: str):
+async def _v52_quote_page(ctx, persona: str, *, plan_code: str, panel_id=None):
     """Render a purchase quote bound to a sellable panel."""
     import checkout_ui
     import purchase_checkout
     from ui_v52 import render_error
     try:
         _v52_confirmation_identity(ctx)
-        quote = await purchase_checkout.quote(ctx, plan_code)
+        quote = await purchase_checkout.quote(ctx, plan_code, panel_id=panel_id)
     except Exception as exc:
         return render_error(f"ساخت پیشنهاد قیمت ممکن نشد: {exc}", persona=persona,
                             parent_callback="v52:shop")
@@ -2685,6 +2685,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 else:
                     page = goods_ui.show_catalog(
                         ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts())
+                    import purchase_checkout
+                    vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx)
+                    page = render_page("فروشگاه", page.text + "\n" + "\n".join(vpn_lines),
+                                       persona=persona, rows=[*vpn_rows, *page.reply_markup.inline_keyboard],
+                                       parent_callback="v52:home:" + persona)
             elif name == "view_catalog":
                 import goods_ui
                 page = goods_ui.show_catalog(
@@ -2861,7 +2866,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "preview_buy":
                 if _v52_feature_is_blocked(context, "multipanel"):
                     raise ValueError("خرید حساب جدید در حال حاضر آماده نیست.")
-                page = await _v52_quote_page(ctx, persona, plan_code=str(params["plan_code"]))
+                page = await _v52_quote_page(ctx, persona, plan_code=str(params["plan_code"]), panel_id=params.get("panel_id"))
             elif name == "preview_renew":
                 plan_code = str(params["plan_code"])
                 if _v52_feature_is_blocked(context, "multipanel"):
@@ -5991,6 +5996,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Detect Intent and Parameters
     intent, params = nlp_matcher.detect_intent(msg_text)
     
+    if intent in {"new_account", "renew"} and role in ("super_admin", "rep"):
+        if params.get("gb") is None or params.get("days") is None:
+            await update.message.reply_text(
+                "❌ حجم و مدت معتبر را کامل وارد کنید؛ مثلاً ۲۰ گیگ ۳۰ روز.",
+                reply_markup=build_actor_navigation_keyboard(role),
+            )
+            return
+
     # 1. Action: New Account Allocation (Admin / Rep only)
     if intent == "new_account" and role in ("super_admin", "rep"):
         gb = float(params.get("gb", 20.0))

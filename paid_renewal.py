@@ -442,6 +442,8 @@ def process_pending(*, limit=5, clock=time.time):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='scheduled_jobs'").fetchone() is None:
             return
         now = int(clock())
+        from order_service import expire_unpaid_orders
+        expire_unpaid_orders(conn, now=now)
         rows = conn.execute(
             "SELECT o.order_id FROM scheduled_jobs j JOIN payment_orders o "
             "ON o.order_id=substr(j.job_key,?) LEFT JOIN panel_operations p "

@@ -341,22 +341,20 @@ def parse_package_terms(text: Any) -> tuple[float | None, int | None]:
     """Extract only explicit quota/day units; unsupported shorthand stays unknown."""
     if not isinstance(text, str) or not text.strip():
         return None, None
-    human = normalize_persian_digits(text).casefold()
+    human = normalize_persian_digits(text).casefold().replace("٫", ".").replace("−", "-")
+    # Capture signs and the entire numeric token; never salvage a positive suffix.
+    number = r"(?<![\w.,+\-])([+\-]?\d+(?:[.,]\d+)?)\s*"
+    quotas = re.findall(number + r"(?:gib|gb|گیگابایت|گیگ)(?!\w)", human)
+    days = re.findall(number + r"(?:days|day|روز)(?!\w)", human)
     quota = duration = None
-    q = re.search(r"(?<![\w.])(\d+(?:[.,]\d+)?)\s*(?:gb|gib|گیگ(?:ابایت)?|گیگابایت)", human, re.IGNORECASE)
-    if q:
-        try:
-            parsed = float(q.group(1).replace(",", "."))
-            quota = parsed if 0 < parsed <= 100000 else None
-        except ValueError:
-            quota = None
-    d = re.search(r"(?<!\w)(\d{1,5})\s*(?:روز|day|days)", human, re.IGNORECASE)
-    if d:
-        try:
-            parsed = int(d.group(1))
-            duration = parsed if 0 < parsed <= 36500 else None
-        except ValueError:
-            duration = None
+    if len(quotas) == 1:
+        value = float(quotas[0].replace(",", "."))
+        if 0 < value <= 100000:
+            quota = value
+    if len(days) == 1 and re.fullmatch(r"\+?\d+", days[0]):
+        value = int(days[0])
+        if 0 < value <= 36500:
+            duration = value
     return quota, duration
 
 

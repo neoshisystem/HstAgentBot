@@ -82,10 +82,31 @@ def _effective_panel_count(conn, panel_id, visible):
     return len(visible - {row["email"].casefold() for row in inflight})
 
 
-async def quote(ctx, plan_code):
+def catalogue(ctx):
+    """List eligible plan/panel choices using this bot seller's exact price chain."""
+    from ui_v52 import button
+    lines, rows = [], []
+    with database.get_db() as conn:
+        for row in conn.execute("SELECT plan_code FROM pricing_plans WHERE is_active=1 ORDER BY plan_code").fetchall():
+            try:
+                bot, plan, panels, buyer = _scope(conn, ctx["actor_tg_id"], ctx["bot_id"], row[0])
+                chain = price_chain(conn, plan_code=row[0], seller_key=bot["merchant_key"], now=int(time.time()), **buyer)
+            except ValueError:
+                continue
+            for panel in panels:
+                label = f"{plan['name']} — {panel['name']} — {chain['amount_toman']:,} تومان"
+                callback = f"v52:buy:{row[0]}:{panel['id']}"
+                if len(callback.encode()) > 64:
+                    continue
+                lines.append(label)
+                rows.append([button(label, callback)])
+    return lines, rows
+
+
+async def quote(ctx, plan_code, *, panel_id=None):
     actor_id, bot_id = ctx["actor_tg_id"], ctx["bot_id"]
     with database.get_db() as conn:
-        _, _, choices, _ = _scope(conn, actor_id, bot_id, plan_code)
+        _, _, choices, _ = _scope(conn, actor_id, bot_id, plan_code, panel_id)
     for panel in choices:
         panel_id = panel["id"]
         try:

@@ -173,7 +173,7 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
     if _v52_ui_enabled():
         rows = [
             [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
-             InlineKeyboardButton("🛍 فروشگاه محصولات دیجیتال", callback_data="v52:shop")],
+             InlineKeyboardButton("🛍 فروشگاه سرویس و محصولات", callback_data="v52:shop")],
             [InlineKeyboardButton("👤 پروفایل‌های اشتراک", callback_data="v52:profiles"),
              InlineKeyboardButton("💳 کیف پول", callback_data="user:wallet")],
             [InlineKeyboardButton("🎫 تیکت‌های من", callback_data="v52:tickets"),
@@ -181,7 +181,7 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
             [InlineKeyboardButton("🚨 گزارش تخلف", callback_data="v52:abuse")],
             [InlineKeyboardButton("🎁 دعوت از دوستان (کد معرف)", callback_data="user:referral")],
             # --- بخش‌های عملیاتی: ادغام‌شده با منوی قدیمی (نه حذف‌شده) ---
-            [InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="user:buy_service"),
+            [InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="v52:shop"),
              InlineKeyboardButton("🔗 اتصال اکانت به تلگرام", callback_data="user:prompt_link")],
             [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
         ]
