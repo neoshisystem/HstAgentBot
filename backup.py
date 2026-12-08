@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import config
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -24,7 +25,7 @@ ARCHIVE_PREFIX = "agent_bot_backup_"
 ARCHIVE_SUFFIX = ".tar.gz"
 MANIFEST_NAME = "backup_manifest.json"
 MANIFEST_VERSION = 1
-DEFAULT_RETENTION = 30
+DEFAULT_RETENTION = config.BACKUP_ARCHIVE_KEEP
 ENCRYPTED_ARCHIVE_SUFFIX = ARCHIVE_SUFFIX + ".enc"
 ARCHIVE_CIPHER_LABEL = "hstagent/archive/v1"
 
@@ -374,8 +375,11 @@ def _pending_backup_paths(conn):
     return paths
 
 
-def prune_old_backups(backup_dir: str | None = None, keep: int = DEFAULT_RETENTION, *, queue_db=None) -> list[str]:
+def prune_old_backups(backup_dir: str | None = None, keep: int | None = None, *, queue_db=None) -> list[str]:
     """Remove verified older backups after checking the durable delivery references."""
+    keep = config.BACKUP_ARCHIVE_KEEP if keep is None else keep
+    if type(keep) is not int or keep < 1:
+        raise ValueError("archive keep must be positive")
     backup_dir = os.path.abspath(backup_dir or BACKUP_DIR)
     verified = []
     for filename in os.listdir(backup_dir):
@@ -458,7 +462,12 @@ def _filter_inventory_staging(snapshot):
         if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
             raise ValueError("Backup snapshot journal could not be made self-contained")
         conn.execute("PRAGMA secure_delete=ON")
-        removed = purge_expired(conn)
+        removed = 0
+        while True:
+            batch = purge_expired(conn)
+            removed += batch
+            if not batch:
+                break
         # A runtime sweep may already have deleted rows, leaving bytes in free
         # pages that the SQLite Backup API copies. Compact even if this pass found none.
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_import_staging'").fetchone():
@@ -601,9 +610,9 @@ def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
 
         # 5. Retain only verified archives. The current valid archive is included.
         if upload:
-            pruned = prune_old_backups(backup_dir, keep=DEFAULT_RETENTION)
+            pruned = prune_old_backups(backup_dir, keep=config.BACKUP_ARCHIVE_KEEP)
         elif os.path.realpath(source_db) == os.path.realpath(DB_PATH):
-            pruned = prune_old_backups(backup_dir, keep=DEFAULT_RETENTION, queue_db=source_db)
+            pruned = prune_old_backups(backup_dir, keep=config.BACKUP_ARCHIVE_KEEP, queue_db=source_db)
         else:
             pruned = []
 

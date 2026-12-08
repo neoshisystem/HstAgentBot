@@ -5,6 +5,7 @@ service handlers. FSM identity includes bot, human actor and chat to prevent
 cross-bot or cross-chat draft leakage.
 """
 from __future__ import annotations
+import config
 
 from dataclasses import dataclass
 import re
@@ -356,7 +357,8 @@ def route_callback(callback_data: str, *, context: Any = None):
 
 class DraftFSM:
     """Small TTL-bound in-memory FSM; callers may persist it in bot/chat-scoped storage."""
-    def __init__(self, *, ttl_seconds: int = DEFAULT_TTL_SECONDS):
+    def __init__(self, *, ttl_seconds: int | None = None):
+        ttl_seconds = config.FSM_TTL_SECONDS if ttl_seconds is None else ttl_seconds
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 1 <= ttl_seconds <= 86_400:
             raise ValueError("ttl_seconds must be 1..86400")
         self.ttl_seconds = ttl_seconds

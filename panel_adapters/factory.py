@@ -1,6 +1,7 @@
 """Fail-closed panel adapter factory."""
 from __future__ import annotations
 from typing import Any, Callable, Mapping
+import config
 from .base import AdapterUnavailable, UnsupportedCapability
 from .manual_pool import ManualPoolAdapter, ManualPoolRepository
 from .marzban_adapter import MarzbanAdapter
@@ -17,6 +18,7 @@ class PanelAdapterFactory:
                  transaction_probe: Callable[[], bool] | None = None,
                  account_id_resolver: Callable[[int, str], int | None] | None = None,
                  operation_preflight: Callable[[str, Any, str], bool] | None = None,
+                 http_timeout=None,
                  marzban_feature_enabled: bool | Callable[[], bool] = False,
                  marzban_contract_loader: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
                  marzban_transport_factory: Callable[[Mapping[str, Any]], Any] | None = None,
@@ -27,6 +29,7 @@ class PanelAdapterFactory:
         self.session_factory, self.manual_repository = session_factory, manual_repository
         self.decryptor, self.manual_decryptor = decryptor, manual_decryptor
         self.transaction_probe, self.account_id_resolver = transaction_probe, account_id_resolver
+        self.http_timeout = config.PANEL_HTTP_TIMEOUT_SECONDS if http_timeout is None else http_timeout
         self.operation_preflight = operation_preflight
         self.marzban_feature_enabled = marzban_feature_enabled
         self.marzban_contract_loader = marzban_contract_loader
@@ -80,7 +83,7 @@ class PanelAdapterFactory:
         if kind in {"3x-ui","3xui","xui"}:
             if self.session_factory is None: raise AdapterUnavailable("XUI session factory is not configured")
             try:
-                adapter=XUIOpenAPIAdapter(panel,self.session_factory(panel),decryptor=self.decryptor,
+                adapter=XUIOpenAPIAdapter(panel,self.session_factory(panel),timeout=self.http_timeout,decryptor=self.decryptor,
                     transaction_probe=self.transaction_probe,account_id_resolver=self.account_id_resolver,
                     operation_preflight=self.operation_preflight)
             except Exception: raise AdapterUnavailable("XUI adapter could not be constructed") from None

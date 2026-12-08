@@ -104,7 +104,7 @@ def preview(receipt_id, actor, bot_id, action, *, verified_amount=None, bank_evi
             conn.execute("DELETE FROM legacy_receipt_confirmations WHERE expires_at<=?", (now,))
             conn.execute(
                 "INSERT INTO legacy_receipt_confirmations(nonce,receipt_id,actor_tg_id,bot_id,action,reason,expires_at) "
-                "VALUES(?,?,?,?,?,?,?)", (nonce, receipt["id"], actor, bot_id, action, reason, now + 300),
+                "VALUES(?,?,?,?,?,?,?)", (nonce, receipt["id"], actor, bot_id, action, reason, now + config.ACTION_CONFIRMATION_TTL_SECONDS),
             )
             confirmation = {"nonce": nonce}
         confirmation["matches"] = _matches(conn, receipt, owner, actor, bot_id)

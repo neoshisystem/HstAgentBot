@@ -16,7 +16,9 @@ class MultiBotRuntimeError(RuntimeError):
 
 _ACTIVE: dict[int, dict[str, Any]] = {}
 _LOCKS = WeakKeyDictionary()
-RECONCILE_SECONDS = 5
+import config
+
+RECONCILE_SECONDS = config.BOT_REGISTRY_RECONCILE_SECONDS
 
 
 def _lock():

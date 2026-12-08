@@ -1,3 +1,4 @@
+import config
 import os
 import sys
 import time
@@ -2571,7 +2572,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
     now = time.time()
     created_ts = admin_state.get("ts", 0)
     # 60 seconds inactivity timeout
-    if now-created_ts>60:
+    if now-created_ts>config.PRIVATE_FORM_TTL_SECONDS:
         parent=admin_state.get("return_callback") or "admin:main"
         context.user_data.pop("admin_state",None)
         await update.message.reply_text("⏱ مهلت زمانی تکمیل این فرم به پایان رسیده است. برای شروع دوباره، فرم را از منو باز کنید.",

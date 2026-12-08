@@ -218,9 +218,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             raise AdapterUnavailable("database transaction state is unavailable") from None
         if in_transaction:
             raise AdapterUnavailable("panel I/O refused while a DB transaction is active")
+        from .read_deadline import remaining_timeout
+
         kwargs = {
             "headers": dict(headers),
-            "timeout": self._timeout,
+            "timeout": remaining_timeout(self._timeout),
             "allow_redirects": False,
             "verify": True,
         }

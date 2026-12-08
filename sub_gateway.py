@@ -5,7 +5,6 @@ import asyncio
 import hashlib
 import ipaddress
 import logging
-import os
 import re
 import time
 from collections import defaultdict, deque
@@ -23,25 +22,55 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{40,64}$")
 
 
 class _RateLimiter:
-    def __init__(self, limit: int = 60, window: int = 60):
-        self.limit, self.window = int(limit), int(window)
-        self.events: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+    def __init__(self, limit=None, window=None, *, ip_limit=None, profile_limit=None, max_keys=None):
+        self.limit = config.SUB_GATEWAY_RATE_PAIR_LIMIT if limit is None else limit
+        self.window = config.SUB_GATEWAY_RATE_WINDOW_SECONDS if window is None else window
+        self.ip_limit = config.SUB_GATEWAY_RATE_IP_LIMIT if ip_limit is None else ip_limit
+        self.profile_limit = config.SUB_GATEWAY_RATE_PROFILE_LIMIT if profile_limit is None else profile_limit
+        self.max_keys = config.SUB_GATEWAY_RATE_MAX_KEYS if max_keys is None else max_keys
+        self.events = {}
 
-    def allow(self, ip: str, token_digest: str, now: float | None = None) -> bool:
+    def prune(self, now=None):
+        stamp = time.monotonic() if now is None else now
+        for key, queue in tuple(self.events.items()):
+            while queue and queue[0] <= stamp - self.window:
+                queue.popleft()
+            if not queue:
+                self.events.pop(key, None)
+
+    def allow(self, ip, token_digest, now=None):
         stamp = time.monotonic() if now is None else float(now)
-        key = (ip, token_digest)
-        queue = self.events[key]
-        while queue and queue[0] <= stamp - self.window:
-            queue.popleft()
-        if len(queue) >= self.limit:
+        self.prune(stamp)
+        keys = (("pair", ip, token_digest), ("ip", ip), ("profile", token_digest))
+        limits = (self.limit, self.ip_limit, self.profile_limit)
+        missing = sum(key not in self.events for key in keys)
+        if len(self.events) + missing > self.max_keys:
             return False
-        queue.append(stamp)
-        # Bound attacker-controlled key growth without retaining request secrets.
-        if len(self.events) > 4096:
-            for old_key in tuple(self.events)[:1024]:
-                if not self.events[old_key]:
-                    self.events.pop(old_key, None)
+        if any(len(self.events.get(key, ())) >= limit for key, limit in zip(keys, limits)):
+            return False
+        for key in keys:
+            self.events.setdefault(key, deque()).append(stamp)
         return True
+
+
+async def _maintenance(app):
+    async def sweep():
+        while True:
+            await asyncio.sleep(config.SUB_GATEWAY_MAINTENANCE_INTERVAL_SECONDS)
+            gateway_service.prune_cache(app["config_cache"])
+            app["rate_limiter"].prune()
+    task = asyncio.create_task(sweep())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        app["config_cache"].clear()
+        app["rate_limiter"].events.clear()
+        flights = [task for key, task in tuple(gateway_service._FLIGHTS.items()) if key[1] == id(app["config_cache"])]
+        for flight in flights:
+            flight.cancel()
+        await asyncio.gather(*flights, return_exceptions=True)
 
 
 def _default_adapter_factory():
@@ -89,15 +118,18 @@ def _default_adapter_factory():
 
 def create_app(
     *, db_factory=None, adapter_factory=None, canonical_host: str | None = None,
-    trusted_proxy_cidrs=(), rate_limit: int = 60, max_body_bytes: int = 1024,
+    trusted_proxy_cidrs=None, rate_limit: int | None = None, max_body_bytes: int = 1024,
 ) -> web.Application:
+    settings = config.read_v52_settings()
     app = web.Application(client_max_size=int(max_body_bytes))
     app["db_factory"] = db_factory or database.get_db
     app["adapter_factory"] = adapter_factory if adapter_factory is not None else _default_adapter_factory()
     app["canonical_host"] = canonical_host if canonical_host is not None else getattr(config, "SUB_DOMAIN", "")
-    app["trusted_proxy_cidrs"] = tuple(trusted_proxy_cidrs)
+    app["trusted_proxy_cidrs"] = tuple(settings.trusted_proxy_cidrs if trusted_proxy_cidrs is None else trusted_proxy_cidrs)
     app["rate_limiter"] = _RateLimiter(rate_limit)
     app["max_body_bytes"] = int(max_body_bytes)
+    app["config_cache"] = {}
+    app.cleanup_ctx.append(_maintenance)
     app.router.add_get("/s/{token}", handle_subscription)
     return app
 
@@ -138,7 +170,7 @@ async def handle_subscription(request: web.Request) -> web.Response:
     ip = _remote_ip(request)
     digest = hashlib.sha256(token.encode("ascii")).hexdigest()
     if not request.app["rate_limiter"].allow(ip, digest):
-        return web.Response(status=429, body=b"", headers={**no_store, "Retry-After": "60"},
+        return web.Response(status=429, body=b"", headers={**no_store, "Retry-After": str(request.app["rate_limiter"].window)},
                             content_type="text/plain", charset="utf-8")
     forwarded = request.headers.get("X-Forwarded-Host")
     try:
@@ -149,6 +181,7 @@ async def handle_subscription(request: web.Request) -> web.Response:
                 forwarded_host=forwarded, remote_ip=ip,
                 trusted_proxy_cidrs=request.app["trusted_proxy_cidrs"],
                 adapter_factory=request.app["adapter_factory"],
+                cache=request.app["config_cache"],
             )
     except Exception:
         _LOG.warning("subscription request failed status=503")
@@ -167,13 +200,13 @@ async def handle_subscription(request: web.Request) -> web.Response:
 
 
 async def _serve() -> None:
-    app = create_app()
+    settings = config.gateway_listener()
+    app = create_app(trusted_proxy_cidrs=settings.trusted_proxy_cidrs)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    host = os.getenv("SUB_BIND_HOST", "127.0.0.1")
-    site = web.TCPSite(runner, host=host, port=int(getattr(config, "SUB_PORT", 8080)))
-    await site.start()
+    site = web.TCPSite(runner, host=settings.sub_gateway_host, port=settings.sub_gateway_port)
     try:
+        await site.start()
         await asyncio.Event().wait()
     finally:
         await runner.cleanup()

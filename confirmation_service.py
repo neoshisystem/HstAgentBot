@@ -1,5 +1,6 @@
 """One-use actor/bot-bound confirmations for HstAgentBot v5.2."""
 from __future__ import annotations
+import config
 import json
 import re
 import secrets
@@ -105,7 +106,7 @@ def _require_transaction(conn: sqlite3.Connection) -> None:
 def create_confirmation(
     conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int, action: str,
     target_type: str, target_id: str | int, expected_revision: int,
-    payload: Mapping[str, Any], now: int, ttl_seconds: int = 300,
+    payload: Mapping[str, Any], now: int, ttl_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Persist a cryptographically random 24-character nonce in the caller transaction."""
     _require_transaction(conn)
@@ -113,6 +114,7 @@ def create_confirmation(
     bot_id = _positive(bot_id, "bot_id")
     expected_revision = _positive(expected_revision, "expected_revision")
     now = _timestamp(now)
+    ttl_seconds = config.ACTION_CONFIRMATION_TTL_SECONDS if ttl_seconds is None else ttl_seconds
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 1 <= ttl_seconds <= 3600:
         raise ConfirmationError("ttl_seconds must be between 1 and 3600")
     action = str(action or "").strip()

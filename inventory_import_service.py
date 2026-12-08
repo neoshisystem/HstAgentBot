@@ -18,6 +18,7 @@ payload is encrypted with the column key rather than stored as canonical JSON.
 The token is bound to actor, bot, kind and target, is single-use, and expires.
 """
 from __future__ import annotations
+import config
 
 import json
 import secrets
@@ -153,7 +154,7 @@ def stage(
     items: Any,
     meta: dict[str, Any] | None = None,
     now: int | None = None,
-    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    ttl_seconds: int | None = None,
     encryptor=None,
 ) -> dict[str, Any]:
     """Persist an encrypted batch and return its one-use confirmation callbacks."""
@@ -165,6 +166,7 @@ def stage(
     target = _positive(target_id, "target_id")
     prepared = _items(items)
     timestamp = _timestamp(int(time.time()) if now is None else now)
+    ttl_seconds = config.INVENTORY_STAGING_PREVIEW_TTL_SECONDS if ttl_seconds is None else ttl_seconds
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) \
             or not 1 <= ttl_seconds <= MAX_TTL_SECONDS:
         raise StagingError(
@@ -351,14 +353,14 @@ def purge_expired(conn: sqlite3.Connection, *, now: int | None = None) -> int:
             return 0
         ensure_staging_table(conn)
         cursor = conn.execute(
-            "DELETE FROM inventory_import_staging "
+            "DELETE FROM inventory_import_staging WHERE token IN (SELECT token FROM inventory_import_staging "
             "WHERE terminal_state IN ('consumed','cancelled') AND typeof(finalized_at)='integer' "
             "AND typeof(consumed_at)='integer' AND typeof(created_at)='integer' "
             "AND typeof(expires_at)='integer' AND consumed_at>=created_at AND created_at>=0 "
             "AND finalized_at>=consumed_at AND expires_at>created_at "
             "AND (terminal_state='cancelled' OR consumed_at<expires_at) "
-            "AND finalized_at<=? AND expires_at<=?",
-            (timestamp - retention, timestamp),
+            "AND finalized_at<=? AND expires_at<=? ORDER BY expires_at,token LIMIT ?)",
+            (timestamp - retention, timestamp, config.INVENTORY_STAGING_BATCH_SIZE),
         )
         return cursor.rowcount
 

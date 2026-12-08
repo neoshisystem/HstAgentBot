@@ -367,7 +367,7 @@ async def _run_multi_bot_runtime():
 
     # Keep this singleton across primary stop/recovery. initialize on each owned
     # Application verifies Telegram identity before polling; no preflight poller.
-    scheduler = {"owner_bot_id": primary_id, "watchdog_interval_seconds": 300}
+    scheduler = {"owner_bot_id": primary_id, "watchdog_interval_seconds": _watchdog_interval()}
     runtime = {}
 
     def start_workers(app, bot_id):
@@ -7585,6 +7585,11 @@ async def _stop_application_workers(application):
     await runtime_workers.stop(application)
 
 
+def _watchdog_interval():
+    value = database.get_setting("watchdog_interval_sec", default=300, cast_type=int)
+    return value if type(value) is int and 1 <= value <= 86400 else 300
+
+
 async def inventory_staging_cleanup_worker():
     import inventory_import_service
 
@@ -7593,7 +7598,7 @@ async def inventory_staging_cleanup_worker():
             await runtime_workers.run_in_thread(inventory_import_service.cleanup)
         except Exception as error:
             logger.warning("Inventory staging cleanup deferred: %s", type(error).__name__)
-        await asyncio.sleep(300)
+        await asyncio.sleep(config.INVENTORY_STAGING_CLEANUP_INTERVAL_SECONDS)
 
 
 async def operational_report_worker():
@@ -7603,7 +7608,7 @@ async def operational_report_worker():
             await runtime_workers.run_in_thread(operational_reporting.process_pending)
         except Exception as error:
             logger.warning("Operational reports remain pending: %s", type(error).__name__)
-        await asyncio.sleep(60)
+        await asyncio.sleep(config.WORKER_OPERATIONAL_REPORT_INTERVAL_SECONDS)
 
 
 async def watchdog_worker(application: Application):
@@ -7617,7 +7622,11 @@ async def watchdog_worker(application: Application):
             raise
         except Exception:
             logger.exception("Watchdog cycle failed")
-        await asyncio.sleep(300)
+        interval = _watchdog_interval()
+        scheduler = getattr(application, "bot_data", {}).get("scheduler")
+        if isinstance(scheduler, dict):
+            scheduler["watchdog_interval_seconds"] = interval
+        await asyncio.sleep(interval)
 
 async def receipt_notification_worker(application: Application):
     """Retry durable admin receipt notifications independently of the X-UI watchdog."""
@@ -7636,7 +7645,7 @@ async def receipt_notification_worker(application: Application):
                 )
         except Exception:
             logger.exception("Receipt notification worker cycle failed")
-        await asyncio.sleep(30)
+        await asyncio.sleep(config.WORKER_RECEIPT_NOTICE_INTERVAL_SECONDS)
 
 
 async def backup_document_worker(application: Application):
@@ -7649,7 +7658,7 @@ async def backup_document_worker(application: Application):
             raise
         except Exception:
             logger.exception("Backup document outbox cycle failed")
-        await asyncio.sleep(30)
+        await asyncio.sleep(config.WORKER_BACKUP_DELIVERY_INTERVAL_SECONDS)
 
 
 async def account_rotation_worker():
@@ -7662,7 +7671,7 @@ async def account_rotation_worker():
                 await runtime_workers.run_in_thread(process)
             except Exception as exc:
                 logger.warning("Panel operation recovery failed: %s", type(exc).__name__)
-        await asyncio.sleep(5)
+        await asyncio.sleep(config.WORKER_ROTATION_INTERVAL_SECONDS)
 
 
 async def paid_renewal_worker():
@@ -7678,7 +7687,7 @@ async def paid_renewal_worker():
                 await runtime_workers.run_in_thread(process)
             except Exception as exc:
                 logger.warning("Paid fulfillment cycle failed: %s", type(exc).__name__)
-        await asyncio.sleep(5)
+        await asyncio.sleep(config.WORKER_FULFILLMENT_INTERVAL_SECONDS)
 
 
 async def paid_renewal_notice_worker(application: Application):
@@ -7693,7 +7702,7 @@ async def paid_renewal_notice_worker(application: Application):
                 await deliver(application.bot)
             except Exception as exc:
                 logger.warning("Paid order delivery failed: %s", type(exc).__name__)
-        await asyncio.sleep(5)
+        await asyncio.sleep(config.WORKER_ORDER_NOTICE_INTERVAL_SECONDS)
 
 
 async def _sync_v52_forum_topics(bot_api, bot_id: int, group_chat_id: int, *, owner_key: str = "root") -> dict:
