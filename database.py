@@ -2182,7 +2182,8 @@ def get_account_by_code_or_email(identifier: str) -> dict | None:
             "SELECT " + ",".join(selected) + """
             FROM accounts AS a
             LEFT JOIN representatives AS r ON r.id=a.rep_id
-            WHERE LOWER(a.account_code)=LOWER(?) OR LOWER(a.email)=LOWER(?)
+            WHERE (LOWER(a.account_code)=LOWER(?) OR LOWER(a.email)=LOWER(?))
+            """ + (" AND a.deleted_at IS NULL " if "deleted_at" in columns else "") + """
             ORDER BY a.id
             """,
             (value, value),
@@ -3057,12 +3058,15 @@ def get_user_owned_account(user_id: int, account_code_or_email: str) -> dict | N
     if not identifier:
         return None
     with get_db() as conn:
-        row = conn.execute("""
+        active = " AND deleted_at IS NULL" if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")) else ""
+        rows = conn.execute("""
             SELECT * FROM accounts
             WHERE owner_tg_id = ? AND (LOWER(account_code) = ? OR LOWER(email) = ?)
-            LIMIT 1
-        """, (int(user_id), identifier, identifier)).fetchone()
-        return dict(row) if row else None
+            """ + active + """ ORDER BY id
+        """, (int(user_id), identifier, identifier)).fetchall()
+        if len(rows) > 1:
+            raise ValueError("Account identifier is ambiguous")
+        return dict(rows[0]) if rows else None
 
 
 def link_user_to_account(account_code: str, user_tg_id: int, username: str = "", full_name: str = "", allow_reassign: bool = False) -> dict:
@@ -3073,13 +3077,17 @@ def link_user_to_account(account_code: str, user_tg_id: int, username: str = "",
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        acc = cur.execute("""
+        active = " AND deleted_at IS NULL" if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")) else ""
+        matches = cur.execute("""
             SELECT * FROM accounts
-            WHERE LOWER(account_code) = ? OR LOWER(email) = ?
-            ORDER BY id DESC LIMIT 1
-        """, (identifier, identifier)).fetchone()
-        if not acc:
+            WHERE (LOWER(account_code) = ? OR LOWER(email) = ?)
+            """ + active + """ ORDER BY id
+        """, (identifier, identifier)).fetchall()
+        if len(matches) > 1:
+            return {"status": "ambiguous", "message": "چند حساب هم‌نام وجود دارد؛ حساب را صریحاً انتخاب کنید."}
+        if not matches:
             return {"status": "error", "message": "Account not found"}
+        acc = matches[0]
         owner_id = acc["owner_tg_id"]
         if owner_id is not None and int(owner_id) != int(user_tg_id) and not allow_reassign:
             return {"status": "error", "message": "Account is already linked to another Telegram user"}
@@ -3098,7 +3106,8 @@ def link_user_to_account(account_code: str, user_tg_id: int, username: str = "",
 def get_user_accounts(user_tg_id: int) -> list:
     with get_db() as conn:
         cur = conn.cursor()
-        rows = cur.execute("SELECT * FROM accounts WHERE owner_tg_id = ?", (user_tg_id,)).fetchall()
+        active = " AND deleted_at IS NULL" if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")) else ""
+        rows = cur.execute("SELECT * FROM accounts WHERE owner_tg_id = ?" + active + " ORDER BY id", (user_tg_id,)).fetchall()
         return [dict(r) for r in rows]
 
 get_user_linked_accounts = get_user_accounts

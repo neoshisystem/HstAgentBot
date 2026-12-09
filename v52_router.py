@@ -23,6 +23,7 @@ _NONCE = re.compile(r"^[A-Za-z0-9_-]{16,40}$")
 #: because ``DraftFSM.set`` and ``DraftFSM.consume`` must agree exactly: a state
 #: accepted by one and not the other silently swallows the operator's answer.
 TEXT_STATES: frozenset[str] = frozenset({
+    "account_form",
     "goods_manual_secret", "support_ticket_body", "support_reply",
     "panel_connection_url", "panel_connection_token",
     "inventory_manual_batch", "inventory_digital_batch",
@@ -303,7 +304,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:wz:cancel$"), "wizard_cancel", "actor DM", lambda m: {}),
     (re.compile(r"^v52:wz:prev$"), "wizard_prev", "actor DM", lambda m: {}),
     (re.compile(r"^v52:wz:edit$"), "wizard_edit", "actor DM", lambda m: {}),
-    (re.compile(r"^v52:wz:confirm$"), "wizard_confirm", "actor DM", lambda m: {}),
+    (re.compile(r"^v52:wz:confirm(?::([A-Za-z0-9_-]{16}))?$"), "wizard_confirm", "actor DM", lambda m: {"version": m[1]}),
+    (re.compile(r"^v52:link:([1-9][0-9]{0,17})$"), "claim_link", "actor DM", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:wz:pick:([0-9]{1,2}):([0-9]{1,2})$"), "wizard_pick", "actor DM", lambda m: {"step": int(m[1]), "choice": int(m[2])}),
     (re.compile(r"^v52:wz:done:([0-9]{1,2})$"), "wizard_done", "actor DM", lambda m: {"step": int(m[1])}),
     (re.compile(r"^v52:wz:skip:([0-9]{1,2})$"), "wizard_skip", "actor DM", lambda m: {"step": int(m[1])}),
@@ -411,6 +413,18 @@ class DraftFSM:
 
     def clear(self, context: Any) -> bool:
         return self._entries.pop(_identity(context), None) is not None
+
+    def sweep(self, *, now: int, bot_id: int | None = None) -> int:
+        """Expire untouched forms; optional scope cannot affect another bot."""
+        if isinstance(now, bool) or not isinstance(now, int) or now < 0:
+            raise ValueError("now must be non-negative epoch seconds")
+        if bot_id is not None:
+            bot_id = _positive(bot_id, "bot_id")
+        expired = [key for key, entry in self._entries.items()
+                   if now >= entry.expires_at and (bot_id is None or entry.bot_id == bot_id)]
+        for key in expired:
+            self._entries.pop(key, None)
+        return len(expired)
 
 
 DEFAULT_FSM = DraftFSM()

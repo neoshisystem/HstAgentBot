@@ -13,7 +13,7 @@ def test_caption_and_full_uri(length):
     async def photo(**kw): photos.append(kw)
     async def document(**kw): documents.append(kw)
     factory=SimpleNamespace(resolve_account_adapter=lambda _:SimpleNamespace(get_client_configs=lambda _: [{'uri':uri}]))
-    result=asyncio.run(delivery.deliver_config_qr({},1,0,adapter_factory=factory,
+    result=asyncio.run(delivery.deliver_config_qr({"actor_tg_id":101,"chat_id":101,"chat_type":"private"},1,0,adapter_factory=factory,
         account_loader=lambda _: {'email':'fake'},authorizer=lambda *a:True,
         qr_factory=lambda value: rendered.append(value) or b'PNG',
         message=SimpleNamespace(reply_photo=photo,reply_document=document)))
@@ -28,7 +28,7 @@ def test_capacity_fallback():
     async def document(**kw): docs.append(kw)
     def overflow(_): raise DataOverflowError()
     factory=SimpleNamespace(resolve_account_adapter=lambda _:SimpleNamespace(get_client_configs=lambda _: [{'uri':'vless://full'}]))
-    result=asyncio.run(delivery.deliver_config_qr({},1,0,adapter_factory=factory,
+    result=asyncio.run(delivery.deliver_config_qr({"actor_tg_id":101,"chat_id":101,"chat_type":"private"},1,0,adapter_factory=factory,
         account_loader=lambda _: {'email':'fake'},authorizer=lambda *a:True,qr_factory=overflow,
         message=SimpleNamespace(reply_document=document)))
     assert result.status=='document' and result.qr_data is None and result.image is None
@@ -87,7 +87,7 @@ def test_exact_caption_boundary(monkeypatch,size):
     async def photo(**kw):photos.append(kw)
     async def document(**kw):docs.append(kw)
     factory=SimpleNamespace(resolve_account_adapter=lambda _:SimpleNamespace(get_client_configs=lambda _: [{'uri':'vless://full'}]))
-    asyncio.run(delivery.deliver_config_qr({},1,0,adapter_factory=factory,account_loader=lambda _: {"email":"fake"},
+    asyncio.run(delivery.deliver_config_qr({"actor_tg_id":101,"chat_id":101,"chat_type":"private"},1,0,adapter_factory=factory,account_loader=lambda _: {"email":"fake"},
         authorizer=lambda *a:True,qr_factory=lambda _:b'PNG',message=SimpleNamespace(reply_photo=photo,reply_document=document)))
     assert len(photos[0]['caption'])<=1024
     assert bool(docs)==(size>1024)

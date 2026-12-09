@@ -1582,7 +1582,9 @@ async def _switch_v52_persona(update, context, target: str, role, rep):
     allowed = {"end_user"}
     if actor.is_root:
         allowed.update({"admin", "rep"})
-    if actor.persona == "rep" and actor.rep_id is not None:
+    with database.get_db() as conn:
+        memberships = conn.execute("SELECT id FROM representatives WHERE telegram_id=? AND is_active=1 AND deleted_at IS NULL", (actor_id,)).fetchall()
+    if len(memberships) == 1 and not actor.is_blocked:
         allowed.add("rep")
     if selected not in allowed:
         await _send_v52_page(query, render_error(
@@ -1791,6 +1793,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             rep = current_rep
     persona = "admin" if selected_role == "super_admin" else "rep" if selected_role == "rep" else "user"
     ctx = _v52_actor_context(update, context, persona, rep)
+    if re.match(r"^v52:(cfg|qr|allcfg):", data):
+        import config_delivery_ui
+        try:
+            config_delivery_ui._require_private_destination(ctx, getattr(query, "message", None))
+        except PermissionError:
+            await query.answer("تحویل کانفیگ فقط در گفت‌وگوی خصوصی خودتان مجاز است.", show_alert=True)
+            return True
     try:
         route = v52_router.route_callback(data, context=ctx)
     except Exception:
@@ -1823,15 +1832,23 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         match = re.fullmatch(r"v52:cfg:([1-9][0-9]{0,17})", data)
         if match:
             import config_delivery_ui
-            page = await config_delivery_ui.show_configs(ctx, int(match.group(1)),
-                        adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
+            try:
+                page = await config_delivery_ui.show_configs(ctx, int(match.group(1)),
+                            adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
+            except (PermissionError, config_delivery_ui.ConfigDeliveryError):
+                from ui_v52 import render_error
+                page = render_error("کانفیگ مجاز و قابل تحویل در دسترس نیست.", persona=persona, parent_callback="v52:home:" + persona)
         else:
             match = re.fullmatch(r"v52:qr:([1-9][0-9]{0,17}):([0-9]{1,4})", data)
             if match:
                 import config_delivery_ui
-                result = await config_delivery_ui.deliver_config_qr(
-                    ctx, int(match.group(1)), int(match.group(2)),
-                    adapter_factory=admin_panel._get_admin_panel_adapter_factory(context), message=query.message)
+                try:
+                    result = await config_delivery_ui.deliver_config_qr(
+                        ctx, int(match.group(1)), int(match.group(2)),
+                        adapter_factory=admin_panel._get_admin_panel_adapter_factory(context), message=query.message)
+                except (PermissionError, config_delivery_ui.ConfigDeliveryError):
+                    await query.answer("کانفیگ مجاز و قابل تحویل در دسترس نیست.", show_alert=True)
+                    return True
                 await query.answer("QR کانفیگ ارسال شد." if result.status == "ok" else
                                    "کانفیگ کامل به‌صورت فایل ارسال شد؛ QR ساخته نشد." if result.status == "document" else
                                    "شماره کانفیگ معتبر نیست.")
@@ -1839,9 +1856,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             match = re.fullmatch(r"v52:allcfg:([1-9][0-9]{0,17})", data)
             if match:
                 import config_delivery_ui
-                await config_delivery_ui.deliver_all_configs(
-                    ctx, int(match.group(1)), adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
-                    message=query.message)
+                try:
+                    await config_delivery_ui.deliver_all_configs(
+                        ctx, int(match.group(1)), adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+                        message=query.message)
+                except (PermissionError, config_delivery_ui.ConfigDeliveryError):
+                    await query.answer("کانفیگ مجاز و قابل تحویل در دسترس نیست.", show_alert=True)
+                    return True
                 await query.answer("تحویل کانفیگ‌ها انجام شد.")
                 return True
             if data == "v52:panels":
@@ -1931,6 +1952,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     action, args = "gen", (int(params["step"]),)
                 elif action in ("skip", "done"):
                     args = (int(params["step"]),)
+                elif action == "confirm":
+                    args = (params.get("version"),)
                 else:
                     args = ()
                 if await wizard_handle_callback(update, context, action, args):
@@ -2520,8 +2543,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     parent_callback=f"v52:sub:{aid}",
                 )
             elif name == "preview_revoke":
-                import access_ui
-                page = access_ui.preview_revoke(ctx, params["account_id"], params["grantee_tg_id"], persona=persona)
+                import account_forms
+                page = account_forms.preview_revoke(ctx, params["account_id"], params["grantee_tg_id"])
             elif name == "begin_register":
                 import domain_ui
                 page = domain_ui.begin_register(ctx, params["rep_id"])
@@ -2806,7 +2829,18 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     ctx, int(params["profile_id"]), int(params["account_id"]), now=int(time.time()))
             elif name == "begin_create":
                 import subscription_ui
+                import account_forms
                 page = subscription_ui.begin_create(ctx, int(params.get("account_id") or 0))
+                account_forms.begin(ctx, "profile.create", int(params.get("account_id") or 0))
+            elif name == "claim_link":
+                import account_link_service
+                from ui_v52 import render_page
+                _v52_confirmation_identity(ctx)
+                result = account_link_service.claim_or_access(ctx, params["account_id"])
+                if result["status"] not in {"claimed", "owner", "grant_access", "root_access"}:
+                    raise PermissionError("این حساب قابل اتصال نیست.")
+                page = render_page("اتصال حساب", f"دسترسی حساب {params['account_id']} تأیید شد.",
+                                   persona=persona, parent_callback="v52:home:user")
             elif name == "show_link":
                 import subscription_ui
                 page = subscription_ui.show_link(ctx, int(params["profile_id"]))
@@ -2830,8 +2864,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     now=int(time.time()), chat_type=ctx.get("chat_type"))
             elif name == "begin_rename":
                 import subscription_ui
+                import account_forms
                 page = subscription_ui.begin_rename(
                     ctx, int(params["profile_id"]), chat_type=ctx.get("chat_type"))
+                account_forms.begin(ctx, "profile.rename", int(params["profile_id"]))
             elif name == "root_adjustment":
                 import root_account_adjustment as adjustment
 
@@ -2855,9 +2891,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     parent_callback=f"v52:sub:{int(params['account_id'])}")
             elif name == "begin_grant":
                 import access_ui
+                import account_forms
                 page = access_ui.begin_grant(
                     ctx, int(params["account_id"]),
                     access_level=str(params.get("level") or "viewer"), persona=persona)
+                if page.kind == "form":
+                    account_forms.begin(ctx, "access.set", int(params["account_id"]), level=params["level"])
             elif name in {"rep_begin","rep_edit","rep_form","rep_confirm"}:
                 import rep_lifecycle_ui
                 import rep_admin_ui
@@ -3035,6 +3074,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         raise ValueError("پرداخت کیف‌پولی در حال حاضر آماده نیست.")
                     order = await wallet_checkout.confirm(ctx, row)
                     page = checkout_ui.show_order(ctx, order)
+                elif row is not None and row["target_type"] == "account_form":
+                    import account_forms
+                    page = account_forms.confirm(ctx, nonce)
                 else:
                     page = _v52_consume_confirmation(ctx, persona, nonce, context=context)
             elif name == "cancel_confirmation":
@@ -3278,6 +3320,15 @@ async def _route_v52_fsm_text(update, context):
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     text_value = str(route.params.get("text") or "").strip()
     try:
+        if route.name == "account_form":
+            import account_forms
+            try:
+                page = account_forms.preview(ctx, payload, text_value)
+            except Exception:
+                v52_router.DEFAULT_FSM.restore(ctx, support_draft, now=int(time.time()))
+                raise
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
         if route.name == "root_adjustment":
             import root_account_adjustment as adjustment
             try:
@@ -4519,6 +4570,7 @@ CONVERSATION_STATE_KEYS = (
     "user_state", "admin_state", "rep_state", "fsm_state",
     "deposit_role", "deposit_amount", "deposit_form_state",
     "active_receipt_code", "transfer_confirm", "referral_pending",
+    "v52_payment_attempt_id", "v52_payment_order_id", "v52_payment_amount", "v52_payment_pending",
     # The step-by-step wizard is a conversation state like any other: leaving it
     # live would let it swallow the next message of whatever workflow the actor
     # started instead.
@@ -4541,6 +4593,7 @@ _NAVIGATION_CALLBACK_PREFIXES = (
 # Callbacks that start a fresh workflow: any pending draft from another module
 # must be dropped before this one begins collecting input.
 _WORKFLOW_START_PREFIXES = (
+    "v52:pnew:", "v52:prename:", "v52:gset:", "v52:grevoke:", "v52:link:",
     "user:deposit_start", "user:buy_service", "user:do_buy", "user:do_renew",
     "user:renew_plans", "rep:deposit_start", "rep:issue_acc", "rep:renew",
     "v52:newticket", "v52:abuse", "v52:support:",
@@ -5042,6 +5095,24 @@ def _reset_all_conversation_states(user_id, bot_id, context) -> dict:
     """
     cleared: list = []
     if context is not None and getattr(context, "user_data", None) is not None:
+        previous = context.user_data.get(ui_v52.WIZARD_STATE_KEY)
+        if isinstance(previous, dict):
+            context.user_data.setdefault("_retired_wizards", []).append(previous)
+            context.user_data["_retired_wizards"] = context.user_data["_retired_wizards"][-8:]
+        account_form_active = context.user_data.pop("_account_form_active", False)
+        if (previous or account_form_active) and int(user_id or 0) > 0 and int(bot_id or 0) > 0:
+            import account_forms
+            from operation_service import _atomic
+            with database.get_db() as conn, _atomic(conn):
+                account_forms.invalidate(conn, int(user_id), int(bot_id), int(time.time()))
+                durable = previous.get("durable_confirmation") if isinstance(previous, dict) else None
+                if durable:
+                    import confirmation_service
+                    try:
+                        confirmation_service.cancel_confirmation(conn, nonce=durable["nonce"], actor_tg_id=int(user_id),
+                            bot_id=int(bot_id), now=int(time.time()))
+                    except confirmation_service.ConfirmationError:
+                        pass
         for key in CONVERSATION_STATE_KEYS:
             if context.user_data.pop(key, None) is not None:
                 cleared.append(key)
@@ -6344,7 +6415,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Check End-User access restriction
     if role == "end_user":
-        owned_account = database.get_user_owned_account(user.id, account_code)
+        try:
+            owned_account = database.get_user_owned_account(user.id, account_code)
+        except ValueError:
+            await update.effective_message.reply_text(
+                "چند حساب هم‌نام است؛ از فهرست حساب‌ها انتخاب کنید.",
+                reply_markup=build_actor_navigation_keyboard(role))
+            return
         if not owned_account:
             await update.message.reply_text(
                 "⛔️ شما به این اکانت دسترسی ندارید. ابتدا با دستور `/link <کد_اکانت>` آن را ثبت کنید.",
@@ -6952,7 +7029,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("⛔️ این عملیات فقط برای نماینده و مدیریت مجاز است.", show_alert=True)
             return
 
-        owned_account = database.get_user_owned_account(user.id, account_code)
+        try:
+            owned_account = database.get_user_owned_account(user.id, account_code)
+        except ValueError:
+            await update.effective_message.reply_text(
+                "چند حساب هم‌نام است؛ از فهرست حساب‌ها انتخاب کنید.",
+                reply_markup=build_actor_navigation_keyboard(role))
+            return
         if not owned_account:
             await query.answer("⛔️ شما به این اکانت دسترسی ندارید. ابتدا با دستور /link آن را ثبت کنید.", show_alert=True)
             return
@@ -7620,6 +7703,7 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
 
 def _start_application_workers(application, *, central=True):
     factories = [
+        ("draft-cleanup", lambda: draft_cleanup_worker(application)),
         ("receipt-notices", lambda: receipt_notification_worker(application)),
         ("order-notices", lambda: paid_renewal_notice_worker(application)),
     ]
@@ -7637,6 +7721,31 @@ def _start_application_workers(application, *, central=True):
 
 async def _stop_application_workers(application):
     await runtime_workers.stop(application)
+
+
+def cleanup_expired_drafts(application, *, now=None):
+    """Sweep both draft stores on the application's event loop without key access."""
+    stamp = int(time.time()) if now is None else now
+    removed = v52_router.DEFAULT_FSM.sweep(now=stamp, bot_id=int(application.bot.id))
+    for data in tuple(getattr(application, "user_data", {}).values()):
+        state = data.get(ui_v52.WIZARD_STATE_KEY)
+        if isinstance(state, dict) and stamp - int(state.get("touched_at") or 0) >= ui_v52.WIZARD_TTL_SECONDS:
+            data.pop(ui_v52.WIZARD_STATE_KEY, None)
+            removed += 1
+        retired = data.get("_retired_wizards")
+        if retired:
+            live = [s for s in retired if stamp - int(s.get("touched_at") or 0) < ui_v52.WIZARD_TTL_SECONDS]
+            if live:
+                data["_retired_wizards"] = live
+            else:
+                data.pop("_retired_wizards", None)
+    return removed
+
+
+async def draft_cleanup_worker(application):
+    while True:
+        cleanup_expired_drafts(application)
+        await asyncio.sleep(min(60, config.FSM_TTL_SECONDS))
 
 
 def _watchdog_interval():

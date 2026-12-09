@@ -339,9 +339,13 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         if not renew_intent or renew_intent["action_type"] != "renew":
             await query.answer("⛔️ درخواست تمدید معتبر نیست یا متعلق به شما نیست.", show_alert=True)
             return
-        owned_account = database.get_user_owned_account(
-            user.id, renew_intent.get("account_code") or renew_intent.get("account_email") or ""
-        )
+        try:
+            owned_account = database.get_user_owned_account(
+                user.id, renew_intent.get("account_code") or renew_intent.get("account_email") or ""
+            )
+        except ValueError:
+            await query.answer("چند حساب هم‌نام است؛ از فهرست حساب‌ها انتخاب کنید.", show_alert=True)
+            return
         if (
             not owned_account
             or str(owned_account["account_code"]).lower() != str(renew_intent.get("account_code") or "").lower()
@@ -353,7 +357,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         parts = [parts[0], parts[1], owned_account["email"], renew_intent["plan_code"], intent_id]
     elif action in account_actions:
         requested_identifier = parts[2] if len(parts) > 2 else (parts[1] if action in {"confirm_reset_sub", "do_reset_sub"} else "")
-        owned_account = database.get_user_owned_account(user.id, requested_identifier)
+        try:
+            owned_account = database.get_user_owned_account(user.id, requested_identifier)
+        except ValueError:
+            await query.answer("چند حساب هم‌نام است؛ از فهرست حساب‌ها انتخاب کنید.", show_alert=True)
+            return
         if not owned_account:
             await query.answer("⛔️ این سرویس به حساب تلگرام شما متصل نیست.", show_alert=True)
             return
@@ -399,7 +407,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
             status_dot = "🟢" if a.get("enable") else "🛑"
-            row.append(InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}", callback_data=f"user:view_acc:{a['account_code']}"))
+            row.append(InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name} · #{a['id']}", callback_data=f"v52:account:{int(a['id'])}"))
             if len(row) == 2:
                 extra_btns.append(row)
                 row = []
@@ -1557,6 +1565,12 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         except Exception:
             logger.exception("End-user account link failed")
             return await _reply_fsm_validation_error(update, context, user_state, "اتصال سرویس موقتاً ممکن نشد؛ دوباره تلاش کنید.")
+        if isinstance(linked, dict) and linked.get("status") == "ambiguous":
+            import access_ui
+            page = access_ui.show_link_candidates({"actor_tg_id": user.id}, msg_text,
+                                                 persona="user", parent_callback="user:main")
+            await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
         if not (isinstance(linked, dict) and linked.get("status") == "ok"):
             return await _reply_fsm_validation_error(
                 update, context, user_state, "اکانتی با این کد یا ایمیل در محدوده مجاز شما پیدا نشد؛ ورودی را اصلاح کنید."

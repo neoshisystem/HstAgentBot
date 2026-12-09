@@ -184,17 +184,19 @@ async def handle_subscription(request: web.Request) -> web.Response:
                 cache=request.app["config_cache"],
             )
     except Exception:
-        _LOG.warning("subscription request failed status=503")
+        _LOG.warning("subscription request failed status=503 outcome=internal_error")
         return web.Response(status=503, body=b"", headers=no_store, content_type="text/plain", charset="utf-8")
     if result.status != 200:
-        _LOG.info("subscription request status=%s", result.status)
+        no_store["X-Subscription-Status"] = result.outcome
+        _LOG.info("subscription request status=%s outcome=%s failures=%d", result.status, result.outcome, result.failures)
         return web.Response(status=result.status, body=b"", headers=no_store,
                             content_type="text/plain", charset="utf-8")
     try:
         body = gateway_service.encode_subscription(result.body, selected_format)
     except ValueError:
         return web.Response(status=400, body=b"", headers=no_store, content_type="text/plain", charset="utf-8")
-    _LOG.info("subscription request status=200 bytes=%d", len(body))
+    _LOG.info("subscription request status=200 bytes=%d outcome=%s failures=%d", len(body), result.outcome, result.failures)
+    no_store["X-Subscription-Status"] = result.outcome
     return web.Response(status=200, body=body, headers=no_store,
                         content_type="text/plain", charset="utf-8")
 

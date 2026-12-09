@@ -20,6 +20,7 @@ class GatewayResult:
     body: bytes = b""
     profile_id: int | None = None
     failures: int = 0
+    outcome: str = "unavailable"
 
 
 _FLIGHTS = {}
@@ -210,9 +211,9 @@ async def resolve_subscription_request(
     # even when the panel config cache is warm.
     authorized = [account for account in accounts if _can_view_account(conn, int(profile["owner_tg_id"]), account)]
     if not authorized:
-        return GatewayResult(200, b"", int(profile["profile_id"]))
+        return GatewayResult(200, b"", int(profile["profile_id"]), outcome="healthy_empty")
     if adapter_factory is None:
-        return GatewayResult(503, profile_id=int(profile["profile_id"]))
+        return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=len(authorized), outcome="all_sources_failed")
     uris, failures = await collect_configs(authorized, adapter_factory, cache=cache, timeout=timeout,
                                            cache_ttl=cache_ttl, concurrency=concurrency, max_entries=max_entries)
     current = conn.execute("SELECT * FROM subscription_profiles WHERE profile_id=? AND enabled=1 AND deleted_at IS NULL",
@@ -227,10 +228,11 @@ async def resolve_subscription_request(
         if (fresh is None or not _can_view_account(conn, int(current["owner_tg_id"]), fresh)
                 or _cache_key(fresh) != _cache_key(account) or fresh["email"] != account["email"]):
             return GatewayResult(404)
-    if failures and not uris:
-        return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=failures)
+    if failures == len(authorized):
+        return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=failures, outcome="all_sources_failed")
     return GatewayResult(200, "\n".join(uris).encode("utf-8"),
-                         int(profile["profile_id"]), failures)
+                         int(profile["profile_id"]), failures,
+                         "partial_failure" if failures else "success" if uris else "healthy_empty")
 
 
 def encode_subscription(uris_or_body: Iterable[str] | bytes, format_name: str) -> bytes:

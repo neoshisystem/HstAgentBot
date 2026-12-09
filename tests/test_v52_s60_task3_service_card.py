@@ -196,11 +196,11 @@ def test_the_first_page_falls_back_but_a_later_page_does_not(monkeypatch):
     account = _account_row()
     first = asyncio.run(config_delivery_ui._fetch(
         ACCOUNT_ID, adapter_factory=_Factory([]),
-        account_loader=lambda _id: account, authorizer=lambda *a: True, ctx={}))
+        account_loader=lambda _id: account, authorizer=lambda *a: True, ctx={"actor_tg_id":101,"chat_id":101,"chat_type":"private"}))
     assert len(first[1]) == 1
     later = asyncio.run(config_delivery_ui._fetch(
         ACCOUNT_ID, adapter_factory=_Factory([]),
-        account_loader=lambda _id: account, authorizer=lambda *a: True, ctx={},
+        account_loader=lambda _id: account, authorizer=lambda *a: True, ctx={"actor_tg_id":101,"chat_id":101,"chat_type":"private"},
         cursor="next"))
     assert later[1] == []
 

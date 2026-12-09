@@ -68,7 +68,7 @@ def test_application_workers_share_one_central_set(monkeypatch):
 
     for name in ("watchdog_worker", "backup_document_worker", "account_rotation_worker",
                  "paid_renewal_worker", "operational_report_worker", "receipt_notification_worker",
-                 "paid_renewal_notice_worker", "inventory_staging_cleanup_worker"):
+                 "paid_renewal_notice_worker", "inventory_staging_cleanup_worker", "draft_cleanup_worker"):
         monkeypatch.setattr(rep_bot, name, idle)
 
     async def exercise():
@@ -76,10 +76,10 @@ def test_application_workers_share_one_central_set(monkeypatch):
         first = rep_bot._start_application_workers(primary)
         rep_bot._start_application_workers(primary)
         second = rep_bot._start_application_workers(seller, central=False)
-        assert len(first["tasks"]) == 8
+        assert len(first["tasks"]) == 9
         assert "inventory-staging-cleanup" in {task.get_name() for task in first["tasks"]}
         assert "inventory-staging-cleanup" not in {task.get_name() for task in second["tasks"]}
-        assert len(second["tasks"]) == 2
+        assert len(second["tasks"]) == 3
         await rep_bot._stop_application_workers(seller)
         await rep_bot._stop_application_workers(primary)
         assert all(task.done() for task in first["tasks"] + second["tasks"])

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -232,6 +232,7 @@ def set_grant(
     access_level: str,
     *,
     now: int | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict:
     """Create or revise a viewer/manager grant without changing owner or balance."""
     actor = _actor(ctx)
@@ -247,7 +248,7 @@ def set_grant(
         raise ValueError("self-grants are not supported")
     timestamp = _epoch_seconds(now)
 
-    with database.get_db() as conn:
+    with (nullcontext(conn) if conn is not None else database.get_db()) as conn:
         with _atomic(conn):
             account = conn.execute(
                 "SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL",
@@ -292,6 +293,7 @@ def revoke_grant(
     grantee_tg_id: int,
     *,
     now: int | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> bool:
     """Revoke a grant in place, retaining its history and incrementing ACL revisions."""
     actor = _actor(ctx)
@@ -302,7 +304,7 @@ def revoke_grant(
         raise ValueError("account and grantee IDs must be positive integers")
     timestamp = _epoch_seconds(now)
 
-    with database.get_db() as conn:
+    with (nullcontext(conn) if conn is not None else database.get_db()) as conn:
         with _atomic(conn):
             account = conn.execute(
                 "SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL",

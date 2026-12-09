@@ -94,20 +94,19 @@ def _validate_account(
     if account_id is None:
         return
     row = conn.execute(
-        "SELECT owner_tg_id,rep_id,seller_key,deleted_at,enable FROM accounts WHERE id=?",
+        "SELECT * FROM accounts WHERE id=?",
         (int(account_id),),
     ).fetchone()
-    if row is None or row[3] is not None or not bool(row[4]):
+    if row is None or row["deleted_at"] is not None or not bool(row["enable"]):
         raise OrderError("quoted account is not active")
-    if row[0] is not None and int(row[0]) != actor_tg_id:
-        grant = conn.execute(
-            "SELECT 1 FROM account_access_grants WHERE account_id=? AND grantee_tg_id=? "
-            "AND revoked_at IS NULL AND access_level IN ('viewer','manager')",
-            (int(account_id), actor_tg_id),
-        ).fetchone()
-        if grant is None:
-            raise OrderError("actor does not have access to the quoted account")
-    if str(row[2] or "root") != merchant_key:
+    import access_service
+    member = conn.execute("SELECT is_blocked,rep_id FROM bot_users WHERE telegram_id=?", (actor_tg_id,)).fetchone()
+    actor = access_service._actor({"actor_tg_id": actor_tg_id,
+                                   "is_blocked": member is None or bool(member["is_blocked"]),
+                                   "rep_id": member["rep_id"] if member else None})
+    if not access_service._authorize_row(conn, actor, row, "renew"):
+        raise OrderError("actor does not have access to the quoted account")
+    if str(row["seller_key"] or "root") != merchant_key:
         raise OrderError("quoted account merchant changed")
 
 
