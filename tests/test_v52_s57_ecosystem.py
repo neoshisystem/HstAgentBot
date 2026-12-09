@@ -428,7 +428,7 @@ def test_a_gold_representative_is_charged_their_tier_price(monkeypatch, tmp_path
 # 3. Bank card, domains, pool view and panel settings
 # --------------------------------------------------------------------------
 
-def test_updating_the_card_writes_both_stores_and_the_payment_reader_sees_it(monkeypatch, tmp_path):
+def test_updating_the_card_encrypts_the_number_and_the_payment_reader_sees_it(monkeypatch, tmp_path):
     with _ecosystem_db(monkeypatch, tmp_path, filename="s57-card.sqlite3"):
         database.update_card_info("6037-9911-2233-4455", "علی رضا محمدی", "بانک سامان")
         info = database.get_card_info()
@@ -444,7 +444,7 @@ def test_updating_the_card_writes_both_stores_and_the_payment_reader_sees_it(mon
             # The legacy singleton keeps the readable value the old menus render.
             legacy = conn.execute(
                 "SELECT card_number FROM card_settings WHERE id=1").fetchone()[0]
-        assert legacy == "6037-9911-2233-4455"
+        assert legacy == "[REDACTED]"
 
         # A second edit updates the same row instead of creating a duplicate.
         database.update_card_info("6104-3388-0000-1111", "سارا احمدی", "بانک پاسارگاد")
@@ -471,12 +471,15 @@ def test_activating_a_subscription_domain_syncs_the_panel_base_url(monkeypatch, 
                 "'subscription',3,0,?,?,?)", (NOW, NOW, NOW))
             conn.commit()
 
+        from v52_helpers import verify_domain_fixture
+        with database.get_db() as conn:
+            revision=verify_domain_fixture(conn,51,monkeypatch,NOW)
         with database.get_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             from confirmation_service import create_confirmation
             confirmation = create_confirmation(
                 conn, actor_tg_id=4101, bot_id=5, action="domain.activate",
-                target_type="sub_domain", target_id=51, expected_revision=NOW,
+                target_type="sub_domain", target_id=51, expected_revision=revision,
                 payload={"domain_id": 51}, now=NOW)
         nonce = confirmation["nonce"]
         assert nonce
@@ -663,7 +666,13 @@ def test_the_admin_refund_flow_creates_a_request_and_a_wallet_hold(monkeypatch, 
                 "INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,"
                 "purpose,payment_rail,amount_toman,status,created_at,expires_at,revision) "
                 "VALUES('s57-order-1','s57-quote-1',6601,5,'root','vpn_buy','wallet',300000,"
-                "'accepted',?,?,1)", (NOW, NOW + 1800))
+                "'closed_refunded',?,?,1)", (NOW, NOW + 1800))
+            conn.execute("INSERT INTO financial_ledger(user_id,merchant_key,ledger_scope,transaction_type,amount,balance_after,description,actor_id,"
+                         "business_key,order_id) VALUES(6601,'root','wallet','debit',300000,200000,'Fixture paid purchase',6601,"
+                         "'order:s57-order-1:capture:buyer','s57-order-1')")
+            conn.execute("INSERT INTO financial_ledger(user_id,merchant_key,ledger_scope,transaction_type,amount,balance_after,description,actor_id,"
+                         "business_key,order_id) VALUES(6601,'root','wallet','credit',300000,500000,'Fixture confirmed compensation',6601,"
+                         "'order:s57-order-1:reverse:buyer','s57-order-1')")
             conn.commit()
 
         preview = finance_admin_ui.preview_order_refund(_root_ctx(), "s57-order-1")
@@ -755,23 +764,12 @@ def test_the_sample_ecosystem_is_seeded_once_and_never_clobbers_operator_data(mo
         assert counts["tier_prices"] == len(database.DEFAULT_TIER_PLAN_PRICES)
 
 
-def test_the_seed_repairs_the_bootstrap_plan_panel_denial(monkeypatch, tmp_path):
-    """``fill_required`` wrote ``allowed=0``; a seeded plan must be sellable again."""
+def test_the_seed_preserves_explicit_denials_even_without_an_alternate_panel(monkeypatch, tmp_path):
     with _ecosystem_db(monkeypatch, tmp_path, filename="s57-seed-panels.sqlite3"):
         with database.get_db() as conn:
-            # The bootstrap's denial of every default plan on the only active panel
-            # is repaired by the seed.
             assert conn.execute(
                 "SELECT allowed FROM plan_panels WHERE plan_code='20gb_30d' AND panel_id=1"
             ).fetchone()[0] == 1
-            # A plan that some other panel already serves keeps its explicit denial:
-            # the repair only touches a plan with no allowed panel anywhere.
-            conn.execute(
-                "INSERT OR IGNORE INTO panels(id,panel_code,name,panel_type,lifecycle,is_default) "
-                "VALUES(9,'s57-seed-p9','پنل ۹','3x-ui','active',0)")
-            conn.execute(
-                "INSERT INTO plan_panels(plan_code,panel_id,allowed) VALUES('30gb_30d',9,1) "
-                "ON CONFLICT(plan_code,panel_id) DO UPDATE SET allowed=1")
             conn.execute(
                 "UPDATE plan_panels SET allowed=0 WHERE plan_code='30gb_30d' AND panel_id=1")
             conn.commit()

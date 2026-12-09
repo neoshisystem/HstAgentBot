@@ -5,7 +5,7 @@ class Query:
     def __init__(self, data): self.data, self.answers = data, []
     async def answer(self, text=None, show_alert=False): self.answers.append((text, show_alert))
 def test_primary_rep_service_readonly(monkeypatch):
-    monkeypatch.setattr(user_portal.database, "get_setting", lambda *a, **k: "1")
+    monkeypatch.setattr(user_portal.database, "v52_feature_available", lambda *a: True)
     monkeypatch.setattr(user_portal.database, "is_user_blocked", lambda _u: False)
     monkeypatch.setattr(user_portal.database, "get_user_role", lambda *a, **k: ("end_user", None))
     monkeypatch.setattr(user_portal.database, "get_user_owned_account", lambda *_: {"id": 12, "rep_id": 7, "account_code": "ACC-12", "email": "a@test"})

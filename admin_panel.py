@@ -1,3 +1,4 @@
+import config
 import os
 import sys
 import time
@@ -416,13 +417,8 @@ async def _provision_topics_after_group_change(update, context, group_id_text) -
 
 
 def _v52_admin_enabled() -> bool:
-    enabled = {"1", "true", "yes", "on", "enabled"}
-    try:
-        value = database.get_setting("v52_ui_enabled", "0")
-    except Exception:
-        value = "0"
-    environment = os.getenv("V52_UI_ENABLED", os.getenv("V52_MIGRATIONS_ENABLED", "0"))
-    return str(value).strip().lower() in enabled or str(environment).strip().lower() in enabled
+    return database.v52_feature_available()
+
 
 
 def _get_admin_panel_adapter_factory(context=None):
@@ -1077,13 +1073,8 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
     # 3. Users Management (CRUD Paginated & Detail)
     elif action == "users":
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
-        users = database.get_all_bot_users()
-        total_users = len(users)
         page_size = 10
-        total_pages = max(1, (total_users + page_size - 1) // page_size)
-        page = min(max(1, page), total_pages)
-        offset = (page - 1) * page_size
-        current_users = users[offset:offset + page_size]
+        current_users, total_users, page, total_pages = database.get_bot_users_page(page, page_size)
 
         lines = [
             f"👤 **مدیریت کاربران نهایی (صفحه {page} از {total_pages}):**\n",
@@ -1445,7 +1436,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
 
     # 7. Sync & Server Status
     elif action == "sync":
-        result = await asyncio.to_thread(database.sync_all_active_reps_detailed)
+        result = await database.sync_all_active_reps_async()
         if result.get("status") == "success":
             sync_status = (
                 f"✅ همگام‌سازی کامل شد.\n"
@@ -1863,52 +1854,16 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             await query.answer("⚠️ رزرو تغییر کرده یا دیگر در انتظار نیست.", show_alert=True)
             return
 
-        lock_key = f"reservation-activation:{res_id}"
-        lock_token = database.acquire_operation_lock(lock_key, ttl_seconds=None)
-        if not lock_token:
-            await query.answer("⏳ این رزرو در حال فعال‌سازی است یا نتیجه قبلی نیازمند بررسی است.", show_alert=True)
-            return
-        res_item = database.get_reservation_by_id(res_id)
-        if (
-            not res_item or res_item.get("status") != "pending"
-            or str(res_item.get("account_code", "")).lower() != acc_code.lower()
-        ):
-            database.release_operation_lock(lock_key, lock_token)
-            await query.answer("⚠️ وضعیت رزرو تغییر کرده است؛ عملیات متوقف شد.", show_alert=True)
-            return
-
-        email = res_item["email"]
-        gb = res_item["gb"]
-        days = res_item["days"]
-        on_first = bool(res_item.get("on_first_connect", 0))
+        import reservation_dispatch
         try:
-            ren_res = await asyncio.to_thread(
-                xui_manager.renew_client,
-                email, gb, days, comment=None, rollover=False,
-                countdown=True if on_first else "auto", scope="all", by_code_only=True
-            )
+            result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or 'Admin'})
         except Exception:
-            logger.exception("Admin force-reserve outcome is unknown: %s", res_id)
-            await query.answer("⚠️ پاسخ پنل نامشخص است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
+            await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
             return
-        if isinstance(ren_res, dict) and (
-            ren_res.get("status") in ("error", "failed", "failure")
-            or ren_res.get("success") is False
-        ):
-            database.release_operation_lock(lock_key, lock_token)
-            await query.answer("❌ پنل فعال‌سازی رزرو را رد کرد؛ رزرو در صف باقی ماند.", show_alert=True)
+        if result['state']!='success':
+            message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'نتیجه نامعلوم است؛ رزرو و قفل‌های تطبیق حفظ شدند.'
+            await query.answer(message,show_alert=True)
             return
-        if not isinstance(ren_res, dict) or not (
-            ren_res.get("status") in ("success", "ok") or ren_res.get("success") is True
-        ):
-            await query.answer("⚠️ پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
-            return
-
-        activated = database.activate_reservation(res_id, actor_id=user.id, actor_name=user.full_name or "Admin")
-        if not activated:
-            await query.answer("⚠️ پنل عملیات را انجام داد اما ثبت فعال‌سازی ناموفق بود؛ قفل تطبیق حفظ شد.", show_alert=True)
-            return
-        database.release_operation_lock(lock_key, lock_token)
         await query.answer(f"🚀 بسته رزرو اکانت {acc_code} فعال شد.", show_alert=True)
         await query.edit_message_text(
             f"✅ فعال‌سازی رزرو `{acc_code}` ثبت شد. برای مشاهده صف به‌روزشده، از دکمه زیر استفاده کنید.",
@@ -2429,12 +2384,16 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
 
     elif action == "do_del_rep":
         target_rep_id = int(sub_action)
-        archived = database.delete_rep(target_rep_id)
-        await query.answer("نماینده آرشیو شد." if archived else "نماینده یافت نشد.", show_alert=True)
+        import rep_tree_service
+        archived = rep_tree_service.soft_delete_rep({"actor_tg_id":int(update.effective_user.id)},target_rep_id)
+        await query.answer("نماینده آرشیو شد.", show_alert=True)
+        state = archived["unresolved_financial"]
         await query.edit_message_text(
-            "✅ نماینده غیرفعال شد و سوابق او حفظ شدند." if archived else "⚠️ تغییری انجام نشد.",
-            reply_markup=build_back_to_admin_keyboard(parent_cb="admin:reps")
-        )
+            f"✅ نماینده آرشیو شد؛ فرزندان و سوابق مالی حفظ شدند.\n"
+            f"تعهد نیازمند بررسی: {'بله' if state['requires_reconciliation'] else 'خیر'}\n"
+            f"ماندهٔ خالص یال‌ها: {state.get('edge_debt_toman',0):,} تومان\n"
+            f"رزرو فعال: {state.get('active_hold_count',0)}؛ عملیات باز: {state.get('unknown_operation_count',0)}",
+            reply_markup=build_back_to_admin_keyboard(parent_cb="admin:reps"))
         return
 
     elif action == "recent_tx":
@@ -2613,7 +2572,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
     now = time.time()
     created_ts = admin_state.get("ts", 0)
     # 60 seconds inactivity timeout
-    if now-created_ts>60:
+    if now-created_ts>config.PRIVATE_FORM_TTL_SECONDS:
         parent=admin_state.get("return_callback") or "admin:main"
         context.user_data.pop("admin_state",None)
         await update.message.reply_text("⏱ مهلت زمانی تکمیل این فرم به پایان رسیده است. برای شروع دوباره، فرم را از منو باز کنید.",
@@ -2788,13 +2747,10 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
             r_tg = int(r_tg)
             r_grp = int(r_grp)
             r_top = int(r_top)
-            database.add_or_update_rep(r_code, r_name, r_tg, r_grp, r_top, r_scope)
-            database.log_audit(
-                rep_id=None, account_code=r_code, email=None, action="add_rep",
-                actor_id=update.effective_user.id, actor_name=update.effective_user.full_name or "Admin",
-                details={"name": r_name, "tg": r_tg, "grp": r_grp, "top": r_top, "scope": r_scope},
-                result_status="success"
-            )
+            import rep_tree_service
+            rep_tree_service.promote_actor(
+                {"actor_tg_id":int(update.effective_user.id)},r_tg,rep_code=r_code,name=r_name,
+                scope_filter=r_scope,group_id=r_grp,topic_id=r_top)
             await update.message.reply_text(
                 f"✅ **نماینده جدید با موفقیت ثبت شد.**\n\n"
                 f"• نام: **{r_name}** (`{r_code}`)\n"
@@ -2968,22 +2924,8 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         return True
 
     elif action == "edit_user_id":
-        old_id = int(admin_state["target_user_id"])
-        try:
-            new_id = int(text)
-            if new_id <= 0:
-                raise ValueError("Telegram ID must be positive")
-            database.change_user_tg_id(old_id, new_id)
-            notice = (
-                f"✅ شناسه کاربر از `{old_id}` به `{new_id}` تغییر کرد؛ "
-                "سوابق و مالکیت‌های مرتبط منتقل شدند."
-            )
-        except ValueError as exc:
-            return await _reply_fsm_validation_error(update,context,admin_state,f"تغییر شناسه انجام نشد: {exc}")
-        context.user_data.pop("admin_state",None)
-        # The identity changed, so the card is re-rendered for the NEW id: the old
-        # one no longer resolves and would render an empty page.
-        await _reply_profile_after_action(update, admin_state, new_id, notice)
+        context.user_data.pop("admin_state", None)
+        await update.message.reply_text("فرم تغییر شناسه قدیمی است. از کارت کاربر پیش‌نمایش تازه بسازید.")
         return True
 
     elif action == "link_user_account":
@@ -3045,52 +2987,36 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         context.user_data.pop("admin_state",None)
         return True
 
-    elif action == "receipt_reject_reason":
-        from rep_bot import build_actor_navigation_keyboard
-        receipt_id = admin_state.get("receipt_id")
-        reason = text.strip()
-        if not reason or len(reason) > 500:
-            return await _reply_fsm_validation_error(
-                update, context, admin_state,
-                "دلیل رد باید بین ۱ تا ۵۰۰ نویسه باشد.")
+    elif action in {"receipt_amount_resolution", "receipt_reject_reason"}:
+        import receipt_review
+
         try:
-            rcp = database.reject_payment_receipt(receipt_id, update.effective_user.id, reason)
-        except Exception as exc:
-            return await _reply_fsm_validation_error(
-                update, context, admin_state,
-                f"خطا در رد فیش: {exc}")
-        if rcp.get("status") != "rejected":
+            actor, bot = update.effective_user.id, context.bot.id
+            if (admin_state.get("review_actor_id"), admin_state.get("review_bot_id")) != (actor, bot):
+                raise PermissionError("فرم بررسی رسید را دوباره در همین بات باز کنید.")
+            if action == "receipt_amount_resolution":
+                amount_text, evidence = text.strip().split(maxsplit=1)
+                amount = int(amount_text.replace(",", ""))
+                if amount <= 0 or not 8 <= len(evidence) <= 200:
+                    raise ValueError("مبلغ مثبت و شناسهٔ مدرک بین ۸ تا ۲۰۰ نویسه لازم است.")
+                draft = receipt_review.preview(
+                    int(admin_state["receipt_id"]), actor, bot, "approve",
+                    verified_amount=amount, bank_evidence=evidence,
+                )
+                header = f"مبلغ بانکی {amount:,} تومان. تصمیم را تأیید کنید."
+                label = "تأیید مدرک بانکی"
+            else:
+                draft = receipt_review.preview(int(admin_state["receipt_id"]), actor, bot, "reject", reason=text)
+                header = "پس از بررسی حساب مقصد، رد رسید را تأیید کنید."
+                label = "تأیید رد رسید"
             await update.message.reply_text(
-                f"⚠️ فیش قبلاً بررسی شده است؛ وضعیت فعلی: {rcp.get('status', 'نامشخص')}")
-            context.user_data.pop("admin_state", None)
-            return True
-        from rep_bot import _settle_receipt_message
-        # Simulate callback query for _settle_receipt_message
-        from types import SimpleNamespace
-        fake_query = SimpleNamespace(
-            message=update.message,
-            answer=lambda *a, **kw: None,
-            data=f"admin_reject_rcp_{receipt_id}",
-        )
-        await _settle_receipt_message(fake_query, rcp, "rejected", update.effective_user)
-        notify_txt = (
-            f"⚠️ **رد فیش پرداختی:**\n\n"
-            f"• کد رهگیری: `{rcp['tracking_code']}`\n"
-            f"• مبلغ: **{int(rcp['amount_toman']):,} تومان**\n"
-            f"• وضعیت: **رد شد** (علت: {reason})"
-        )
-        try:
-            await context.bot.send_message(
-                chat_id=rcp["user_id"], text=notify_txt, parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_actor_navigation_keyboard(
-                    "rep" if rcp["role"] == "rep" else "end_user"),
+                header + "\n" + receipt_review.warning_lines(draft["matches"]),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    label, callback_data=receipt_review.CONFIRM + draft["nonce"])]]),
             )
-        except Exception as e:
-            logger.warning("Failed to notify user of receipt rejection: %s", e)
-        context.user_data.pop("admin_state", None)
-        await update.message.reply_text(
-            f"✅ فیش {rcp.get('tracking_code', '?')} با موفقیت رد شد.\n"
-            f"علت ثبت‌شده: {reason}")
+            context.user_data.pop("admin_state", None)
+        except (ValueError, PermissionError) as error:
+            return await _reply_fsm_validation_error(update, context, admin_state, f"ثبت بررسی انجام نشد: {error}")
         return True
 
     return False
@@ -3295,33 +3221,6 @@ def _wz_panel_choices() -> tuple[tuple[str, str], ...]:
         return ()
 
 
-def _wz_link_new_rep_edge(rep_code: str) -> str:
-    """Give a freshly created representative its single active financial edge.
-
-    ``pricing_service._rep_cost`` refuses the whole price chain when that edge is
-    missing (``BUG-TIER-001``), so a representative created without it cannot buy,
-    renew or quote. The write is best-effort: the representative row exists either
-    way, and the operator is told to finish the link from the tree page.
-    """
-    try:
-        import rep_tree_service
-        with database.get_db() as conn:
-            row = conn.execute(
-                "SELECT id FROM representatives WHERE rep_code=?", (rep_code,)).fetchone()
-            if row is None:
-                return ""
-            rep_id = int(row["id"])
-            if conn.execute("SELECT 1 FROM rep_edges WHERE child_rep_id=? AND active=1",
-                            (rep_id,)).fetchone() is not None:
-                return ""
-            rep_tree_service.link_rep_edge(conn, rep_id, None)
-            conn.commit()
-        return ""
-    except Exception as exc:
-        logger.warning("Could not link the financial edge for %s: %s", rep_code, exc)
-        return ("\n\n⚠️ اتصال مالی این نماینده ثبت نشد؛ از «درخت نمایندگان» آن را تکمیل کنید.")
-
-
 # --- the flows -------------------------------------------------------------- #
 
 def _register_rep_wizards() -> None:
@@ -3329,37 +3228,16 @@ def _register_rep_wizards() -> None:
     tier_choices = _wz_rep_tier_choices()
 
     def commit_add(values, actor):
-        rep_code = str(values["rep_code"])
-        name = str(values["name"])
-        telegram_id = int(values["telegram_id"])
-        database.add_or_update_rep(rep_code, name, telegram_id, 0, 0,
-                                   str(values.get("scope_filter") or ""))
-        database.log_audit(
-            rep_id=None, account_code=rep_code, email=None, action="add_rep",
-            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin",
-            details={"name": name, "telegram_id": telegram_id,
-                     "tier": values.get("tier"), "scope": values.get("scope_filter") or ""},
-            result_status="success")
-        extra = _wz_link_new_rep_edge(rep_code)
+        import rep_tree_service
         limit = int(values.get("credit_limit") or 0)
-        if limit or str(values.get("tier") or "normal") != "normal":
-            with database.get_db() as conn:
-                row = conn.execute("SELECT id FROM representatives WHERE rep_code=?",
-                                   (rep_code,)).fetchone()
-                if row is not None:
-                    conn.execute("UPDATE representatives SET tier=? WHERE id=?",
-                                 (str(values.get("tier") or "normal"), int(row["id"])))
-                    conn.commit()
-            if limit:
-                with database.get_db() as conn:
-                    row = conn.execute("SELECT id FROM representatives WHERE rep_code=?",
-                                       (rep_code,)).fetchone()
-                if row is not None:
-                    database.update_rep_credit_limit(int(row["id"]), limit)
-        return (f"نماینده {name} با کد {rep_code} ثبت شد.\n"
-                f"شناسه تلگرام: {telegram_id}\n"
-                f"سطح: {values.get('tier') or 'normal'}\n"
-                f"سقف اعتبار: {'نامحدود' if not limit else _wz_money(limit)}" + extra)
+        result = rep_tree_service.promote_actor(
+            {"actor_tg_id":int(actor.get("id") or 0)},int(values["telegram_id"]),
+            rep_code=str(values["rep_code"]),name=str(values["name"]),parent_rep_id=None,
+            scope_filter=str(values.get("scope_filter") or ""),tier=str(values.get("tier") or "normal"),
+            billing_mode="credit",credit_limit_toman=limit)
+        return (f"نماینده {values['name']} با کد {values['rep_code']} ثبت شد.\n"
+                f"شناسه تلگرام: {values['telegram_id']}\nیال مالی: {result['edge_id']}\n"
+                f"سقف اعتبار: {'نامحدود' if not limit else _wz_money(limit)}")
 
     ui_v52.register_flow(ui_v52.WizardFlow(
         "admin_add_rep", "افزودن نماینده جدید",
@@ -3799,7 +3677,8 @@ def _register_money_wizards() -> None:
         description = str(values.get("description") or "تسویه حساب نماینده")
         new_balance = database.register_rep_payment(
             rep_id=rep["id"], amount=amount, description=description,
-            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin")
+            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin",
+            edge_id=values.get("edge_id"), business_key=values.get("settlement_key"))
         return (f"واریزی ثبت شد.\n"
                 f"نماینده: {rep['name']}\n"
                 f"مبلغ تسویه‌شده: {_wz_money(amount)}\n"
@@ -3879,11 +3758,11 @@ def _register_money_wizards() -> None:
     ))
 
     def commit_user_id(values, actor):
-        old_id = int(values["user_id"])
-        new_id = int(values["new_id"])
-        database.change_user_tg_id(old_id, new_id)
-        return (f"شناسه کاربر از {old_id} به {new_id} تغییر کرد؛ "
-                "سوابق و مالکیت‌های مرتبط منتقل شدند.")
+        raise ValueError("تأیید از دکمهٔ یک‌بارمصرف پیش‌نمایش انجام می‌شود.")
+
+    def prepare_user_id(values, actor):
+        from user_identity_transfer import preview
+        return preview(actor, int(values["user_id"]), int(values["new_id"]))
 
     ui_v52.register_flow(ui_v52.WizardFlow(
         "admin_edit_user_id", "تغییر شناسه تلگرام کاربر",
@@ -3897,6 +3776,7 @@ def _register_money_wizards() -> None:
         ]),
         commit=commit_user_id,
         legacy=_legacy_edit_user_id,
+        prepare_confirmation=prepare_user_id,
     ))
 
     def commit_link_account(values, actor):
@@ -4198,7 +4078,12 @@ def _admin_wizard_seed(action: str, sub_action: str, parts: list[str]) -> dict:
             return {}
         seed["rep_code"] = rep.get("rep_code") or sub_action
         seed["rep_name"] = rep.get("name") or ""
-        seed["current_debt"] = int(database.get_rep_balance(rep["id"]) or 0)
+        from settlement_service import current_edge
+        with database.get_db() as conn:
+            edge = current_edge(conn, rep["id"])
+        seed["current_debt"] = edge["debt_toman"]
+        seed["edge_id"] = edge["edge_id"]
+        seed["settlement_key"] = "manual-settlement:"+uuid.uuid4().hex
     elif action in ("prompt_edit_plan", "prompt_edit_plan_specs"):
         plan = database.get_plan(sub_action)
         if not plan:
@@ -4258,7 +4143,7 @@ async def process_admin_text_input(update: Update, context: ContextTypes.DEFAULT
         "pay", "add_rep", "edit_plan", "transfer", "transfer_user_target",
         "inspect", "add_plan", "link_user", "search_user", "edit_user_id",
         "link_user_account", "unlink_user_account", "edit_rep", "edit_plan_specs",
-        "profile_note", "receipt_reject_reason",
+        "profile_note", "receipt_reject_reason", "receipt_amount_resolution",
     }
     state = context.user_data.get("admin_state")
     attempts_before = state.get("attempts", 0) if isinstance(state, dict) else 0

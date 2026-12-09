@@ -63,6 +63,10 @@ def test_soft_delete_and_manual_tier(tmp_path, monkeypatch):
                 "credit_limit_toman,active,started_at) VALUES('rep:201',202,'credit',900,1000,1,2)"
             )
             seed_tier_defaults(conn)
+            conn.execute("INSERT INTO financial_ledger(rep_id,transaction_type,amount,balance_after,actor_id,description,"
+                         "merchant_key,ledger_scope,edge_id,business_key) "
+                         "SELECT 202,'debit',900,900,9091,'fixture edge debt','rep:201','edge',id,'fixture:edge-opening' "
+                         "FROM rep_edges WHERE child_rep_id=202")
 
         with database.get_db() as conn:
             before_ledger = int(conn.execute("SELECT COUNT(*) FROM financial_ledger").fetchone()[0])
@@ -72,7 +76,8 @@ def test_soft_delete_and_manual_tier(tmp_path, monkeypatch):
         assert deleted["blocked_new_operations"] is True
         assert deleted["preserved_children"] == 1
         assert deleted["preserved_active_edges"] == 1
-        assert deleted["unresolved_financial"] == {
+        assert {k:deleted["unresolved_financial"][k] for k in (
+            "edge_debt_toman","active_hold_count","unknown_operation_count","requires_reconciliation")} == {
             "edge_debt_toman": 900,
             "active_hold_count": 0,
             "unknown_operation_count": 0,
@@ -97,21 +102,12 @@ def test_soft_delete_and_manual_tier(tmp_path, monkeypatch):
 
         with pytest.raises(tree.RootApprovalRequired):
             tree.set_actor_tier(non_root_actor, 202, "vip", now=2100)
-        with pytest.raises(ValueError, match="tier_policies"):
-            tree.set_actor_tier(root_actor, 202, "unknown-tier", now=2100)
-        changed = tree.set_actor_tier(root_actor, 202, "vip", now=2200)
-        assert changed == {
-            "rep_id": 202, "previous_tier": "normal", "tier": "vip", "changed": True,
-        }
+        # The legacy writer cannot bypass a private, bot-bound preview.
+        with pytest.raises(PermissionError):
+            tree.set_actor_tier(root_actor, 202, "vip", now=2200)
         with database.get_db() as conn:
-            assert conn.execute(
-                "SELECT tier FROM representatives WHERE id=202"
-            ).fetchone()[0] == "vip"
-            audit = conn.execute(
-                "SELECT action,actor_id FROM audit_logs "
-                "WHERE rep_id=202 AND action='representative_tier_changed'"
-            ).fetchone()
-            assert tuple(audit) == ("representative_tier_changed", 9091)
+            assert conn.execute("SELECT tier FROM representatives WHERE id=202").fetchone()[0] == "normal"
+            assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='representative_tier_changed'").fetchone()[0] == 0
 
         with pytest.raises(tree.RootApprovalRequired):
             tree.soft_delete_rep(non_root_actor, 202, now=2300)

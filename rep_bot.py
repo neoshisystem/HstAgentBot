@@ -6,7 +6,8 @@ import asyncio
 import time
 import re
 import html
-import traceback
+from collections import deque
+from traceback import walk_tb
 from types import SimpleNamespace
 from datetime import datetime, timezone
 
@@ -32,6 +33,7 @@ from config import (
 )
 import config
 import database
+import runtime_workers
 import nlp_matcher
 import admin_panel
 import rep_panel
@@ -70,6 +72,10 @@ def _xui_operation_succeeded(result) -> bool:
 def _xui_operation_failed(result) -> bool:
     """True only for a consistent explicit failure response."""
     return classify_xui_result(result) == XUIResult.FAILURE
+
+
+def _legacy_remaining_label(value):
+    return f"{value:.2f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "نامحدود" if value == "Unlimited" else "نامعلوم"
 
 
 def _build_account_keyboard(
@@ -189,7 +195,12 @@ def _onboard_v52_start(user, bot_id: int) -> tuple[str, dict | None]:
     actor_id = int(user.id)
     is_root = actor_id == int(ADMIN_TELEGRAM_ID)
     now = int(time.time())
+    from telegram_identity import retired
+
     with database.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if retired(conn, actor_id):
+            raise PermissionError("شناسهٔ تلگرام بازنشسته شده است.")
         prior_settings = conn.execute(
             "SELECT active_persona FROM user_settings WHERE user_id=?", (actor_id,)
         ).fetchone()
@@ -267,28 +278,22 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     exc = context.error
     if exc is None:
         return
-    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    # Keep the alert bounded (Telegram max 4096 per message).
-    short_tb = tb[-3500:] if len(tb) > 3500 else tb
-
-    actor_id = 0
-    route = ""
+    # Update content, exception messages and source text can contain private data.
+    update_kind = "background"
     if update is not None:
-        user = update.effective_user
-        if user is not None:
-            actor_id = user.id
-        if update.callback_query:
-            route = str(update.callback_query.data or "")[:120]
-        elif update.message:
-            route = str(update.message.text or "")[:120]
+        update_kind = "other_update"
+        if getattr(update, "callback_query", None) is not None:
+            update_kind = "callback_query"
+        elif getattr(update, "message", None) is not None:
+            update_kind = "message"
 
-    alert = (
-        f"🚨 <b>خطای پیش‌بینی‌نشده</b>\n\n"
-        f"• Actor ID: <code>{actor_id}</code>\n"
-        f"• Route: <code>{html.escape(route)}</code>\n"
-        f"• Exception: <code>{html.escape(str(exc)[:300])}</code>\n\n"
-        f"<pre>{html.escape(short_tb)}</pre>"
-    )
+    frames = deque(walk_tb(exc.__traceback__), maxlen=8)
+    locations = [
+        f"{os.path.basename(frame.f_code.co_filename)[:45]}:{line} in {frame.f_code.co_name[:45]}"
+        for frame, line in frames
+    ]
+    summary = "\n".join([f"{type(exc).__name__[:80]} ({update_kind})", *reversed(locations)])[:650]
+    alert = f"🚨 <b>خطای پیش‌بینی‌نشده</b>\n\n<pre>{html.escape(summary, quote=False)}</pre>"
 
     try:
         import forum_manager
@@ -301,14 +306,15 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 parse_mode="HTML",
             )
             return
-    except Exception as log_exc:
-        logger.debug("Error-radar topic delivery failed: %s", log_exc)
+    except Exception:
+        logger.debug("Error-radar topic delivery failed")
 
-    logger.error("Unhandled exception (no error topic configured):\n%s", tb)
+    logger.error("Unhandled exception (error topic unavailable):\n%s", summary)
 
 
 def _register_application_handlers(application: Application, bot_id: int | None = None):
     """Attach the exact same command/message/callback surface to each isolated bot."""
+    application.bot_data["enforce_v52_readiness"] = True
     application.add_handler(CommandHandler("start", start_cmd))
     application.add_handler(CommandHandler("admin", start_cmd))
     application.add_handler(CommandHandler("panel", start_cmd))
@@ -334,24 +340,24 @@ def _register_application_handlers(application: Application, bot_id: int | None 
     application.add_handler(CommandHandler("resolveadminrenewal", resolve_admin_renewal_cmd))
     application.add_handler(CommandHandler("stats", stats_cmd))
     application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
+    application.add_handler(MessageHandler(filters.Document.ALL & ~filters.Document.IMAGE, handle_goods_document))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(CallbackQueryHandler(handle_callback))
     application.add_error_handler(_v52_error_handler)
 
 
 async def _run_multi_bot_runtime():
-    """Verify primary getMe, then start all registry-owned bots with one shared scheduler."""
+    """Reconcile registry polling every five seconds on this event loop."""
     import hmac
     import multi_bot_runtime
     from crypto_store import decrypt_secret
 
     with database.get_db() as conn:
         primary = conn.execute(
-            "SELECT bot_id,token_cipher,status FROM bot_registry "
-            "WHERE is_primary=1 ORDER BY bot_id"
+            "SELECT bot_id,token_cipher,status FROM bot_registry WHERE is_primary=1"
         ).fetchall()
-    if len(primary) != 1 or str(primary[0]["status"]).lower() != "active":
-        raise RuntimeError("multi-bot rollout requires exactly one active primary registry identity")
+    if len(primary) != 1:
+        raise RuntimeError("multi-bot rollout requires exactly one primary registry identity")
     primary_id = int(primary[0]["bot_id"])
     try:
         registered_token = decrypt_secret(str(primary[0]["token_cipher"]), "hstagent/columns/v1")
@@ -360,44 +366,34 @@ async def _run_multi_bot_runtime():
     if not hmac.compare_digest(str(BOT_TOKEN), str(registered_token)):
         raise RuntimeError("BOT_TOKEN does not match the encrypted primary registry credential")
 
-    preflight = Application.builder().token(BOT_TOKEN).build()
-    try:
-        await preflight.initialize()
-        actual = await preflight.bot.get_me()
-    finally:
-        try:
-            await preflight.shutdown()
-        except Exception:
-            pass
-    if int(getattr(actual, "id", 0) or 0) != primary_id:
-        raise RuntimeError("Telegram getMe primary identity does not match bot_registry")
+    # Keep this singleton across primary stop/recovery. initialize on each owned
+    # Application verifies Telegram identity before polling; no preflight poller.
+    scheduler = {"owner_bot_id": primary_id, "watchdog_interval_seconds": _watchdog_interval()}
+    runtime = {}
 
-    # One scheduler object is shared with every isolated Application. The
-    # reservation and receipt workers start once, against the verified primary.
-    scheduler = {"owner_bot_id": primary_id, "watchdog_interval_seconds": 300}
-    with database.get_db() as conn:
-        runtime = await multi_bot_runtime.run_registered_bots(
-            conn, database=database, scheduler=scheduler,
-            handler_factory=lambda app, selected_bot_id: _register_application_handlers(app, selected_bot_id),
-        )
-    primary_app = runtime.get("applications", {}).get(primary_id)
-    if primary_app is None:
-        await multi_bot_runtime.stop_registered_bots(runtime)
-        raise RuntimeError("verified primary bot failed to start in multi-bot runtime")
-    if runtime.get("failed_bot_ids"):
-        logger.error("Some registered bots failed to start: %s", runtime["failed_bot_ids"])
+    def start_workers(app, bot_id):
+        _start_application_workers(app, central=bot_id == primary_id)
 
-    workers = [
-        asyncio.create_task(watchdog_worker(primary_app), name="central-reservation-watchdog"),
-        asyncio.create_task(receipt_notification_worker(primary_app), name="central-receipt-outbox"),
-    ]
     try:
-        await asyncio.Event().wait()
+        while True:
+            with database.get_db() as conn:
+                runtime = await multi_bot_runtime.run_registered_bots(
+                    conn, database=database, scheduler=scheduler, runtime=runtime,
+                    handler_factory=lambda app, bot_id: _register_application_handlers(app, bot_id),
+                    worker_start=start_workers, worker_stop=runtime_workers.stop,
+                )
+            if runtime.get("failed_bot_ids"):
+                logger.error("Registered bot lifecycle retry required: %s", runtime["failed_bot_ids"])
+            await asyncio.sleep(multi_bot_runtime.RECONCILE_SECONDS)
     finally:
-        for task in workers:
-            task.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-        await multi_bot_runtime.stop_registered_bots(runtime)
+        # Failed stop keeps ownership and retries on this loop, never constructing
+        # a second Application while the old updater may still be alive.
+        while True:
+            result = await multi_bot_runtime.stop_registered_bots(runtime)
+            if not result["failed"]:
+                break
+            logger.error("Registered bot stop retry required: %s", list(result["failed"]))
+            await asyncio.sleep(multi_bot_runtime.RECONCILE_SECONDS)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -406,9 +402,14 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     thread_id = update.message.message_thread_id if update.message else None
 
     await _cleanup_deposit_amount_prompt(context, chat.id)
+    if database.is_retired_user(user.id):
+        await update.message.reply_text("⛔️ دسترسی شما به این بات مسدود شده است.")
+        return
     _reset_all_conversation_states(user.id, _bot_id_of(context), context)
 
-    if _runtime_flag("v52_multi_bot_enabled") and chat and chat.type == "private":
+    if (_runtime_flag("v52_multi_bot_enabled") and chat and chat.type == "private"
+            and (not getattr(context, "bot_data", {}).get("enforce_v52_readiness")
+                 or database.v52_feature_available("multibot"))):
         try:
             role, rep = _onboard_v52_start(user, int(context.bot.id))
         except Exception:
@@ -585,7 +586,7 @@ def _is_root_actor(user) -> bool:
 #: still requires the bot's private chat, because those pages expose whole-system
 #: financial and personal records.
 _RECEIPT_TOPIC_ADMIN_PREFIXES = (
-    "admin_approve_rcp_", "admin_reject_rcp_", "admin_detail_rcp_",
+    "admin_approve_rcp_", "admin_reject_rcp_", "admin_detail_rcp_", "admin_resolve_rcp_", "rreview:",
     "admin:user_detail:", "admin:main",
 )
 
@@ -636,7 +637,7 @@ async def _settle_receipt_message(query, receipt, status: str, actor) -> None:
     """
     decided_by = getattr(actor, "full_name", "") or getattr(actor, "username", "") or "Admin"
     settled_keyboard = finance_manager.build_admin_reviewed_keyboard(
-        status, receipt.get("user_id"), receipt.get("id"))
+        status, receipt.get("user_id"), receipt.get("id"), order_id=receipt.get("order_id"))
     body = finance_manager.format_admin_receipt_card(
         {**receipt, "status": status}, decided_by=decided_by)
     try:
@@ -742,8 +743,8 @@ def build_actor_navigation_keyboard(role: str) -> InlineKeyboardMarkup:
 def _begin_ownership_transfer(ctx, account_id: int, persona: str):
     """W17.19 root transfer: show the account card and ask for the new owner id."""
     from ui_v52 import render_page, render_error
-    if not ctx.get("is_root"):
-        return render_error("انتقال مالکیت فقط در اختیار root است.", persona=persona,
+    if not ctx.get("is_root") or ctx.get("chat_type") != "private":
+        return render_error("انتقال مالکیت فقط در گفت‌وگوی خصوصی مدیر کل مجاز است.", persona=persona,
                             parent_callback=f"v52:sub:{account_id}")
     with database.get_db() as conn:
         account = conn.execute(
@@ -778,18 +779,11 @@ def _load_digital_products() -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def _load_digital_product(product_id: int) -> dict | None:
-    """Read one digital product row; None when it does not exist."""
-    with database.get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM digital_products WHERE id=?", (int(product_id),)
-        ).fetchone()
-    return dict(row) if row is not None else None
-
-
 def _load_digital_stock_counts() -> dict[int, int]:
     """Available inventory count per product, so the catalogue reports real stock."""
     with database.get_db() as conn:
+        from goods_service import reclaim_expired_stock
+        reclaim_expired_stock(conn)
         rows = conn.execute(
             "SELECT p.id AS product_id, COUNT(i.id) AS count FROM digital_products p "
             "LEFT JOIN digital_inventory i ON i.product_id=p.id AND i.status='available' "
@@ -861,123 +855,30 @@ def _v52_edit_plan(ctx, persona: str, plan_code: str, *, confirm_all: bool):
         confirm_all_explicit=bool(confirm_all), parent_callback="v52:plans")
 
 
-def _v52_quote_page(ctx, persona: str, *, plan_code: str, account_id: int | None):
-    """Build a real immutable quote and render the checkout preview for buy/renew."""
+async def _v52_quote_page(ctx, persona: str, *, plan_code: str, panel_id=None):
+    """Render a purchase quote bound to a sellable panel."""
     import checkout_ui
-    import pricing_service
-    import quote_service
+    import purchase_checkout
     from ui_v52 import render_error
-    actor_id = int(ctx.get("actor_tg_id") or 0)
-    bot_id = int(ctx.get("bot_id") or 0)
-    now = int(time.time())
-    purpose = "vpn_renew" if account_id else "vpn_buy"
-    if account_id:
-        with database.get_db() as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM accounts WHERE id=? AND deleted_at IS NULL", (int(account_id),)
-            ).fetchone()
-        if exists is None:
-            return render_error("اکانت موردنظر برای تمدید یافت نشد.", persona=persona,
-                                parent_callback="v52:home:" + persona)
     try:
-        with database.get_db() as conn:
-            chain = pricing_service.price_chain(
-                conn, plan_code=str(plan_code), seller_key="root",
-                buyer_tg_id=actor_id, purpose="sale", now=now)
-            quote = quote_service.create_quote(
-                conn, actor_tg_id=actor_id, bot_id=bot_id,
-                merchant_key=str(chain.get("merchant_key") or "root"), purpose=purpose,
-                amount_toman=int(chain["amount_toman"]), spec={"plan_code": str(plan_code)},
-                price_edges=list(chain.get("price_edges") or []), account_id=account_id,
-                plan_code=str(plan_code), now=now)
+        _v52_confirmation_identity(ctx)
+        quote = await purchase_checkout.quote(ctx, plan_code, panel_id=panel_id)
     except Exception as exc:
-        fallback = f"v52:account:{account_id}" if account_id else "v52:shop"
         return render_error(f"ساخت پیشنهاد قیمت ممکن نشد: {exc}", persona=persona,
-                            parent_callback=fallback)
-    if account_id:
-        return checkout_ui.preview_renew(ctx, int(account_id), str(plan_code), quote=quote)
-    return checkout_ui.preview_buy(ctx, str(plan_code), quote=quote)
+                            parent_callback="v52:shop")
+    return checkout_ui.preview_buy(ctx, plan_code, quote=quote, parent_callback="v52:shop")
 
 
-def _v52_show_renewal_menu(ctx, persona: str, account_id: int):
-    """Show the renewal plan selection menu with tier-discounted prices."""
-    import time
-    import pricing_service
-    from ui_v52 import render_page, button, render_error
-    actor_id = int(ctx.get("actor_tg_id") or 0)
-    rep_id = ctx.get("rep_id")
-    now = int(time.time())
-
-    with database.get_db() as conn:
-        # Confirm the account exists.
-        account = conn.execute(
-            "SELECT id,account_code FROM accounts WHERE id=? AND deleted_at IS NULL",
-            (account_id,),
-        ).fetchone()
-        if account is None:
-            return render_error("اکانت موردنظر یافت نشد.", persona=persona,
-                                parent_callback="v52:home:" + persona)
-
-        # Determine the actor's type and tier code.
-        role_scope, tier_code = pricing_service._actor_tier_and_scope(
-            conn, user_id=(actor_id if rep_id is None else None), rep_id=rep_id)
-
-        # Look up the tier's discount (bps → percent).
-        discount_pct = 0
-        tier_row = conn.execute(
-            "SELECT discount_bps,title_fa FROM tier_policies "
-            "WHERE actor_type=? AND tier_code=?",
-            (role_scope, tier_code),
-        ).fetchone()
-        if tier_row is not None:
-            discount_pct = int(tier_row["discount_bps"]) // 100  # bps → percent
-
-        # Load all active plans.
-        plan_rows = conn.execute(
-            "SELECT * FROM pricing_plans WHERE is_active=1 ORDER BY sort_order,plan_code"
-        ).fetchall()
-
-    lines = [f"حساب: {int(account['id'])} · {str(account['account_code'])}"]
-    if tier_row is not None:
-        lines.append(f"تخفیف رتبه ({str(tier_row['title_fa'])}): {discount_pct}٪")
-    else:
-        lines.append("تخفیف رتبه: بدون تخفیف (رتبه: عادی)")
-    body = "\n".join(lines)
-
-    # Separate quick plans from the rest.
-    base_price_col = "rep_price" if persona == "rep" else "user_price"
-    quick_plans = []
-    other_plans = []
-    for p in plan_rows:
-        plan = dict(p)
-        price = int(plan.get(base_price_col) or plan.get("rep_price") or plan.get("user_price") or 0)
-        if discount_pct > 0:
-            price = price - (price * discount_pct // 100)
-        plan["_effective_price"] = price
-        if plan.get("is_quick"):
-            quick_plans.append(plan)
-        else:
-            other_plans.append(plan)
-
-    buttons = []
-
-    # Quick-access rows (up to 5).
-    for plan in quick_plans[:5]:
-        price_str = f"{plan['_effective_price']:,}"
-        label = f"⚡ {plan['name']} · {price_str} تومان"
-        buttons.append([button(label, f"v52:renew:{account_id}:{plan['plan_code']}")])
-
-    # "All plans" button.
-    parent = f"v52:sub:{account_id}" if persona == "rep" else f"v52:home:{persona}"
-    buttons.append([button("📁 سایر تعرفه‌ها / کاتالوگ کامل", f"v52:renew:{account_id}:catalog")])
-
-    return render_page("تمدید سرویس", body, persona=persona,
-                       rows=buttons, parent_callback=parent)
+def _v52_show_renewal_menu(ctx, persona: str, account_id: int, *, show_all=False, page=1):
+    from renewal_pricing import menu
+    return menu(ctx, persona, account_id, show_all=show_all, page=page)
 
 
-def _v52_begin_order(ctx, persona: str, quote_id: str):
+async def _v52_begin_order(ctx, persona: str, quote_id: str):
     """Create (or reuse) the payment order for a locked quote and offer the enabled rail."""
+    import checkout_ui
     import order_service
+    from telegram_identity import current, retired
     from ui_v52 import render_page, button, render_error
     actor_id = int(ctx.get("actor_tg_id") or 0)
     bot_id = int(ctx.get("bot_id") or 0)
@@ -985,16 +886,32 @@ def _v52_begin_order(ctx, persona: str, quote_id: str):
     try:
         with database.get_db() as conn:
             existing = conn.execute(
-                "SELECT order_id,status FROM payment_orders WHERE quote_id=?", (str(quote_id),)
+                "SELECT order_id,actor_tg_id,status,payment_rail,amount_toman FROM payment_orders "
+                "WHERE quote_id=? AND bot_id=?",
+                (str(quote_id), bot_id),
             ).fetchone()
-            if existing is not None:
-                order_id, status = str(existing["order_id"]), str(existing["status"])
+            if retired(conn, actor_id) or (existing and current(conn, existing["actor_tg_id"]) != actor_id):
+                raise PermissionError("سفارش به این هویت تعلق ندارد.")
+            purpose = conn.execute(
+                "SELECT purpose FROM quotes WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
+                (quote_id, actor_id, bot_id),
+            ).fetchone()
+        if purpose is not None and purpose[0] in {"vpn_buy", "digital_product_buy"}:
+            _v52_confirmation_identity(ctx)
+        if existing is not None:
+            order_id, status = str(existing["order_id"]), str(existing["status"])
+            if existing["payment_rail"] != "card_to_card" or status in {"completed", "closed_refunded", "expired", "cancelled"}:
+                return checkout_ui.show_order(ctx, {**dict(existing), "actor_tg_id": actor_id})
+        else:
+            if purpose is not None and purpose[0] == "vpn_buy":
+                from purchase_checkout import create_sale_order
+                created = await create_sale_order(ctx, quote_id)
             else:
-                created = order_service.create_order(
-                    conn, quote_id=str(quote_id), actor_tg_id=actor_id, bot_id=bot_id,
-                    payment_rail="card_to_card", now=now)
-                order_id = str(created["order_id"])
-                status = str(created.get("status") or "awaiting_payment")
+                with database.get_db() as conn:
+                    created = order_service.create_order(
+                        conn, quote_id=str(quote_id), actor_tg_id=actor_id, bot_id=bot_id,
+                        payment_rail="card_to_card", now=now)
+            order_id, status = str(created["order_id"]), str(created["status"])
     except Exception as exc:
         return render_error(f"ایجاد سفارش پرداخت ممکن نشد: {exc}", persona=persona,
                             parent_callback="v52:shop")
@@ -1005,72 +922,68 @@ def _v52_begin_order(ctx, persona: str, quote_id: str):
     )
 
 
-def _v52_receipt_review_page(ctx, persona: str, receipt_id: str):
-    """Render the receipt/attempt/order preview for a reviewer or the payer."""
-    import checkout_ui
-    import payment_service
-    from ui_v52 import render_error
+def _v52_manual_order(ctx, order_id):
+    from payment_service import _reviewer_authorized
+    from quote_service import _bot_context
+
+    actor_id, bot_id = _v52_confirmation_identity(ctx)
+    order = _load_v52_order(order_id)
+    if (order is None or order["status"] not in {"accepted","completed"} or order["purpose"] != "digital_product_buy"
+            or order["bot_id"] != bot_id or order.get("delivery_type") != "manual_fulfill"):
+        raise PermissionError("این سفارش برای تحویل دستی در این بات در دسترس نیست.")
     with database.get_db() as conn:
-        receipt = conn.execute(
-            "SELECT id,order_id,payment_attempt_id FROM payment_receipts "
-            "WHERE CAST(id AS TEXT)=? OR tracking_code=?", (str(receipt_id), str(receipt_id))
-        ).fetchone()
-        if receipt is None or not receipt["payment_attempt_id"]:
-            return render_error("رسید موردنظر یافت نشد.", persona=persona, parent_callback="v52:shop")
-        attempt_row = conn.execute(
-            "SELECT attempt_id,order_id,assigned_card_id,state,evidence_cipher,created_at "
-            "FROM payment_attempts WHERE attempt_id=?", (str(receipt["payment_attempt_id"]),)
-        ).fetchone()
-        if attempt_row is None:
-            return render_error("درخواست پرداخت این رسید یافت نشد.", persona=persona,
-                                parent_callback="v52:shop")
-        attempt = payment_service._open_attempt_result(conn, attempt_row)
-        order_row = conn.execute(
-            "SELECT order_id,actor_tg_id,bot_id,merchant_key,purpose,payment_rail,amount_toman,"
-            "status,received_toman,created_at,expires_at,revision FROM payment_orders WHERE order_id=?",
-            (str(attempt_row["order_id"]),)).fetchone()
-    if order_row is None:
-        return render_error("سفارش این رسید یافت نشد.", persona=persona, parent_callback="v52:shop")
-    order = {"order_id": str(order_row[0]), "actor_tg_id": int(order_row[1]), "bot_id": int(order_row[2]),
-             "merchant_key": str(order_row[3]), "purpose": str(order_row[4]), "payment_rail": str(order_row[5]),
-             "amount_toman": int(order_row[6]), "status": str(order_row[7]), "received_toman": int(order_row[8]),
-             "created_at": int(order_row[9]), "expires_at": int(order_row[10]), "revision": int(order_row[11])}
-    return checkout_ui.preview_receipt(ctx, attempt, order=order)
+        merchant = _bot_context(conn, bot_id)["merchant_key"]
+        if merchant != order["merchant_key"] or not _reviewer_authorized(
+            conn, reviewer_tg_id=actor_id, merchant_key=merchant,
+        ):
+            raise PermissionError("ثبت تحویل به اپراتور همان فروشنده محدود است.")
+    return order
 
 
 def _v52_manual_delivery_page(ctx, persona: str, order_id: str):
-    """Two-step manual fulfilment: preview first, then confirm with the DM secret."""
+    """Bind the encrypted DM draft to its current paid order and operator."""
     import goods_ui
-    from ui_v52 import render_error
-    order = _load_v52_order(order_id)
-    if order is None:
-        return render_error("سفارش موردنظر یافت نشد.", persona=persona, parent_callback="v52:shop")
+    from crypto_store import decrypt_secret
+    from ui_v52 import render_page
+
+    order = _v52_manual_order(ctx, order_id)
     now = int(time.time())
-    entry = v52_router.DEFAULT_FSM.peek(ctx, now=now)
-    secret = None
-    if entry is not None and entry.state == "goods_manual_secret":
-        secret = str(entry.payload.get("secret") or "") or None
-    if secret:
-        return goods_ui.prepare_manual_delivery(ctx, order, secret_payload=secret, confirm=True)
-    v52_router.DEFAULT_FSM.set(
-        ctx, "goods_manual_secret", payload={"order_id": str(order_id)},
-        parent_callback="v52:shop", now=now)
-    return goods_ui.prepare_manual_delivery(ctx, order, confirm=False)
-
-
-def _load_panel_operations(ctx, operation_id=None) -> list[dict]:
-    """Load the reconciliation queue for the acting bot (optionally one operation)."""
-    bot_id = int(ctx.get("bot_id") or 0)
-    sql = ("SELECT operation_id,order_id,actor_tg_id,bot_id,account_id,panel_id,kind,state,"
-           "created_at,updated_at FROM panel_operations WHERE bot_id=?")
-    args: list = [bot_id]
-    if operation_id:
-        sql += " AND operation_id=?"
-        args.append(str(operation_id))
-    sql += " ORDER BY updated_at DESC LIMIT 20"
     with database.get_db() as conn:
-        rows = conn.execute(sql, tuple(args)).fetchall()
-    return [dict(row) for row in rows]
+        state = conn.execute("SELECT state FROM goods_fulfillments WHERE order_id=?", (order_id,)).fetchone()
+    if state is not None and state[0] in {"ready", "delivered", "exception"}:
+        from goods_fulfillment import delivery_status
+        from ui_v52 import button
+        status = delivery_status(ctx,order_id)
+        return render_page(
+            "وضعیت تحویل", f"سفارش: {order_id}\nتحویل: {status['fulfillment_state']}\n"
+            f"صف ارسال: {status['outbox_state']}\nشناسه پیام: {status.get('message_id')}",
+            persona=persona, parent_callback="v52:shop",
+            rows=[[button("پیش‌نمایش ارسال مجدد",f"v52:goodsresend:{order_id}")]] if status["outbox_state"]
+                  in {"sent","delivery_unknown","delivery_blocked"} else [],
+        )
+    entry = v52_router.DEFAULT_FSM.peek(ctx, now=now)
+    if (entry is not None and entry.state == "goods_manual_secret"
+            and entry.payload.get("order_id") == order_id and entry.payload.get("secret_cipher")):
+        secret = decrypt_secret(entry.payload["secret_cipher"], "hstagent/columns/v1")
+        page = goods_ui.prepare_manual_delivery(
+            {**ctx, "merchant_key": order["merchant_key"]}, order, secret_payload=secret, confirm=True, now=now,
+        )
+        if page.kind == "result":
+            v52_router.DEFAULT_FSM.clear(ctx)
+        return page
+    if entry is not None and entry.state == "goods_manual_secret" and entry.payload.get("order_id") != order_id:
+        raise ValueError("پیش‌نویس سفارش دیگری باز است. ابتدا آن را تعیین تکلیف یا لغو کنید.")
+    v52_router.DEFAULT_FSM.set(ctx, "goods_manual_secret", payload={"order_id": order_id},
+                              parent_callback="v52:shop", now=now)
+    return render_page(
+        "تحویل دستی", "محتوای تحویل را در همین گفت‌وگوی خصوصی وارد کنید.",
+        persona=persona, parent_callback="v52:shop", page_kind="form",
+    )
+
+
+def _load_panel_operations(ctx, operation_id=None, *, page=1) -> list[dict]:
+    from operation_reports import operation_page
+    return operation_page(ctx, operation_id, page=page)["operations"]
 
 
 def _load_refund(refund_id: str) -> dict | None:
@@ -1130,14 +1043,38 @@ def _v52_begin_digital_import(ctx, product_id: int):
 
 def _v52_orders_page(ctx, persona: str):
     """List the acting user's own payment orders; another actor's orders never appear."""
-    from ui_v52 import render_page
+    from payment_service import _reviewer_authorized
+    from quote_service import QuoteError, _bot_context
+    from ui_v52 import button, render_page
+    from telegram_identity import family, placeholders, retired
     actor_id = int(ctx.get("actor_tg_id") or 0)
+    bot_id = ctx.get("bot_id")
+    tasks = []
     with database.get_db() as conn:
+        if retired(conn, actor_id):
+            raise PermissionError("شناسهٔ تلگرام بازنشسته شده است.")
+        users = family(conn, actor_id)
         rows = conn.execute(
             "SELECT order_id,status,purpose,amount_toman,created_at FROM payment_orders "
-            "WHERE actor_tg_id=? ORDER BY created_at DESC, order_id LIMIT 12",
-            (actor_id,),
+            f"WHERE actor_tg_id IN ({placeholders(users)}) ORDER BY created_at DESC, order_id LIMIT 12",
+            users,
         ).fetchall()
+        if ctx.get("chat_type") == "private" and ctx.get("chat_id") == actor_id and bot_id:
+            try:
+                merchant = _bot_context(conn, bot_id)["merchant_key"]
+            except QuoteError:
+                merchant = None
+            if merchant is not None and _reviewer_authorized(conn, reviewer_tg_id=actor_id, merchant_key=merchant):
+                tasks = conn.execute(
+                    "SELECT o.order_id FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
+                    "JOIN digital_products p ON p.id=q.product_id "
+                    "LEFT JOIN goods_fulfillments f ON f.order_id=o.order_id "
+                    "WHERE o.bot_id=? AND o.merchant_key=? AND o.purpose='digital_product_buy' "
+                    "AND o.payment_rail IN ('card_to_card','wallet') AND o.status='accepted' "
+                    "AND p.delivery_type='manual_fulfill' "
+                    "AND (f.state IS NULL OR f.state IN ('awaiting_manual','preparing')) "
+                    "ORDER BY o.created_at,o.order_id LIMIT 8", (bot_id, merchant),
+                ).fetchall()
     if not rows:
         body = "سفارشی برای این حساب ثبت نشده است."
     else:
@@ -1147,7 +1084,8 @@ def _v52_orders_page(ctx, persona: str):
             for row in rows
         ]
         body = f"تعداد سفارش‌های شما: {len(rows)}\n" + "\n".join(lines)
-    return render_page("سفارش‌های من", body, persona=persona,
+    actions = [[button(f"ثبت تحویل {task['order_id'][:12]}", f"v52:fulfill:{task['order_id']}")] for task in tasks]
+    return render_page("سفارش‌های من", body, persona=persona, rows=actions,
                        parent_callback="v52:home:" + persona)
 
 
@@ -1157,6 +1095,8 @@ def _v52_finance_page(ctx):
     with database.get_db() as conn:
         cards = conn.execute("SELECT COUNT(*) FROM bank_cards").fetchone()[0]
         plans = conn.execute("SELECT COUNT(*) FROM pricing_plans WHERE is_active=1").fetchone()[0]
+        edges = conn.execute("SELECT e.id,r.name FROM rep_edges e JOIN representatives r ON r.id=e.child_rep_id "
+                             "WHERE e.active=1 ORDER BY e.id LIMIT 12").fetchall()
     body = (
         f"کارت‌های ثبت‌شده: {int(cards)}\n"
         f"تعرفه‌های فعال: {int(plans)}\n"
@@ -1165,7 +1105,7 @@ def _v52_finance_page(ctx):
     return render_page(
         "امور مالی و تسویه‌ها", body, persona="admin",
         rows=[[button("💳 کارت‌های پرداخت", "v52:cards")],
-              [button("🏷 تعرفه‌ها", "v52:plans")]],
+              [button("🏷 تعرفه‌ها", "v52:plans")]] + [[button("تسویهٔ "+edge["name"], f"v52:settle:{edge['id']}")] for edge in edges],
         parent_callback="v52:home:admin",
     )
 
@@ -1373,19 +1313,31 @@ def _load_confirmation(nonce: str):
             (str(nonce),)).fetchone()
 
 
+def _v52_confirmation_identity(ctx):
+    actor_id, bot_id = ctx.get("actor_tg_id"), ctx.get("bot_id")
+    if (type(actor_id) is not int or actor_id <= 0 or type(bot_id) is not int or bot_id <= 0
+            or ctx.get("chat_type") != "private" or ctx.get("chat_id") != actor_id):
+        raise PermissionError("تأیید فقط در گفت‌وگوی خصوصی درخواست‌کننده مجاز است.")
+    return actor_id, bot_id
+
+
+def _v52_bound_confirmation(ctx, nonce):
+    actor_id, bot_id = _v52_confirmation_identity(ctx)
+    row = _load_confirmation(nonce)
+    if row is None or (row["actor_tg_id"], row["bot_id"]) != (actor_id, bot_id):
+        raise PermissionError("این درخواست تأیید برای این کاربر و بات در دسترس نیست.")
+    return row
+
+
 def _v52_confirmation_page(ctx, persona: str, nonce: str):
     """Preview a pending confirmation without consuming it."""
-    from ui_v52 import render_page, render_error
-    row = _load_confirmation(nonce)
-    if row is None:
-        return render_error("این درخواست تأیید وجود ندارد یا منقضی شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
+    from ui_v52 import button, render_page, render_error
+    try:
+        row = _v52_bound_confirmation(ctx, nonce)
+    except PermissionError as exc:
+        return render_error(str(exc), persona=persona, parent_callback="v52:home:" + persona)
     if row["consumed_at"] is not None:
         return render_error("این درخواست تأیید قبلاً مصرف شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    if int(row["actor_tg_id"]) != int(ctx.get("actor_tg_id") or 0) \
-            or int(row["bot_id"]) != int(ctx.get("bot_id") or 0):
-        return render_error("این درخواست تأیید متعلق به این کاربر/بات نیست.", persona=persona,
                             parent_callback="v52:home:" + persona)
     if int(row["expires_at"]) <= int(time.time()):
         return render_error("مهلت این درخواست تأیید به پایان رسیده است.", persona=persona,
@@ -1396,6 +1348,7 @@ def _v52_confirmation_page(ctx, persona: str, nonce: str):
         f"revision: {int(row['expected_revision'])}\nانقضا: {int(row['expires_at'])}\n\n"
         "هیچ تغییری تا زدن دکمهٔ تأیید اعمال نمی‌شود.",
         persona=persona, page_kind="preview", parent_callback="v52:home:" + persona,
+        rows=[[button("تأیید", f"v52:ok:{nonce}"), button("لغو", f"v52:no:{nonce}")]],
     )
 
 
@@ -1407,6 +1360,7 @@ _BOT_LIFECYCLE_ACTIONS = {
     "bot.disable": "disable_bot",
     "bot.enable": "enable_bot",
     "bot.reassign": "reassign_bot",
+    "bot.delete": "delete_bot",
 }
 
 
@@ -1425,15 +1379,6 @@ def _v52_arm_bot_token_state(ctx, *, rep_id, is_primary) -> None:
         parent_callback="v52:bots", now=int(time.time()))
 
 
-def _v52_bot_actor(ctx) -> int:
-    """The acting operator, used as the audit actor of a bot transition."""
-    for key in ("actor_tg_id", "telegram_id"):
-        value = ctx.get(key) if hasattr(ctx, "get") else None
-        if value:
-            return int(value)
-    return int(ADMIN_TELEGRAM_ID)
-
-
 def _v52_load_bot(bot_id: int):
     """One ``bot_registry`` row joined with its owner, or ``None`` when unknown."""
     with database.get_db() as conn:
@@ -1446,105 +1391,198 @@ def _v52_load_bot(bot_id: int):
 
 
 def _v52_prepare_bot_action(ctx, name: str, bot_id: int, new_rep_id=None):
-    """Run the matching ``prepare_*`` preview: a nonce is created, nothing changes."""
+    """Prepare a bound lifecycle preview; recovery also advances its preview version."""
     import bot_registry_service
-    actor, now = _v52_bot_actor(ctx), int(time.time())
+    actor, source_bot = _v52_confirmation_identity(ctx)
+    request = {"actor_tg_id": actor, "bot_id": int(bot_id), "source_bot_id": source_bot,
+               "now": int(time.time())}
     with database.get_db() as conn:
+        if name == "bot_pending_preview":
+            return bot_registry_service.prepare_pending_activation(
+                conn, chat_id=ctx["chat_id"], chat_type=ctx["chat_type"], **request)
         if name == "bot_enable":
             return bot_registry_service.prepare_bot_enable(
-                conn, actor_tg_id=actor, bot_id=int(bot_id), now=now)
+                conn, **request)
         if name == "bot_disable":
             return bot_registry_service.prepare_bot_disable(
-                conn, actor_tg_id=actor, bot_id=int(bot_id), now=now)
+                conn, **request)
         if name == "bot_delete":
             return bot_registry_service.prepare_bot_delete(
-                conn, actor_tg_id=actor, bot_id=int(bot_id), now=now)
+                conn, **request)
         if name == "bot_reassign":
             return bot_registry_service.prepare_bot_reassign(
-                conn, actor_tg_id=actor, bot_id=int(bot_id), new_rep_id=new_rep_id,
-                now=now)
+                conn, new_rep_id=new_rep_id, **request)
     raise ValueError("unknown bot action")
 
 
-def _v52_apply_bot_action(conn, action: str, row, nonce: str, now: int):
+def _v52_apply_bot_action(conn, ctx, action: str, row, nonce: str, now: int):
     """Perform the approved bot transition; the service consumes the nonce inside it."""
     import bot_registry_service
-    actor_id, bot_id = int(row["actor_tg_id"]), int(row["target_id"])
+    request = {"actor_tg_id": ctx["actor_tg_id"], "bot_id": int(row["target_id"]),
+               "source_bot_id": ctx["bot_id"], "nonce": nonce, "now": now}
+    if str(action) == "bot.activate":
+        request.update(chat_id=ctx["chat_id"], chat_type=ctx["chat_type"])
     if str(action) == "bot.reassign":
         payload = json.loads(str(row["payload_json"] or "{}") or "{}")
         target = payload.get("new_rep_id")
         return bot_registry_service.reassign_bot(
-            conn, actor_tg_id=actor_id, bot_id=bot_id, nonce=str(nonce),
-            new_rep_id=None if target is None else int(target), now=now)
+            conn, new_rep_id=None if target is None else int(target), **request)
     return getattr(bot_registry_service, _BOT_LIFECYCLE_ACTIONS[str(action)])(
-        conn, actor_tg_id=actor_id, bot_id=bot_id, nonce=str(nonce), now=now)
+        conn, **request)
 
 
-def _v52_consume_confirmation(ctx, persona: str, nonce: str):
-    """CAS-consume a confirmation and run the transition it is bound to.
+_PROFILE_CONFIRMATIONS = {
+    "profile.rotate", "profile.pause", "profile.resume", "profile.clear",
+    "profile.delete", "profile.member.remove",
+}
+_OWNERSHIP_CONFIRMATION = "account.ownership.transfer"
 
-    The bot-lifecycle actions are performed here rather than merely recorded: the
-    service consumes the nonce in the same transaction as the mutation, so the
-    operator's approval and the change are one atomic step. Every other action keeps
-    the previous behaviour and reports the bound operation id.
-    """
-    import confirmation_service
-    from ui_v52 import render_page, render_error
-    row = _load_confirmation(nonce)
-    if row is None:
-        return render_error("این درخواست تأیید وجود ندارد یا منقضی شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    action = str(row["action"])
-    now = int(time.time())
-    applied, result = None, None
-    try:
-        with database.get_db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                if action in _BOT_LIFECYCLE_ACTIONS:
-                    applied = _v52_apply_bot_action(conn, action, row, str(nonce), now)
-                else:
-                    result = confirmation_service.consume_confirmation(
-                        conn, nonce=str(nonce), actor_tg_id=int(row["actor_tg_id"]),
-                        bot_id=int(row["bot_id"]), action=action,
-                        target_type=str(row["target_type"]), target_id=str(row["target_id"]),
-                        expected_revision=int(row["expected_revision"]), now=now)
-                conn.commit()
-            except Exception:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
-    except Exception as exc:
-        return render_error(f"تأیید انجام نشد: {exc}", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    if applied is not None:
-        import bot_admin_ui
-        return bot_admin_ui.build_bot_action_result(ctx, applied, action=action)
-    notice = "این تأیید قبلاً مصرف شده بود." if result.get("replayed") else "تأیید ثبت شد."
+
+_ROTATION_FEATURES = {"rotate_subscription_url": "multipanel",
+                      "rotate_connection_credentials": "uuid_disconnect"}
+
+
+def _v52_account_rotation(ctx, persona, row, nonce):
+    import rotation_service
+    from ui_v52 import button, render_page
+
+    with database.get_db() as conn:
+        operation = rotation_service.prepare(
+            conn, nonce=nonce, actor_id=ctx["actor_tg_id"], bot_id=ctx["bot_id"],
+        )
+    state = operation["state"]
+    notes = {
+        "prepared": "در صف پردازش پنل است.",
+        "dispatching": "در حال بررسی نتیجهٔ پنل است.",
+        "needs_reconciliation": "نتیجه هنوز قطعی نیست و با بازخوانی پنل بررسی می‌شود.",
+        "definite_failure": "چرخش انجام نشد. درخواست تازه را از کارت حساب شروع کنید.",
+        "succeeded": "اثر چرخش با بازخوانی پنل تأیید شد.",
+    }
+    body = f"{notes[state]}\nشناسهٔ عملیات: {operation['operation_id']}"
+    if state == "succeeded" and row["action"] == "rotate_connection_credentials":
+        body += "\nوضعیت قطع نشست‌های قبلی باید جداگانه بررسی شود."
     return render_page(
-        "نتیجهٔ تأیید",
-        f"{notice}\nشناسه عملیات: {result.get('operation_id')}\n"
-        "پیشرفت واقعی عملیات از صف تطبیق قابل پیگیری است.",
-        persona=persona, page_kind="result", parent_callback="v52:home:" + persona,
+        "وضعیت چرخش حساب", body, persona=persona, page_kind="result",
+        parent_callback=f"v52:sub:{int(row['target_id'])}",
+        rows=[[button("به‌روزرسانی وضعیت", f"v52:ok:{nonce}")]]
+        if state in {"prepared", "dispatching", "needs_reconciliation"} else (),
     )
+
+
+def _v52_apply_profile_confirmation(ctx, row, nonce):
+    import subscription_ui
+
+    action = row["action"].removeprefix("profile.")
+    if action == "member.remove":
+        profile_id, account_id = row["target_id"].split(":", 1)
+        subscription_ui.execute_profile_action(
+            ctx, int(profile_id), action, nonce, account_id=int(account_id),
+        )
+    else:
+        subscription_ui.execute_profile_action(ctx, int(row["target_id"]), action, nonce)
+
+
+def _v52_consume_confirmation(ctx, persona: str, nonce: str, *, context=None):
+    """Send a bound confirmation to the service that owns its state transition."""
+    from ui_v52 import render_page, render_error
+
+    parent = "v52:home:" + persona
+    try:
+        row = _v52_bound_confirmation(ctx, nonce)
+        action = row["action"]
+        if action in _BOT_LIFECYCLE_ACTIONS or action == _OWNERSHIP_CONFIRMATION:
+            if persona != "admin" or ctx["actor_tg_id"] != int(config.ADMIN_TELEGRAM_ID):
+                raise PermissionError("این عملیات فقط برای مدیر کل مجاز است.")
+        if action in _BOT_LIFECYCLE_ACTIONS:
+            feature = "multibot"
+        elif action in _PROFILE_CONFIRMATIONS or action == _OWNERSHIP_CONFIRMATION:
+            feature = "corefinance"
+        elif action in _ROTATION_FEATURES:
+            feature = _ROTATION_FEATURES[action]
+        else:
+            return render_error("این عملیات هنوز مسیر اجرای تأییدشده ندارد.",
+                                persona=persona, parent_callback=parent)
+        if _v52_feature_is_blocked(context, feature):
+            return render_error("این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
+                                persona=persona, parent_callback=parent)
+        now = int(time.time())
+        if action in _ROTATION_FEATURES:
+            if row["consumed_at"] is not None and row["operation_id"] is None:
+                return render_error("این درخواست لغو شده است.", persona=persona, parent_callback=parent)
+            return _v52_account_rotation(ctx, persona, row, nonce)
+        if row["consumed_at"] is not None:
+            if row["operation_id"] is None:
+                return render_error("این درخواست لغو شده است.", persona=persona, parent_callback=parent)
+            return render_page("نتیجهٔ تأیید", "این درخواست قبلاً انجام شده است.",
+                               persona=persona, page_kind="result", parent_callback=parent)
+        if int(row["expires_at"]) <= now:
+            return render_error("مهلت تأیید به پایان رسیده است.", persona=persona, parent_callback=parent)
+        if action in _BOT_LIFECYCLE_ACTIONS:
+            import bot_admin_ui
+            with database.get_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                result = _v52_apply_bot_action(conn, ctx, action, row, nonce, int(time.time()))
+            return bot_admin_ui.build_bot_action_result(ctx, result, action=action)
+        if action in _PROFILE_CONFIRMATIONS:
+            _v52_apply_profile_confirmation(ctx, row, nonce)
+        else:
+            import ownership_service
+            payload = json.loads(row["payload_json"])
+            ownership_service.execute_transfer(
+                ctx, int(row["target_id"]), int(payload["after"]["owner_tg_id"]), nonce,
+            )
+    except Exception as exc:
+        logger.debug("Confirmation failed: %s", type(exc).__name__)
+        return render_error("تأیید انجام نشد. دسترسی و اعتبار پیش‌نمایش را بررسی کنید.",
+                            persona=persona, parent_callback=parent)
+    return render_page("نتیجهٔ تأیید", "عملیات تأییدشده انجام شد.",
+                       persona=persona, page_kind="result", parent_callback=parent)
 
 
 def _v52_cancel_confirmation(ctx, persona: str, nonce: str):
-    """Report a discarded confirmation; the row is left to expire untouched."""
+    """Persist cancellation before acknowledging it to Telegram."""
+    import confirmation_service
     from ui_v52 import render_page, render_error
-    row = _load_confirmation(nonce)
-    if row is None:
-        return render_error("این درخواست تأیید وجود ندارد یا منقضی شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    if row["consumed_at"] is not None:
-        return render_error("این درخواست تأیید قبلاً مصرف شده است.", persona=persona,
-                            parent_callback="v52:home:" + persona)
-    return render_page(
-        "لغو شد",
-        f"عملیات «{row['action']}» لغو شد؛ هیچ تغییری اعمال نشد.\n"
-        "این درخواست تأیید تا انقضای طبیعی خود مصرف نمی‌شود.",
-        persona=persona, page_kind="result", parent_callback="v52:home:" + persona,
-    )
+
+    parent = "v52:home:" + persona
+    try:
+        actor_id, bot_id = _v52_confirmation_identity(ctx)
+        with database.get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            confirmation_service.cancel_confirmation(
+                conn, nonce=nonce, actor_tg_id=actor_id, bot_id=bot_id, now=int(time.time()),
+            )
+    except (PermissionError, confirmation_service.ConfirmationError):
+        return render_error("لغو برای این درخواست تأیید امکان‌پذیر نیست.",
+                            persona=persona, parent_callback=parent)
+    return render_page("لغو شد", "درخواست تأیید لغو شد.",
+                       persona=persona, page_kind="result", parent_callback=parent)
+
+
+async def _return_to_root_admin(update, context):
+    """Return authenticated Root to the existing admin desk without admitting v5.2."""
+    import identity_service
+
+    query = update.callback_query
+    user, chat = update.effective_user, update.effective_chat
+    if user is None or chat is None or chat.type != "private" or chat.id != user.id:
+        await query.answer("بازگشت به مدیریت فقط در گفت‌وگوی خصوصی خود Root مجاز است.", show_alert=True)
+        return True
+    try:
+        with database.get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            actor = identity_service.resolve_actor(conn, user.id)
+            if not actor.is_root or actor.is_blocked:
+                raise PermissionError("current Root identity is required")
+            conn.execute(
+                "INSERT INTO user_settings(user_id,first_connect_mode,active_persona) VALUES(?,0,'admin') "
+                "ON CONFLICT(user_id) DO UPDATE SET active_persona='admin'", (actor.actor_tg_id,))
+    except (identity_service.UnknownActorError, PermissionError):
+        await query.answer("بازگشت به مدیریت فقط برای Root احرازشده و غیرمسدود مجاز است.", show_alert=True)
+        return True
+    await admin_panel.show_admin_dashboard(update, context, edit_message=True)
+    await query.answer("بازگشت به مدیریت کل")
+    return True
 
 
 async def _switch_v52_persona(update, context, target: str, role, rep):
@@ -1570,7 +1608,9 @@ async def _switch_v52_persona(update, context, target: str, role, rep):
     allowed = {"end_user"}
     if actor.is_root:
         allowed.update({"admin", "rep"})
-    if actor.persona == "rep" and actor.rep_id is not None:
+    with database.get_db() as conn:
+        memberships = conn.execute("SELECT id FROM representatives WHERE telegram_id=? AND is_active=1 AND deleted_at IS NULL", (actor_id,)).fetchall()
+    if len(memberships) == 1 and not actor.is_blocked:
         allowed.add("rep")
     if selected not in allowed:
         await _send_v52_page(query, render_error(
@@ -1673,19 +1713,107 @@ def _v52_actor_rep_id(ctx) -> int:
     return selected
 
 
-def _v52_run_domain_verify(domain_id: int):
+def _v52_run_domain_verify(domain_id: int, actor_tg_id=None):
     """Blocking DNS/TLS verification; callers must run it off the event loop."""
     import domain_service
     with database.get_db() as conn:
         domain_service.ensure_domain_columns(conn)
-        return domain_service.verify_domain(conn, int(domain_id))
+        return domain_service.verify_domain(conn, int(domain_id), actor_tg_id=actor_tg_id)
+
+
+def _legacy_only_runtime(context):
+    data = getattr(context, "bot_data", None)
+    if not data or data.get("enforce_v52_readiness") or not data.get("legacy_only"):
+        return False
+    if _runtime_flag("v52_ui_enabled"):
+        from bootstrap_v52 import require_financial_activation
+        with database.get_db() as conn:
+            require_financial_activation(conn)
+        data["legacy_only"] = False
+    return data["legacy_only"]
+
+
+def _v52_route_feature(route):
+    key = route.removeprefix("v52:").split(":", 1)[0]
+    if key in {"ops", "reconcile", "refund", "refunds", "refundstart", "refund_destination",
+               "refundorder", "orders", "order", "fulfill", "goods_manual_secret", "no", "ok", "receipt"}:
+        return None
+    if key.startswith(("shop", "goods", "inventory_digital")) or key in {"inventory", "invok", "invno"}:
+        return "digital"
+    if key.startswith(("support", "ticket", "abuse")) or key in {"newticket", "close", "reopen", "escalate", "p360tkt"}:
+        return "support"
+    if key.startswith("domain"):
+        return "subgateway"
+    if key.startswith("panel") or key in {"poolimport", "poolok", "poolno", "inventory_manual_batch", "root_adjustment"}:
+        return "multipanel"
+    if key.startswith("bot"):
+        return "multibot"
+    if key == "forums":
+        return "forums"
+    if key == "rotate" and "cred" in route.split(":")[2:]:
+        return "uuid_disconnect"
+    if key == "rotate":
+        return "multipanel"
+    if key in {"account", "profile", "profiles", "sub", "cfg", "qr", "allcfg", "grants",
+               "back", "home", "persona", "expiry", "subreps"}:
+        return "preview"
+    return "corefinance"
+
+
+def _v52_route_is_blocked(context, route):
+    if not getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
+        return False
+    if route.startswith("v52:wz:"):
+        from ui_v52 import wizard_state
+
+        if route == "v52:wz:cancel":
+            return False
+        state = wizard_state(getattr(context, "user_data", {}))
+        if state:
+            route = state["return_callback"]
+    return _v52_feature_is_blocked(context, _v52_route_feature(route))
+
+
+def _v52_feature_is_blocked(context, feature):
+    return bool(
+        getattr(context, "bot_data", {}).get("enforce_v52_readiness")
+        and feature is not None
+        and not database.v52_feature_available(None if feature == "preview" else feature)
+    )
 
 
 async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     query = getattr(update, "callback_query", None)
     if query is None:
         return False
-    data, user = str(query.data or ""), update.effective_user
+    data = str(query.data or "")
+    # This exact portal escape only restores the existing Root workspace. Other
+    # home/persona routes and every v5.2 capability retain their admission gates.
+    if data == "v52:persona:admin":
+        return await _return_to_root_admin(update, context)
+    if _v52_route_is_blocked(context, data) or (
+        _v52_route_feature(data) is not None and _legacy_only_runtime(context)
+    ):
+        await query.answer("این قابلیت هنوز شواهد لازم برای فعال‌سازی را ندارد یا خاموش است.", show_alert=True)
+        return True
+    user = update.effective_user
+    if data.startswith(("v52:goodsresend:","v52:goodsresendok:")):
+        from goods_fulfillment import resend_delivery
+        from ui_v52 import render_page,render_error,button
+        ctx = _v52_actor_context(update,context,"admin" if role=="super_admin" else "rep",rep)
+        try:
+            _v52_confirmation_identity(ctx)
+            if data.startswith("v52:goodsresendok:"):
+                result=resend_delivery(ctx,nonce=data.split(":",2)[2])
+                page=render_page("ارسال مجدد",f"وضعیت: {result['state']}",persona="admin",parent_callback="v52:shop")
+            else:
+                result=resend_delivery(ctx,order_id=data.split(":",2)[2])
+                page=render_page("پیش‌نمایش ارسال مجدد","همان محتوای ثبت‌شده به خریدار همان سفارش دوباره ارسال شود؟",
+                     persona="admin",parent_callback="v52:shop",rows=[[button("تأیید ارسال مجدد","v52:goodsresendok:"+result["nonce"])]])
+        except (ValueError,PermissionError) as exc:
+            page=render_error(str(exc),persona="admin",parent_callback="v52:shop")
+        await _send_v52_page(query,page)
+        return True
     selected_role = role or "user"
     if selected_role == "rep" and rep is None:
         current_role, current_rep = database.get_user_role(
@@ -1695,11 +1823,37 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             rep = current_rep
     persona = "admin" if selected_role == "super_admin" else "rep" if selected_role == "rep" else "user"
     ctx = _v52_actor_context(update, context, persona, rep)
+    if re.match(r"^v52:(cfg|qr|allcfg):", data):
+        import config_delivery_ui
+        try:
+            config_delivery_ui._require_private_destination(ctx, getattr(query, "message", None))
+        except PermissionError:
+            await query.answer("تحویل کانفیگ فقط در گفت‌وگوی خصوصی خودتان مجاز است.", show_alert=True)
+            return True
     try:
         route = v52_router.route_callback(data, context=ctx)
     except Exception:
         route = None
     page = None
+    if data.startswith(("v52:settle:", "v52:edgepay:", "v52:extra:", "v52:extraok:")) and isinstance(route, v52_router.Route):
+        import finance_workflows
+        from ui_v52 import render_error, wizard_render
+        try:
+            if route.handler == "preview_edge_settlement":
+                page = finance_workflows.settlement_page(ctx, route.params["edge_id"])
+            elif route.handler == "manual_edge_payment":
+                seed = finance_workflows.manual_seed(ctx, route.params["edge_id"])
+                state = admin_panel._start_admin_wizard(context, query, "admin_pay", "v52:finance", seed=seed)
+                await wizard_render(update, context, state)
+                return True
+            elif route.handler == "begin_additional_payment":
+                page = finance_workflows.begin_additional(ctx, route.params["order_id"])
+            else:
+                page = finance_workflows.confirm_additional(ctx, route.params["nonce"])
+        except Exception as exc:
+            page = render_error(str(exc), persona=persona, parent_callback="v52:finance")
+        await _send_v52_page(query, page)
+        return True
     match = re.fullmatch(r"v52:subreps:([1-9][0-9]{0,17})", data)
     if match:
         import rep_admin_ui
@@ -1708,23 +1862,37 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         match = re.fullmatch(r"v52:cfg:([1-9][0-9]{0,17})", data)
         if match:
             import config_delivery_ui
-            page = await config_delivery_ui.show_configs(ctx, int(match.group(1)),
-                        adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
+            try:
+                page = await config_delivery_ui.show_configs(ctx, int(match.group(1)),
+                            adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
+            except (PermissionError, config_delivery_ui.ConfigDeliveryError):
+                from ui_v52 import render_error
+                page = render_error("کانفیگ مجاز و قابل تحویل در دسترس نیست.", persona=persona, parent_callback="v52:home:" + persona)
         else:
             match = re.fullmatch(r"v52:qr:([1-9][0-9]{0,17}):([0-9]{1,4})", data)
             if match:
                 import config_delivery_ui
-                result = await config_delivery_ui.deliver_config_qr(
-                    ctx, int(match.group(1)), int(match.group(2)),
-                    adapter_factory=admin_panel._get_admin_panel_adapter_factory(context), message=query.message)
-                await query.answer("QR کانفیگ ارسال شد." if result.status == "ok" else "شماره کانفیگ معتبر نیست.")
+                try:
+                    result = await config_delivery_ui.deliver_config_qr(
+                        ctx, int(match.group(1)), int(match.group(2)),
+                        adapter_factory=admin_panel._get_admin_panel_adapter_factory(context), message=query.message)
+                except (PermissionError, config_delivery_ui.ConfigDeliveryError):
+                    await query.answer("کانفیگ مجاز و قابل تحویل در دسترس نیست.", show_alert=True)
+                    return True
+                await query.answer("QR کانفیگ ارسال شد." if result.status == "ok" else
+                                   "کانفیگ کامل به‌صورت فایل ارسال شد؛ QR ساخته نشد." if result.status == "document" else
+                                   "شماره کانفیگ معتبر نیست.")
                 return True
             match = re.fullmatch(r"v52:allcfg:([1-9][0-9]{0,17})", data)
             if match:
                 import config_delivery_ui
-                await config_delivery_ui.deliver_all_configs(
-                    ctx, int(match.group(1)), adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
-                    message=query.message)
+                try:
+                    await config_delivery_ui.deliver_all_configs(
+                        ctx, int(match.group(1)), adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+                        message=query.message)
+                except (PermissionError, config_delivery_ui.ConfigDeliveryError):
+                    await query.answer("کانفیگ مجاز و قابل تحویل در دسترس نیست.", show_alert=True)
+                    return True
                 await query.answer("تحویل کانفیگ‌ها انجام شد.")
                 return True
             if data == "v52:panels":
@@ -1782,9 +1950,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 else:
                     match = re.fullmatch(r"v52:settle:([1-9][0-9]{0,17})", data)
                     if match:
+                        import finance_workflows
                         from ui_v52 import render_error
-                        page = render_error("snapshot بدهی همان edge موجود نیست؛ هیچ posting مالی انجام نشد.",
-                                             persona=persona, parent_callback="v52:cards")
+                        try:
+                            page = finance_workflows.settlement_page(ctx, int(match.group(1)))
+                        except (ValueError, PermissionError) as exc:
+                            page = render_error(str(exc), persona=persona, parent_callback="v52:finance")
                     else:
                         match = re.fullmatch(r"v52:receipt:([0-9a-fA-F-]{16,40})", data)
                         if match:
@@ -1811,6 +1982,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     action, args = "gen", (int(params["step"]),)
                 elif action in ("skip", "done"):
                     args = (int(params["step"]),)
+                elif action == "confirm":
+                    args = (params.get("version"),)
                 else:
                     args = ()
                 if await wizard_handle_callback(update, context, action, args):
@@ -1956,7 +2129,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     status = await adapter.verify_connection()
                     if not bool(getattr(status, "reachable", False)):
                         raise RuntimeError("آزمایش اتصال موفق نبود؛ پنل در وضعیت قبلی باقی ماند.")
-                result = database.set_panel_lifecycle(panel_id, state)
+                result = database.set_panel_lifecycle(panel_id, state, expected_revision=panel_record["revision"] if state == "active" else None)
                 from ui_v52 import render_page
                 page = render_page(
                     "وضعیت پنل به‌روزرسانی شد",
@@ -1993,7 +2166,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                               [button("✏️ ویرایش اتصال", f"v52:panelconfig:{panel_id}")]],
                     )
                 else:
-                    result = database.set_panel_lifecycle(panel_id, "active")
+                    result = database.set_panel_lifecycle(panel_id, "active", expected_revision=panel_record["revision"])
                     page = render_page(
                         "پنل فعال شد",
                         f"آزمایش اتصال موفق بود و پنل {panel_id} به وضعیت "
@@ -2035,10 +2208,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 draft = _v52_domain_draft(context)
                 draft["role"] = str(params["role"])
                 _v52_set_domain_draft(context, draft)
-                page = domain_ui.register_panel_step(ctx, persona=persona, parent_callback="v52:domains")
+                page = domain_ui.register_panel_step(ctx, rep_id=draft.get("rep_id"), role=draft.get("role"), persona=persona, parent_callback="v52:domains")
             elif name == "domain_register_panel":
                 import domain_ui
                 draft = _v52_domain_draft(context)
+                import domain_service
+                with database.get_db() as conn:
+                    domain_service.require_panel_permission(conn,int(draft.get("rep_id") or 0),params.get("panel_id"))
                 draft["panel_id"] = params.get("panel_id")
                 _v52_set_domain_draft(context, draft)
                 page = domain_ui.register_primary_step(ctx, persona=persona, parent_callback="v52:domains")
@@ -2074,7 +2250,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 if not ctx.get("is_root") and int(row["rep_id"]) != int(ctx.get("rep_id") or 0):
                     raise PermissionError("only the domain owner or root may verify this domain")
                 try:
-                    result = await asyncio.to_thread(_v52_run_domain_verify, domain_id)
+                    result = await asyncio.to_thread(_v52_run_domain_verify, domain_id, int(ctx["actor_tg_id"]))
                     page = render_page(
                         "بررسی وضعیت DNS و SSL دامنه",
                         f"دامنه: {row['hostname']}\nبررسی DNS/TLS موفق بود.\n"
@@ -2089,38 +2265,16 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         persona=persona, page_kind="error",
                         parent_callback=f"v52:domaindetail:{domain_id}")
             elif name == "domainactivate":
-                from ui_v52 import render_page
-                import confirmation_service
+                import domain_ui
+                page = domain_ui.activation_page(ctx,int(params["domain_id"]))
+            elif name == "domain_confirm_activation":
                 import domain_service
-                domain_id = int(params["domain_id"])
-                actor = int(ctx.get("actor_tg_id") or 0)
-                bot_id = int(ctx.get("bot_id") or 0)
-                now = int(time.time())
+                from ui_v52 import render_page
                 with database.get_db() as conn:
-                    domain_service.ensure_domain_columns(conn)
-                    row = conn.execute(
-                        "SELECT domain_id,rep_id,hostname,status,tls_checked_at "
-                        "FROM sub_domains WHERE domain_id=?", (domain_id,)).fetchone()
-                    if row is None:
-                        raise ValueError("دامنهٔ موردنظر ثبت نشده است.")
-                    if not ctx.get("is_root") and int(row["rep_id"]) != int(ctx.get("rep_id") or 0):
-                        raise PermissionError("only the domain owner or root may activate this domain")
-                    if row["status"] != "verified" or row["tls_checked_at"] is None:
-                        raise domain_service.DomainProofError(
-                            "دامنه باید پیش از فعال‌سازی وضعیت verified داشته باشد.")
-                    if not conn.in_transaction:
-                        conn.execute("BEGIN IMMEDIATE")
-                    conf = confirmation_service.create_confirmation(
-                        conn, actor_tg_id=actor, bot_id=bot_id, action="domain.activate",
-                        target_type="sub_domain", target_id=domain_id,
-                        expected_revision=int(row["tls_checked_at"]), payload={}, now=now)
-                    result = domain_service.activate_domain(
-                        conn, actor, domain_id, nonce=conf["nonce"], bot_id=bot_id, now=now)
-                    conn.commit()
-                page = render_page(
-                    "دامنه فعال شد", f"دامنه {result.hostname} فعال شد.",
-                    persona=persona, page_kind="result",
-                    parent_callback=f"v52:domaindetail:{domain_id}")
+                    row=conn.execute("SELECT target_id FROM action_confirmations WHERE nonce=? AND action='domain.activate'",(params['nonce'],)).fetchone()
+                    if row is None:raise ValueError("تأیید فعال‌سازی یافت نشد.")
+                    result=domain_service.activate_domain(conn,int(ctx['actor_tg_id']),int(row[0]),nonce=params['nonce'],bot_id=int(ctx['bot_id']),now=int(time.time()))
+                page=render_page('دامنه فعال شد',result.hostname,persona=persona,parent_callback=f"v52:domaindetail:{result.domain_id}")
             elif name == "preview_domain_lifecycle":
                 import domain_ui
                 page = domain_ui.preview_domain_lifecycle(
@@ -2157,7 +2311,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "list_tickets":
                 import support_ui
                 page = support_ui.tickets_page(
-                    ctx, group=str(params.get("group") or "open"),
+                    ctx, group=str(params.get("group") or "open"), page=int(params.get("page") or 1),
                     parent_callback="v52:home:" + persona,
                 )
             elif name == "begin_new_ticket":
@@ -2169,32 +2323,16 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 )
                 page = support_ui.begin_ticket(ctx, 0, submit=False, parent_callback="v52:tickets")
             elif name == "list_abuse":
-                if persona != "admin" or not ctx.get("is_root"):
-                    raise PermissionError("گزارش‌های تخلف فقط در اختیار مدیریت کل است.")
-                import abuse_service
-                from ui_v52 import render_page, button
-                reports = abuse_service.list_abuse_reports(ctx)
-                import profile_360
-                rows = []
-                for item in reports[:12]:
-                    abuse_ticket = str(item["ticket_id"])
-                    row = [button(f"🎫 {abuse_ticket[:8]} · {item['status']}",
-                                  "v52:ticket:" + abuse_ticket)]
-                    # The reporter's 360-degree card, remembering the report it was
-                    # opened from. This surface is root-only, so the button can never
-                    # be shown to a lower level.
-                    sender = int(item.get("sender_tg_id") or 0)
-                    if sender:
-                        row.append(button("👤 پروفایل", profile_360.profile_callback(
-                            "view", sender, "abuse", abuse_ticket)))
-                    rows.append(row)
-                page = render_page(
-                    "🚨 گزارش‌های تخلف",
-                    f"تعداد گزارش‌های ثبت‌شده: {len(reports)}\n"
-                    "این مسیر کاملاً جدا از تیکت‌های پشتیبانی است و فقط برای مدیریت کل "
-                    "نمایش داده می‌شود؛ هیچ نسخه‌ای به صندوق نماینده نمی‌رود.",
-                    persona="admin", rows=rows, parent_callback="v52:home:admin",
-                )
+                import support_workflows
+                page = support_workflows.abuse_queue(ctx, page=int(params.get("page") or 1))
+            elif name == "view_abuse":
+                page = _v52_abuse_page(ctx, persona, str(params["ticket_id"]))
+            elif name == "support_attachment":
+                import support_workflows
+                file_id = support_workflows.attachment(ctx, int(params["message_id"]))
+                await query.message.reply_photo(photo=file_id)
+                await query.answer("پیوست پرونده")
+                return True
             elif name == "ticket_status_settings":
                 import ticket_status_ui
                 page = ticket_status_ui.ticket_status_settings(ctx, parent_callback="v52:tickets")
@@ -2251,10 +2389,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 account_id = int(params["account_id"])
                 v52_router.DEFAULT_FSM.set(
                     ctx, "support_ticket_body",
-                    payload={"kind": "ticket", "account_id": account_id, "ticket_type": "general"},
+                    payload={"kind": "ticket", "account_id": account_id, "ticket_type": "disorder"},
                     parent_callback=data, now=int(time.time()),
                 )
-                page = support_ui.begin_ticket(ctx, account_id, submit=False, parent_callback="v52:tickets")
+                page = support_ui.begin_ticket(ctx, account_id, ticket_type="disorder", submit=False, parent_callback="v52:tickets")
             elif name == "begin_abuse":
                 import support_ui
                 v52_router.DEFAULT_FSM.set(
@@ -2418,33 +2556,14 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = access_ui.show_grants(ctx, params["account_id"], persona=persona)
             elif name == "confirm_rotation":
                 import account_actions_ui
-                import confirmation_service
-                import time
+                import rotation_service
                 aid = int(params["account_id"])
                 rtype = str(params["rotation_type"])
-                actor_id = int(ctx.get("actor_tg_id") or 0)
-                bot_id = int(ctx.get("bot_id") or 0)
-                now = int(time.time())
-                action = "rotate_subscription_url" if rtype == "sub" else "rotate_connection_credentials"
+                actor_id, bot_id = _v52_confirmation_identity(ctx)
                 with database.get_db() as conn:
-                    row = conn.execute(
-                        "SELECT revision FROM accounts WHERE id=? AND deleted_at IS NULL",
-                        (aid,),
-                    ).fetchone()
-                    if row is None:
-                        raise ValueError("حساب برای چرخش پیدا نشد.")
-                    revision = int(row["revision"])
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        nonce_data = confirmation_service.create_confirmation(
-                            conn, actor_tg_id=actor_id, bot_id=bot_id,
-                            action=action, target_type=rtype, target_id=str(aid),
-                            expected_revision=revision, payload={}, now=now)
-                        conn.commit()
-                    except Exception:
-                        if conn.in_transaction:
-                            conn.rollback()
-                        raise
+                    nonce_data = rotation_service.preview(
+                        conn, kind=rtype, account_id=aid, actor_id=actor_id, bot_id=bot_id,
+                    )
                 confirmation = {
                     "callback_ok": nonce_data["callback_ok"],
                     "callback_no": nonce_data["callback_no"],
@@ -2454,8 +2573,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     parent_callback=f"v52:sub:{aid}",
                 )
             elif name == "preview_revoke":
-                import access_ui
-                page = access_ui.preview_revoke(ctx, params["account_id"], params["grantee_tg_id"], persona=persona)
+                import account_forms
+                page = account_forms.preview_revoke(ctx, params["account_id"], params["grantee_tg_id"])
             elif name == "begin_register":
                 import domain_ui
                 page = domain_ui.begin_register(ctx, params["rep_id"])
@@ -2490,7 +2609,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = (bot_admin_ui.build_bot_detail_page(ctx, bot) if bot is not None
                         else ui_v52.render_error("این بات در فهرست ثبت نشده است.",
                                                  persona="admin", parent_callback="v52:bots"))
-            elif name in ("bot_enable", "bot_disable", "bot_delete"):
+            elif name in ("bot_pending_preview", "bot_enable", "bot_disable", "bot_delete"):
                 import bot_admin_ui
                 bot_id = int(params["bot_id"])
                 bot = _v52_load_bot(bot_id)
@@ -2498,7 +2617,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     page = ui_v52.render_error("این بات در فهرست ثبت نشده است.",
                                                persona="admin", parent_callback="v52:bots")
                 else:
-                    action = {"bot_enable": "bot.enable", "bot_disable": "bot.disable",
+                    action = {"bot_pending_preview": "bot.activate", "bot_enable": "bot.enable", "bot_disable": "bot.disable",
                               "bot_delete": "bot.delete"}[name]
                     prepared = _v52_prepare_bot_action(ctx, name, bot_id)
                     page = bot_admin_ui.build_bot_action_preview(
@@ -2610,6 +2729,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 else:
                     page = goods_ui.show_catalog(
                         ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts())
+                    import purchase_checkout
+                    vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx)
+                    page = render_page("فروشگاه", page.text + "\n" + "\n".join(vpn_lines),
+                                       persona=persona, rows=[*vpn_rows, *page.reply_markup.inline_keyboard],
+                                       parent_callback="v52:home:" + persona)
             elif name == "view_catalog":
                 import goods_ui
                 page = goods_ui.show_catalog(
@@ -2710,14 +2834,22 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 text, rows = goods_ui.confirm_product_delete(ctx, int(params["product_id"]))
                 page = render_page("🗑 حذف محصول", text, persona="admin", rows=rows)
             elif name == "preview_product":
+                import digital_checkout
                 import goods_ui
                 from ui_v52 import render_error
-                product = _load_digital_product(int(params["product_id"]))
-                if product is None:
-                    page = render_error("کالای موردنظر یافت نشد.", persona=persona,
-                                        parent_callback="v52:shop")
-                else:
-                    page = goods_ui.preview_product(ctx, product)
+                _v52_confirmation_identity(ctx)
+                pid = int(params["product_id"])
+                with database.get_db() as conn:
+                    product = conn.execute("SELECT * FROM digital_products WHERE id=?", (pid,)).fetchone()
+                    if product is None:
+                        raise ValueError("کالای موردنظر یافت نشد.")
+                    product = dict(product)
+                    from goods_service import reclaim_expired_stock
+                    reclaim_expired_stock(conn)
+                    count = conn.execute("SELECT COUNT(*) FROM digital_inventory WHERE product_id=? AND status='available'",
+                                         (pid,)).fetchone()[0]
+                    quote = digital_checkout.make_quote(conn, ctx, product)
+                page = goods_ui.preview_product(ctx, product, quote=quote, stock_count=count)
             elif name == "add_member":
                 import subscription_ui
                 page = subscription_ui.add_member(ctx, int(params["profile_id"]), int(params["account_id"]))
@@ -2727,13 +2859,29 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     ctx, int(params["profile_id"]), int(params["account_id"]), now=int(time.time()))
             elif name == "begin_create":
                 import subscription_ui
+                import account_forms
                 page = subscription_ui.begin_create(ctx, int(params.get("account_id") or 0))
+                account_forms.begin(ctx, "profile.create", int(params.get("account_id") or 0))
+            elif name == "claim_link":
+                import account_link_service
+                from ui_v52 import render_page
+                _v52_confirmation_identity(ctx)
+                result = account_link_service.claim_or_access(ctx, params["account_id"])
+                if result["status"] not in {"claimed", "owner", "grant_access", "root_access"}:
+                    raise PermissionError("این حساب قابل اتصال نیست.")
+                page = render_page("اتصال حساب", f"دسترسی حساب {params['account_id']} تأیید شد.",
+                                   persona=persona, parent_callback="v52:home:user")
             elif name == "show_link":
                 import subscription_ui
                 page = subscription_ui.show_link(ctx, int(params["profile_id"]))
             elif name == "show_qr":
+                from io import BytesIO
                 import subscription_ui
                 page = subscription_ui.show_qr(ctx, int(params["profile_id"]))
+                await query.message.reply_photo(
+                    photo=BytesIO(page["image"]), caption="QR لینک پروفایل",
+                    reply_markup=page["reply_markup"],
+                )
             elif name in {"preview_rotate", "preview_delete", "preview_clear", "preview_enabled"}:
                 import subscription_ui
                 actions = {"preview_rotate": "rotate", "preview_delete": "delete", "preview_clear": "clear"}
@@ -2746,8 +2894,21 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     now=int(time.time()), chat_type=ctx.get("chat_type"))
             elif name == "begin_rename":
                 import subscription_ui
+                import account_forms
                 page = subscription_ui.begin_rename(
                     ctx, int(params["profile_id"]), chat_type=ctx.get("chat_type"))
+                account_forms.begin(ctx, "profile.rename", int(params["profile_id"]))
+            elif name == "root_adjustment":
+                import root_account_adjustment as adjustment
+
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("تنظیم حساب روی پنل در حال حاضر آماده نیست.")
+                aid, mode = int(params["account_id"]), params["mode"]
+                now = int(time.time())
+                if mode in adjustment.PROMPTS:
+                    page = adjustment.begin(ctx, aid, mode, now=now)
+                else:
+                    page = await adjustment.preview(ctx, aid, mode, now=now)
             elif name == "begin_traffic":
                 import account_actions_ui
                 page = account_actions_ui.begin_traffic(
@@ -2760,30 +2921,100 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     parent_callback=f"v52:sub:{int(params['account_id'])}")
             elif name == "begin_grant":
                 import access_ui
+                import account_forms
                 page = access_ui.begin_grant(
                     ctx, int(params["account_id"]),
                     access_level=str(params.get("level") or "viewer"), persona=persona)
+                if page.kind == "form":
+                    account_forms.begin(ctx, "access.set", int(params["account_id"]), level=params["level"])
+            elif name in {"rep_begin","rep_edit","rep_form","rep_confirm"}:
+                import rep_lifecycle_ui
+                import rep_admin_ui
+                if name=="rep_begin":
+                    page=rep_admin_ui.begin_sub_rep(ctx,params["rep_id"],persona=persona)
+                elif name=="rep_edit":
+                    page=rep_lifecycle_ui.edit(ctx,params["rep_id"])
+                elif name=="rep_form":
+                    page=rep_lifecycle_ui.begin(ctx,params["action"],params["rep_id"],params.get("mode"))
+                else:
+                    page=rep_lifecycle_ui.confirm(ctx,params["nonce"])
+            elif name == "begin_checkout_coupon":
+                import checkout_coupon_ui
+                page = checkout_coupon_ui.begin(ctx, str(params["quote_id"]))
             elif name == "preview_buy":
-                page = _v52_quote_page(ctx, persona, plan_code=str(params["plan_code"]), account_id=None)
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("خرید حساب جدید در حال حاضر آماده نیست.")
+                page = await _v52_quote_page(ctx, persona, plan_code=str(params["plan_code"]), panel_id=params.get("panel_id"))
             elif name == "preview_renew":
-                page = _v52_quote_page(ctx, persona, plan_code=str(params["plan_code"]),
-                                       account_id=int(params["account_id"]))
+                plan_code = str(params["plan_code"])
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("اجرای تمدید روی پنل در حال حاضر آماده نیست.")
+                plan = _load_plan(plan_code)
+                if plan is None or not plan["is_active"]:
+                    raise ValueError("تعرفهٔ فعال تمدید یافت نشد.")
+                preview_text, preview_markup = await _create_v52_renewal_checkout(
+                    user, selected_role, rep, {"id": int(params["account_id"])},
+                    plan["gb"], plan["days"], plan_code, int(ctx["bot_id"]),
+                )
+                page = {"text": preview_text, "reply_markup": preview_markup}
             elif name == "show_renewal_menu":
-                page = _v52_show_renewal_menu(ctx, persona, int(params["account_id"]))
+                page = _v52_show_renewal_menu(ctx, persona, int(params["account_id"]),
+                                               show_all=params.get("show_all",False), page=params.get("page",1))
             elif name == "begin_order":
-                page = _v52_begin_order(ctx, persona, str(params["quote_id"]))
-            elif name == "begin_addon":
+                page = await _v52_begin_order(ctx, persona, str(params["quote_id"]))
+            elif name == "preview_wallet_checkout":
                 import checkout_ui
-                page = checkout_ui.begin_addon(
-                    ctx, int(params["account_id"]), str(params.get("addon_type") or "gib"))
+                import wallet_checkout
+                actor_id, bot_id = _v52_confirmation_identity(ctx)
+                with database.get_db() as conn:
+                    preview = wallet_checkout.preview(
+                        conn, quote_id=params["quote_id"], actor_id=actor_id, bot_id=bot_id, now=int(time.time()),
+                    )
+                page = checkout_ui.preview_wallet_checkout(ctx, preview)
+            elif name == "begin_addon":
+                import addon_checkout
+                import checkout_ui
+                from ui_v52 import render_page
+                _v52_confirmation_identity(ctx)
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("اجرای افزونه روی پنل در حال حاضر آماده نیست.")
+                aid, kind = int(params["account_id"]), params.get("addon_type")
+                _, client = await addon_checkout.read_account(ctx, aid)
+                kinds = addon_checkout.available_kinds(client, int(time.time()))
+                labels = {"gib": "حجم (GiB)", "day": "زمان (روز)"}
+                if kind is None:
+                    if not kinds:
+                        raise ValueError("برای وضعیت فعلی این حساب افزونه‌ای در دسترس نیست.")
+                    page = checkout_ui.begin_addon(
+                        ctx, aid, on_hold=client.time_mode == "on_hold", available_kinds=kinds,
+                        parent_callback=f"v52:sub:{aid}", persona=persona,
+                    )
+                else:
+                    if kind not in kinds:
+                        raise ValueError("این نوع افزونه برای وضعیت فعلی حساب در دسترس نیست.")
+                    v52_router.DEFAULT_FSM.set(
+                        ctx, "addon_quantity", payload={"account_id": aid, "addon_type": kind},
+                        parent_callback=f"v52:addon:{aid}", now=int(time.time()),
+                    )
+                    page = render_page(
+                        "مقدار افزونه", f"مقدار {labels[kind]} را به عدد صحیح مثبت وارد کنید.",
+                        persona=persona, parent_callback=f"v52:addon:{aid}", page_kind="form",
+                    )
             elif name == "preview_receipt":
-                page = _v52_receipt_review_page(ctx, persona, str(params.get("receipt_id") or ""))
+                import receipt_review
+                prefix = receipt_review.APPROVE if params["decision"] == "approve" else receipt_review.REJECT
+                await _handle_receipt_review_callback(update, context, prefix + params["receipt_id"])
+                return True
             elif name == "prepare_manual_delivery":
+                if _v52_feature_is_blocked(context, "digital"):
+                    raise ValueError("تحویل کالا در حال حاضر آماده نیست.")
                 page = _v52_manual_delivery_page(ctx, persona, str(params["order_id"]))
             elif name == "show_operations":
                 import operations_ui
+                from operation_reports import operation_page
+                report = operation_page(ctx, params.get("operation_id"), page=params.get("page",1))
                 page = operations_ui.show_operations(
-                    ctx, _load_panel_operations(ctx, params.get("operation_id")))
+                    ctx, report["operations"], page=report["page"], total_pages=report["total_pages"])
             elif name == "preview_refund":
                 import operations_ui
                 from ui_v52 import render_error
@@ -2791,8 +3022,28 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 if refund is None:
                     page = render_error("درخواست بازگشت وجه یافت نشد.", persona=persona,
                                         parent_callback="v52:ops")
+                elif ctx.get("is_root"):
+                    import refund_workflows
+                    page = refund_workflows.detail(ctx,refund_id=str(params["refund_id"]))
                 else:
                     page = operations_ui.preview_refund(ctx, refund)
+            elif name in {"review_refund","refund_page","begin_refund_review","reopen_refund","confirm_refund_review","review_claim","begin_claim_review"}:
+                import refund_workflows
+                import finance_admin_ui
+                if name=="review_refund":
+                    page=refund_workflows.detail(ctx,token=params["token"])
+                elif name=="refund_page":
+                    page=finance_admin_ui.refunds_page(ctx,page=params["page"])
+                elif name=="begin_refund_review":
+                    page=refund_workflows.begin(ctx,params["token"],params["decision"])
+                elif name=="reopen_refund":
+                    page=refund_workflows.begin_reopen(ctx,params["token"])
+                elif name=="confirm_refund_review":
+                    page=refund_workflows.confirm(ctx,params["nonce"])
+                elif name=="review_claim":
+                    page=refund_workflows.claim_detail(ctx,params["token"])
+                else:
+                    page=refund_workflows.begin(ctx,params["token"],params["decision"],kind="claim")
             elif name == "begin_manual_import":
                 page = _v52_begin_manual_import(ctx, int(params["panel_id"]))
             elif name == "begin_digital_import":
@@ -2816,9 +3067,56 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "resolve_quote_preview":
                 page = _v52_confirmation_page(ctx, persona, str(params["nonce"]))
             elif name == "consume_and_dispatch":
-                page = _v52_consume_confirmation(ctx, persona, str(params["nonce"]))
+                nonce = str(params["nonce"])
+                row = _load_confirmation(nonce)
+                if row is not None and row["action"] == "identity.transfer":
+                    from ui_v52 import render_page, wizard_state, clear_wizard
+                    from user_identity_transfer import confirm
+
+                    row = _v52_bound_confirmation(ctx, nonce)
+                    transfer = confirm(ctx, nonce)
+                    active = wizard_state(context.user_data)
+                    if active and (active.get("durable_confirmation") or {}).get("nonce") == nonce:
+                        clear_wizard(context.user_data)
+                    old_id, new_id = transfer["old_id"], transfer["new_id"]
+                    page = render_page("تغییر شناسه ثبت شد",
+                                       f"شناسهٔ {old_id} به {new_id} منتقل شد.",
+                                       persona="admin", page_kind="result",
+                                       parent_callback=f"admin:user_detail:{new_id}")
+                elif row is not None and row["action"] == "account.adjust":
+                    import root_account_adjustment as adjustment
+                    from ui_v52 import render_page
+                    row = _v52_bound_confirmation(ctx, nonce)
+                    if _v52_feature_is_blocked(context, "multipanel"):
+                        raise ValueError("تنظیم حساب روی پنل در حال حاضر آماده نیست.")
+                    state = await adjustment.confirm(ctx, nonce)
+                    messages = {
+                        "succeeded": "تغییر در پنل بازخوانی و در گزارش ممیزی ثبت شد.",
+                        "definite_failure": "تغییر اعمال نشد.",
+                    }
+                    page = render_page("نتیجهٔ تنظیم حساب", messages.get(state, "نتیجه نامطمئن است؛ قفل حساب حفظ شد."),
+                                       persona=persona, parent_callback=f"v52:account:{row['target_id']}")
+                elif row is not None and row["action"] == "wallet.checkout":
+                    import checkout_ui
+                    import wallet_checkout
+                    row = _v52_bound_confirmation(ctx, nonce)
+                    if _v52_feature_is_blocked(context, "corefinance"):
+                        raise ValueError("پرداخت کیف‌پولی در حال حاضر آماده نیست.")
+                    order = await wallet_checkout.confirm(ctx, row)
+                    page = checkout_ui.show_order(ctx, order)
+                elif row is not None and row["target_type"] == "account_form":
+                    import account_forms
+                    page = account_forms.confirm(ctx, nonce)
+                else:
+                    page = _v52_consume_confirmation(ctx, persona, nonce, context=context)
             elif name == "cancel_confirmation":
-                page = _v52_cancel_confirmation(ctx, persona, str(params["nonce"]))
+                from ui_v52 import wizard_state, clear_wizard
+
+                nonce = str(params["nonce"])
+                page = _v52_cancel_confirmation(ctx, persona, nonce)
+                state = wizard_state(context.user_data)
+                if page.kind == "result" and state and (state.get("durable_confirmation") or {}).get("nonce") == nonce:
+                    clear_wizard(context.user_data)
             elif name == "plan_hub":
                 import finance_admin_ui
                 page = finance_admin_ui.tariff_hub(ctx)
@@ -2875,6 +3173,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 import finance_admin_ui
                 page = finance_admin_ui.apply_plan_kind(
                     ctx, str(params["plan_code"]), str(params["kind"]))
+            elif name == "confirm_tier_assignment":
+                import tier_assignment
+                page = tier_assignment.confirm(ctx,params["nonce"])
+            elif name == "follow_tier_price_link":
+                import tier_admin_ui
+                page = tier_admin_ui.follow_matrix_link(ctx,params["action"],params["nonce"])
             elif name == "tier_price_matrix":
                 import tier_admin_ui
                 page = tier_admin_ui.tier_price_matrix(
@@ -2910,6 +3214,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = finance_admin_ui.delete_coupon(ctx, str(params["code"]))
             elif name == "list_refunds":
                 import finance_admin_ui
+                v52_router.DEFAULT_FSM.clear(ctx)
                 page = finance_admin_ui.refunds_page(ctx)
             elif name == "preview_order_refund":
                 import finance_admin_ui
@@ -2968,6 +3273,12 @@ async def _submit_v52_order_receipt(update, context, role):
     attempt_id = state.get("v52_payment_attempt_id")
     if not attempt_id or not state.get("v52_payment_pending") or message is None or not message.photo:
         return False
+    if _legacy_only_runtime(context):
+        await message.reply_text(
+            "دریافت رسید برای سفارش نسخهٔ جدید هنوز فعال نشده است.",
+            reply_markup=build_receipt_navigation_keyboard(role),
+        )
+        return True
     if role not in {"end_user", "rep"} or database.is_user_blocked(user.id):
         await message.reply_text(
             "⛔️ ثبت رسید برای این نقش/حساب مجاز نیست.",
@@ -2983,11 +3294,14 @@ async def _submit_v52_order_receipt(update, context, role):
         return True
     try:
         import payment_service
+        from receipt_file_evidence import fingerprint_photo
+        photo = message.photo[-1]
+        fingerprint = None if message.media_group_id else await fingerprint_photo(context.bot, photo)
         with database.get_db() as conn:
             result = payment_service.submit_receipt(conn, attempt_id=str(attempt_id),
                 actor_tg_id=int(user.id), bot_id=int(context.bot.id), amount_toman=int(amount),
-                receipt_photo_id=str(message.photo[-1].file_id), now=int(time.time()),
-                media_group_id=message.media_group_id)
+                receipt_photo_id=str(photo.file_id), now=int(time.time()),
+                media_group_id=message.media_group_id, photo_fingerprint=fingerprint)
     except Exception:
         logger.exception("Order-bound v5.2 receipt submission failed")
         await message.reply_text(
@@ -3011,14 +3325,23 @@ async def _submit_v52_order_receipt(update, context, role):
 
 
 async def _route_v52_fsm_text(update, context):
+    if _legacy_only_runtime(context):
+        return False
     user, chat, message = update.effective_user, update.effective_chat, update.message
     bot_api = getattr(context, "bot", None)
     if not all((user, chat, getattr(bot_api, "id", None), message)):
         return False
     identity = {"bot_id": int(bot_api.id), "actor_tg_id": int(user.id), "chat_id": int(chat.id)}
+    support_draft = v52_router.DEFAULT_FSM.peek(identity, now=int(time.time()))
     route = v52_router.route_text(identity, message.text or "", now=int(time.time()))
     if route is False:
         return False
+    if _v52_route_is_blocked(context, route.name):
+        await message.reply_text(
+            "این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
+            reply_markup=build_actor_navigation_keyboard("end_user"),
+        )
+        return True
     payload = dict(route.params.get("payload") or {})
     role, rep_actor = _persona_aware_role(
         user, chat, getattr(message, "message_thread_id", None),
@@ -3027,6 +3350,74 @@ async def _route_v52_fsm_text(update, context):
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     text_value = str(route.params.get("text") or "").strip()
     try:
+        if route.name == "account_form":
+            import account_forms
+            try:
+                page = account_forms.preview(ctx, payload, text_value)
+            except Exception:
+                v52_router.DEFAULT_FSM.restore(ctx, support_draft, now=int(time.time()))
+                raise
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
+        if route.name == "root_adjustment":
+            import root_account_adjustment as adjustment
+            try:
+                if _v52_feature_is_blocked(context, "multipanel"):
+                    raise ValueError("تنظیم حساب روی پنل در حال حاضر آماده نیست.")
+                page = await adjustment.preview(ctx, payload["account_id"], payload["mode"],
+                                                text_value, now=int(time.time()))
+            except Exception as exc:
+                v52_router.DEFAULT_FSM.restore(ctx, support_draft, now=int(time.time()))
+                await message.reply_text(
+                    str(exc) if isinstance(exc, (ValueError, PermissionError))
+                    else "پیش‌نمایش ساخته نشد. فرم را دوباره تکمیل کنید.",
+                    reply_markup=build_v52_fsm_error_keyboard(persona, route.params.get("parent_callback")),
+                )
+                return True
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
+        if route.name == "rep_lifecycle":
+            import rep_lifecycle_ui
+            page=rep_lifecycle_ui.apply_text(ctx,payload,text_value)
+            await message.reply_text(page.text,reply_markup=page.reply_markup,parse_mode="HTML")
+            return True
+        if route.name == "checkout_coupon":
+            import checkout_coupon_ui
+            page = checkout_coupon_ui.apply(ctx, payload, text_value)
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
+        if route.name in {"refund_review","refund_reopen"}:
+            import refund_workflows
+            try:
+                page=(refund_workflows.preview(ctx,payload,text_value) if route.name=="refund_review" else refund_workflows.reopen(ctx,payload,text_value))
+            except Exception:
+                v52_router.DEFAULT_FSM.set(ctx,route.name,payload=payload,parent_callback="v52:refunds",now=int(time.time()))
+                raise
+            await message.reply_text(page.text,reply_markup=page.reply_markup,parse_mode="HTML")
+            return True
+        if route.name == "additional_payment":
+            import finance_workflows
+            try:
+                page = finance_workflows.preview_additional(ctx, payload["order_id"], text_value)
+            except Exception:
+                v52_router.DEFAULT_FSM.set(ctx, "additional_payment", payload=payload,
+                                          parent_callback="v52:finance", now=int(time.time()))
+                raise
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
+        if route.name == "addon_quantity":
+            import addon_checkout
+            import checkout_ui
+            _v52_confirmation_identity(ctx)
+            if _v52_feature_is_blocked(context, "multipanel"):
+                raise ValueError("اجرای افزونه روی پنل در حال حاضر آماده نیست.")
+            if not text_value.isdecimal() or len(text_value) > 19 or int(text_value) <= 0:
+                raise ValueError("مقدار افزونه باید یک عدد صحیح مثبت باشد.")
+            aid = int(payload["account_id"])
+            quote = await addon_checkout.quote(ctx, aid, payload["addon_type"], int(text_value))
+            page = checkout_ui.preview_addon(ctx, aid, quote=quote)
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
         if route.name in {"panel_connection_name", "panel_connection_url", "panel_connection_token"}:
             if persona != "admin" or not ctx.get("is_root") or chat.type != "private":
                 raise PermissionError("تنظیم اتصال پنل فقط در پیوی root مجاز است.")
@@ -3051,7 +3442,7 @@ async def _route_v52_fsm_text(update, context):
                         conn, actor_tg_id=actor_id, bot_id=int(bot_id), token=token,
                         get_me=_get_me, now=int(time.time()),
                         rep_id=None if rep_id is None else int(rep_id),
-                        is_primary=bool(is_primary))
+                        is_primary=bool(is_primary), source_bot_id=ctx["bot_id"])
 
             page = await bot_admin_ui.begin_registration_from_text(
                 ctx, text_value, verify=_verify, rep_id=rep_id, is_primary=is_primary,
@@ -3204,48 +3595,45 @@ async def _route_v52_fsm_text(update, context):
             page = domain_ui.register_role_step(ctx, persona=persona, parent_callback="v52:domains")
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
-        if route.name == "support_ticket_body":
-            import support_ui
-            if payload.get("kind") == "abuse":
-                page = support_ui.begin_abuse(ctx, text_value, chat_type=chat.type, parent_callback="v52:tickets")
-            else:
-                page = support_ui.begin_ticket(
-                    ctx, int(payload.get("account_id", 0)), body=text_value,
-                    ticket_type=str(payload.get("ticket_type", "general")),
-                    submit=True, parent_callback="v52:tickets",
-                )
+        if route.name in {"support_ticket_body", "support_reply"}:
+            import support_workflows
+            page = await support_workflows.submit(ctx, route.name, payload, body=text_value)
+            if page.kind == "error":
+                v52_router.DEFAULT_FSM.restore(identity, support_draft, now=int(time.time()))
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
-        if route.name == "support_reply":
-            import support_service
-            result = support_service.reply_ticket(
-                ctx, str(payload["ticket_id"]), text_value,
-                visibility="customer", now=int(time.time()),
-            )
-            await message.reply_text(
-                f"✅ پاسخ ثبت شد. شناسه پیام: {result['message_id']} · نمایش: {result['visibility']}",
-                reply_markup=build_v52_fsm_error_keyboard(
-                    persona, f"v52:ticket:{payload['ticket_id']}"),
-            )
-            return True
-        if route.name == "ownership_transfer":
-            import ownership_service
+        if route.name in {"ownership_transfer", "ownership_transfer_reason"}:
             from ui_v52 import render_page, button
-            target = text_value.strip()
-            if not target.isdigit() or int(target) <= 0:
-                raise ValueError("شناسه تلگرام مالک جدید باید یک عدد مثبت باشد.")
+            if persona != "admin" or not ctx.get("is_root"):
+                raise PermissionError("انتقال مالکیت فقط در اختیار مدیر کل است.")
+            _v52_confirmation_identity(ctx)
             account_id = int(payload.get("account_id", 0))
+            parent = f"v52:sub:{account_id}"
+            if route.name == "ownership_transfer":
+                if not text_value.isdecimal() or int(text_value) <= 0:
+                    raise ValueError("شناسه تلگرام مالک جدید باید یک عدد مثبت باشد.")
+                v52_router.DEFAULT_FSM.set(
+                    ctx, "ownership_transfer_reason",
+                    payload={"account_id": account_id, "new_owner_tg_id": int(text_value)},
+                    parent_callback=parent, now=int(time.time()),
+                )
+                prompt = render_page("دلیل انتقال مالکیت", "دلیل انتقال را در پیام بعدی وارد کنید.",
+                                     persona=persona, page_kind="form", parent_callback=parent)
+                await message.reply_text(prompt.text, reply_markup=prompt.reply_markup, parse_mode="HTML")
+                return True
+            import ownership_service
+            target = int(payload["new_owner_tg_id"])
             result = ownership_service.preview_transfer(
-                ctx, account_id, int(target), reason="v52 root transfer",
-                bot_id=ctx.get("bot_id"),
+                ctx, account_id, target, reason=text_value,
             )
             preview = render_page(
                 "پیش‌نمایش انتقال مالکیت",
-                f"اکانت {result['account_id']} → مالک {int(target)}\n"
+                f"اکانت {result['account_id']} → مالک {target}\n"
                 f"مالک فعلی: {result['before'].get('owner_tg_id')}\n"
+                f"دلیل انتقال: {result['reason']}\n"
                 f"انقضا: {result['expires_at']}",
                 persona=persona, page_kind="preview",
-                parent_callback=f"v52:sub:{account_id}",
+                parent_callback=parent,
                 rows=[[button("تأیید انتقال", result["callback_ok"]),
                        button("لغو", result["callback_no"])]],
             )
@@ -3253,14 +3641,17 @@ async def _route_v52_fsm_text(update, context):
             return True
         if route.name == "goods_manual_secret":
             import goods_ui
-            order = _load_v52_order(str(payload.get("order_id") or ""))
-            if order is None:
-                raise ValueError("سفارش موردنظر یافت نشد.")
+            from crypto_store import encrypt_secret
+            if _v52_feature_is_blocked(context, "digital"):
+                raise ValueError("تحویل کالا در حال حاضر آماده نیست.")
+            order = _v52_manual_order(ctx, str(payload.get("order_id") or ""))
+            if not text_value or len(text_value.encode()) > 16_384:
+                raise ValueError("محتوای تحویل خالی یا بیش از حد طولانی است.")
             v52_router.DEFAULT_FSM.set(
-                ctx, "goods_manual_secret",
-                payload={"order_id": str(payload.get("order_id")), "secret": text_value},
-                parent_callback="v52:shop", now=int(time.time()))
-            page = goods_ui.prepare_manual_delivery(ctx, order, confirm=False)
+                ctx, "goods_manual_secret", parent_callback="v52:shop", now=int(time.time()),
+                payload={"order_id": order["order_id"],
+                         "secret_cipher": encrypt_secret(text_value, "hstagent/columns/v1")})
+            page = goods_ui.prepare_manual_delivery({**ctx, "merchant_key": order["merchant_key"]}, order)
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
         if route.name == "inventory_manual_batch":
@@ -3395,6 +3786,12 @@ async def _route_v52_fsm_text(update, context):
                 persona, route.params.get("parent_callback")),
         )
     except Exception as exc:
+        if route.name in {"support_ticket_body", "support_reply"}:
+            v52_router.DEFAULT_FSM.restore(identity, support_draft, now=int(time.time()))
+            logger.warning("Support submission failed: %s", type(exc).__name__)
+            await message.reply_text("ثبت پرونده انجام نشد؛ دوباره تلاش کنید.",
+                                     reply_markup=build_v52_fsm_error_keyboard(persona, route.params.get("parent_callback")))
+            return True
         logger.exception("v5.2 text workflow failed for state=%s", route.name)
         await message.reply_text(
             f"❌ عملیات v5.2 انجام نشد: {exc}",
@@ -3404,19 +3801,42 @@ async def _route_v52_fsm_text(update, context):
     return True
 
 async def _route_v52_fsm_photo(update, context):
-    user, chat, bot, message = update.effective_user, update.effective_chat, getattr(context, "bot", None), update.message
-    if not all((user, chat, getattr(bot, "id", None), message, message.photo)):
+    if _legacy_only_runtime(context):
         return False
-    route = v52_router.route_photo({"bot_id": int(bot.id), "actor_tg_id": int(user.id), "chat_id": int(chat.id)},
+    user, chat, bot, message = update.effective_user, update.effective_chat, getattr(context, "bot", None), update.message
+    if not all((user, chat, getattr(bot, "id", None), message, getattr(message, "photo", None))):
+        return False
+    if int(chat.id) <= 0:
+        return False
+    identity = {"bot_id": int(bot.id), "actor_tg_id": int(user.id), "chat_id": int(chat.id)}
+    support_draft = v52_router.DEFAULT_FSM.peek(identity, now=int(time.time()))
+    route = v52_router.route_photo(identity,
                                    str(message.photo[-1].file_id), now=int(time.time()))
     if route is False:
         return False
-    role, _rep_actor = _persona_aware_role(user, chat, getattr(message, "message_thread_id", None))
-    await message.reply_text(
-        "تصویر به draft پشتیبانی v5.2 متصل شد؛ مسیر رسید legacy اجرا نشد.",
-        reply_markup=build_v52_fsm_error_keyboard(
-            _persona_for_role(role), route.params.get("parent_callback")),
-    )
+    if _v52_route_is_blocked(context, "support"):
+        await message.reply_text(
+            "این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
+            reply_markup=build_actor_navigation_keyboard("end_user"),
+        )
+        return True
+    role, rep_actor = _persona_aware_role(user, chat, getattr(message, "message_thread_id", None))
+    persona = _persona_for_role(role)
+    ctx = _v52_actor_context(update, context, persona, rep_actor)
+    try:
+        import support_workflows
+        page = await support_workflows.submit(
+            ctx, route.name, dict(route.params.get("payload") or {}),
+            body=str(getattr(message, "caption", "") or ""), file_id=str(route.params["file_id"]))
+        if page.kind == "error":
+            v52_router.DEFAULT_FSM.restore(identity, support_draft, now=int(time.time()))
+    except Exception as exc:
+        v52_router.DEFAULT_FSM.restore(identity, support_draft, now=int(time.time()))
+        logger.warning("Support photo submission failed: %s", type(exc).__name__)
+        from ui_v52 import render_error
+        page = render_error("پیوست ذخیره نشد؛ مجوز و وضعیت پرونده را بررسی کنید.",
+                            persona=persona, parent_callback=route.params.get("parent_callback"))
+    await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
     return True
 
 async def link_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3548,6 +3968,8 @@ async def billing_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• **مانده بدهی جاری:** **{summary['balance_toman']:,} تومان**",
         f"• کل فاکتورهای صادره (بدهکار): {summary['total_debits']:,} تومان",
         f"• کل واریزی و تسویه‌ها (بستانکار): {summary['total_credits']:,} تومان",
+        f"• مبنای افتتاحیهٔ بدهی: {summary.get('opening_debt', 0):,} تومان",
+        f"• سایر کاهش‌های بدهی: {summary.get('other_edge_credits', 0):,} تومان",
         f"• تعداد کل تراکنش‌ها: {summary['tx_count']}\n",
         "🕒 **آخرین ۵ تراکنش ثبت‌شده:**"
     ]
@@ -3555,7 +3977,7 @@ async def billing_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("• هیچ تراکنشی ثبت نشده است.")
     else:
         for tx in recent:
-            sign = "🔺" if tx["transaction_type"] == "debit" else "🟢"
+            sign = finance_manager.ledger_entry_label(tx)
             lines.append(f"{sign} `{tx['created_at'][:16]}` | **{tx['amount']:,} ت** | {tx['description']} (مانده: {tx['balance_after']:,})")
 
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
@@ -3570,7 +3992,11 @@ async def pay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     rep_code = args[0].lower()
-    amount = int(args[1])
+    try:
+        amount = int(args[1].replace(",", ""))
+    except ValueError:
+        await update.message.reply_text("مبلغ تسویه باید عدد صحیح باشد.", reply_markup=build_actor_navigation_keyboard("super_admin"))
+        return
     if amount <= 0:
         await update.message.reply_text("❌ مبلغ تسویه باید عددی مثبت باشد.")
         return
@@ -3581,13 +4007,14 @@ async def pay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ نماینده `{rep_code}` یافت نشد.", parse_mode=ParseMode.MARKDOWN)
         return
 
-    new_bal = database.register_rep_payment(
-        rep_id=rep_info["id"],
-        amount=amount,
-        description=desc,
-        actor_id=user.id,
-        actor_name=user.full_name or "Admin"
-    )
+    try:
+        new_bal = database.register_rep_payment(
+            rep_id=rep_info["id"], amount=amount, description=desc,
+            actor_id=user.id, actor_name=user.full_name or "Admin",
+            business_key=f"manual-settlement:telegram:{context.bot.id}:{update.effective_chat.id}:{update.message.message_id}")
+    except (ValueError, PermissionError) as exc:
+        await update.message.reply_text(f"ثبت تسویه انجام نشد: {exc}", reply_markup=build_actor_navigation_keyboard("super_admin"))
+        return
 
     await update.message.reply_text(
         f"✅ **واریزی نماینده با موفقیت ثبت شد.**\n\n"
@@ -3620,9 +4047,18 @@ async def wallet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• سقف اعتبار مجاز: **{limit_text}**\n"
             f"• مجموع فاکتورهای صادره: `{summary['total_debits']:,} تومان`\n"
             f"• مجموع واریزی‌های تاییدشده: `{summary['total_credits']:,} تومان`\n\n"
+            f"• مبنای افتتاحیهٔ بدهی: `{summary.get('opening_debt', 0):,} تومان`\n"
+            f"• سایر کاهش‌های بدهی: `{summary.get('other_edge_credits', 0):,} تومان`\n"
             "جهت تسویه بدهی یا ثبت فیش، از دکمه زیر استفاده فرمایید:"
         )
-        keyboard = finance_manager.build_wallet_menu_keyboard(summary['balance_toman'], is_rep=True)
+        from settlement_service import current_edge
+        try:
+            with database.get_db() as conn:
+                edge = current_edge(conn, rep["id"])
+            edge_id = edge["edge_id"]
+        except ValueError:
+            edge_id = None
+        keyboard = finance_manager.build_wallet_menu_keyboard(summary['balance_toman'], is_rep=True, edge_id=edge_id)
     else:
         balance = database.get_user_wallet_balance(user.id)
         msg = (
@@ -3646,6 +4082,17 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if role == "rep" and database.v52_feature_available():
+        import finance_workflows
+        from settlement_service import current_edge
+        try:
+            with database.get_db() as conn:
+                edge = current_edge(conn, rep["id"])
+            page = finance_workflows.settlement_page(_v52_actor_context(update, context, "rep", rep), edge["edge_id"])
+            await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+        except (ValueError, PermissionError) as exc:
+            await update.message.reply_text(str(exc), reply_markup=build_actor_navigation_keyboard("rep"))
+        return
     args = context.args or []
     amount = 0
     if args and args[0].isdigit():
@@ -4057,7 +4504,7 @@ async def sync_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not _is_private_super_admin(update):
         return
-    result = await asyncio.to_thread(database.sync_all_active_reps_detailed)
+    result = await database.sync_all_active_reps_async()
     if result.get("status") != "success":
         await update.message.reply_text(
             f"❌ همگام‌سازی انجام نشد: {result.get('message', 'خطای نامشخص')}"
@@ -4153,6 +4600,7 @@ CONVERSATION_STATE_KEYS = (
     "user_state", "admin_state", "rep_state", "fsm_state",
     "deposit_role", "deposit_amount", "deposit_form_state",
     "active_receipt_code", "transfer_confirm", "referral_pending",
+    "v52_payment_attempt_id", "v52_payment_order_id", "v52_payment_amount", "v52_payment_pending",
     # The step-by-step wizard is a conversation state like any other: leaving it
     # live would let it swallow the next message of whatever workflow the actor
     # started instead.
@@ -4175,6 +4623,7 @@ _NAVIGATION_CALLBACK_PREFIXES = (
 # Callbacks that start a fresh workflow: any pending draft from another module
 # must be dropped before this one begins collecting input.
 _WORKFLOW_START_PREFIXES = (
+    "v52:pnew:", "v52:prename:", "v52:gset:", "v52:grevoke:", "v52:link:",
     "user:deposit_start", "user:buy_service", "user:do_buy", "user:do_renew",
     "user:renew_plans", "rep:deposit_start", "rep:issue_acc", "rep:renew",
     "v52:newticket", "v52:abuse", "v52:support:",
@@ -4249,7 +4698,7 @@ def _ticket_row(ticket_id: str) -> dict | None:
     try:
         with database.get_db() as conn:
             row = conn.execute(
-                "SELECT ticket_id,sender_tg_id,status,assigned_key FROM support_tickets "
+                "SELECT ticket_id,sender_tg_id,status,assigned_key,ticket_type FROM support_tickets "
                 "WHERE ticket_id=?", (str(ticket_id),)).fetchone()
         return dict(row) if row is not None else None
     except Exception:
@@ -4294,6 +4743,23 @@ def _v52_retarget_back_row(rows, callback: str, replacement: str, label: str):
     return retargeted
 
 
+def _v52_abuse_page(ctx, persona, ticket_id, *, page_parent=None):
+    import abuse_service
+    import support_service
+    import support_workflows
+    from ui_v52 import render_page
+    if not support_service._is_root(ctx):
+        raise PermissionError("گزارش تخلف فقط در اختیار مدیریت کل است.")
+    report = abuse_service.export_abuse_report(ctx, ticket_id)
+    body = "\n".join(str(item["body"])[:500] for item in report["messages"][-4:])
+    rows = support_workflows.attachment_rows(report["messages"])
+    v52_router.DEFAULT_FSM.set(ctx, "support_reply", payload={"kind": "abuse", "ticket_id": ticket_id},
+                               parent_callback="v52:abuse:view:"+ticket_id, now=int(time.time()))
+    return render_page("گزارش تخلف " + ticket_id, body + "\n\nپاسخ به شاکی را ارسال کنید.",
+                       persona="admin", page_kind="form", rows=rows,
+                       parent_callback=page_parent or "v52:abuse:list")
+
+
 def _v52_ticket_page(ctx, persona: str, ticket_id: str, *,
                      fsm_parent: str | None = None, page_parent: str | None = None):
     """The ticket card and its reply form, shared by the plain and contextual routes.
@@ -4309,6 +4775,8 @@ def _v52_ticket_page(ctx, persona: str, ticket_id: str, *,
     ticket = _ticket_row(ticket_id)
     if ticket is None:
         raise ValueError("این تیکت دیگر در دسترس نیست.")
+    if ticket.get("ticket_type") == "abuse_report":
+        return _v52_abuse_page(ctx, persona, ticket_id, page_parent=page_parent)
     messages = support_service.list_ticket_messages(ctx, ticket_id)
     summary = "\n".join(
         f"{item.get('visibility', 'customer')}: {str(item.get('body') or '')[:180]}"
@@ -4322,6 +4790,8 @@ def _v52_ticket_page(ctx, persona: str, ticket_id: str, *,
         ticket_id, ticket.get("status"),
         is_operator=is_operator, is_author=is_author,
         sender_tg_id=int(ticket.get("sender_tg_id") or 0) or None)
+    import support_workflows
+    rows += support_workflows.attachment_rows(messages)
     if page_parent:
         rows = _v52_retarget_back_row(rows, "v52:tickets", page_parent,
                                       "🔙 بازگشت به پروفایل ۳۶۰ درجه")
@@ -4417,19 +4887,20 @@ async def _apply_registration_gate(
     if _is_privileged_actor(user.id, base_rep if base_rep is not None else rep):
         return False
     bot_id = _bot_id_of(context)
-    rep_id = rep.get("id") if isinstance(rep, dict) else None
-    invite_code = registration_service.parse_start_payload(getattr(context, "args", None))
+    rep_id = None
     typed_code = context.user_data.pop("referral_pending_code", "")
     try:
+        from operation_service import _atomic
+        invite_code = registration_service.parse_start_payload(getattr(context, "args", None))
         database.ensure_bot_user(user.id, user.username or "", user.full_name or "", role="end_user")
-        with database.get_db() as conn:
+        with database.get_db() as conn, _atomic(conn):
+            rep_id = registration_service.registration_tenant(conn, bot_id)
             result = registration_service.register(
                 conn, user_id=user.id, username=user.username or "",
                 full_name=user.full_name or "", bot_id=bot_id or None,
                 rep_id=rep_id, invite_code=invite_code or None,
                 typed_code=typed_code or None, now=int(time.time()),
             )
-            conn.commit()
     except registration_service.RegistrationError:
         text, markup = registration_ui.build_registration_waiting_page(
             registration_service.STATUS_AWAITING_REFERRAL)
@@ -4451,7 +4922,7 @@ async def _apply_registration_gate(
         return False
     if status == registration_service.STATUS_PENDING and result.get("changed"):
         row = database.get_bot_user_by_tg_id(user.id) or {}
-        await _notify_registration_owner(update, context, row, rep_id)
+        await _notify_registration_owner(update, context, row, result.get("rep_id", rep_id))
     if status == registration_service.STATUS_REJECTED:
         text, markup = registration_ui.build_registration_rejected_page()
     else:
@@ -4462,133 +4933,123 @@ async def _apply_registration_gate(
 
 
 async def _handle_registration_admin(update, context, *, scope: str, action: str, sub_action: str) -> bool:
-    """Shared registration-policy and approval-queue handler for admin and rep.
-
-    One implementation serves both entry points so a representative's bot can
-    never diverge from the root behaviour, and the tenant scope is what decides
-    which queue is read and written.
-    """
+    """Render tenant policy and decide only authorized, current queue entries."""
+    import confirmation_service
+    import registration_queue
     import registration_service
     import registration_ui
+    from operation_service import _atomic
 
     query = update.callback_query
     user = update.effective_user
-    prefix = "admin" if scope == "admin" else "rep"
     rep_id = None
     if scope == "rep":
         active_rep = _resolve_persona_rep(user)
         rep_id = active_rep.get("id") if isinstance(active_rep, dict) else None
-        if rep_id is None:
-            await query.answer("⛔️ میزکار نمایندگی برای حساب شما فعال نیست.", show_alert=True)
-            return True
     bot_id = _bot_id_of(context) or None
-
-    def _read_policy():
+    identity = dict(actor_id=user.id, bot_id=bot_id, scope=scope, rep_id=rep_id)
+    try:
+        if update.effective_chat.type != "private":
+            raise registration_service.RegistrationError("این عملیات فقط در گفتگوی خصوصی مجاز است.")
         with database.get_db() as conn:
-            mode = registration_service.resolve_mode(conn, bot_id=bot_id, rep_id=rep_id)
-            pending = registration_service.pending_count(conn, bot_id=bot_id, rep_id=rep_id)
-        requires = str(database.get_setting(
-            "referral_requires_approval", "0")).strip().lower() in {"1", "true", "yes", "on", "enabled"}
-        return mode, requires, pending
+            registration_queue.authorize(conn, **identity)
+    except (registration_service.RegistrationError, TypeError, ValueError):
+        await query.answer("⛔️ دسترسی به این صف مجاز نیست.", show_alert=True)
+        return True
 
-    # ``message_edit.render_page`` keeps this correct on every source message: a
-    # receipt-style photo message cannot be edited as text, and pressing the same
-    # button twice is a normal action whose «Message is not modified» is benign.
-    # A raw ``edit_message_text`` turned both into «❌ خطای غیرمنتظره رخ داد».
     async def _render_settings():
         import message_edit
-        mode, requires, pending = _read_policy()
+        with database.get_db() as conn:
+            mode = registration_service.resolve_mode(conn, bot_id=bot_id, rep_id=rep_id)
+            requires = registration_service.requires_approval(conn, bot_id=bot_id, rep_id=rep_id)
+            pending = registration_service.pending_count(conn, rep_id=rep_id)
         text, markup = registration_ui.build_registration_settings_page(
             mode=mode, requires_approval=requires, pending=pending, scope=scope)
         await message_edit.render_page(
             query, text=text, reply_markup=markup, parse_mode=ParseMode.MARKDOWN)
 
-    async def _render_queue():
+    async def _render_queue(page_number=1):
         import message_edit
+        try:
+            number = int(page_number or 1)
+        except (TypeError, ValueError):
+            number = 1
         with database.get_db() as conn:
-            pending = registration_service.list_pending(conn, bot_id=bot_id, rep_id=rep_id)
-        text, markup = registration_ui.build_pending_registrations_page(pending, scope=scope)
+            pending, number, pages, total, nonce = registration_queue.page(
+                conn, **identity, page_number=number)
+        text, markup = registration_ui.build_pending_registrations_page(
+            pending, scope=scope, page=number, pages=pages, total=total, batch_nonce=nonce)
         await message_edit.render_page(
             query, text=text, reply_markup=markup, parse_mode=ParseMode.MARKDOWN)
+
+    async def _settle_signup(target):
+        try:
+            reward = await runtime_workers.run_in_thread(
+                lambda: registration_service.pay_signup_bonus(target, actor_id=user.id))
+            await _notify_referrer_of_reward(context, reward, target)
+        except Exception as exc:
+            logger.warning("Referral reward remains durable: %s", type(exc).__name__)
 
     if action == "reg_settings":
         await _render_settings()
         await query.answer("سیاست ثبت‌نام")
         return True
 
-    if action == "reg_mode":
+    if action in {"reg_mode", "reg_toggle_approval"}:
         try:
-            with database.get_db() as conn:
-                registration_service.set_mode(
-                    conn, mode=sub_action, bot_id=bot_id, rep_id=rep_id)
-                conn.commit()
-        except registration_service.RegistrationError as exc:
-            await query.answer(f"❌ حالت نامعتبر: {exc}", show_alert=True)
+            with database.get_db() as conn, _atomic(conn):
+                registration_queue.authorize(conn, **identity)
+                if action == "reg_mode":
+                    registration_service.set_mode(conn, mode=sub_action, bot_id=bot_id, rep_id=rep_id)
+                else:
+                    current = registration_service.requires_approval(conn, bot_id=bot_id, rep_id=rep_id)
+                    registration_service.set_requires_approval(conn, not current, bot_id=bot_id, rep_id=rep_id)
+        except registration_service.RegistrationError:
+            await query.answer("❌ ذخیرهٔ سیاست ممکن نشد.", show_alert=True)
             return True
-        await _render_settings()
-        await query.answer("حالت ثبت‌نام ذخیره شد.")
-        return True
-
-    if action == "reg_toggle_approval":
-        current = str(database.get_setting(
-            "referral_requires_approval", "0")).strip().lower() in {"1", "true", "yes", "on", "enabled"}
-        database.set_setting(
-            "referral_requires_approval", "0" if current else "1",
-            actor_id=user.id, actor_name=user.full_name or "Admin")
         await _render_settings()
         await query.answer("تنظیم ذخیره شد.")
         return True
 
     if action == "pending_reg":
-        await _render_queue()
+        await _render_queue(sub_action)
         await query.answer("درخواست‌های عضویت")
         return True
 
     if action == "reg_approve_all":
-        with database.get_db() as conn:
-            pending = registration_service.list_pending(conn, bot_id=bot_id, rep_id=rep_id)
-        changed = 0
-        for item in pending:
-            target = int(item["telegram_id"])
-            try:
-                with database.get_db() as conn:
-                    outcome = registration_service.approve(conn, user_id=target, actor_id=user.id)
-                    conn.commit()
-            except Exception:
-                logger.exception("Bulk approval failed for %s", target)
-                continue
-            if outcome.get("changed"):
-                changed += 1
-                await _notify_registration_decision(context, target, approved=True)
-                registration_service.pay_signup_bonus(
-                    target, actor_id=user.id, actor_name=user.full_name or "Admin")
+        # Old unbound buttons are only a refresh; they cannot approve a fresh query.
+        if not sub_action:
+            await _render_queue()
+            await query.answer("فهرست تازه شد؛ برای تأیید، دکمهٔ همین صفحه را بزنید.")
+            return True
+        try:
+            with database.get_db() as conn:
+                changed = registration_queue.approve_page(conn, **identity, nonce=sub_action)
+        except (registration_service.RegistrationError, confirmation_service.ConfirmationError):
+            await query.answer("فهرست منقضی یا نامعتبر است؛ آن را تازه کنید.", show_alert=True)
+            return True
+        for target in changed:
+            await _settle_signup(target)
+            await _notify_registration_decision(context, target, approved=True)
         await _render_queue()
-        await query.answer(f"✅ {changed} درخواست تایید شد.")
+        await query.answer(f"✅ {len(changed)} درخواست تأیید شد.")
         return True
 
     if action in {"reg_approve", "reg_reject"}:
+        approved = action == "reg_approve"
         try:
-            target = int(str(sub_action))
-        except (TypeError, ValueError):
-            await query.answer("شناسه کاربر نامعتبر است.", show_alert=True)
-            return True
-        approve = action == "reg_approve"
-        try:
+            target = int(sub_action)
             with database.get_db() as conn:
-                decision = (registration_service.approve if approve else registration_service.reject)
-                outcome = decision(conn, user_id=target, actor_id=user.id)
-                conn.commit()
-        except registration_service.RegistrationError as exc:
-            await query.answer(f"❌ تعیین تکلیف انجام نشد: {exc}", show_alert=True)
+                outcome = registration_queue.decide(conn, **identity, user_id=target, approved=approved)
+        except (ValueError, registration_service.RegistrationError):
+            await query.answer("درخواست دیگر در صف مجاز شما نیست؛ فهرست را تازه کنید.", show_alert=True)
             return True
         if outcome.get("changed"):
-            await _notify_registration_decision(context, target, approved=approve)
-            if approve:
-                reward = registration_service.pay_signup_bonus(
-                    target, actor_id=user.id, actor_name=user.full_name or "Admin")
-                await _notify_referrer_of_reward(context, reward, target)
+            if approved:
+                await _settle_signup(target)
+            await _notify_registration_decision(context, target, approved=approved)
         await _render_queue()
-        await query.answer("✅ تایید شد." if approve else "❌ رد شد.")
+        await query.answer("✅ تأیید شد." if approved else "❌ رد شد.")
         return True
     return False
 
@@ -4664,6 +5125,24 @@ def _reset_all_conversation_states(user_id, bot_id, context) -> dict:
     """
     cleared: list = []
     if context is not None and getattr(context, "user_data", None) is not None:
+        previous = context.user_data.get(ui_v52.WIZARD_STATE_KEY)
+        if isinstance(previous, dict):
+            context.user_data.setdefault("_retired_wizards", []).append(previous)
+            context.user_data["_retired_wizards"] = context.user_data["_retired_wizards"][-8:]
+        account_form_active = context.user_data.pop("_account_form_active", False)
+        if (previous or account_form_active) and int(user_id or 0) > 0 and int(bot_id or 0) > 0:
+            import account_forms
+            from operation_service import _atomic
+            with database.get_db() as conn, _atomic(conn):
+                account_forms.invalidate(conn, int(user_id), int(bot_id), int(time.time()))
+                durable = previous.get("durable_confirmation") if isinstance(previous, dict) else None
+                if durable:
+                    import confirmation_service
+                    try:
+                        confirmation_service.cancel_confirmation(conn, nonce=durable["nonce"], actor_tg_id=int(user_id),
+                            bot_id=int(bot_id), now=int(time.time()))
+                    except confirmation_service.ConfirmationError:
+                        pass
         for key in CONVERSATION_STATE_KEYS:
             if context.user_data.pop(key, None) is not None:
                 cleared.append(key)
@@ -4711,15 +5190,29 @@ async def _create_v52_renewal_checkout(
         raise ValueError("حساب فاقد اتصال یکتای پنل است؛ عملیات انجام نشد.")
     if str(binding.get("lifecycle") or "") not in {"active", "capacity"}:
         raise ValueError("چرخه عمر پنل اجازه تمدید را نمی‌دهد.")
+    if str(binding.get("panel_type") or "").lower().replace("_", "-") not in {"3x-ui", "3xui", "xui"}:
+        raise ValueError("تمدید خودکار برای این نوع پنل آماده نیست.")
 
+    from access_service import authorize_account
+    from eligibility_service import can_renew_existing
+    if not authorize_account({"actor_tg_id": user.id}, account_id, "renew"):
+        raise PermissionError("اختیار تمدید این حساب وجود ندارد.")
+    with database.get_db() as conn:
+        if not can_renew_existing(
+            conn, panel_id=int(binding["panel_id"]), actor_type="rep" if role == "rep" else "end_user",
+            rep_id=rep.get("id") if isinstance(rep, dict) else None,
+        ):
+            raise PermissionError("شرایط فعلی پنل اجازهٔ تمدید این حساب را نمی‌دهد.")
     adapter = database.get_panel_adapter_for_account(account_id)
     lookup = await adapter.get_client(str(binding["email"]))
     if getattr(lookup, "state", None) != "found" or getattr(lookup, "client", None) is None:
         raise ValueError("وضعیت فعلی حساب از پنل قابل تأیید نیست.")
     current = lookup.client
+    if current.ref[:2] != (account_id, int(binding["panel_id"])) \
+            or current.ref[2].casefold() != str(binding["email"]).casefold():
+        raise ValueError("پاسخ پنل به این حساب متصل نیست.")
 
     from renewal_calculator import calculate_renewal
-    from pricing_service import price_chain
     from quote_service import create_quote
     from order_service import create_order
     import checkout_ui
@@ -4738,13 +5231,14 @@ async def _create_v52_renewal_checkout(
     }
     if current.quota_mode != "finite" or current.time_mode != "dated":
         raise ValueError("حالت حجم/زمان پنل برای تمدید خودکار پشتیبانی‌شده نیست.")
+    if type(current.enabled) is not bool or not current.subscription_id or not current.credential_revision:
+        raise ValueError("وضعیت و هویت اتصال حساب برای تمدید قابل تأیید نیست.")
 
     remaining_bytes = max(int(current.quota_bytes or 0) - int(current.used_bytes or 0), 0)
     remaining_days = max(int(current.expires_at or now) - now, 0) / 86400
-    modes = database.get_account_renewal_modes(str(binding["account_code"]), int(user.id))
     rollover_gb = database.get_setting("rollover_max_gb", default=2.0, cast_type=float)
     rollover_days = database.get_setting("rollover_max_days", default=2.0, cast_type=float)
-    if root_personal or not bool(modes.get("rollover_enabled")):
+    if root_personal or not bool(binding["rollover_enabled"]):
         method = "reset_volume_time"
     elif remaining_bytes <= int(float(rollover_gb) * (1024 ** 3)) and remaining_days <= float(rollover_days):
         method = "add_both"
@@ -4758,38 +5252,13 @@ async def _create_v52_renewal_checkout(
         ("quota_mode", "quota_bytes", "used_bytes", "time_mode", "expires_at", "enabled")
     }
 
-    seller_key = str(binding.get("seller_key") or (
-        f"rep:{int(binding['rep_id'])}" if binding.get("rep_id") is not None else "root"
-    ))
-    payer_tg_id = int(user.id) if root_personal or binding.get("owner_tg_id") is None else int(binding["owner_tg_id"])
+    from renewal_pricing import price_for_renewal
     with database.get_db() as conn:
-        bot = conn.execute(
-            "SELECT rep_id,is_primary,status FROM bot_registry WHERE bot_id=?", (bot_id,)
-        ).fetchone()
-        if bot is None or str(bot["status"]).lower() != "active":
-            raise ValueError("هویت این بات در registry فعال نیست.")
-        bot_seller = (
-            "root" if bool(bot["is_primary"]) and bot["rep_id"] is None
-            else f"rep:{int(bot['rep_id'])}" if bot["rep_id"] is not None else ""
+        pricing = price_for_renewal(
+            conn, binding=binding, actor_tg_id=int(user.id), bot_id=bot_id, role=role,
+            plan_code=plan_code, root_personal=root_personal, now=now,
         )
-        # The primary bot may host a representative desk; the rep's own account
-        # still prices against that representative's registered merchant edge.
-        if str(role).lower() == "rep":
-            import bot_context_service
-            route = bot_context_service.authorize_checkout_route(
-                conn, SimpleNamespace(bot=SimpleNamespace(id=bot_id)),
-                actor_tg_id=int(user.id), action="rep_renew", account_id=account_id,
-            )
-            seller_key = str(route["seller_key"])
-        elif bot_seller != seller_key:
-            raise ValueError("فروشنده حساب با هویت ثبت‌شده بات مطابقت ندارد.")
-
-        pricing = price_chain(
-            conn, plan_code=plan_code, seller_key=seller_key,
-            buyer_tg_id=payer_tg_id,
-            purpose="personal_use" if root_personal else "vpn_renew",
-            now=now,
-        )
+        seller_key, payer_tg_id = pricing["merchant_key"], pricing["payer_tg_id"]
         quote = create_quote(
             conn, actor_tg_id=int(user.id), bot_id=bot_id,
             merchant_key=seller_key, purpose="vpn_renew",
@@ -4799,16 +5268,17 @@ async def _create_v52_renewal_checkout(
                 "before": before, "after": public_after,
                 "renewal_method": method, "days": int(days),
                 "plan_quota_bytes": plan_bytes,
+                "account_revision": int(binding["revision"]),
+                "acl_revision": int(binding["acl_revision"]),
+                "panel_revision": int(binding["panel_revision"]),
             },
             price_edges=list(pricing["price_edges"]),
             account_id=account_id, plan_code=plan_code,
             panel_id=int(binding["panel_id"]), now=now,
         )
-        rail = "exempt" if int(pricing["amount_toman"]) == 0 else "card_to_card"
-        order = create_order(
-            conn, quote_id=quote["quote_id"], actor_tg_id=int(user.id),
-            bot_id=bot_id, payment_rail=rail, now=now,
-        )
+        if pricing["amount_toman"] == 0:
+            create_order(conn, quote_id=quote["quote_id"], actor_tg_id=int(user.id),
+                         bot_id=bot_id, payment_rail="exempt", now=now)
 
     persona = "admin" if role == "super_admin" else "rep" if role == "rep" else "user"
     ctx = {
@@ -4818,8 +5288,7 @@ async def _create_v52_renewal_checkout(
         "is_root": int(user.id) == int(ADMIN_TELEGRAM_ID),
     }
     redirect = (
-        f"v52:pay:{order['order_id']}:card"
-        if rail == "card_to_card" else f"v52:home:{persona}"
+        f"v52:order:{quote['quote_id']}" if pricing["amount_toman"] > 0 else f"v52:home:{persona}"
     )
     page = checkout_ui.preview_renew(
         ctx, account_id, plan_code, quote=quote,
@@ -4907,6 +5376,10 @@ async def process_account_renewal(
     rollover_max_gb = database.get_setting("rollover_max_gb", default=2.0, cast_type=float)
     rollover_max_days = database.get_setting("rollover_max_days", default=2.0, cast_type=float)
     lock_ttl = database.get_setting("renewal_lock_ttl_sec", default=20, cast_type=int)
+
+    if (client_info.get('quota_mode') == 'unknown' or client_info.get('time_mode') == 'unknown'
+            or ('used_gb' in client_info and client_info['used_gb'] is None and client_info.get('quota_mode') != 'unlimited')):
+        return False, 'مصرف یا انقضای حساب نامعلوم است؛ ابتدا وضعیت پنل را دوباره بخوانید.', early_keyboard
 
     # 1. Anti-spam / duplicate click lock
     if not database.acquire_renewal_lock(account_code, ttl_seconds=lock_ttl):
@@ -5259,7 +5732,7 @@ async def process_account_renewal(
             f"📦 **اکانت در حال حاضر فعال است و اعتبار دارد.**\n\n"
             f"بسته **{plan_name}** به عنوان **بسته رزرو** ثبت شد و به محض اتمام حجم یا پایان تاریخ بسته فعلی، به صورت خودکار و بدون سوخت شدن اعتبار فعلی فعال خواهد شد.\n\n"
             f"📊 **وضعیت اعتبار فعلی اکانت:**\n"
-            f"• حجم باقیمانده فعلی: **{rem_gb:.2f} گیگابایت**\n"
+            f"• حجم باقیمانده فعلی: **{_legacy_remaining_label(rem_gb)} گیگابایت**\n"
             f"• زمان باقیمانده فعلی: **{rem_days:.1f} روز**\n\n"
             f"📦 **مشخصات بسته در انتظار رزرو:**\n"
             f"• پکیج: **{plan_name}** ({gb} گیگ / {days} روز)\n"
@@ -5384,7 +5857,31 @@ def build_panel_wizard_keyboard(panel_id: int, *, reachable: bool = False) -> In
     ])
 
 
+async def handle_goods_document(update, context):
+    from crypto_store import encrypt_secret
+    import goods_ui
+    import json
+    user,chat,message=update.effective_user,update.effective_chat,update.message
+    if (not message or not getattr(message,"document",None) or not chat or chat.type!="private"
+            or not getattr(getattr(context,"bot",None),"id",None)):
+        return False
+    ctx=_v52_actor_context(update,context,"admin")
+    entry=v52_router.DEFAULT_FSM.peek(ctx,now=int(time.time()))
+    if (not message or not getattr(message,"document",None) or not chat or chat.type!="private"
+            or database.is_user_blocked(user.id) or not goods_ui._root(ctx)
+            or entry is None or entry.state!="goods_product_draft" or entry.payload.get("step")!="file"):
+        return False
+    ref=encrypt_secret(json.dumps({"file_telegram_id":message.document.file_id,"file_bot_id":context.bot.id}),
+                       "hstagent/columns/v1")
+    text,rows=goods_ui.build_product_wizard_step(ctx,entry.payload,value={"file_reference":ref})
+    from telegram import InlineKeyboardMarkup
+    await message.reply_text(text,reply_markup=InlineKeyboardMarkup(rows))
+    return True
+
+
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await handle_goods_document(update,context):
+        return
     if not update.message:
         return
 
@@ -5468,6 +5965,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     admin_dm_top = database.get_setting("admin_dm_topic_id", default=ADMIN_DM_LOGS_TOPIC_ID, cast_type=int)
     try:
         # Receipt submission and durable admin-notification enqueue share one DB transaction.
+        from receipt_file_evidence import fingerprint_photo
+        fingerprint = await fingerprint_photo(context.bot, update.message.photo[-1])
         receipt = database.submit_payment_receipt(
             user_id=user.id,
             role=dep_role,
@@ -5480,6 +5979,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             recipient_thread_id=admin_dm_top if admin_dm_top and int(admin_dm_top) > 0 else None,
             sender_name=user.full_name or "",
             sender_username=user.username or "",
+            source_bot_id=int(context.bot.id),
+            photo_fingerprint=fingerprint,
         )
         tr_code = receipt["tracking_code"]
     except PermissionError:
@@ -5554,23 +6055,56 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == "end_user" and context.user_data.get("referral_pending"):
         import registration_service
         import registration_ui
-        code = registration_service.normalize_referral_code(msg_text)
-        context.user_data.pop("referral_pending", None)
-        if code:
-            context.user_data["referral_pending_code"] = code
-            await start_cmd(update, context)
-        else:
+        draft = context.user_data.pop("referral_pending", None)
+        valid = (isinstance(draft, dict) and chat.type == "private"
+                 and draft.get("bot_id") == _bot_id_of(context)
+                 and draft.get("actor_id") == user.id and draft.get("chat_id") == chat.id
+                 and isinstance(draft.get("expires_at"), int) and draft["expires_at"] > int(time.time()))
+        if not valid:
+            await update.message.reply_text(
+                "مهلت ورود کد تمام شده است؛ دوباره «ثبت کد معرف» را انتخاب کنید.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("ثبت کد معرف", callback_data="user:referral_code")],
+                    [InlineKeyboardButton("🏠 منوی اصلی", callback_data="user:main")]]))
+            return
+        if msg_text.strip().lower() in {"cancel", "لغو", "انصراف"}:
+            await update.message.reply_text("ورود کد معرف لغو شد.",
+                                            reply_markup=build_actor_navigation_keyboard("end_user"))
+            return
+        try:
+            code = registration_service.normalize_referral_code(msg_text)
+            with database.get_db() as conn:
+                referrer = registration_service.find_referrer_by_code(conn, code)
+            if not referrer or int(referrer["telegram_id"]) == int(user.id):
+                raise registration_service.RegistrationError("invalid referral")
+        except registration_service.RegistrationError:
+            context.user_data["referral_pending"] = draft
             text, markup = registration_ui.build_referral_code_prompt()
             await update.message.reply_text(
                 "❌ کد معرف نامعتبر است.\n\n" + text,
                 parse_mode=ParseMode.MARKDOWN, reply_markup=markup,
             )
+            return
+        context.user_data["referral_pending_code"] = code
+        context.user_data["referral_pending"] = draft
+        await start_cmd(update, context)
+        with database.get_db() as conn:
+            attached = registration_service.referral_of(conn, user.id)
+        if attached:
+            context.user_data.pop("referral_pending", None)
         return
 
     # A live step-by-step wizard owns the next text message. It is consulted before
     # the draft FSM and the legacy per-module forms because it is the most recently
     # started conversation state, and it keeps the chat on a single screen.
-    from ui_v52 import wizard_handle_text
+    from ui_v52 import wizard_handle_text, wizard_state
+    active_wizard = wizard_state(context.user_data)
+    if active_wizard and _v52_route_is_blocked(context, active_wizard["return_callback"]):
+        await update.message.reply_text(
+            "این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
+            reply_markup=build_actor_navigation_keyboard("end_user"),
+        )
+        return
     if await wizard_handle_text(update, context):
         return
 
@@ -5594,7 +6128,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # A scoped representative's own 360-profile note form is the one admin form
     # action they may complete, and it is recognised by its explicit marker.
     if chat.type == "private" and (role == "super_admin"
-                                   or _p360_scoped_note_pending(context)):
+                                   or _p360_scoped_note_pending(context)
+                                   or (context.user_data.get("admin_state") or {}).get("action")
+                                   in {"receipt_amount_resolution", "receipt_reject_reason"}):
         if await admin_panel.process_admin_text_input(update, context):
             return
 
@@ -5661,6 +6197,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Detect Intent and Parameters
     intent, params = nlp_matcher.detect_intent(msg_text)
     
+    if intent in {"new_account", "renew"} and role in ("super_admin", "rep"):
+        if params.get("gb") is None or params.get("days") is None:
+            await update.message.reply_text(
+                "❌ حجم و مدت معتبر را کامل وارد کنید؛ مثلاً ۲۰ گیگ ۳۰ روز.",
+                reply_markup=build_actor_navigation_keyboard(role),
+            )
+            return
+
     # 1. Action: New Account Allocation (Admin / Rep only)
     if intent == "new_account" and role in ("super_admin", "rep"):
         gb = float(params.get("gb", 20.0))
@@ -5901,7 +6445,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Check End-User access restriction
     if role == "end_user":
-        owned_account = database.get_user_owned_account(user.id, account_code)
+        try:
+            owned_account = database.get_user_owned_account(user.id, account_code)
+        except ValueError:
+            await update.effective_message.reply_text(
+                "چند حساب هم‌نام است؛ از فهرست حساب‌ها انتخاب کنید.",
+                reply_markup=build_actor_navigation_keyboard(role))
+            return
         if not owned_account:
             await update.message.reply_text(
                 "⛔️ شما به این اکانت دسترسی ندارید. ابتدا با دستور `/link <کد_اکانت>` آن را ثبت کنید.",
@@ -6039,7 +6589,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🛑 **اتصال اکانت قطع (غیرفعال) شد.**\n\n"
                 f"📊 **وضعیت محفوظ اکانت:** `{email}`\n"
                 f"👤 **توضیحات:** `{curr_comment or 'ثبت‌نشده'}`\n"
-                f"• **حجم باقیمانده:** **{rem_gb:.2f} گیگابایت** (محفوظ و دست‌نخورده)\n"
+                f"• **حجم باقیمانده:** **{_legacy_remaining_label(rem_gb)} گیگابایت** (محفوظ و دست‌نخورده)\n"
                 f"• **اعتبار زمانی باقیمانده:** **{exp_text}**"
             )
             on_first = modes["first_connect_mode"]
@@ -6050,7 +6600,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 action="suspend_account", actor_id=user.id, actor_name=user.full_name or user.username,
                 details={"rem_gb": rem_gb}, result_status="success"
             )
-            await asyncio.to_thread(send_admin_log, f"🛑 **قطع اتصال اکانت:** `{email}` توسط {user.full_name}\nحجم محفوظ: {rem_gb:.2f} GB")
+            await asyncio.to_thread(send_admin_log, f"🛑 **قطع اتصال اکانت:** `{email}` توسط {user.full_name}\nحجم محفوظ: {_legacy_remaining_label(rem_gb)} GB")
         else:
             await update.message.reply_text(
                 f"❌ خطا در غیرفعال‌سازی اکانت: {res.get('message')}",
@@ -6068,7 +6618,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"✅ **اتصال اکانت مجدداً فعال شد.**\n\n"
                 f"📊 **وضعیت اکانت:** `{email}`\n"
                 f"👤 **توضیحات:** `{curr_comment or 'ثبت‌نشده'}`\n"
-                f"• **حجم باقیمانده:** **{rem_gb:.2f} گیگابایت**\n"
+                f"• **حجم باقیمانده:** **{_legacy_remaining_label(rem_gb)} گیگابایت**\n"
                 f"• **اعتبار زمانی باقیمانده:** **{exp_text}**"
             )
             on_first = modes["first_connect_mode"]
@@ -6154,12 +6704,36 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- Interactive Callback Handler ---
 
+async def _handle_receipt_review_callback(update, context, data):
+    import receipt_review
+
+    query, user, chat = update.callback_query, update.effective_user, update.effective_chat
+    thread_id = update.effective_message.message_thread_id if update.effective_message else None
+    in_topic = not chat or chat.type != "private"
+    if in_topic and not _may_use_admin_callback_in_group(user, chat, thread_id, data):
+        await query.answer("⛔️ بررسی رسید فقط در گفت‌وگوی خصوصی بات یا تاپیک مالی مجاز است.", show_alert=True)
+        return
+    try:
+        await receipt_review.handle_callback(query, user, context.bot, context, in_topic=in_topic, data=data)
+    except (PermissionError, ValueError):
+        await query.answer("بررسی رسید در محدودهٔ دسترسی این بات و کاربر نیست.", show_alert=True)
+    except Exception:
+        logger.exception("Receipt callback failed")
+        await query.answer("بررسی رسید انجام نشد. دوباره تلاش کنید.", show_alert=True)
+
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user = update.effective_user
     chat = update.effective_chat
     thread_id = update.effective_message.message_thread_id if update.effective_message else None
-    
+
+    import receipt_review
+    data = str(query.data or "")
+    if data.startswith(receipt_review.CALLBACKS):
+        await _handle_receipt_review_callback(update, context, data)
+        return
+
     role, rep = _persona_aware_role(user, chat, thread_id)
     if role == "unauthorized_group":
         await query.answer("⛔️ دسترسی غیرمجاز در این تاپیک.", show_alert=True)
@@ -6199,7 +6773,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         v52_enabled = str(database.get_setting("v52_ui_enabled", "0")).strip().lower() in {"1", "true", "yes", "on", "enabled"}
     except Exception:
         pass
-    if v52_enabled and (data.startswith("reset_sub:") or data.startswith("confirm_reset_sub:") or data.startswith("do_reset_sub:")):
+    if v52_enabled and not _v52_feature_is_blocked(context, "preview") and (data.startswith("reset_sub:") or data.startswith("confirm_reset_sub:") or data.startswith("do_reset_sub:")):
         await _show_legacy_reset_preview(update, context, role, rep)
         return
 
@@ -6208,9 +6782,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # from an otherwise authorized group topic.
     admin_callback = (
         data.startswith("admin:")
-        or data.startswith("admin_approve_rcp_")
-        or data.startswith("admin_reject_rcp_")
-        or data.startswith("admin_detail_rcp_")
     )
     if (admin_callback and (not chat or chat.type != "private")
             and not _may_use_admin_callback_in_group(user, chat, thread_id, data)):
@@ -6224,131 +6795,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # re-run the review or query the panel again.
     if data == "noop":
         await query.answer("این فیش قبلاً تعیین تکلیف شده است.")
-        return
-
-    # Admin Receipt Verification Callbacks
-    if data.startswith("admin_approve_rcp_"):
-        if _base_role_of(user, chat, thread_id)[0] != "super_admin":
-            await query.answer("⛔️ این عملیات فقط برای ادمین کل سیستم مجاز است.", show_alert=True)
-            return
-        raw_id = data.replace("admin_approve_rcp_", "")
-        target_rcp = int(raw_id) if raw_id.isdigit() else raw_id
-        try:
-            rcp = database.approve_payment_receipt(target_rcp, user.id, user.full_name or "Admin")
-            if rcp.get("status") != "approved":
-                status = rcp.get("status", "unknown")
-                await _settle_receipt_message(query, rcp, status, user)
-                await query.answer(
-                    f"⚠️ این فیش قبلاً بررسی شده است؛ وضعیت فعلی: {status}",
-                    show_alert=True
-                )
-                return
-            await _settle_receipt_message(query, rcp, "approved", user)
-            await query.answer(f"✅ فیش {rcp['tracking_code']} تایید شد.")
-            
-            try:
-                role_fa = "نماینده" if rcp["role"] == "rep" else "کاربر"
-                notify_txt = (
-                    f"🎉 **تایید فیش پرداختی ({role_fa}):**\n\n"
-                    f"• کد رهگیری: `{rcp['tracking_code']}`\n"
-                    f"• مبلغ: **{rcp['amount_toman']:,} تومان**\n"
-                    f"• وضعیت: **تایید شد و حساب شما شارژ/تسویه گردید.**"
-                )
-                await context.bot.send_message(
-                    chat_id=rcp["user_id"], text=notify_txt, parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=build_actor_navigation_keyboard(
-                        "rep" if rcp["role"] == "rep" else "end_user"),
-                )
-            except Exception as e:
-                logger.error(f"Failed to notify user of receipt approval: {e}")
-        except Exception as e:
-            await query.answer(f"❌ خطا در تایید: {e}", show_alert=True)
-        return
-
-    if data.startswith("admin_reject_rcp_"):
-        if _base_role_of(user, chat, thread_id)[0] != "super_admin":
-            await query.answer("⛔️ این عملیات فقط برای ادمین کل سیستم مجاز است.", show_alert=True)
-            return
-        raw_id = data.replace("admin_reject_rcp_", "")
-        target_rcp = int(raw_id) if raw_id.isdigit() else raw_id
-        # First check if receipt is still pending
-        rcp = database.get_payment_receipt(target_rcp)
-        if not rcp:
-            await query.answer("❌ فیش یافت نشد.", show_alert=True)
-            return
-        if rcp.get("status") != "pending":
-            await query.answer(f"⚠️ این فیش قبلاً بررسی شده است؛ وضعیت فعلی: {rcp.get('status', 'نامشخص')}", show_alert=True)
-            await _settle_receipt_message(query, rcp, rcp["status"], user)
-            return
-        # Store pending rejection state and ask for reason
-        context.user_data["admin_state"] = {
-            "action": "receipt_reject_reason",
-            "receipt_id": target_rcp,
-            "receipt_code": rcp.get("tracking_code", "?"),
-            "ts": time.time(),
-            "return_callback": f"admin_detail_rcp_{raw_id}",
-        }
-        await query.edit_message_text(
-            "❌ **رد فیش**\n\n"
-            f"• کد رهگیری: `{rcp.get('tracking_code', '?')}`\n"
-            f"• مبلغ: **{int(rcp.get('amount_toman', 0)):,} تومان**\n\n"
-            "لطفاً دلیل رد فیش را در پیام بعدی ارسال کنید.\n"
-            "مثال: تصویر ناخواناست، مبلغ مغایرت دارد، شماره کارت اشتباه است\n\n"
-            "💡 برای انصراف، «لغو» را ارسال کنید.",
-            parse_mode=ParseMode.MARKDOWN,
-        )
-        await query.answer("لطفاً دلیل رد را ارسال کنید.")
-        return
-
-    if data.startswith("admin_detail_rcp_"):
-        if _base_role_of(user, chat, thread_id)[0] != "super_admin":
-            await query.answer("⛔️ این عملیات فقط برای ادمین کل سیستم مجاز است.", show_alert=True)
-            return
-        raw_id = data.replace("admin_detail_rcp_", "")
-        target_rcp = int(raw_id) if raw_id.isdigit() else raw_id
-        rcp = database.get_payment_receipt(target_rcp)
-        if not rcp:
-            await query.answer("❌ فیش یافت نشد.", show_alert=True)
-            return
-        
-        status_fa = "⏳ در انتظار بررسی" if rcp["status"] == "pending" else ("✅ تایید شده" if rcp["status"] == "approved" else "❌ رد شده")
-        role_fa = "نماینده" if rcp["role"] == "rep" else "کاربر نهایی"
-        note_txt = html.escape(str(rcp.get("receipt_note") or "ندارد")[:400])
-        text = (
-            f"🧾 <b>شناسنامه و جزئیات فیش پرداختی:</b>\n\n"
-            f"• کد پیگیری: <code>{html.escape(str(rcp['tracking_code']))}</code>\n"
-            f"• نقش: <b>{html.escape(role_fa)}</b>\n"
-            f"• شناسه کاربر: <code>{int(rcp['user_id'])}</code>\n"
-            f"• مبلغ واریزی: <b>{int(rcp['amount_toman']):,} تومان</b>\n"
-            f"• وضعیت فعلی: <b>{html.escape(status_fa)}</b>\n"
-            f"• تاریخ ارسال: <code>{html.escape(str(rcp['created_at'])[:19])}</code>\n"
-            f"• توضیحات فرستنده: <i>{note_txt}</i>\n"
-        )
-        if rcp["status"] == "pending":
-            btns = [
-                [
-                    InlineKeyboardButton("✅ تایید فیش", callback_data=f"admin_approve_rcp_{rcp['id']}"),
-                    InlineKeyboardButton("❌ رد فیش", callback_data=f"admin_reject_rcp_{rcp['id']}")
-                ],
-                [InlineKeyboardButton(
-                    "👤 مشاهده پروفایل کاربر",
-                    callback_data=f"admin:user_detail:{int(rcp['user_id'])}:rcp:{int(rcp['id'])}")],
-            ]
-        else:
-            btns = [
-                [InlineKeyboardButton(status_fa, callback_data="noop")],
-                [InlineKeyboardButton(
-                    "👤 مشاهده پروفایل کاربر",
-                    callback_data=f"admin:user_detail:{int(rcp['user_id'])}:rcp:{int(rcp['id'])}")],
-                [InlineKeyboardButton("👑 بازگشت به میز مدیر کل", callback_data="admin:main")],
-            ]
-        await finance_manager.reply_with_receipt_detail(
-            query.message,
-            rcp,
-            text,
-            reply_markup=InlineKeyboardMarkup(btns),
-        )
-        await query.answer()
         return
 
     if data.startswith("send_receipt_"):
@@ -6389,6 +6835,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "⛔️ این دکمه شارژ متعلق به نقش دیگری است؛ از پنل حساب فعلی خود اقدام کنید.",
                 show_alert=True
             )
+            return
+        if expected_role == "rep" and database.v52_feature_available():
+            import finance_workflows
+            from settlement_service import current_edge
+            try:
+                with database.get_db() as conn:
+                    edge = current_edge(conn, rep["id"])
+                page = finance_workflows.settlement_page(_v52_actor_context(update, context, "rep", rep), edge["edge_id"])
+                await _send_v52_page(query, page)
+            except (ValueError, PermissionError) as exc:
+                await query.answer(str(exc), show_alert=True)
             return
         await _cleanup_deposit_amount_prompt(context, chat.id)
         context.user_data["fsm_state"] = finance_manager.STATE_AWAITING_RECEIPT_AMOUNT
@@ -6602,7 +7059,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("⛔️ این عملیات فقط برای نماینده و مدیریت مجاز است.", show_alert=True)
             return
 
-        owned_account = database.get_user_owned_account(user.id, account_code)
+        try:
+            owned_account = database.get_user_owned_account(user.id, account_code)
+        except ValueError:
+            await update.effective_message.reply_text(
+                "چند حساب هم‌نام است؛ از فهرست حساب‌ها انتخاب کنید.",
+                reply_markup=build_actor_navigation_keyboard(role))
+            return
         if not owned_account:
             await query.answer("⛔️ شما به این اکانت دسترسی ندارید. ابتدا با دستور /link آن را ثبت کنید.", show_alert=True)
             return
@@ -6774,7 +7237,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🛑 **اتصال اکانت قطع (غیرفعال) شد.**\n\n"
                 f"📊 **وضعیت محفوظ اکانت:** `{email}`\n"
                 f"👤 **توضیحات:** `{curr_comment or 'ثبت‌نشده'}`\n"
-                f"• **حجم باقیمانده:** **{rem_gb:.2f} گیگابایت** (محفوظ و دست‌نخورده)\n"
+                f"• **حجم باقیمانده:** **{_legacy_remaining_label(rem_gb)} گیگابایت** (محفوظ و دست‌نخورده)\n"
                 f"• **اعتبار زمانی باقیمانده:** **{exp_text}**"
             )
             pending_res = database.get_pending_reservation(account_code)
@@ -6803,7 +7266,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"✅ **اتصال اکانت مجدداً فعال شد.**\n\n"
                 f"📊 **وضعیت اکانت:** `{email}`\n"
                 f"👤 **توضیحات:** `{curr_comment or 'ثبت‌نشده'}`\n"
-                f"• **حجم باقیمانده:** **{rem_gb:.2f} گیگابایت**\n"
+                f"• **حجم باقیمانده:** **{_legacy_remaining_label(rem_gb)} گیگابایت**\n"
                 f"• **اعتبار زمانی باقیمانده:** **{exp_text}**"
             )
             pending_res = database.get_pending_reservation(account_code)
@@ -6909,58 +7372,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("⚠️ رزرو در انتظار متعلق به اکانت یا نمایندگی شما نیست.", show_alert=True)
             return
 
-        lock_key = f"reservation-activation:{res_id}"
-        lock_token = database.acquire_operation_lock(lock_key, ttl_seconds=None)
-        if not lock_token:
-            await query.answer("⏳ این رزرو در حال فعال‌سازی است یا نتیجه قبلی نیازمند بررسی است.", show_alert=True)
-            return
-        # Re-check after acquiring the lease so a concurrent cancellation cannot race the X-UI call.
-        res_item = database.get_reservation_by_id(res_id)
-        if (
-            not res_item or res_item.get("status") != "pending"
-            or str(res_item.get("email", "")).lower() != str(email).lower()
-            or (rep and res_item.get("rep_id") != rep.get("id"))
-        ):
-            database.release_operation_lock(lock_key, lock_token)
-            await query.answer("⚠️ وضعیت رزرو تغییر کرده است؛ عملیات متوقف شد.", show_alert=True)
-            return
-
-        res_email = res_item["email"]
-        gb = res_item["gb"]
-        days = res_item["days"]
-        on_first_res = bool(res_item.get("on_first_connect", 0))
+        import reservation_dispatch
         try:
-            ren_res = await asyncio.to_thread(
-                xui_manager.renew_client,
-                res_email, gb, days, comment=None, rollover=False,
-                countdown=True if on_first_res else "auto",
-                scope=scope_flt, by_code_only=True
-            )
+            result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or user.username,'rep_id':rep['id'] if rep else None})
         except Exception:
-            logger.exception("Force reservation outcome is unknown: %s", res_id)
-            await query.answer("⚠️ پاسخ پنل نامشخص است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
+            await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
             return
-
-        if _xui_operation_failed(ren_res):
-            database.release_operation_lock(lock_key, lock_token)
-            await query.answer("❌ پنل فعال‌سازی رزرو را رد کرد؛ رزرو در صف باقی ماند.", show_alert=True)
+        if result['state']!='success':
+            message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
+            await query.answer(message,show_alert=True)
             return
-        if not _xui_operation_succeeded(ren_res):
-            await query.answer("⚠️ پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
-            return
-
-        try:
-            activated = database.activate_reservation(res_id, actor_id=user.id, actor_name=user.full_name or user.username)
-        except Exception:
-            logger.exception("Reservation persistence failed after confirmed panel renewal: %s", res_id)
-            await query.answer("⚠️ پنل بسته را فعال کرد اما ثبت محلی انجام نشد؛ قفل برای بررسی محفوظ است.", show_alert=True)
-            return
-        if not activated:
-            await query.answer("⚠️ پنل عملیات را انجام داد اما ثبت فعال‌سازی ناموفق بود؛ قفل تطبیق حفظ شد.", show_alert=True)
-            return
-        database.release_operation_lock(lock_key, lock_token)
-        report_text = ren_res.get("report", "")
-        report_text = f"🚀 **بسته رزرو به صورت فوری فعال شد (اعتبار قبلی صفر و دوره جدید آغاز گردید):**\n\n" + report_text
+        res_email=res_item['email']
+        report_text='🚀 بسته رزرو به صورت فوری فعال شد؛ دورهٔ جدید ثبت شد.'
         keyboard = _build_account_keyboard(account_code, user_id=user.id, is_enabled=True, role=role, pending_res=None)
         await safe_edit_message(query, report_text, reply_markup=keyboard, delete_transient_photo=True)
         await query.answer("🚀 بسته رزرو با موفقیت فعال شد.")
@@ -7158,6 +7581,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _watchdog_cycle(application: Application, *, now: int | None = None) -> dict:
     """One panel-scoped reservation sweep; all panel I/O occurs outside DB transactions."""
+    import reservation_dispatch
     import reservation_service
     import scheduler_service
     from renewal_calculator import calculate_renewal
@@ -7168,9 +7592,13 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
     result = {"read": 0, "triggered": 0, "activated": 0, "maintenance_skipped": 0,
               "unknown": 0, "failed": 0, "expiry_warnings": 0}
     period = str(timestamp // 300)
+    locked, recovered = await reservation_dispatch.recover_pending(now=timestamp)
+    result["activated"] += recovered
 
     for reservation in pending:
         reservation_id = int(reservation["id"])
+        if reservation_id in locked:
+            continue
         binding = database.get_account_panel_binding(
             account_id=reservation.get("account_id"),
             email=reservation.get("email"),
@@ -7224,7 +7652,7 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
                 continue
             with database.get_db() as conn:
                 prepared = reservation_service.prepare_activation(
-                    conn, int(binding["id"]), reservation_id, now=timestamp
+                    conn, int(binding["id"]), reservation_id, now=None if now is None else timestamp
                 )
             if prepared is None:
                 continue
@@ -7248,13 +7676,10 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
                     "reset_volume_time",
                     timestamp,
                 )
-                lock_token = prepared["locks"][1]["token"]
-                mutation = await adapter.renew_client(
-                    str(binding["email"]), target,
-                    f"reservation-{reservation_id}-{lock_token[:16]}",
+                outcome = await reservation_dispatch.activate(
+                    adapter, prepared, binding, target,
+                    clock=time.time if now is None else lambda: timestamp,
                 )
-                state = getattr(mutation, "state", None)
-                outcome = state if state in {"success", "definite_failure", "unknown"} else "unknown"
         except Exception:
             logger.exception("Watchdog activation result is unknown for reservation %s", reservation_id)
             outcome = "unknown"
@@ -7293,67 +7718,119 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
         else:
             result["failed"] += 1
 
-    # Expiring services receive one early warning per Tehran day. The claim lives in
-    # ``scheduled_jobs`` (kind ``expiry_warning``), so a restart cannot repeat a
-    # warning and a missed cycle is not lost. A delivery failure is logged and never
-    # retried against the same claim, because a duplicate warning is worse than a
-    # missing one for a customer who has already been told.
     try:
+        import expiry_delivery
         with database.get_db() as conn:
             warnings = scheduler_service.due_expiry_warnings(conn, now=timestamp)
-        result["expiry_warnings"] = len(warnings)
         for warning in warnings:
-            await _notify_expiry_warning(application, warning)
+            with database.get_db() as conn:
+                queued = expiry_delivery.stage_warning(conn, warning, now=int(time.time()) if now is None else timestamp)
+            result["expiry_warnings"] += int(queued)
     except Exception:
-        logger.exception("Watchdog expiry-warning sweep failed")
+        logger.exception("Watchdog expiry-warning planning failed")
     return result
 
 
-async def _notify_expiry_warning(application: Application, warning: dict) -> None:
-    """Deliver one early expiry warning to the service owner and to the admin log."""
-    days_left = int(warning.get("days_left") or 0)
-    when = "امروز" if days_left <= 0 else f"تا {days_left} روز دیگر"
-    label = warning.get("account_code") or warning.get("email") or warning.get("account_id")
-    body = (
-        f"⏳ **هشدار نزدیک شدن پایان اعتبار سرویس:**\n\n"
-        f"• کد سرویس: {label}\n"
-        f"• اعتبار: {when}\n\n"
-        "برای جلوگیری از قطعی سرویس، از منوی «📱 سرویس‌های من» آن را تمدید کنید."
-    )
-    owner = warning.get("owner_tg_id")
-    if owner:
+def _start_application_workers(application, *, central=True):
+    factories = [
+        ("draft-cleanup", lambda: draft_cleanup_worker(application)),
+        ("receipt-notices", lambda: receipt_notification_worker(application)),
+        ("order-notices", lambda: paid_renewal_notice_worker(application)),
+    ]
+    if central:
+        factories.extend([
+            ("watchdog", lambda: watchdog_worker(application)),
+            ("backup-notices", lambda: backup_document_worker(application)),
+            ("inventory-staging-cleanup", inventory_staging_cleanup_worker),
+            ("account-rotation", account_rotation_worker),
+            ("paid-fulfillment", paid_renewal_worker),
+            ("operational-reports", operational_report_worker),
+        ])
+    return runtime_workers.start(application, factories)
+
+
+async def _stop_application_workers(application):
+    await runtime_workers.stop(application)
+
+
+def cleanup_expired_drafts(application, *, now=None):
+    """Sweep both draft stores on the application's event loop without key access."""
+    stamp = int(time.time()) if now is None else now
+    removed = v52_router.DEFAULT_FSM.sweep(now=stamp, bot_id=int(application.bot.id))
+    for data in tuple(getattr(application, "user_data", {}).values()):
+        state = data.get(ui_v52.WIZARD_STATE_KEY)
+        if isinstance(state, dict) and stamp - int(state.get("touched_at") or 0) >= ui_v52.WIZARD_TTL_SECONDS:
+            data.pop(ui_v52.WIZARD_STATE_KEY, None)
+            removed += 1
+        retired = data.get("_retired_wizards")
+        if retired:
+            live = [s for s in retired if stamp - int(s.get("touched_at") or 0) < ui_v52.WIZARD_TTL_SECONDS]
+            if live:
+                data["_retired_wizards"] = live
+            else:
+                data.pop("_retired_wizards", None)
+    return removed
+
+
+async def draft_cleanup_worker(application):
+    while True:
+        cleanup_expired_drafts(application)
+        await asyncio.sleep(min(60, config.FSM_TTL_SECONDS))
+
+
+def _watchdog_interval():
+    value = database.get_setting("watchdog_interval_sec", default=300, cast_type=int)
+    return value if type(value) is int and 1 <= value <= 86400 else 300
+
+
+async def inventory_staging_cleanup_worker():
+    import inventory_import_service
+
+    while True:
         try:
-            await application.bot.send_message(
-                chat_id=int(owner), text=body, parse_mode=ParseMode.MARKDOWN)
-        except Exception:
-            logger.exception(
-                "Expiry warning delivery failed for account %s", warning.get("account_id"))
-    try:
-        await asyncio.to_thread(
-            send_admin_log,
-            f"⏳ هشدار انقضای سرویس {label} ارسال شد (تا {days_left} روز).")
-    except Exception:
-        logger.exception("Expiry warning admin log failed for account %s",
-                         warning.get("account_id"))
+            await runtime_workers.run_in_thread(inventory_import_service.cleanup)
+        except Exception as error:
+            logger.warning("Inventory staging cleanup deferred: %s", type(error).__name__)
+        await asyncio.sleep(config.INVENTORY_STAGING_CLEANUP_INTERVAL_SECONDS)
+
+
+async def operational_report_worker():
+    import operational_reporting
+    while True:
+        try:
+            await runtime_workers.run_in_thread(operational_reporting.process_pending)
+        except Exception as error:
+            logger.warning("Operational reports remain pending: %s", type(error).__name__)
+        await asyncio.sleep(config.WORKER_OPERATIONAL_REPORT_INTERVAL_SECONDS)
 
 
 async def watchdog_worker(application: Application):
     logger.info("Starting panel-scoped reservation watchdog (300-second interval)...")
     while True:
         try:
-            await _watchdog_cycle(application)
+            await runtime_workers.finish_on_cancel(_watchdog_cycle(application))
+            import usage_monitor
+            await runtime_workers.run_in_thread(usage_monitor.process_pending)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Watchdog cycle failed")
-        await asyncio.sleep(300)
+        interval = _watchdog_interval()
+        scheduler = getattr(application, "bot_data", {}).get("scheduler")
+        if isinstance(scheduler, dict):
+            scheduler["watchdog_interval_seconds"] = interval
+        await asyncio.sleep(interval)
 
 async def receipt_notification_worker(application: Application):
     """Retry durable admin receipt notifications independently of the X-UI watchdog."""
     logger.info("Starting durable receipt notification outbox worker...")
     while True:
         try:
-            result = await process_receipt_notification_outbox(application.bot, limit=10)
+            result = await runtime_workers.finish_on_cancel(
+                process_receipt_notification_outbox(application.bot, limit=10),
+            )
+            import receipt_cards
+            await runtime_workers.finish_on_cancel(receipt_cards.refresh(application.bot))
             if result.get("attempted"):
                 logger.info(
                     "Receipt notification worker attempted=%s sent=%s",
@@ -7361,8 +7838,64 @@ async def receipt_notification_worker(application: Application):
                 )
         except Exception:
             logger.exception("Receipt notification worker cycle failed")
-        await asyncio.sleep(30)
+        await asyncio.sleep(config.WORKER_RECEIPT_NOTICE_INTERVAL_SECONDS)
 
+
+async def backup_document_worker(application: Application):
+    from backup_delivery import process_backup_deliveries
+
+    while True:
+        try:
+            await process_backup_deliveries(application.bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Backup document outbox cycle failed")
+        await asyncio.sleep(config.WORKER_BACKUP_DELIVERY_INTERVAL_SECONDS)
+
+
+async def account_rotation_worker():
+    import panel_compat_recovery
+    import rotation_service
+
+    while True:
+        for process in (rotation_service.process_pending, panel_compat_recovery.process_pending):
+            try:
+                await runtime_workers.run_in_thread(process)
+            except Exception as exc:
+                logger.warning("Panel operation recovery failed: %s", type(exc).__name__)
+        await asyncio.sleep(config.WORKER_ROTATION_INTERVAL_SECONDS)
+
+
+async def paid_renewal_worker():
+    import checkout_promotions
+    import paid_goods
+    import paid_renewal
+    import referral_reward_pipeline
+
+    while True:
+        for process in (paid_renewal.process_pending, paid_goods.process_pending,
+                        checkout_promotions.process_pending, referral_reward_pipeline.process_pending):
+            try:
+                await runtime_workers.run_in_thread(process)
+            except Exception as exc:
+                logger.warning("Paid fulfillment cycle failed: %s", type(exc).__name__)
+        await asyncio.sleep(config.WORKER_FULFILLMENT_INTERVAL_SECONDS)
+
+
+async def paid_renewal_notice_worker(application: Application):
+    import goods_delivery
+    import expiry_delivery
+    import paid_renewal_delivery
+    import support_delivery
+
+    while True:
+        for deliver in (paid_renewal_delivery.deliver_pending, goods_delivery.deliver_pending, expiry_delivery.deliver_pending, support_delivery.deliver_pending):
+            try:
+                await deliver(application.bot)
+            except Exception as exc:
+                logger.warning("Paid order delivery failed: %s", type(exc).__name__)
+        await asyncio.sleep(config.WORKER_ORDER_NOTICE_INTERVAL_SECONDS)
 
 
 async def _sync_v52_forum_topics(bot_api, bot_id: int, group_chat_id: int, *, owner_key: str = "root") -> dict:
@@ -7416,7 +7949,7 @@ async def _bootstrap_v52_startup(application: Application) -> None:
     )
     logger.info("v5.2 bootstrap completed: %s", result)
     main_group_id = database.get_main_group_id()
-    if main_group_id:
+    if main_group_id and database.v52_feature_available("forums"):
         try:
             topic_result = await _sync_v52_forum_topics(
                 application.bot, int(me.id), int(main_group_id), owner_key="root",
@@ -7428,7 +7961,13 @@ async def _bootstrap_v52_startup(application: Application) -> None:
 
 def main():
     database.init_db()
-    if _runtime_flag("v52_multi_bot_enabled"):
+    multi_bot = _runtime_flag("v52_multi_bot_enabled")
+    if multi_bot:
+        from bootstrap_v52 import require_financial_activation
+        with database.get_db() as conn:
+            require_financial_activation(conn)
+        multi_bot = database.v52_feature_available("multibot")
+    if multi_bot:
         startup_sync = database.sync_all_active_reps_detailed()
         if startup_sync.get("status") != "success":
             logger.error("Initial panel-scoped database sync failed: %s", startup_sync.get("message"))
@@ -7452,11 +7991,10 @@ def main():
 
     async def post_init(application: Application):
         await _bootstrap_v52_startup(application)
-        # Single-bot compatibility mode keeps exactly one watchdog/outbox worker.
-        asyncio.create_task(watchdog_worker(application))
-        asyncio.create_task(receipt_notification_worker(application))
+        _start_application_workers(application)
 
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = (Application.builder().token(BOT_TOKEN).post_init(post_init)
+           .post_stop(_stop_application_workers).build())
     _register_application_handlers(app)
     logger.info("Starting upgraded HstAgentBot polling with Watchdog...")
     # Never discard pending Telegram updates during startup.

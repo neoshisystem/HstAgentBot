@@ -35,13 +35,8 @@ logger = logging.getLogger("RepPanel")
 
 
 def _v52_ui_enabled() -> bool:
-    enabled = {"1", "true", "yes", "on", "enabled"}
-    try:
-        value = database.get_setting("v52_ui_enabled", "0")
-    except Exception:
-        value = "0"
-    environment = os.getenv("V52_UI_ENABLED", os.getenv("V52_MIGRATIONS_ENABLED", "0"))
-    return str(value).strip().lower() in enabled or str(environment).strip().lower() in enabled
+    return database.v52_feature_available()
+
 
 
 async def _dispatch_v52_from_rep(update, context, rep):
@@ -430,10 +425,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         scope_for_alloc = rep.get("scope_filter") or "all"
 
         try:
-            alloc_res = await asyncio.to_thread(
-                xui_manager.allocate_pool_client, gb, days,
-                comment=cust_name, scope=scope_for_alloc
-            )
+            from legacy_rep_issuance import issue
+            alloc_res = await issue(user, context, intent_id=intent_id, rep_id=rep['id'],
+                                    gb=gb, days=days, comment=cust_name, plan_code=intent['plan_code'])
         except Exception:
             logger.exception("Representative allocation outcome is unknown for rep %s", rep["id"])
             try:
@@ -464,8 +458,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
             sub_id = alloc_res.get("sub_id")
             try:
-                code = xui_manager.extract_account_identifier(email) or email
-                database.upsert_account_record(
+                code = alloc_res.get("account_code") or xui_manager.extract_account_identifier(email) or email
+                if not alloc_res.get("account_id"):
+                    database.upsert_account_record(
                     rep_id=rep["id"], email=email, account_code=code,
                     customer_name=cust_name, sub_id=sub_id, enable=1,
                     total_gb=gb, expiry_time=alloc_res.get("data", {}).get("expiry_time", 0)
@@ -505,6 +500,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 return
 
             deliv_text = alloc_res.get("deliverable", "")
+            if alloc_res.get('account_id'):
+                from telegram.helpers import escape_markdown
+                deliv_text = escape_markdown(deliv_text, version=1)
             deliv_text += (
                 f"\n\n🧾 **فاکتور:** `{amount:,} تومان`"
                 f" | **مانده بدهی جدید:** `{new_bal:,} تومان`"
@@ -651,13 +649,15 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             f"• **سقف اعتبار مجاز:** **{limit_text}**\n",
             f"• مجموع فاکتورهای صادره: `{summary['total_debits']:,} تومان`\n",
             f"• مجموع تسویه‌حساب‌های تاییدشده: `{summary['total_credits']:,} تومان`\n",
+            f"• مبنای افتتاحیهٔ بدهی: `{summary.get('opening_debt', 0):,} تومان`\n",
+            f"• سایر کاهش‌های بدهی: `{summary.get('other_edge_credits', 0):,} تومان`\n",
             "\n🕒 **۵ تراکنش مالی اخیر شما:**"
         ]
         if not recent_tx:
             lines.append("• تراکنشی ثبت نشده است.")
         else:
             for tx in recent_tx:
-                sign = "🔺 بدهکار" if tx["transaction_type"] == "debit" else "🟢 بستانکار"
+                sign = finance_manager.ledger_entry_label(tx)
                 lines.append(f"• {sign} `{tx['created_at'][:16]}`: **{tx['amount']:,} ت** ({tx['description']})")
 
         extra_btns = [
@@ -666,6 +666,13 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 InlineKeyboardButton("📑 تاریخچه فیش‌های من", callback_data="rep:receipts_history")
             ]
         ]
+        from settlement_service import current_edge
+        try:
+            with database.get_db() as conn:
+                edge_id = current_edge(conn, rep["id"])["edge_id"]
+            extra_btns[0][0] = InlineKeyboardButton("📤 تسویهٔ بدهی و ثبت رسید", callback_data=f"v52:settle:{edge_id}")
+        except ValueError:
+            extra_btns[0].pop(0)
         keyboard = build_back_to_rep_keyboard(extra_btns)
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer("کیف پول و مالی")
@@ -791,54 +798,17 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             return
 
         if action == "do_force_res":
-            lock_key = f"reservation-activation:{res_id}"
-            lock_token = database.acquire_operation_lock(lock_key, ttl_seconds=None)
-            if not lock_token:
-                await query.answer("⏳ این رزرو در حال فعال‌سازی است یا نتیجه عملیات قبلی نیازمند بررسی است.", show_alert=True)
-                return
-            # Re-read after acquiring the lease to close the cancel/activate race.
-            res_item = database.get_reservation_by_id(res_id)
-            if (
-                not res_item or res_item.get("status") != "pending"
-                or res_item.get("rep_id") != rep.get("id")
-                or str(res_item.get("account_code", "")).lower() != acc_code.lower()
-            ):
-                database.release_operation_lock(lock_key, lock_token)
-                await query.answer("⛔️ وضعیت رزرو تغییر کرده یا در محدوده نمایندگی شما نیست.", show_alert=True)
-                return
-            gb = res_item["gb"]
-            days = res_item["days"]
-            on_first = bool(res_item.get("on_first_connect", 0))
+            import reservation_dispatch
             try:
-                renew_result = await asyncio.to_thread(
-                    xui_manager.renew_client,
-                    res_item["email"], gb, days, comment=None, rollover=False,
-                    countdown=True if on_first else "auto",
-                    scope=rep.get("scope_filter") or "all", by_code_only=True
-                )
+                result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or 'Rep','rep_id':rep['id']})
             except Exception:
-                logger.exception("Representative force-reserve outcome is unknown: %s", res_id)
-                # Keep the lease until it expires: the panel may have renewed the account.
-                await query.answer("⚠️ پاسخ پنل نامشخص است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
+                await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
                 return
-            if classify_xui_result(renew_result) == XUIResult.FAILURE:
-                # Explicit and consistent negative response only.
-                database.release_operation_lock(lock_key, lock_token)
-                await query.answer("❌ پنل فعال‌سازی رزرو را رد کرد؛ رزرو در صف باقی ماند.", show_alert=True)
+            if result['state']!='success':
+                message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
+                if result.get('reason')=='local_finalization_failed': message='پنل بسته را فعال کرد اما ثبت محلی انجام نشد؛ قفل برای بررسی محفوظ است.'
+                await query.answer(message,show_alert=True)
                 return
-            if classify_xui_result(renew_result) != XUIResult.SUCCESS:
-                await query.answer("⚠️ پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.", show_alert=True)
-                return
-            try:
-                activated = database.activate_reservation(res_id, actor_id=user.id, actor_name=user.full_name or "Rep")
-            except Exception:
-                logger.exception("Reservation state write failed after confirmed panel renewal: %s", res_id)
-                await query.answer("⚠️ پنل بسته را فعال کرد اما ثبت محلی انجام نشد؛ قفل برای بررسی محفوظ است.", show_alert=True)
-                return
-            if not activated:
-                await query.answer("⚠️ پنل عملیات را انجام داد اما ثبت فعال‌سازی ناموفق بود؛ قفل تطبیق حفظ شد.", show_alert=True)
-                return
-            database.release_operation_lock(lock_key, lock_token)
             result_msg = f"🚀 بسته رزرو اکانت {acc_code} فعال شد."
         else:
             cancel_result = database.cancel_reservation(

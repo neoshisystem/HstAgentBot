@@ -86,6 +86,12 @@ def load_database_module(product_root: str | Path, monkeypatch, tmp_path):
         raise FileNotFoundError(source)
 
     sentinel = str((Path(tmp_path) / "DO_NOT_OPEN_PRODUCTION_DB.sqlite3").resolve())
+    from config import (
+        INVENTORY_STAGING_RETENTION_KEY,
+        inventory_staging_retention_seconds,
+        parse_inventory_staging_retention,
+    )
+
     config = types.ModuleType("config")
     config.DB_PATH = sentinel
     config.REPRESENTATIVES = {}
@@ -94,6 +100,9 @@ def load_database_module(product_root: str | Path, monkeypatch, tmp_path):
     config.OPERATIONAL_LOGS_TOPIC_ID = 10
     config.BACKUPS_TOPIC_ID = 20
     config.ADMIN_DM_LOGS_TOPIC_ID = 0
+    config.INVENTORY_STAGING_RETENTION_KEY = INVENTORY_STAGING_RETENTION_KEY
+    config.parse_inventory_staging_retention = parse_inventory_staging_retention
+    config.inventory_staging_retention_seconds = inventory_staging_retention_seconds
 
     class OfflineIntegration:
         def __getattr__(self, name):
@@ -334,3 +343,19 @@ class FakeTelegram:
             return self.result
 
         return _fake_call
+
+
+def verify_domain_fixture(conn, domain_id, monkeypatch, now):
+    """Give a domain fixture real bound evidence using only synthetic DNS/TLS."""
+    import domain_service
+    domain_service.ensure_domain_columns(conn)
+    row=conn.execute('SELECT * FROM sub_domains WHERE domain_id=?',(domain_id,)).fetchone()
+    if row['panel_id'] is not None:
+        conn.execute("INSERT OR REPLACE INTO panel_rep_assignments(panel_id,rep_id,effect,assigned_by) VALUES(?,?,'allow',1)",(row['panel_id'],row['rep_id']))
+        conn.commit()
+    monkeypatch.setenv('HST_SUB_GATEWAY_HOSTS','gateway.fixture.invalid')
+    def dns(name,kind):
+        if kind=='TXT':return [row['challenge']]
+        return ['8.8.8.8'] if kind=='A' else []
+    domain_service.verify_domain(conn,domain_id,resolver=dns,tls_probe=lambda *args:True,now=now)
+    return conn.execute('SELECT proof_revision FROM sub_domains WHERE domain_id=?',(domain_id,)).fetchone()[0]

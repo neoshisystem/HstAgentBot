@@ -31,13 +31,12 @@ def _tier_wizard_register():
     import ui_v52
 
     def pct(raw):
-        try:
-            value = float(str(raw).strip().replace(",", "."))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("درصد تخفیف باید عددی بین صفر تا صد باشد.") from exc
-        if not 0 <= value <= 100:
-            raise ValueError("درصد تخفیف باید بین صفر تا صد باشد.")
-        return round(value * 100)
+        if str(raw).strip() == ".": return None
+        return _service().parse_percent_bps(raw, "درصد")
+
+    def integer(raw):
+        if str(raw).strip() == ".": return None
+        return _service().parse_int(raw, "مقدار")
 
     def code(raw):
         value = str(raw or "").strip().lower()
@@ -77,6 +76,7 @@ def _tier_wizard_register():
         pin an explicit key. Asking for the key as its own step made the flow four
         questions long for a value the operator usually does not care about.
         """
+        if str(raw).strip() == ".": return {}
         parts = [chunk.strip() for chunk in str(raw).split("|")]
         title = parts[0]
         if not title:
@@ -90,15 +90,34 @@ def _tier_wizard_register():
         ui_v52.WizardStep(
             "title_fa", "عنوان فارسی و کد سطح",
             hint="عنوان را به فارسی وارد کنید. برای تعیین کد دلخواه، آن را بعد از علامت | بنویسید؛ "
-                 "در غیر این صورت کد خودکار ساخته می‌شود.",
+                 "در غیر این صورت کد خودکار ساخته می‌شود. برای حفظ مقدار قبلی در ویرایش، نقطه بفرستید.",
             parse=title_and_key),
         ui_v52.WizardStep("discount_bps", "درصد تخفیف پیش‌فرض", choices=tuple((f"{n}%", str(n)) for n in (0, 5, 10, 15, 20, 25)), parse=pct, display=lambda n: f"{n / 100:g}%"),
+        ui_v52.WizardStep("rank", "رتبه", parse=integer),
+        ui_v52.WizardStep("cashback_bps", "درصد کش‌بک", parse=pct),
+        ui_v52.WizardStep("daily_test_quota", "سهمیه تست روزانه", parse=integer),
+        ui_v52.WizardStep("default_credit_limit", "سقف اعتبار", parse=integer),
+        ui_v52.WizardStep("min_monthly_sales_toman", "حداقل فروش ماهانه", parse=integer),
     )
     def preview(v):
+        original = v.get("_original") or {}
+        v = {**original, **{k:value for k,value in v.items() if value is not None}}
+        if original:
+            v.update(actor_type=original["actor_type"], tier_code=original["tier_code"])
         return (f"نقش: {({'end_user': 'سطح کاربری', 'rep': 'سطح نمایندگی'}).get(v.get('actor_type'), v.get('actor_type'))}"
                 f"\nعنوان: {v.get('title_fa', '')}\nکد: <code>{v.get('tier_code', '')}</code>"
-                f"\nتخفیف پیش‌فرض: {int(v.get('discount_bps', 0)) / 100:g}%")
+                f"\nتخفیف پیش‌فرض: {int(v.get('discount_bps') or 0) / 100:g}%"
+                f"\nکش‌بک: {int(v.get('cashback_bps') or 0) / 100:g}%"
+                + "\n" + "\n".join(f"{label}: {v.get(key)}" for key,label in
+                    (("rank","رتبه"),("daily_test_quota","سهمیه تست"),
+                     ("default_credit_limit","اعتبار"),("min_monthly_sales_toman","کف فروش"))))
+    def operator(actor):
+        import config
+        if actor.get("id") != config.ADMIN_TELEGRAM_ID:
+            raise PermissionError("ثبت سطح فقط برای مدیر کل مجاز است.")
+
     def commit_new(v, actor):
+        operator(actor)
         with _db() as conn:
             row = _service().create_tier(conn, actor_type=v['actor_type'], tier_code=v['tier_code'],
                 title_fa=v['title_fa'], discount_bps=v['discount_bps'], rank=v.get('rank', 0),
@@ -122,10 +141,15 @@ def _tier_wizard_register():
         "tier_admin_new", "افزودن سطح", steps, preview, commit_new,
         legacy=legacy, intro=_tier_effect_intro))
     def commit_edit(v, actor):
-        anchor = v.get("_original") or v
+        operator(actor)
+        anchor = v["_original"]
         with _db() as conn:
-            row = _service().update_tier(conn, anchor['actor_type'], anchor['tier_code'],
-                title_fa=v['title_fa'], discount_bps=v['discount_bps'])
+            conn.execute("BEGIN IMMEDIATE")
+            if _service().get_tier(conn, anchor['actor_type'], anchor['tier_code']) != anchor:
+                raise ValueError("سطح تغییر کرده است؛ ویرایش را دوباره باز کنید.")
+            fields = {k:v[k] for k in ("title_fa","rank","discount_bps","cashback_bps","daily_test_quota",
+                      "default_credit_limit","min_monthly_sales_toman") if v.get(k) is not None}
+            row = _service().update_tier(conn, anchor['actor_type'], anchor['tier_code'], **fields)
             conn.commit()
         return f"سطح {row['title_fa']} به‌روز شد."
     ui_v52.register_flow(ui_v52.WizardFlow("tier_admin_edit", "ویرایش سطح", steps, preview, commit_edit,
@@ -285,6 +309,7 @@ def list_tiers(ctx: Any, *, parent_callback: str | None = "v52:home:admin"):
                 button(label[:30], f"v52:tier:edit:{row['actor_type']}:{row['tier_code']}"),
                 button("🗑", f"v52:tier:del:{row['actor_type']}:{row['tier_code']}"),
             ])
+            buttons.append([button("🏷 ماتریس قیمت", f"v52:tierprices:{row['actor_type']}:{row['tier_code']}")])
         buttons.append([button("بازگشت به میز مدیر کل", "v52:home:admin")])
         return render_page(
             "🎖 سطوح کاربری و قیمت‌گذاری (Tiers)", body_html=_tier_lines(rows),
@@ -367,9 +392,7 @@ def begin_tier_edit(ctx: Any, actor_type: str, code: str, *,
             usage = service.tier_usage(conn, actor_type, code) if current else None
         if current is None:
             raise ValueError("سطح موردنظر یافت نشد.")
-        seed = {"actor_type": current["actor_type"], "tier_code": current["tier_code"],
-                "title_fa": current["title_fa"], "discount_bps": current["discount_bps"],
-                "_original": {"actor_type": current["actor_type"], "tier_code": current["tier_code"]}}
+        seed = {**current, "_original": dict(current)}
         return _start_tier_wizard(ctx, "tier_admin_edit", parent_callback or "v52:tiers", seed=seed)
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(str(exc), persona="admin", parent_callback=parent_callback,
@@ -508,11 +531,11 @@ def tier_price_matrix(ctx: Any, actor_type: str, code: str, *,
             )
             row_buttons = [button(
                 f"🏷 {row['plan_name']} · {row['effective_price']:,} ت"[:60],
-                f"v52:tierprice:{tier['actor_type']}:{tier['tier_code']}:{row['plan_code']}")]
+                matrix_link(ctx, "edit", tier, row["plan_code"]))]
             if row["is_custom_price"]:
                 row_buttons.append(button(
                     "🗑 حذف قیمت اختصاصی",
-                    f"v52:tierpriceclear:{tier['actor_type']}:{tier['tier_code']}:{row['plan_code']}"))
+                    matrix_link(ctx, "clear", tier, row["plan_code"])))
             rows.append(row_buttons)
         rows.append([button("✏️ ویرایش مشخصات سطح",
                             f"v52:tier:edit:{tier['actor_type']}:{tier['tier_code']}")])
@@ -634,3 +657,28 @@ __all__ = [
     "list_tiers",
     "tier_price_matrix",
 ]
+
+
+def matrix_link(ctx, action, tier, plan):
+    import time
+    from confirmation_service import create_confirmation
+    legacy = f"v52:tierprice{'clear' if action=='clear' else ''}:{tier['actor_type']}:{tier['tier_code']}:{plan}"
+    if len(legacy.encode()) <= 64: return legacy
+    with _db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        link = create_confirmation(conn, actor_tg_id=_value(ctx,"actor_tg_id"),bot_id=_value(ctx,"bot_id"),
+            action="tier.price.link", target_type="plan",target_id=plan,expected_revision=1,
+            payload={"actor_type":tier['actor_type'],"code":tier['tier_code'],"plan_code":plan},now=int(time.time()))
+        conn.commit()
+    return f"v52:tpl:{action}:{link['nonce']}"
+
+
+def follow_matrix_link(ctx, action, nonce):
+    import json,time
+    _require_root(ctx)
+    with _db() as conn:
+        row=conn.execute("SELECT payload_json FROM action_confirmations WHERE nonce=? AND action='tier.price.link' "
+            "AND actor_tg_id=? AND bot_id=? AND expires_at>?",(nonce,_value(ctx,'actor_tg_id'),_value(ctx,'bot_id'),int(time.time()))).fetchone()
+    if row is None: raise ValueError("لینک منقضی یا نامعتبر است؛ ماتریس را دوباره باز کنید.")
+    p=json.loads(row[0])
+    return (begin_tier_plan_price if action=='edit' else clear_tier_plan_price)(ctx,**p)

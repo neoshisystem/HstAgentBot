@@ -8,7 +8,7 @@ import sys
 
 from crypto_store import encrypt_secret
 from migrations_runner import apply_migrations
-from payment_service import handle_additional_received_payment
+from payment_service import handle_additional_received_payment, additional_confirmation_payload
 
 
 def _helpers():
@@ -24,8 +24,9 @@ def _nonce(conn, value, *, order_id, now, revision=1):
     conn.execute(
         "INSERT INTO action_confirmations(nonce,actor_tg_id,bot_id,action,target_type,target_id,"
         "expected_revision,payload_json,expires_at,consumed_at,operation_id) "
-        "VALUES(?,901,9001,'payment.additional_received','payment_order',?,?, '{}',?,NULL,NULL)",
-        (value, order_id, revision, now + 300),
+        "VALUES(?,901,9001,'payment.additional_received','payment_order',?,?,?,?,NULL,NULL)",
+        (value, order_id, revision, json.dumps(additional_confirmation_payload({"external_payment_key":"BANK-EXTRA-087", "destination":"4111111111111111",
+                                              "amount_toman":250, "evidence_note":"Root checked bank reference, destination and amount."})), now + 300),
     )
 
 

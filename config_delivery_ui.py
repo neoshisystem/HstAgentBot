@@ -62,6 +62,17 @@ def _actor_value(ctx: Any, key: str):
     return ctx.get(key) if isinstance(ctx, Mapping) else getattr(ctx, key, None)
 
 
+def _require_private_destination(ctx, message=None):
+    actor = _actor_value(ctx, "actor_tg_id") or _actor_value(ctx, "telegram_id")
+    chat_id = _actor_value(ctx, "chat_id")
+    if (_actor_value(ctx, "chat_type") != "private" or not actor
+            or (chat_id is not None and chat_id != actor)):
+        raise PermissionError("configuration delivery requires the actor's private chat")
+    chat = getattr(message, "chat", None)
+    if chat is not None and (chat.type != "private" or chat.id != actor):
+        raise PermissionError("configuration destination does not match the actor's private chat")
+
+
 def _uri(node: Any) -> str:
     value = node.get("uri") if isinstance(node, Mapping) else getattr(node, "uri", None)
     if not isinstance(value, str) or not value or "\n" in value or "\r" in value:
@@ -110,7 +121,12 @@ def _subscription_fallback(account: Mapping[str, Any]) -> dict[str, Any] | None:
     back to that URL means the operator can always copy the link and get its QR code
     instead of being told there is nothing to deliver.
     """
-    sub_id = str(account.get("sub_id") or "").strip()
+    cipher = account.get("sub_id_cipher")
+    if cipher:
+        from crypto_store import decrypt_secret
+        sub_id = decrypt_secret(cipher, "hstagent/columns/v1").strip()
+    else:
+        sub_id = str(account.get("sub_id") or "").strip()
     if not sub_id:
         return None
     url = ""
@@ -140,6 +156,7 @@ async def _fetch(
     cursor: str | None = None,
 ) -> tuple[dict[str, Any], list[Any], str | None]:
     authorize = authorizer or access_service.authorize_account
+    _require_private_destination(ctx)
     if not authorize(ctx, account_id, "view_config"):
         raise PermissionError("actor cannot view this account configuration")
     account = (account_loader or _load_account)(account_id)
@@ -154,6 +171,8 @@ async def _fetch(
     else:
         result = await _await(adapter.get_client_configs(str(account.get("email", ""))))
     items, next_cursor = _page_result(result)
+    if not authorize(ctx, account_id, "view_config"):
+        raise PermissionError("actor cannot view this account configuration")
     if not items and cursor is None:
         # Only the first page falls back: an empty later page is the real end of the
         # server cursor, not a panel that failed to enumerate the account.
@@ -179,6 +198,7 @@ async def show_configs(
     if isinstance(account_id, bool) or int(account_id) <= 0:
         raise ValueError("account_id must be positive")
     account_id = int(account_id)
+    _require_private_destination(ctx, message)
     account, items, next_cursor = await _fetch(
         account_id, adapter_factory=adapter_factory, account_loader=account_loader,
         authorizer=authorizer, ctx=ctx, cursor=cursor,
@@ -267,6 +287,7 @@ async def deliver_config_qr(
     """Build a unified photo message with QR code, account info, config code block and self-service buttons."""
     if isinstance(index, bool) or not isinstance(index, int) or index < 0:
         index = -1
+    _require_private_destination(ctx, message)
     try:
         account, items, _ = await _fetch(
             int(account_id), adapter_factory=adapter_factory, account_loader=account_loader,
@@ -285,7 +306,15 @@ async def deliver_config_qr(
         return QRDelivery(aid, index, None, None, None, page.reply_markup, "invalid_index")
 
     uri = _uri(items[index])
-    image = _qr_bytes(uri, qr_factory)
+    from qrcode.exceptions import DataOverflowError
+    try:
+        image = _qr_bytes(uri, qr_factory)
+    except DataOverflowError:
+        if message is not None:
+            await _await(message.reply_document(
+                document=BytesIO(uri.encode("utf-8")), filename=f"account-{aid}-config.txt",
+                caption="داده از ظرفیت QR بیشتر است؛ کانفیگ کامل در فایل UTF-8 تحویل شد."))
+        return QRDelivery(aid, index, uri, None, None, page.reply_markup, "document")
 
     # --- Caption (MarkdownV2) ---
     label = account.get("account_code") or f"#{aid}"
@@ -301,6 +330,9 @@ async def deliver_config_qr(
         f"```\n{uri}\n```"
     )
     caption = _escape_markdown_v2(raw_caption)
+    long_caption = len(caption.encode("utf-16-le")) // 2 > 1024
+    if long_caption:
+        caption = "QR کانفیگ؛ متن کامل در فایل UTF-8 پیوست ارسال می‌شود."
 
     # --- Inline buttons ---
     rows: list[list[Any]] = [
@@ -318,6 +350,9 @@ async def deliver_config_qr(
             photo=BytesIO(image), caption=caption,
             reply_markup=markup, parse_mode="MarkdownV2",
         ))
+        if long_caption:
+            await _await(message.reply_document(document=BytesIO(uri.encode("utf-8")),
+                filename=f"account-{aid}-config.txt"))
     return result
 
 
@@ -331,6 +366,7 @@ async def deliver_all_configs(
     message: Any = None,
 ) -> dict[str, Any]:
     """Send a UTF-8 document for large payloads; never truncate configuration data."""
+    _require_private_destination(ctx, message)
     account, items, _ = await _fetch(
         int(account_id), adapter_factory=adapter_factory, account_loader=account_loader,
         authorizer=authorizer, ctx=ctx,

@@ -19,7 +19,8 @@ def _db():
             email TEXT NOT NULL, customer_name TEXT, enable INTEGER,
             total_gb REAL, expiry_time INTEGER, sub_id TEXT, sub_id_cipher TEXT
         );
-        CREATE TABLE payment_orders(order_id TEXT PRIMARY KEY,status TEXT,revision INTEGER);
+        CREATE TABLE payment_orders(order_id TEXT PRIMARY KEY,status TEXT,revision INTEGER,
+                                    purpose TEXT DEFAULT 'vpn_renew',payment_rail TEXT DEFAULT 'wallet');
         CREATE TABLE financial_holds(
             hold_id TEXT PRIMARY KEY,order_id TEXT,state TEXT,source_key TEXT,
             amount_toman INTEGER,captured_ledger_id INTEGER
@@ -63,10 +64,10 @@ def test_commit_failure_and_once_capture(monkeypatch):
         base64.urlsafe_b64encode(bytes(range(32))).decode("ascii").rstrip("="),
     )
     conn = _db()
-    conn.execute("INSERT INTO payment_orders VALUES('order-success','accepted',1)")
+    conn.execute("INSERT INTO payment_orders(order_id,status,revision) VALUES('order-success','accepted',1)")
     conn.execute("INSERT INTO financial_holds VALUES('hold-success','order-success','active','wallet:root:101',100, NULL)")
     _operation(conn, "op-success", "order-success")
-    conn.execute("INSERT INTO payment_orders VALUES('order-failure','completed',2)")
+    conn.execute("INSERT INTO payment_orders(order_id,status,revision) VALUES('order-failure','completed',2)")
     conn.execute("INSERT INTO financial_ledger(business_key,user_id,transaction_type,amount) "
                  "VALUES('order:order-failure:capture:wallet:root:101',101,'debit',50)")
     _operation(conn, "op-failure", "order-failure", state="needs_reconciliation", generation=2)

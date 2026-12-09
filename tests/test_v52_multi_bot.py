@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import sqlite3
+from types import SimpleNamespace
 from crypto_store import encrypt_secret
 from multi_bot_runtime import run_registered_bots, stop_registered_bots
 
@@ -28,6 +29,7 @@ class FakeUpdater:
 class FakeApplication:
     def __init__(self, token):
         self.token = token
+        self.bot = SimpleNamespace(id=9002 if token == "V52_TOKEN_FAIL" else 9001)
         self.bot_data = {}
         self.user_data = {}
         self.handlers = []
@@ -76,34 +78,36 @@ def test_independent_apps_single_scheduler(monkeypatch):
         assert app.bot_data["bot_id"] == bot_id
         return [("start",bot_id),("callback",bot_id)]
 
-    runtime = asyncio.run(run_registered_bots(
-        conn, database=db_singleton, scheduler=scheduler_singleton,
-        handler_factory=handlers, application_factory=app_factory))
-    assert runtime["started_bot_ids"] == [9001]
-    assert runtime["failed_bot_ids"] == [9002]
-    assert runtime["failures"] == {9002:"RuntimeError"}
-    assert len(created) == 2
-    good, failed = created
-    for app in (good,failed):
-        assert app.bot_data["database"] is db_singleton
-        assert app.bot_data["scheduler"] is scheduler_singleton
-        assert len(app.handlers) == 2
-        assert app.updater.drop_pending_updates is False
-    assert good.user_data is not failed.user_data
-    assert good.initialize_calls == good.start_calls == 1
-    assert failed.initialize_calls == failed.start_calls == 1
-    assert failed.stop_calls == failed.shutdown_calls == 1
+    async def lifecycle():
+        runtime = await run_registered_bots(
+            conn, database=db_singleton, scheduler=scheduler_singleton,
+            handler_factory=handlers, application_factory=app_factory)
+        assert runtime["started_bot_ids"] == [9001]
+        assert runtime["failed_bot_ids"] == [9002]
+        assert runtime["failures"] == {9002:"RuntimeError"}
+        assert len(created) == 2
+        good, failed = created
+        for app in (good,failed):
+            assert app.bot_data["database"] is db_singleton
+            assert app.bot_data["scheduler"] is scheduler_singleton
+            assert len(app.handlers) == 2
+            assert app.updater.drop_pending_updates is False
+        assert good.user_data is not failed.user_data
+        assert good.initialize_calls == good.start_calls == 1
+        assert failed.initialize_calls == failed.start_calls == 1
+        assert failed.stop_calls == failed.shutdown_calls == 1
 
-    replay = asyncio.run(run_registered_bots(
-        conn, database=db_singleton, scheduler=scheduler_singleton,
-        handler_factory=handlers, application_factory=app_factory))
-    assert replay["applications"][9001] is good
-    assert good.initialize_calls == good.start_calls == 1
+        replay = await run_registered_bots(
+            conn, database=db_singleton, scheduler=scheduler_singleton,
+            handler_factory=handlers, application_factory=app_factory)
+        assert replay["applications"][9001] is good
+        assert good.initialize_calls == good.start_calls == 1
 
-    first_stop = asyncio.run(stop_registered_bots(replay))
-    second_stop = asyncio.run(stop_registered_bots(replay))
-    assert first_stop["stopped_bot_ids"] == second_stop["stopped_bot_ids"] == [9001]
-    assert first_stop["replayed"] is False and second_stop["replayed"] is True
-    assert good.updater.stop_calls == good.stop_calls == good.shutdown_calls == 1
-    assert replay["stopped"] is True
+        first_stop = await stop_registered_bots(replay)
+        second_stop = await stop_registered_bots(replay)
+        assert first_stop["stopped_bot_ids"] == second_stop["stopped_bot_ids"] == [9001]
+        assert first_stop["replayed"] is False and second_stop["replayed"] is True
+        assert good.updater.stop_calls == good.stop_calls == good.shutdown_calls == 1
+        assert replay["stopped"] is True
+    asyncio.run(lifecycle())
     conn.close()

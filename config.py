@@ -3,10 +3,12 @@ import base64
 import binascii
 import ipaddress
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from pathlib import Path
 from dotenv import load_dotenv
+from private_db_paths import ensure_db_parent
 
 # Base Directory & Environment Loading
 BASE_DIR = Path(__file__).resolve().parent
@@ -37,6 +39,33 @@ REPRESENTATIVES = {}
 DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "data" / "agent_bot.db"))
 BACKUP_DIR = os.getenv("BACKUP_DIR", str(BASE_DIR / "backups"))
 
+# Inventory staging uses the same dynamic DB-over-ENV precedence as v5.2 UI.
+INVENTORY_STAGING_RETENTION_KEY = "inventory_staging_retention_seconds"
+MAX_INVENTORY_STAGING_RETENTION = 2**63 - 1
+
+
+def parse_inventory_staging_retention(value):
+    raw = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,19}", raw) or int(raw) > MAX_INVENTORY_STAGING_RETENTION:
+        raise ValueError("Inventory staging retention requires integer seconds from 0 to 9223372036854775807")
+    return int(raw)
+
+
+def inventory_staging_retention_seconds(conn):
+    """Resolve the policy against the exact database being pruned or archived."""
+    from database import get_setting
+
+    raw = None
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_settings'").fetchone():
+        raw = get_setting(INVENTORY_STAGING_RETENTION_KEY, conn=conn)
+    if raw is None or raw == "inherit":
+        raw = os.getenv(INVENTORY_STAGING_RETENTION_KEY.upper())
+    try:
+        return parse_inventory_staging_retention(raw)
+    except ValueError:
+        return None
+
+
 # Public subscription URL configuration. No live-domain fallback is embedded in code.
 SUB_DOMAIN = os.getenv("SUB_DOMAIN", "").strip()
 def _read_subscription_port():
@@ -48,10 +77,7 @@ def _read_subscription_port():
 SUB_PORT = _read_subscription_port()
 SUB_PATH = os.getenv("SUB_PATH", "sub").strip("/")
 
-# Ensure local directories exist
-db_parent = os.path.dirname(DB_PATH)
-if db_parent:
-    os.makedirs(db_parent, exist_ok=True)
+ensure_db_parent(DB_PATH)
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
 
@@ -115,7 +141,8 @@ def _read_v52_flag(environ, name: str, default: bool = False) -> bool:
 
 
 def _validate_v52_host(host: str) -> None:
-    if not isinstance(host, str) or not host or host.strip() != host:
+    if (not isinstance(host, str) or not host or host.strip() != host
+            or any(unicodedata.category(ch).startswith("C") for ch in host)):
         raise ValueError("host is invalid")
     try:
         ipaddress.ip_address(host)
@@ -236,3 +263,80 @@ def read_v52_settings(environ=None) -> V52Settings:
         # a bearer-token subscription endpoint.
         sub_gateway_enabled=gateway_rollout and public_url is not None,
     )
+
+
+# Performance settings are validated centrally at process startup.
+PERFORMANCE_SETTINGS = {
+    "INVENTORY_STAGING_BATCH_SIZE": (200, 1, 1000),
+    "INVENTORY_STAGING_CLEANUP_INTERVAL_SECONDS": (300, 1, 86400),
+    "INVENTORY_STAGING_PREVIEW_TTL_SECONDS": (900, 1, 3600),
+    "BOT_REGISTRY_RECONCILE_SECONDS": (5, 1, 86400),
+    "SUB_GATEWAY_PANEL_TIMEOUT_SECONDS": (5.0, 0.001, 30),
+    "PANEL_HTTP_TIMEOUT_SECONDS": (10.0, 0.001, 30),
+    "SUB_GATEWAY_READ_CONCURRENCY": (8, 1, 32),
+    "SUB_GATEWAY_CACHE_TTL_SECONDS": (30, 0, 30),
+    "SUB_GATEWAY_CACHE_MAX_ENTRIES": (4096, 1, 65536),
+    "SUB_GATEWAY_MAINTENANCE_INTERVAL_SECONDS": (60, 1, 86400),
+    "SUB_GATEWAY_RATE_WINDOW_SECONDS": (60, 1, 86400),
+    "SUB_GATEWAY_RATE_PAIR_LIMIT": (60, 1, 65536),
+    "SUB_GATEWAY_RATE_IP_LIMIT": (60, 1, 65536),
+    "SUB_GATEWAY_RATE_PROFILE_LIMIT": (60, 1, 65536),
+    "SUB_GATEWAY_RATE_MAX_KEYS": (4096, 1, 65536),
+    "PRIVATE_FORM_TTL_SECONDS": (60, 1, 86400),
+    "FSM_TTL_SECONDS": (900, 1, 86400),
+    "ACTION_CONFIRMATION_TTL_SECONDS": (300, 1, 3600),
+    "WORKER_OPERATIONAL_REPORT_INTERVAL_SECONDS": (60, 1, 86400),
+    "WORKER_RECEIPT_NOTICE_INTERVAL_SECONDS": (30, 1, 86400),
+    "WORKER_BACKUP_DELIVERY_INTERVAL_SECONDS": (30, 1, 86400),
+    "WORKER_ROTATION_INTERVAL_SECONDS": (5, 1, 86400),
+    "WORKER_FULFILLMENT_INTERVAL_SECONDS": (5, 1, 86400),
+    "WORKER_ORDER_NOTICE_INTERVAL_SECONDS": (5, 1, 86400),
+    "BACKUP_ARCHIVE_KEEP": (30, 1, 65536),
+    "RECEIPT_FILE_MAX_BYTES": (20971520, 1, 20971520),
+    "RECEIPT_FILE_DOWNLOAD_TIMEOUT_SECONDS": (8.0, 0.001, 60),
+    "RECEIPT_FILE_MATCH_LIMIT": (5, 1, 5),
+}
+
+
+def read_performance_settings(environ=None):
+    import math
+
+    env = os.environ if environ is None else environ
+    result = {}
+    for name, (default, lower, upper) in PERFORMANCE_SETTINGS.items():
+        raw = env.get(name)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            result[name] = default
+            continue
+        try:
+            if isinstance(raw, bool):
+                raise ValueError()
+            if isinstance(default, int):
+                if not re.fullmatch(r"[0-9]{1,10}", str(raw).strip()):
+                    raise ValueError()
+                value = int(raw)
+            else:
+                value = float(raw)
+            if not math.isfinite(value) or not lower <= value <= upper:
+                raise ValueError()
+        except (ValueError, TypeError, OverflowError):
+            raise ValueError(f"{name} is outside its supported range") from None
+        result[name] = value
+    return result
+
+
+globals().update(read_performance_settings())
+
+
+def gateway_listener():
+    import warnings
+
+    env = dict(os.environ)
+    legacy = env.get("SUB_BIND_HOST")
+    if legacy:
+        warnings.warn("SUB_BIND_HOST is deprecated. Use SUB_GATEWAY_BIND; SUB_PORT is the public link port.",
+                      FutureWarning, stacklevel=2)
+        if "SUB_GATEWAY_BIND" not in env:
+            host = f"[{legacy}]" if ":" in legacy else legacy
+            env["SUB_GATEWAY_BIND"] = f"{host}:{SUB_PORT}"
+    return read_v52_settings(env)

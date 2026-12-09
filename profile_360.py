@@ -94,14 +94,14 @@ _CALLBACK_BYTES_LIMIT = 64
 def escape_markdown(value: Any) -> str:
     """Escape untrusted dynamic text before interpolation into legacy Markdown."""
     text = str(value if value is not None else "")
-    for token in ("_", "*", "`", "["):
+    for token in ("\\", "_", "*", "`", "["):
         text = text.replace(token, "\\" + token)
     return text
 
 
 def escape_markdown_code(value: Any) -> str:
     """Escape a value that will be rendered inside a code span."""
-    return str(value if value is not None else "").replace("`", "'")
+    return str(value if value is not None else "").replace("\\", "\\\\").replace("`", "\\`")
 
 
 # --------------------------------------------------------------------------
@@ -164,7 +164,7 @@ def back_row(origin: str, ref: str) -> list:
                                      callback_data=f"v52:ticket:{ref}")]
     if origin == "abuse" and ref:
         return [InlineKeyboardButton("🔙 بازگشت به گزارش تخلف",
-                                     callback_data=f"v52:ticket:{ref}")]
+                                     callback_data=f"v52:abuse:view:{ref}")]
     if origin == "reg" and ref:
         return [InlineKeyboardButton("🔙 بازگشت به صف تایید عضویت",
                                      callback_data="admin:pending_reg")]
@@ -272,7 +272,7 @@ def _count(query: str, params: tuple) -> int:
         return 0
 
 
-def _collect_counts(user_id: int, rep_row: Mapping[str, Any] | None) -> dict:
+def _collect_counts(user_id: int, rep_row: Mapping[str, Any] | None, *, include_abuse=False) -> dict:
     """Every drill-down counter, resolved in one place so the page cannot drift."""
     services = _count(
         "SELECT COUNT(*) FROM accounts WHERE owner_tg_id=? AND deleted_at IS NULL",
@@ -283,7 +283,7 @@ def _collect_counts(user_id: int, rep_row: Mapping[str, Any] | None) -> dict:
         "AND ticket_type<>'abuse_report'", (user_id,))
     abuse = _count(
         "SELECT COUNT(*) FROM support_tickets WHERE sender_tg_id=? "
-        "AND ticket_type='abuse_report'", (user_id,))
+        "AND ticket_type='abuse_report'", (user_id,)) if include_abuse else 0
     invited = _count(
         "SELECT COUNT(*) FROM bot_users WHERE referred_by_user_id=?", (user_id,))
     sub_reps = 0
@@ -398,7 +398,7 @@ def build_profile_page(
     is_blocked = int(u_info.get("is_blocked") or 0) == 1
     lifetime = database.get_profile_lifetime_totals(
         user_id, rep_row.get("id") if rep_row else None)
-    counts = _collect_counts(user_id, rep_row)
+    counts = _collect_counts(user_id, rep_row, include_abuse=allow_management and viewer_rep_id is None)
     # The scoped control set belongs to the *viewer*, so it is resolved once here and
     # reused by both the body and the keyboard: the section is only announced when
     # the representative looking at this card really is upstream of this person.
@@ -468,9 +468,10 @@ def build_profile_page(
     rows.append([InlineKeyboardButton(
         f"🎫 تیکت‌های کاربر ({counts['tickets']})",
         callback_data=profile_callback("tickets", user_id, origin, ref))])
-    rows.append([InlineKeyboardButton(
-        f"🚨 گزارش‌های تخلف ({counts['abuse']})",
-        callback_data=profile_callback("abuse", user_id, origin, ref))])
+    if allow_management and viewer_rep_id is None:
+        rows.append([InlineKeyboardButton(
+            f"🚨 گزارش‌های تخلف ({counts['abuse']})",
+            callback_data=profile_callback("abuse", user_id, origin, ref))])
     rows.append([InlineKeyboardButton(
         "🧾 سوابق واریزی‌ها و تراکنش‌ها",
         callback_data=profile_callback("tx", user_id, origin, ref))])
@@ -633,12 +634,15 @@ def _tickets_page(user_id: int, origin: str, ref: str, *, abuse: bool = False):
 def _transactions_page(user_id: int, origin: str, ref: str, rep_row=None):
     rows_raw = []
     try:
+        from telegram_identity import family, placeholders
+
         with database.get_db() as conn:
+            users = family(conn, user_id)
             rows_raw = conn.execute(
                 "SELECT transaction_type, amount, description, created_at "
-                "FROM financial_ledger WHERE (user_id=? OR (? > 0 AND rep_id=?)) "
+                f"FROM financial_ledger WHERE (user_id IN ({placeholders(users)}) OR (? > 0 AND rep_id=?)) "
                 "ORDER BY id DESC LIMIT 10",
-                (int(user_id), int(rep_row["id"]) if rep_row else 0,
+                (*users, int(rep_row["id"]) if rep_row else 0,
                  int(rep_row["id"]) if rep_row else 0),
             ).fetchall()
     except Exception:
@@ -986,37 +990,7 @@ async def _apply_scoped_tier(update, context, user_id: int, tier_code: str,
     cannot go through it; the tier code is validated against ``tier_policies`` here
     instead, because the picker is not the only way to reach this section.
     """
-    query = update.callback_query
-    rep_row = _rep_row_for(user_id)
-    if not rep_row:
-        await query.answer(
-            "⚠️ این شخص هنوز نماینده نیست؛ ابتدا او را به زیرنمایندگی ارتقاء دهید.",
-            show_alert=True)
-        return True
-    try:
-        with database.get_db() as conn:
-            policy = conn.execute(
-                "SELECT 1 FROM tier_policies WHERE actor_type='rep' AND tier_code=?",
-                (str(tier_code),),
-            ).fetchone()
-            if policy is None:
-                await query.answer("⚠️ این سطح تعرفه برای نمایندگان تعریف نشده است.",
-                                   show_alert=True)
-                return True
-            conn.execute("UPDATE representatives SET tier=? WHERE id=?",
-                         (str(tier_code), int(rep_row["id"])))
-            conn.commit()
-    except Exception:
-        logger.exception("Scoped tier change failed for %s", user_id)
-        await query.answer("❌ تغییر سطح ناموفق بود.", show_alert=True)
-        return True
-    title = _tier_title("rep", str(tier_code))
-    await query.answer(f"✅ سطح زیرنماینده به «{title}» تغییر یافت.", show_alert=True)
-    text, rows = build_profile_page(user_id, origin=origin, ref=ref,
-                                    allow_management=False, viewer_rep_id=viewer_rep_id)
-    await message_edit.render_page(
-        query, text=text, parse_mode=ParseMode.MARKDOWN,
-        reply_markup=InlineKeyboardMarkup(rows))
+    await update.callback_query.answer("تغییر سطح نماینده فقط با تأیید خصوصی مدیر کل مجاز است.", show_alert=True)
     return True
 
 
@@ -1164,6 +1138,9 @@ async def handle_profile_callback(update, context, *, role: str, rep) -> bool:
 
     base_role, base_rep = admin_panel._base_role_of(user, update.effective_chat, None)
     is_root = base_role == "super_admin"
+    if not is_root and (section == "abuse" or origin == "abuse"):
+        await query.answer("⛔️ گزارش تخلف فقط در اختیار مدیریت کل است.", show_alert=True)
+        return True
     if not is_root and not _rep_may_open(user_id, base_rep):
         await query.answer("⛔️ دسترسی به این پروفایل مجاز نیست.", show_alert=True)
         return True
@@ -1347,6 +1324,16 @@ async def _begin_note_input(update, context, user_id: int, origin: str, ref: str
 async def _apply_tier(update, context, user_id: int, tier_code: str, origin: str, ref: str) -> bool:
     query = update.callback_query
     rep_row = _rep_row_for(user_id)
+    if rep_row:
+        import tier_assignment
+        ctx = {"actor_tg_id":update.effective_user.id,"bot_id":context.bot.id,
+               "chat_type":update.effective_chat.type,"chat_id":update.effective_chat.id}
+        try:
+            page=tier_assignment.preview(ctx,int(rep_row['id']),tier_code)
+            await message_edit.render_page(query,text=page.text,parse_mode='HTML',reply_markup=page.reply_markup)
+        except (ValueError,PermissionError) as exc:
+            await query.answer(str(exc),show_alert=True)
+        return True
     try:
         with database.get_db() as conn:
             if rep_row:

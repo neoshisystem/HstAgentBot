@@ -130,9 +130,16 @@ def _ensure_default_panel(conn: sqlite3.Connection, panel_spec: Any, now: int) -
 
 
 def _map_reserved_packages(conn: sqlite3.Connection, default_panel_id: int) -> int:
+    mismatched = conn.execute(
+        "SELECT r.id FROM reserved_packages r LEFT JOIN accounts a ON a.id=r.account_id "
+        "WHERE r.account_id IS NOT NULL AND r.panel_id IS NOT NULL "
+        "AND a.panel_id IS NOT r.panel_id LIMIT 1"
+    ).fetchone()
+    if mismatched:
+        raise BootstrapError(f"reserved_packages row {mismatched[0]} points at an account on another panel")
     rows = conn.execute(
         "SELECT id,account_code,email,panel_id,account_id "
-        "FROM reserved_packages ORDER BY id"
+        "FROM reserved_packages WHERE account_id IS NULL OR panel_id IS NULL ORDER BY id"
     ).fetchall()
     mapped = 0
     for reservation in rows:
@@ -141,6 +148,13 @@ def _map_reserved_packages(conn: sqlite3.Connection, default_panel_id: int) -> i
             if reservation["panel_id"] is not None
             else default_panel_id
         )
+        if reservation["account_id"] is not None and reservation["panel_id"] is None:
+            bound = conn.execute(
+                "SELECT panel_id FROM accounts WHERE id=?", (reservation["account_id"],)
+            ).fetchone()
+            if bound is None or bound[0] is None:
+                raise BootstrapError(f"reserved_packages row {reservation['id']} has no bound account panel")
+            target_panel_id = int(bound[0])
         candidates = conn.execute(
             "SELECT id,account_code,email FROM accounts "
             "WHERE panel_id=? AND (account_code=? OR email=? COLLATE NOCASE) "
@@ -180,6 +194,24 @@ def _map_reserved_packages(conn: sqlite3.Connection, default_panel_id: int) -> i
     return mapped
 
 
+def seed_default_panel_offers(conn, panel_id):
+    """Supply initial offers once, preserving explicit policies and removals on retry."""
+    marker = conn.execute(
+        "INSERT INTO system_settings(key,value) VALUES('v52.seed.initial_panel_offers','1') "
+        "ON CONFLICT(key) DO NOTHING"
+    )
+    if not marker.rowcount or conn.execute(
+        "SELECT 1 FROM system_settings WHERE key='v52.bootstrap.financial_admission'"
+    ).fetchone():
+        return 0
+    return conn.execute(
+        "INSERT INTO plan_panels(plan_code,panel_id,allowed) "
+        "SELECT p.plan_code,?,1 FROM pricing_plans p "
+        "WHERE NOT EXISTS (SELECT 1 FROM plan_panels b WHERE b.plan_code=p.plan_code) "
+        "ON CONFLICT DO NOTHING", (panel_id,)
+    ).rowcount
+
+
 def bootstrap_legacy_panel(conn, panel_spec, now):
     """Map only legacy, unscoped data to one validated default panel.
 
@@ -196,17 +228,28 @@ def bootstrap_legacy_panel(conn, panel_spec, now):
             "WHERE panel_id IS NULL",
             (panel_id,),
         )
-        conn.execute(
-            "INSERT INTO plan_panels(plan_code,panel_id,allowed) "
-            "SELECT plan_code,?,1 FROM pricing_plans WHERE 1 "
-            "ON CONFLICT DO NOTHING",
-            (panel_id,),
-        )
+        seed_default_panel_offers(conn, panel_id)
         mapped_reservations = _map_reserved_packages(conn, panel_id)
         return {
             "panel_id": panel_id,
             "mapped_reservations": mapped_reservations,
         }
+
+
+def bootstrap_installation_panel(conn, now):
+    """Use the configured default panel or create the maintenance panel on first install."""
+    with _atomic(conn):
+        panel = conn.execute(
+            "SELECT id,panel_code,name,panel_type,lifecycle FROM panels WHERE is_default=1"
+        ).fetchone()
+        if panel is None:
+            if conn.execute("SELECT 1 FROM panels LIMIT 1").fetchone():
+                raise BootstrapError("select a default panel before mapping legacy accounts")
+            panel = {
+                "panel_code": "default-panel", "name": "پنل اصلی (نیازمند تنظیم اتصال)",
+                "panel_type": "3x-ui", "lifecycle": "maintenance",
+            }
+        return bootstrap_legacy_panel(conn, dict(panel), now)
 
 
 def _insert_opening_anchor(
@@ -316,18 +359,23 @@ def bootstrap_financial_edges(conn, cutoff_id, now):
             ).fetchall()
             if len(existing) > 1:
                 raise BootstrapError(f"representative {rep_id} has multiple existing financial edges")
+            parent_key = "root"
             if existing:
                 edge = existing[0]
-                if (
-                    edge["parent_key"] != "root"
-                    or edge["billing_mode"] != billing_mode
-                    or int(edge["debt_toman"]) != balance
-                    or int(edge["credit_limit_toman"]) != int(rep["credit_limit_toman"] or 0)
-                    or int(edge["active"]) != active
-                ):
-                    raise BootstrapError(
-                        f"representative {rep_id} has an incompatible pre-existing edge"
-                    )
+                if (edge["parent_key"] != "root"
+                        or int(edge["credit_limit_toman"]) != int(rep["credit_limit_toman"] or 0)):
+                    # Native child edges own their credit limits. Accept an empty child only
+                    # when its existing parent agrees with the tree (including the virtual root).
+                    parent = conn.execute(
+                        "SELECT p.id,p.rep_code FROM representatives c JOIN representatives p "
+                        "ON p.id=c.parent_rep_id WHERE c.id=?", (rep_id,),
+                    ).fetchone()
+                    if balance or parent is None:
+                        raise BootstrapError(f"representative {rep_id} has an incompatible pre-existing edge")
+                    parent_key = "root" if parent[1] == "root_admin_rep" else f"rep:{parent[0]}"
+                if (edge["parent_key"] != parent_key or edge["billing_mode"] != billing_mode
+                        or int(edge["debt_toman"]) != balance or int(edge["active"]) != active):
+                    raise BootstrapError(f"representative {rep_id} has an incompatible pre-existing edge")
                 edge_id = int(edge["id"])
             else:
                 cursor = conn.execute(
@@ -355,7 +403,7 @@ def bootstrap_financial_edges(conn, cutoff_id, now):
                 description=f"opening_anchor cutoff={cutoff_id} edge={edge_id}",
                 actor_id=root_actor_id,
                 business_key=f"v52:opening:{cutoff_id}:edge:{edge_id}",
-                merchant_key="root",
+                merchant_key=parent_key,
                 ledger_scope="edge",
                 edge_id=edge_id,
             )
@@ -435,3 +483,102 @@ def bootstrap_financial_edges(conn, cutoff_id, now):
             "edge_count": edge_count,
             "anchor_count": anchor_count,
         }
+
+
+def _require_drained_finances(conn, now):
+    open_intents = "status IN ('pending','processing','needs_reconciliation','unknown')"
+    checks = {
+        "user_action_intents": open_intents,
+        "rep_action_intents": open_intents,
+        "rep_renewal_intents": open_intents,
+        "account_renewal_confirmations": open_intents,
+        "payment_receipts": "order_id IS NULL AND status='pending'",
+        "operation_locks": "expires_at > ? OR lock_key LIKE 'reservation-activation:%'",
+    }
+    for table, condition in checks.items():
+        params = (now,) if table == "operation_locks" else ()
+        if conn.execute(f"SELECT 1 FROM {table} WHERE {condition} LIMIT 1", params).fetchone():
+            raise BootstrapError(f"financial cutover blocked by unresolved {table}")
+
+
+def _verified_cutoff(conn):
+    row = conn.execute("SELECT value FROM system_settings WHERE key=?", (_CUTOFF_SETTING,)).fetchone()
+    if row is None:
+        raise BootstrapError("missing financial cutoff; complete the offline installation")
+    try:
+        marker = json.loads(row[0])
+        cutoff = marker["cutoff_id"]
+        if not _CUTOFF_RE.fullmatch(cutoff):
+            raise ValueError
+        counts = (marker["anchor_count"], marker["edge_count"])
+        if any(type(n) is not int or n < 0 for n in counts):
+            raise ValueError
+    except (KeyError, ValueError, TypeError) as exc:
+        raise BootstrapError("invalid financial cutoff marker") from exc
+    count = edges = 0
+    for key, scope, edge, user, merchant, amount, after in conn.execute(
+        "SELECT business_key,ledger_scope,edge_id,user_id,merchant_key,amount,balance_after "
+        "FROM financial_ledger WHERE transaction_type='opening_anchor'"
+    ):
+        if scope == "edge" and edge is not None and user is None:
+            source = f"edge:{edge}"
+            edges += 1
+        elif scope == "wallet" and user is not None and edge is None:
+            source = f"wallet:{merchant}:{user}"
+        else:
+            raise BootstrapError("invalid opening anchor source")
+        if key != f"v52:opening:{cutoff}:{source}" or amount != abs(after):
+            raise BootstrapError("financial cutoff opening anchor does not match its source")
+        count += 1
+    if counts != (count, edges):
+        raise BootstrapError("financial cutoff opening anchor counts do not match")
+    from report_service import reconcile_balances
+    report = reconcile_balances(conn=conn)
+    if report["alerts"]:
+        first = report["alerts"][0]
+        raise BootstrapError(f"financial reconciliation failed for {first['source_key']}: {first['state']}")
+    return cutoff
+
+
+_ADMISSION = "v52.bootstrap.financial_admission"
+
+
+def require_financial_activation(conn):
+    """Check the same ledger snapshot used to admit the installation before starting a runtime."""
+    with _atomic(conn):
+        cutoff = _verified_cutoff(conn)
+        admission = conn.execute("SELECT value FROM system_settings WHERE key=?", (_ADMISSION,)).fetchone()
+        if admission is None or admission[0] != cutoff:
+            raise BootstrapError("financial cutoff requires verified installation before activation")
+
+
+def prepare_financial_activation(conn, *, offline_cutover, now):
+    """Called inside installation's transaction, before enabling the UI."""
+    if not conn.in_transaction:
+        raise BootstrapError("financial activation requires the installation transaction")
+    recorded = conn.execute("SELECT 1 FROM system_settings WHERE key=?", (_CUTOFF_SETTING,)).fetchone()
+    admitted = conn.execute("SELECT value FROM system_settings WHERE key=?", (_ADMISSION,)).fetchone()
+    if recorded is None:
+        if admitted is not None:
+            raise BootstrapError("financial admission exists without its cutoff marker")
+        if not offline_cutover and conn.execute(
+            "SELECT 1 FROM financial_ledger UNION ALL SELECT 1 FROM user_wallets WHERE balance_toman<>0 "
+            "UNION ALL SELECT 1 FROM merchant_wallets WHERE balance_toman<>0 "
+            "UNION ALL SELECT 1 FROM representatives WHERE balance_toman<>0 LIMIT 1"
+        ).fetchone():
+            raise BootstrapError("existing finances require the offline installation cutover")
+        if conn.execute(
+            "SELECT 1 FROM financial_ledger WHERE ledger_scope<>'legacy' UNION ALL "
+            "SELECT 1 FROM payment_orders WHERE status NOT IN ('completed','cancelled','expired','closed_refunded') "
+            "UNION ALL SELECT 1 FROM financial_holds WHERE state='active' LIMIT 1"
+        ).fetchone():
+            raise BootstrapError("unmarked v5.2 financial activity requires reconciliation before cutover")
+        _require_drained_finances(conn, now)
+        bootstrap_financial_edges(conn, "installation-v52", now)
+    cutoff = _verified_cutoff(conn)
+    if admitted is None:
+        if recorded is not None:
+            _require_drained_finances(conn, now)
+        conn.execute("INSERT INTO system_settings(key,value) VALUES(?,?)", (_ADMISSION, cutoff))
+    elif admitted[0] != cutoff:
+        raise BootstrapError("financial admission conflicts with the registered cutoff")

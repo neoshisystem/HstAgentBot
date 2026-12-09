@@ -10,7 +10,7 @@ import json
 import time
 from typing import Any, Iterable, Mapping
 
-from crypto_store import encrypt_secret
+from crypto_store import encrypt_secret, decrypt_secret
 
 _COLUMNS_LABEL = "hstagent/columns/v1"
 _DELIVERY_TYPES = frozenset({"auto_inventory", "file_document", "manual_fulfill"})
@@ -33,6 +33,38 @@ class GoodsReturnError(GoodsError):
     """Raised when an item cannot be marked as a defective return."""
 
 
+def product_sales(product_id, *, page=1, page_size=10, conn=None):
+    """Completed orders (all delivery types) plus explicit unlinked legacy sales."""
+    product_id = _integer(product_id, "product_id", minimum=1)
+    page = max(1, int(page))
+    page_size = max(1, min(int(page_size), 50))
+    from report_service import read_snapshot
+    with _database_connection(conn) as db, read_snapshot(db):
+        product = db.execute("SELECT id,title FROM digital_products WHERE id=?", (product_id,)).fetchone()
+        if product is None:
+            raise GoodsValidationError("محصول موردنظر یافت نشد.")
+        sales_sql = (
+            "WITH sales AS (SELECT o.order_id, o.merchant_key, "
+            "CASE WHEN json_valid(q.spec_json) THEN COALESCE(json_extract(q.spec_json,'$.spec.payer_tg_id'),"
+            "json_extract(q.spec_json,'$.payer_tg_id'),o.actor_tg_id) ELSE o.actor_tg_id END AS sold_to_tg_id,"
+            "COALESCE(i.sold_at,o.created_at) AS sold_at,o.amount_toman "
+            "FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
+            "LEFT JOIN digital_inventory i ON i.order_id=o.order_id AND i.product_id=q.product_id "
+            "WHERE q.product_id=? AND o.purpose='digital_product_buy' AND o.status='completed' "
+            "UNION ALL SELECT NULL,NULL,sold_to_tg_id,sold_at,NULL FROM digital_inventory "
+            "WHERE product_id=? AND status='sold' AND sold_to_tg_id IS NOT NULL "
+            "AND sold_at IS NOT NULL AND order_id IS NULL) "
+        )
+        params = (product_id, product_id)
+        total = int(db.execute(sales_sql + "SELECT COUNT(*) FROM sales", params).fetchone()[0])
+        pages = max(1, (total + page_size-1) // page_size)
+        page = min(page, pages)
+        rows = db.execute(sales_sql + "SELECT * FROM sales ORDER BY sold_at DESC,COALESCE(order_id,'') DESC,"
+                          "sold_to_tg_id LIMIT ? OFFSET ?", (*params,page_size,(page-1)*page_size)).fetchall()
+        return {"product":dict(product), "sales":[dict(row) for row in rows],
+                "total":total,"page":page,"total_pages":pages}
+
+
 @contextmanager
 def _database_connection(conn=None):
     """Use an injected connection or the application's configured SQLite DB."""
@@ -44,20 +76,7 @@ def _database_connection(conn=None):
         yield managed
 
 
-@contextmanager
-def _atomic(conn):
-    """Use BEGIN IMMEDIATE when this service owns the transaction."""
-    owns_transaction = not conn.in_transaction
-    if owns_transaction:
-        conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield conn
-        if owns_transaction:
-            conn.commit()
-    except Exception:
-        if owns_transaction and conn.in_transaction:
-            conn.rollback()
-        raise
+from operation_service import _atomic
 
 
 def _timestamp(value=None) -> int:
@@ -134,6 +153,10 @@ def save_product(
 
     with _database_connection(conn) as db, _atomic(db):
         _assert_category_chain(db, category_id)
+        if delivery_type == "file_document":
+            if not file_telegram_id or not file_bot_id or db.execute(
+                    "SELECT 1 FROM bot_registry WHERE bot_id=? AND status='active'",(file_bot_id,)).fetchone() is None:
+                raise GoodsValidationError("file product requires a valid issuing bot and file reference")
         values = (
             code, category_id, title, description, delivery_type, rep_price,
             user_price, file_telegram_id, file_bot_id, threshold, is_active, sort_order,
@@ -170,6 +193,38 @@ def save_product(
         return dict(row)
 
 
+class InventoryImportResult(list):
+    @property
+    def inserted_count(self):
+        return len(self)
+
+
+def reclaim_expired_stock(db, now=None):
+    timestamp = _timestamp(now)
+    db.execute("""
+        UPDATE digital_inventory SET status='available',order_id=NULL,sold_to_tg_id=NULL,reservation_until=NULL
+        WHERE status='reserved' AND exposed_at IS NULL AND reservation_until<=?
+        AND EXISTS(SELECT 1 FROM payment_orders o WHERE o.order_id=digital_inventory.order_id
+                   AND (o.status IN ('expired','cancelled','closed_refunded')
+                        OR (o.status='awaiting_payment' AND o.expires_at<=?)))
+    """, (timestamp,timestamp))
+
+
+def _inventory_digest(secret):
+    import hmac
+    from crypto_store import load_master_key
+    return hmac.digest(load_master_key(), b"goods-inventory-v1\0"+secret.encode("utf-8"),"sha256")
+
+
+def _ensure_inventory_identity(db):
+    db.execute("CREATE TABLE IF NOT EXISTS digital_inventory_identity ("
+               "digest BLOB PRIMARY KEY,inventory_id INTEGER NOT NULL UNIQUE REFERENCES digital_inventory(id))")
+    for row in db.execute("SELECT id,secret_cipher FROM digital_inventory WHERE id NOT IN "
+                          "(SELECT inventory_id FROM digital_inventory_identity) ORDER BY id"):
+        digest = _inventory_digest(decrypt_secret(row["secret_cipher"],_COLUMNS_LABEL))
+        db.execute("INSERT OR IGNORE INTO digital_inventory_identity(digest,inventory_id) VALUES(?,?)",(digest,row["id"]))
+
+
 def import_inventory(
     product_id: int,
     items: Iterable[str | Mapping[str, Any]],
@@ -183,7 +238,7 @@ def import_inventory(
     timestamp = _timestamp(now)
     if isinstance(items, (str, bytes, Mapping)):
         items = [items]
-    prepared: list[tuple[str, str]] = []
+    prepared = []
     for item in items:
         if isinstance(item, Mapping):
             secret = item.get("secret", item.get("payload"))
@@ -193,7 +248,7 @@ def import_inventory(
             item_notes = str(notes or "")
         if not isinstance(secret, str) or not secret.strip():
             raise GoodsValidationError("each inventory item must contain a non-empty text secret")
-        prepared.append((encrypt_secret(secret, _COLUMNS_LABEL), item_notes))
+        prepared.append((encrypt_secret(secret, _COLUMNS_LABEL), item_notes, _inventory_digest(secret)))
     if not prepared:
         return []
 
@@ -206,8 +261,13 @@ def import_inventory(
             raise GoodsValidationError("active product does not exist")
         if product["delivery_type"] != "auto_inventory":
             raise GoodsValidationError("inventory secrets require auto_inventory delivery")
-        inserted: list[int] = []
-        for cipher, item_notes in prepared:
+        _ensure_inventory_identity(db)
+        inserted = InventoryImportResult()
+        inserted.duplicate_count = 0
+        for cipher, item_notes, digest in prepared:
+            if db.execute("SELECT 1 FROM digital_inventory_identity WHERE digest=?", (digest,)).fetchone():
+                inserted.duplicate_count += 1
+                continue
             cursor = db.execute(
                 """
                 INSERT INTO digital_inventory(
@@ -217,6 +277,7 @@ def import_inventory(
                 (product_id, cipher, item_notes, timestamp),
             )
             inserted.append(int(cursor.lastrowid))
+            db.execute("INSERT INTO digital_inventory_identity(digest,inventory_id) VALUES(?,?)",(digest,cursor.lastrowid))
         return inserted
 
 
@@ -341,24 +402,34 @@ def reserve_inventory(
     with _database_connection(conn) as db, _atomic(db):
         order = db.execute(
             """
-            SELECT o.actor_tg_id,o.purpose,o.status,q.product_id
+            SELECT o.actor_tg_id,o.purpose,o.status,o.expires_at,q.product_id
             FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id
             WHERE o.order_id=?
             """,
             (order_id,),
         ).fetchone()
+        prior = db.execute("SELECT id,status,reservation_until FROM digital_inventory WHERE product_id=? AND order_id=?",
+                           (product_id,order_id)).fetchone()
+        if (order is not None and order["product_id"] == product_id and prior is not None
+                and prior["status"] == "sold" and order["status"] in {"accepted","completed"}):
+            return {"inventory_id":prior["id"],"order_id":order_id,"reservation_until":None,"replayed":True}
+        if prior is not None and prior["status"] == "defective":
+            raise InventoryUnavailable("assigned inventory is defective")
         if (
             order is None
             or order["purpose"] != "digital_product_buy"
             or order["product_id"] != product_id
-            or order["status"] not in {"accepted", "completed"}
+            or order["status"] not in {"awaiting_payment", "pending_review", "accepted"}
         ):
-            raise GoodsValidationError("order is not an accepted purchase for this product")
+            raise GoodsValidationError("order cannot reserve this product")
+        if order["status"]=="awaiting_payment" and order["expires_at"]<=timestamp:
+            raise GoodsValidationError("unpaid order has expired")
         product = db.execute(
             "SELECT delivery_type,is_active FROM digital_products WHERE id=?",
             (product_id,),
         ).fetchone()
-        if product is None or not product["is_active"] or product["delivery_type"] != "auto_inventory":
+        if (product is None or product["delivery_type"] != "auto_inventory"
+                or (not product["is_active"] and order["status"] == "awaiting_payment")):
             raise GoodsValidationError("product does not support automatic inventory")
         db.execute(
             """
@@ -367,8 +438,11 @@ def reserve_inventory(
             WHERE product_id=? AND status='reserved'
               AND reservation_until IS NOT NULL AND reservation_until<=?
               AND exposed_at IS NULL
+              AND EXISTS(SELECT 1 FROM payment_orders o WHERE o.order_id=digital_inventory.order_id
+                         AND (o.status IN ('expired','cancelled','closed_refunded')
+                              OR (o.status='awaiting_payment' AND o.expires_at<=?)))
             """,
-            (product_id, timestamp),
+            (product_id, timestamp, timestamp),
         )
         existing = db.execute(
             """
@@ -381,7 +455,7 @@ def reserve_inventory(
             return {
                 "inventory_id": int(existing["id"]),
                 "order_id": order_id,
-                "reservation_until": int(existing["reservation_until"]),
+                "reservation_until": existing["reservation_until"],
                 "replayed": True,
             }
         item = db.execute(
@@ -438,6 +512,8 @@ def release_inventory(
             UPDATE digital_inventory
             SET status='available',order_id=NULL,sold_to_tg_id=NULL,reservation_until=NULL
             WHERE order_id=? AND status='reserved' AND exposed_at IS NULL
+              AND EXISTS(SELECT 1 FROM payment_orders o WHERE o.order_id=digital_inventory.order_id
+                         AND o.status IN ('awaiting_payment','expired','cancelled','closed_refunded'))
             """,
             (order_id,),
         )
@@ -477,6 +553,10 @@ def mark_returned(
         )
         if cursor.rowcount != 1:
             raise GoodsReturnError("inventory return lost a concurrent update")
+        db.execute("UPDATE goods_fulfillments SET state='exception',revision=revision+1 WHERE inventory_id=? "
+                   "AND state IN ('ready','awaiting_manual')",(inventory_id,))
+        db.execute("UPDATE delivery_outbox SET state='delivery_blocked' WHERE event_key=? AND purpose='digital_goods' "
+                   "AND state='pending'",(f"digital-order:{row['order_id']}",))
         from crypto_store import encrypt_secret
         audit_cipher = encrypt_secret(
             json.dumps(
@@ -511,7 +591,8 @@ def mark_returned(
 
 def low_stock_events(*, conn=None) -> list[dict[str, Any]]:
     """Return deterministic low-stock events for active auto-inventory products."""
-    with _database_connection(conn) as db:
+    with _database_connection(conn) as db, _atomic(db):
+        reclaim_expired_stock(db)
         rows = db.execute(
             """
             SELECT p.id AS product_id,p.product_code,p.title,

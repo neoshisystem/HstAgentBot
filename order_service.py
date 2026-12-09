@@ -94,20 +94,19 @@ def _validate_account(
     if account_id is None:
         return
     row = conn.execute(
-        "SELECT owner_tg_id,rep_id,seller_key,deleted_at,enable FROM accounts WHERE id=?",
+        "SELECT * FROM accounts WHERE id=?",
         (int(account_id),),
     ).fetchone()
-    if row is None or row[3] is not None or not bool(row[4]):
+    if row is None or row["deleted_at"] is not None or not bool(row["enable"]):
         raise OrderError("quoted account is not active")
-    if row[0] is not None and int(row[0]) != actor_tg_id:
-        grant = conn.execute(
-            "SELECT 1 FROM account_access_grants WHERE account_id=? AND grantee_tg_id=? "
-            "AND revoked_at IS NULL AND access_level IN ('viewer','manager')",
-            (int(account_id), actor_tg_id),
-        ).fetchone()
-        if grant is None:
-            raise OrderError("actor does not have access to the quoted account")
-    if str(row[2] or "root") != merchant_key:
+    import access_service
+    member = conn.execute("SELECT is_blocked,rep_id FROM bot_users WHERE telegram_id=?", (actor_tg_id,)).fetchone()
+    actor = access_service._actor({"actor_tg_id": actor_tg_id,
+                                   "is_blocked": member is None or bool(member["is_blocked"]),
+                                   "rep_id": member["rep_id"] if member else None})
+    if not access_service._authorize_row(conn, actor, row, "renew"):
+        raise OrderError("actor does not have access to the quoted account")
+    if str(row["seller_key"] or "root") != merchant_key:
         raise OrderError("quoted account merchant changed")
 
 
@@ -134,8 +133,16 @@ def _reserve_wallet_holds(
     conn: sqlite3.Connection, *, order_id: str, holds: Mapping[str, int],
     now: int, expires_at: int,
 ) -> list[str]:
+    from financial_service import canonical_source_key
+
+    sources = {}
+    for source, amount in holds.items():
+        key = canonical_source_key(conn, source)
+        if key in sources:
+            raise OrderConflict("quote repeats a wallet family")
+        sources[key] = amount
     inserted: list[str] = []
-    for source_key, amount in sorted(holds.items()):
+    for source_key, amount in sorted(sources.items()):
         available = available_balance(conn, source_key)
         if available is not None and amount > available:
             raise InsufficientFunds(
@@ -186,7 +193,11 @@ def create_order(
     if rail not in _ALLOWED_RAILS:
         raise OrderError("payment rail is not enabled in W08-B01")
 
+    from telegram_identity import current, retired
+
     with _atomic(conn):
+        if retired(conn, actor_tg_id):
+            raise OrderConflict("a retired Telegram identity cannot create an order")
         prior = conn.execute(
             "SELECT order_id,actor_tg_id,bot_id,merchant_key,purpose,payment_rail,"
             "amount_toman,status,received_toman,created_at,expires_at,revision "
@@ -195,7 +206,7 @@ def create_order(
         ).fetchone()
         if prior is not None:
             if (
-                int(prior[1]) != actor_tg_id or int(prior[2]) != bot_id
+                current(conn, prior[1]) != actor_tg_id or int(prior[2]) != bot_id
                 or str(prior[5]) != rail
             ):
                 raise OrderConflict("quote is already bound to a different order request")
@@ -271,9 +282,24 @@ def create_order(
         coupon = _coupon_code(quote.get("spec", {}))
         coupon_result = None
         if coupon is not None:
+            frozen_coupon = quote["spec"].get("coupon")
+            if isinstance(frozen_coupon, Mapping):
+                if frozen_coupon.get("price_after_coupon_toman") != amount:
+                    raise OrderError("coupon snapshot differs from the order amount")
+                gross = frozen_coupon.get("price_before_coupon_toman")
+            else:
+                raise OrderError("برای کوپن قدیمی فاقد مبلغ و صادرکننده، پیش‌فاکتور تازه بگیرید.")
             coupon_result = hold_coupon(
-                conn, order_id=order_id, code=coupon, price_toman=amount, now=now
+                conn, order_id=order_id, code=coupon, price_toman=gross, now=now,
+                snapshot=frozen_coupon,
             )
+
+        from checkout_promotions import reserve_promotions
+        reserve_promotions(conn, quote, order_id)
+
+        if purpose == "digital_product_buy":
+            from digital_checkout import reserve_order_stock
+            reserve_order_stock(conn, quote, order_id, now)
 
         return {
             "order_id": order_id, "quote_id": quote_id, "merchant_key": merchant_key,
@@ -289,7 +315,7 @@ def create_order(
 def release_order_resources(
     conn: sqlite3.Connection, *, order_id: str, now: int,
 ) -> dict:
-    """Release only unpaid-order reservations; caller owns the transaction."""
+    """Release uncaptured reservations after cancellation; caller owns the transaction."""
     holds = conn.execute(
         "UPDATE financial_holds SET state='released' "
         "WHERE order_id=? AND state='active'",
@@ -313,6 +339,13 @@ def release_order_resources(
     if coupon is not None and str(coupon[0]) == "held":
         finalize_coupon(conn, order_id=order_id, success=False)
         coupon_released = True
+    from checkout_promotions import release_promotions
+    release_promotions(conn, order_id)
+    digital = conn.execute("SELECT 1 FROM payment_orders WHERE order_id=? AND purpose='digital_product_buy'",
+                           (order_id,)).fetchone()
+    if digital:
+        from goods_service import release_inventory
+        release_inventory(order_id, conn=conn)
     return {
         "holds_released": int(holds),
         "capacity_released": capacity_released,
@@ -321,7 +354,7 @@ def release_order_resources(
 
 
 def expire_unpaid_orders(
-    conn: sqlite3.Connection, *, now: int,
+    conn: sqlite3.Connection, *, now: int, purpose: str | None = None,
 ) -> dict:
     """Expire awaiting_payment orders only; pending_review orders keep their resources."""
     if isinstance(now, bool) or not isinstance(now, int) or now < 0:
@@ -332,8 +365,8 @@ def expire_unpaid_orders(
         rows = conn.execute(
             "SELECT order_id,status FROM payment_orders "
             "WHERE expires_at<=? AND status IN ('awaiting_payment','pending_review') "
-            "ORDER BY order_id",
-            (now,),
+            "AND (? IS NULL OR purpose=?) ORDER BY order_id",
+            (now, purpose, purpose),
         ).fetchall()
         for row in rows:
             order_id, status = str(row[0]), str(row[1])

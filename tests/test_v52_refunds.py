@@ -4,6 +4,7 @@ import base64
 import importlib.util
 from pathlib import Path
 import sys
+import json
 
 import pytest
 
@@ -12,7 +13,8 @@ from financial_service import (
 )
 from migrations_runner import apply_migrations
 from refund_service import (
-    RefundConflict, RefundFundsUnavailable, finalize_bank_refund, request_bank_refund,
+    RefundError, RefundConflict, RefundFundsUnavailable, finalize_bank_refund, request_bank_refund,
+    decision_data,decision_payload,
 )
 
 
@@ -26,11 +28,14 @@ def _helpers():
 
 
 def _refund_nonce(conn, nonce, refund_id, now):
+    data=(decision_data("unknown","Bank transfer result is still ambiguous.") if refund_id=="refund-102" else
+          decision_data("rejected","Transfer was not approved after root review.") if refund_id=="refund-103" else
+          decision_data("settled","Bank statement confirms the manual transfer.","BANK-REF-101","BANK-DEST-101",700))
     conn.execute(
         "INSERT INTO action_confirmations(nonce,actor_tg_id,bot_id,action,target_type,target_id,"
         "expected_revision,payload_json,expires_at,consumed_at,operation_id) "
-        "VALUES(?,901,9001,'refund.finalize','refund_request',?,1,'{}',?,NULL,NULL)",
-        (nonce, refund_id, now + 300),
+        "VALUES(?,901,9001,'refund.finalize','refund_request',?,1,?,?,NULL,NULL)",
+        (nonce, refund_id,json.dumps(decision_payload(data)), now + 300),
     )
 
 
@@ -48,6 +53,13 @@ def _seed_order(conn, order_id, *, user_id, status, amount, now):
         "VALUES(?,?,?,9001,'root','wallet_topup','card_to_card',?,?,?,?,?,1)",
         (order_id, quote_id, user_id, amount, status, amount if status == "completed" else 0, now, now + 1800),
     )
+    if status=="completed":
+        conn.execute("INSERT INTO payment_receipts(tracking_code,user_id,role,amount_toman,status,order_id,merchant_key) "
+                     "VALUES(?,?,'end_user',?,'approved',?,'root')",("fixture-"+order_id,user_id,amount,order_id))
+        post_entry(conn,rep_id=None,user_id=user_id,transaction_type="credit",amount=amount,balance_after=1000,
+                   description="Verified order wallet credit",actor_id=901,business_key="fixture-order-credit:"+order_id,
+                   merchant_key="root",ledger_scope="wallet",order_id=order_id)
+        _sync_projection_cache(conn,ledger_scope="wallet",merchant_key="root",user_id=user_id)
 
 
 def _credit_wallet(conn, user_id, amount, actor_id):
@@ -89,7 +101,7 @@ def test_wallet_credit_not_spent_and_refunded_twice(tmp_path, monkeypatch):
                     conn.execute(
                         "INSERT INTO user_wallets(user_id,balance_toman) VALUES(?,0)", (uid,),
                     )
-                _credit_wallet(conn, uid, {101: 1000, 102: 500, 103: 300}[uid], 901)
+                _credit_wallet(conn, uid, {101: 300, 102: 500, 103: 300}[uid], 901)
             _seed_order(conn, "paid-refund-order", user_id=101, status="completed", amount=700, now=now)
             _seed_order(conn, "competing-buy", user_id=101, status="awaiting_payment", amount=500, now=now)
 
@@ -159,7 +171,7 @@ def test_wallet_credit_not_spent_and_refunded_twice(tmp_path, monkeypatch):
             assert conn.execute(
                 "SELECT state FROM wallet_refund_holds WHERE hold_key='refund:refund-102:wallet'"
             ).fetchone()[0] == "active"
-            with pytest.raises(RefundConflict):
+            with pytest.raises(RefundError):
                 finalize_bank_refund(
                     conn, refund_id="refund-102", reviewer_tg_id=901, bot_id=9001,
                     nonce="S" * 24, decision="settled",

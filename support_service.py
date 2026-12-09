@@ -251,6 +251,10 @@ def build_diagnostic_snapshot(
             "app": str(app)[:120] if app is not None else None,
             "last_seen": str(last_seen)[:120] if last_seen is not None else None,
         })
+        for key in ("enabled", "quota_mode", "quota_bytes", "used_bytes", "time_mode", "expires_at"):
+            value = result.get(key)
+            if value is None or isinstance(value, (bool, int)) or (key.endswith("_mode") and isinstance(value, str) and value in {"finite", "unlimited", "unknown", "dated", "on_hold"}):
+                snapshot[key] = value
     except Exception:
         snapshot["unavailable_reason"] = "panel_unavailable"
     return snapshot
@@ -441,6 +445,10 @@ def create_ticket(
         ticket_id = _next_ticket_code(conn)
         sender_is_rep = _sender_is_rep(conn, ctx)
         if exact_id:
+            # The writer lock now excludes ownership changes between this
+            # authorization and the ticket/assignment inserts.
+            if not authorize_account(ctx, exact_id, "view_stats"):
+                raise PermissionError("actor cannot open a ticket for this account")
             account = conn.execute(
                 "SELECT id,rep_id,seller_key,deleted_at FROM accounts WHERE id=?",
                 (exact_id,),
@@ -464,6 +472,15 @@ def create_ticket(
             attachment_bot_id=source_bot if attachment_file_id else None,
             now=timestamp,
         )
+        recipient = _root_id()
+        if assigned_rep is not None:
+            recipient = int(conn.execute("SELECT telegram_id FROM representatives WHERE id=?", (assigned_rep,)).fetchone()[0] or 0)
+        if recipient <= 0:
+            raise SupportError("responsible support operator has no Telegram identity")
+        delivery = enqueue_delivery(
+            conn, event_key=f"support-created:{ticket_id}", bot_id=bot_id,
+            chat_id=recipient, thread_id=None, purpose="support_ticket_created",
+            resource_type="support_ticket", resource_id=ticket_id)
     return {
         "ticket_id": ticket_id,
         "ticket_type": selected_type,
@@ -471,6 +488,7 @@ def create_ticket(
         "status": "unseen",
         "snapshot": snapshot,
         "initial_message_id": message_id,
+        "delivery": delivery,
     }
 
 
@@ -620,6 +638,7 @@ def search_tickets(ctx: Any, query: str) -> list[dict]:
 def list_ticket_messages(ctx: Any, ticket_id: str) -> list[dict]:
     exact = str(ticket_id or "").strip()
     with database.get_db() as conn:
+        conn.execute("BEGIN")
         ticket = conn.execute(
             "SELECT * FROM support_tickets WHERE ticket_id=? AND ticket_type<>'abuse_report'",
             (exact,),
@@ -632,7 +651,7 @@ def list_ticket_messages(ctx: Any, ticket_id: str) -> list[dict]:
             raise PermissionError("actor cannot view this support ticket")
         rows = conn.execute(
             "SELECT * FROM support_messages WHERE ticket_id=? "
-            + ("" if operator else "AND visibility='customer' ")
+            + ("" if _is_root(ctx) else "AND visibility<>'root_only' " if operator else "AND visibility='customer' ")
             + "ORDER BY id",
             (exact,),
         ).fetchall()
@@ -729,7 +748,23 @@ def reply_ticket(
                 resource_type="support_message",
                 resource_id=str(message_id),
             )
+        elif selected_visibility == "customer" and sender:
+            queued = _queue_operator_update(conn, ticket, f"support-updated:{ticket_id}:{message_id}")
     return {"message_id": message_id, "visibility": selected_visibility, "delivery": queued}
+
+
+
+def _queue_operator_update(conn, ticket, event_key):
+    recipient = _root_id()
+    if str(ticket['assigned_key']).startswith('rep:'):
+        rep = conn.execute("SELECT telegram_id FROM representatives WHERE id=? AND is_active=1 AND deleted_at IS NULL",
+                           (int(str(ticket['assigned_key'])[4:]),)).fetchone()
+        if rep is None or not rep[0]:
+            raise SupportError("responsible support operator unavailable")
+        recipient = int(rep[0])
+    return enqueue_delivery(conn, event_key=event_key, bot_id=int(ticket['bot_id']),
+                            chat_id=recipient, thread_id=None, purpose='support_ticket_created',
+                            resource_type='support_ticket', resource_id=str(ticket['ticket_id']))
 
 
 def escalate_ticket(ctx: Any, ticket_id: str, *, now: int | None = None) -> dict:
@@ -751,6 +786,9 @@ def escalate_ticket(ctx: Any, ticket_id: str, *, now: int | None = None) -> dict
         ).rowcount
         if changed != 1:
             raise SupportError("ticket escalation lost a concurrent update")
+        current = dict(ticket)
+        current['assigned_key'] = 'root'
+        _queue_operator_update(conn, current, f"support-escalated:{exact}")
         return {"ticket_id": exact, "assigned_key": "root", "status": "escalated"}
 
 

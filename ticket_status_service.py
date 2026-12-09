@@ -136,10 +136,15 @@ def label_for(conn, code: Any) -> str:
 def group_codes(conn, group_key: str) -> tuple[str, ...]:
     """Active codes that belong to a queue group, for the status filter."""
     try:
-        rows = list_statuses(conn)
+        rows = conn.execute("SELECT code,group_key FROM ticket_statuses ORDER BY sort_order,code").fetchall()
     except sqlite3.Error:
         return ()
-    return tuple(row["code"] for row in rows if row["group_key"] == group_key)
+    codes = [row["code"] for row in rows if row["group_key"] == group_key]
+    if group_key == "open" and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='support_tickets'").fetchone():
+        # A previously deleted custom catalog row must not hide an old case.
+        codes.extend(row[0] for row in conn.execute(
+            "SELECT DISTINCT status FROM support_tickets WHERE status NOT IN (SELECT code FROM ticket_statuses)"))
+    return tuple(codes)
 
 
 def create_status(
@@ -217,21 +222,21 @@ def update_status(
 
 
 def delete_status(conn, code: Any) -> dict[str, Any]:
-    """Remove an operator-defined status; a system row is only deactivated.
-
-    A system status is referenced by the historic lifecycle and by tickets that
-    already exist, so it is disabled rather than deleted.
-    """
-    _ensure(conn)
-    clean_code = _clean_code(code)
-    current = get_status(conn, clean_code)
-    if current is None:
-        raise TicketStatusNotFound(f"وضعیت «{clean_code}» یافت نشد.")
-    if current["is_system"]:
-        update_status(conn, clean_code, is_active=False)
-        return {"code": clean_code, "deleted": False, "deactivated": True}
-    conn.execute("DELETE FROM ticket_statuses WHERE code=?", (clean_code,))
-    return {"code": clean_code, "deleted": True, "deactivated": False}
+    """Retire referenced states; remove unused custom states under a writer lock."""
+    from operation_service import _atomic
+    with _atomic(conn):
+        _ensure(conn)
+        clean_code = _clean_code(code)
+        current = get_status(conn, clean_code)
+        if current is None:
+            raise TicketStatusNotFound(f"وضعیت «{clean_code}» یافت نشد.")
+        has_tickets = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='support_tickets'").fetchone()
+        referenced = has_tickets and conn.execute("SELECT 1 FROM support_tickets WHERE status=? LIMIT 1", (clean_code,)).fetchone()
+        if current["is_system"] or referenced:
+            update_status(conn, clean_code, is_active=False)
+            return {"code": clean_code, "deleted": False, "deactivated": True}
+        conn.execute("DELETE FROM ticket_statuses WHERE code=?", (clean_code,))
+        return {"code": clean_code, "deleted": True, "deactivated": False}
 
 
 def active_codes(conn) -> tuple[str, ...]:

@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import sqlite3
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -238,6 +241,19 @@ def test_representative_sync_does_not_assign_ambiguous_accounts(isolated_db, mon
     assert existing_owner == rep_b
     assert new_account is None
 
+    with database.get_db() as conn:
+        conn.execute("UPDATE representatives SET scope_filter='unmatched-prefix' WHERE id=?", (rep_b,))
+        conn.execute("UPDATE accounts SET owner_tg_id=123 WHERE email='existing@example.test'")
+    clients[0]["tgId"] = 456
+    clients[0]["totalGB"] = 30 * 1024**3
+    assert database.sync_all_active_reps_detailed()["count"] == 2
+    with database.get_db() as conn:
+        row = conn.execute(
+            "SELECT rep_id,owner_tg_id,total_gb FROM accounts WHERE email='existing@example.test'"
+        ).fetchone()
+        assert tuple(row) == (rep_b, 123, 30)
+        assert conn.execute("SELECT rep_id FROM accounts WHERE email='new@example.test'").fetchone()[0] == rep_a
+
 
 def test_operation_lock_is_token_owned_and_persistent(isolated_db):
     key = "user-buy:7007"
@@ -248,6 +264,46 @@ def test_operation_lock_is_token_owned_and_persistent(isolated_db):
     assert database.acquire_operation_lock(key, ttl_seconds=300) is None
     assert database.release_operation_lock(key, token) is True
     assert database.acquire_operation_lock(key, ttl_seconds=300)
+
+
+@pytest.mark.parametrize("prior_expiry", [None, 5_022, 5_023])
+def test_renewal_lock_uses_the_clock_after_writer_wait(isolated_db, monkeypatch, prior_expiry):
+    key = "renewal:demo"
+    with database.get_db() as conn:
+        if prior_expiry is not None:
+            conn.execute("INSERT INTO operation_locks(lock_key,token,expires_at) VALUES(?,?,?)",
+                         (key, "prior", prior_expiry))
+    clock = SimpleNamespace(now=5_000)
+    waiting = Event()
+    original_get_db = database.get_db
+
+    @contextmanager
+    def traced_connection():
+        with original_get_db() as conn:
+            conn.set_trace_callback(lambda sql: waiting.set() if sql == "BEGIN IMMEDIATE" else None)
+            yield conn
+
+    monkeypatch.setattr(database, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(database, "get_db", traced_connection)
+    with ThreadPoolExecutor(max_workers=1) as pool, original_get_db() as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        trial = pool.submit(database.acquire_renewal_lock, " DEMO ", 20)
+        try:
+            assert waiting.wait(timeout=3)
+            clock.now = 5_022
+        finally:
+            holder.commit()
+        assert trial.result(timeout=3) is (prior_expiry != 5_023)
+
+    with original_get_db() as conn:
+        token, expires = conn.execute(
+            "SELECT token,expires_at FROM operation_locks WHERE lock_key=?", (key,)
+        ).fetchone()
+    if prior_expiry == 5_023:
+        assert (token, expires) == ("prior", 5_023)
+    else:
+        assert (token != "prior", expires) == (True, 5_042)
+        assert database.release_operation_lock(key, "prior") is False
 
 
 

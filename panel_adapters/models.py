@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 QuotaMode = Literal["finite", "unlimited", "unknown"]
 TimeMode = Literal["dated", "unlimited", "on_hold", "unknown"]
@@ -24,6 +24,7 @@ class CanonicalClient:
     credential_revision: str | None = field(repr=False)
     observed_at: int = 0
     adapter_revision: str = ""
+    on_hold_expiry_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,7 @@ class ClientCreateSpec(TypedDict):
     inbound_ids: tuple[int, ...]
     comment: str
     candidate_credentials: dict[str, Any]
+    expires_at: NotRequired[int]
 
 
 def normalize_volume(value: Any, *, zero_is_unlimited: bool = False) -> tuple[QuotaMode, int | None]:

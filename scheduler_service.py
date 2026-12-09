@@ -76,7 +76,7 @@ def claim_period_job(
     now: int,
     lease_seconds: int = WATCHDOG_INTERVAL_SECONDS,
 ) -> dict[str, Any] | None:
-    """Atomically claim one stable kind:target:period key; never steal/replay it."""
+    """Claim a period once, recovering expired report/planning claims with a new token."""
     selected_kind = str(kind or "").strip().lower()
     selected_target = str(target).strip()
     selected_period = str(period).strip()
@@ -103,8 +103,17 @@ def claim_period_job(
             (key, selected_kind, due, token, current + lease),
         )
         if cursor.rowcount != 1:
-            conn.rollback()
-            return None
+            recoverable = selected_kind in _NON_MUTATING_KINDS or selected_kind in {
+                "expiry_warning", "reservation_watchdog",
+            }
+            changed = conn.execute(
+                "UPDATE scheduled_jobs SET state='running',lease_token=?,lease_until=? "
+                "WHERE job_key=? AND kind=? AND state='running' AND lease_until<=?",
+                (token, current + lease, key, selected_kind, current),
+            ) if recoverable else None
+            if changed is None or changed.rowcount != 1:
+                conn.rollback()
+                return None
         conn.commit()
     except Exception:
         if conn.in_transaction:
@@ -125,7 +134,11 @@ _EXPIRY_WARNING_SQL = (
     "COALESCE(r.telegram_id, 0) AS rep_tg_id "
     "FROM accounts a LEFT JOIN representatives r ON r.id = a.rep_id "
     "WHERE a.deleted_at IS NULL AND a.enable = 1 "
-    "AND a.expiry_time IS NOT NULL AND a.expiry_time > ? AND a.expiry_time <= ? "
+    "AND a.expiry_time IS NOT NULL "
+    "AND (CASE WHEN a.expiry_time>100000000000 THEN a.expiry_time/1000 ELSE a.expiry_time END) > ? "
+    "AND (CASE WHEN a.expiry_time>100000000000 THEN a.expiry_time/1000 ELSE a.expiry_time END) <= ? "
+    "AND NOT EXISTS(SELECT 1 FROM scheduled_jobs j WHERE j.job_key='expiry_warning:'||a.id||':'||? "
+    "AND (j.state<>'running' OR j.lease_until>?)) "
     "ORDER BY a.expiry_time, a.id LIMIT ?"
 )
 
@@ -137,16 +150,10 @@ def due_expiry_warnings(
     within_seconds: int | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """Accounts entering their expiry window, each claimed once per Tehran day.
+    """Claim the next unplanned page for the Tehran day, including expired claims.
 
-    The claim reuses ``scheduled_jobs`` (kind ``expiry_warning``, target the account
-    id, period the Tehran date) instead of a new warning table: the same durable,
-    single-claim semantics the reservation watchdog already relies on apply, so a
-    restart cannot send the same warning twice and a missed cycle is not lost.
-
-    A warning is a notification, never a mutation, so nothing here touches a panel.
-    The caller owns delivery and must treat a send failure as a lost notification
-    rather than as a reason to retry the claim.
+    The caller atomically enqueues each warning and completes its planning job.
+    Completed and actively claimed rows leave room for subsequent pages.
     """
     timestamp = _epoch(now, "now")
     window = EXPIRY_WARNING_DAYS * 86400 if within_seconds is None else _positive(
@@ -156,7 +163,7 @@ def due_expiry_warnings(
     if size > 500:
         raise SchedulerError("limit cannot exceed 500")
     period, _start, _end = tehran_period(timestamp)
-    rows = conn.execute(_EXPIRY_WARNING_SQL, (timestamp, horizon, size)).fetchall()
+    rows = conn.execute(_EXPIRY_WARNING_SQL, (timestamp, horizon, period, timestamp, size)).fetchall()
     claimed: list[dict[str, Any]] = []
     for row in rows:
         account_id = int(row["id"])
@@ -167,6 +174,7 @@ def due_expiry_warnings(
         if claim is None:
             continue
         expiry = int(row["expiry_time"])
+        expiry_seconds = expiry // 1000 if expiry > 100000000000 else expiry
         claimed.append({
             "account_id": account_id,
             "account_code": str(row["account_code"] or ""),
@@ -175,8 +183,9 @@ def due_expiry_warnings(
             "owner_tg_id": None if row["owner_tg_id"] is None else int(row["owner_tg_id"]),
             "rep_id": None if row["rep_id"] is None else int(row["rep_id"]),
             "rep_tg_id": int(row["rep_tg_id"] or 0),
-            "days_left": max(0, (expiry - timestamp) // 86400),
+            "days_left": max(0, (expiry_seconds - timestamp) // 86400),
             "job_key": claim["job_key"],
+            "lease_token": claim["lease_token"],
             "tehran_date": period,
         })
     return claimed
@@ -223,14 +232,14 @@ def run_due_jobs(
             outcomes.append({"job_key": claim["job_key"], "state": "failed",
                              "error_type": type(exc).__name__})
             continue
-        conn.execute(
+        changed = conn.execute(
             "UPDATE scheduled_jobs SET state='complete',result_json=? "
             "WHERE job_key=? AND state='running' AND lease_token=?",
             (json.dumps({"status": "complete"}, sort_keys=True),
              claim["job_key"], claim["lease_token"]),
         )
         conn.commit()
-        outcomes.append({"job_key": claim["job_key"], "state": "complete",
+        outcomes.append({"job_key": claim["job_key"], "state": "complete" if changed.rowcount else "lease_lost",
                          "result": result})
     return outcomes
 

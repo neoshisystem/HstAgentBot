@@ -30,7 +30,7 @@ from typing import Any, Mapping, Sequence
 import crypto_store
 
 CREATE_KIND = "create_client"
-REQUEST_LABEL = "hstagent/panel-operation/v1"
+REQUEST_LABEL = "hstagent/columns/v1"
 GIB = 1024 ** 3
 MAX_PROVISION_ATTEMPTS = 3
 
@@ -93,32 +93,13 @@ def eligible_panels(
     A plan binding (``plan_panels``) wins when it exists; otherwise every active
     panel that is published to the actor's role is a candidate.
     """
-    role_column = "for_reps" if str(for_role) == "rep" else "for_end_users"
-    rows: list[dict[str, Any]] = []
-    if plan_code:
-        try:
-            rows = [_row(r) for r in conn.execute(
-                "SELECT p.* FROM plan_panels pp JOIN panels p ON p.id = pp.panel_id "
-                f"WHERE pp.plan_code=? AND p.lifecycle='active' AND p.is_hidden=0 "
-                f"AND p.{role_column}=1 ORDER BY p.is_default DESC, p.id",
-                (str(plan_code),),
-            ).fetchall()]
-        except sqlite3.OperationalError:
-            rows = []
-    if not rows:
-        rows = [_row(r) for r in conn.execute(
-            "SELECT * FROM panels WHERE lifecycle='active' AND is_hidden=0 "
-            f"AND {role_column}=1 ORDER BY is_default DESC, id",
-        ).fetchall()]
-    if rep_id is not None:
-        assigned = [_row(r) for r in conn.execute(
-            "SELECT p.* FROM panel_rep_assignments a JOIN panels p ON p.id = a.panel_id "
-            "WHERE a.rep_id=? AND p.lifecycle='active' AND p.is_hidden=0 "
-            f"AND p.{role_column}=1 ORDER BY p.is_default DESC, p.id",
-            (int(rep_id),),
-        ).fetchall()] if _table_exists(conn, "panel_rep_assignments") else []
-        if assigned:
-            return assigned
+    from eligibility_service import can_sell_new
+    role_column = "for_reps" if for_role == "rep" else "for_end_users"
+    rows = [_row(r) for r in conn.execute(
+        f"SELECT * FROM panels WHERE lifecycle='active' AND is_hidden=0 AND {role_column}=1 ORDER BY is_default DESC,id")]
+    if plan_code is not None:
+        rows = [p for p in rows if can_sell_new(conn, panel_id=p['id'], plan_code=plan_code,
+                                               actor_type=for_role, rep_id=rep_id)]
     return rows
 
 
@@ -133,14 +114,9 @@ def select_panel(
     plan_code: str | None = None, panel_id: int | None = None,
 ) -> dict[str, Any]:
     """Pick the panel a new client should be created on, or raise."""
-    if panel_id is not None:
-        row = _row(conn.execute(
-            "SELECT * FROM panels WHERE id=? AND lifecycle='active'", (int(panel_id),)
-        ).fetchone())
-        if not row:
-            raise NoEligiblePanel("panel is not active")
-        return row
     candidates = eligible_panels(conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code)
+    if panel_id is not None:
+        candidates = [p for p in candidates if p['id'] == int(panel_id)]
     if not candidates:
         raise NoEligiblePanel("no active panel is published to this actor")
     return candidates[0]
@@ -168,8 +144,11 @@ async def discover_inbound_ids(adapter: Any) -> tuple[int, ...]:
     return (int(enabled[0]["id"]),)
 
 
-def build_client_email(panel: Mapping[str, Any], *, prefix: str | None = None) -> str:
+def build_client_email(panel: Mapping[str, Any], *, prefix: str | None = None, conn=None, rep_id=None) -> str:
     """Stable, collision-resistant external identifier for the new client."""
+    if conn is not None:
+        from naming_service import allocate_username
+        return allocate_username(conn, panel_id=int(panel['id']), rep_id=rep_id)['username']
     base = str(prefix or panel.get("custom_prefix") or "").strip()
     if not base:
         base = str(panel.get("panel_code") or "hst").strip() or "hst"
@@ -198,6 +177,7 @@ def prepare_provisioning(
     order_id: str | None = None,
     inbound_ids: Sequence[int] | None = None,
     comment: str = "",
+    plan_code: str | None = None, for_role: str = "end_user",
     now: int | None = None,
 ) -> dict[str, Any]:
     """Persist the provisional account and the prepared operation; no network.
@@ -206,6 +186,8 @@ def prepare_provisioning(
     adapter's preflight pass, so dispatch is impossible without this step.
     """
     panel_id = _positive(int(panel.get("id") or 0), "panel_id")
+    if plan_code is not None:
+        select_panel(conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code, panel_id=panel_id)
     actor = _positive(int(actor_tg_id), "actor_tg_id")
     bot = _positive(int(bot_id), "bot_id")
     identifier = str(email or "").strip()
@@ -240,18 +222,20 @@ def prepare_provisioning(
     operation_id = uuid.uuid4().hex
     lock_key = f"panel-create:{panel_id}:{identifier.lower()}"
     lock_token = secrets.token_hex(16)
-    request_payload = {
-        "email": identifier,
-        "gb": quota_gb,
-        "days": duration_days,
-        "inbound_ids": list(scope),
-        "comment": str(comment or ""),
-        "owner_tg_id": owner_tg_id,
-        "seller_key": str(seller_key or "root"),
-    }
+    credentials = build_candidate_credentials()
+    spec = {"operation_id": operation_id, "email": identifier, "gb": quota_gb,
+            "days": duration_days, "inbound_ids": scope, "order_id": order_id,
+            "candidate_credentials": credentials, "prepared_at": timestamp}
+    frozen = build_create_spec(spec, comment=comment)
+    params = {"email": identifier, "inbound_ids": list(scope), "quota_mode": frozen['quota_mode'],
+              "quota_bytes": frozen['quota_bytes'] or 0, "duration_seconds": frozen['duration_seconds'],
+              "expires_at": frozen['expires_at'], "comment": frozen['comment'], "credentials": credentials}
+    request_payload = {"candidate_id": identifier, "account_id": account_id, "panel_id": panel_id,
+                       "request": {"binding": {"email": identifier}, "params": params}}
     expected_effect = {
         "snapshot": {"account_id": account_id, "panel_id": panel_id, "email": identifier},
-        "target": {"inbound_ids": list(scope), "quota_gb": quota_gb, "days": duration_days},
+        "target": {"enabled": True, "quota_mode": frozen["quota_mode"], "quota_bytes": frozen["quota_bytes"],
+                   "time_mode": "dated", "expires_at": frozen["expires_at"]},
     }
     conn.execute(
         "INSERT INTO panel_operations(operation_id, order_id, actor_tg_id, bot_id, account_id, "
@@ -278,6 +262,7 @@ def prepare_provisioning(
         "owner_tg_id": owner_tg_id,
         "order_id": order_id,
         "prepared_at": timestamp,
+        "candidate_credentials": credentials,
     }
 
 
@@ -299,7 +284,8 @@ def build_create_spec(ticket: Mapping[str, Any], *, credentials: Mapping[str, An
         "on_first_connect": False,
         "inbound_ids": tuple(int(i) for i in ticket["inbound_ids"]),
         "comment": str(comment or f"order:{ticket.get('order_id') or 'direct'}")[:200],
-        "candidate_credentials": dict(credentials or build_candidate_credentials()),
+        "candidate_credentials": dict(credentials or ticket.get('candidate_credentials') or build_candidate_credentials()),
+        **({"expires_at": int(ticket['prepared_at']) + int(ticket['days']) * 86400} if ticket.get('prepared_at') is not None else {}),
         "enable": True,
     }
 
@@ -322,6 +308,13 @@ def finalize_provisioning(
     if evidence is None and isinstance(result, Mapping):
         evidence = result.get("evidence")
     evidence_json = json.dumps(evidence or {}, sort_keys=True, default=str)[:4000]
+    current = conn.execute('SELECT state,generation FROM panel_operations WHERE operation_id=?', (operation_id,)).fetchone()
+    if current is None or current['generation'] != int(ticket.get('generation', current['generation'])):
+        raise ProvisioningError('stale provisioning generation')
+    if current['state'] in {'succeeded', 'definite_failure'}:
+        return {'state': 'success' if current['state'] == 'succeeded' else 'definite_failure',
+                'account_id': account_id, 'operation_id': operation_id, 'replayed': True}
+    conn.execute('UPDATE panel_operations SET lease_until=NULL WHERE operation_id=?', (operation_id,))
 
     if state == "success":
         conn.execute(
@@ -373,8 +366,47 @@ async def provision_account(
     """
     if conn.in_transaction:
         raise ProvisioningError("provision_account requires an idle connection")
-    ticket = prepare_provisioning(conn, **kwargs)
+    # Fresh panel observation happens before taking the SQLite writer lock.
+    observed_at = int(time.time())
+    def allocation_version():
+        return (conn.execute("SELECT COUNT(*) FROM panel_operations WHERE panel_id=? AND kind='create_client' AND state='succeeded'", (int(kwargs['panel']['id']),)).fetchone()[0],
+                conn.execute("SELECT COUNT(*) FROM capacity_reservations WHERE panel_id=? AND state='allocated'", (int(kwargs['panel']['id']),)).fetchone()[0])
+    version = allocation_version()
+    try:
+        observed = await adapter.list_clients()
+        visible = {c.ref[2].casefold() for c in observed
+                   if c.time_mode == 'on_hold' or (c.enabled and
+                       (c.time_mode == 'unlimited' or (c.expires_at or 0) > int(time.time())))}
+        if any(c.ref[1] != int(kwargs['panel']['id']) or c.enabled is None or c.time_mode == 'unknown' for c in observed):
+            raise ProvisioningError('panel capacity is unknown')
+    except Exception as exc:
+        raise ProvisioningError('panel capacity observation unavailable') from exc
+    from operation_service import _atomic
+    with _atomic(conn):
+        panel = conn.execute('SELECT * FROM panels WHERE id=?', (int(kwargs['panel']['id']),)).fetchone()
+        if (panel is None or panel['lifecycle'] != 'active'
+                or panel['revision'] != kwargs['panel']['revision']
+                or allocation_version() != version or int(time.time()) - observed_at > 300):
+            raise ProvisioningError('panel no longer accepts sales')
+        pending = conn.execute("SELECT a.email FROM panel_operations p JOIN accounts a ON a.id=p.account_id WHERE p.panel_id=? AND p.kind='create_client' AND p.state IN ('prepared','dispatching','needs_reconciliation')", (panel['id'],)).fetchall()
+        inflight = len({r['email'].casefold() for r in pending} - visible)
+        inflight += conn.execute("SELECT COUNT(*) FROM capacity_reservations WHERE panel_id=? AND state='active' AND account_id IS NULL", (panel['id'],)).fetchone()[0]
+        if panel['max_clients'] and len(visible) + inflight >= panel['max_clients']:
+            raise ProvisioningError('panel capacity is full')
+        if not kwargs.get('email'):
+            try:
+                kwargs['email'] = build_client_email(dict(panel), conn=conn, rep_id=kwargs.get('rep_id'))
+            except (ValueError, RuntimeError) as exc:
+                raise ProvisioningError('configured username strategy cannot allocate a name') from exc
+        ticket = prepare_provisioning(conn, **kwargs)
     conn.commit()
+    from operation_worker import claim_prepared
+    claim = claim_prepared(conn, operation_id=ticket['operation_id'], lease_seconds=120)
+    if not claim or claim.get('state') != 'claimed':
+        raise ProvisioningError('prepared creation could not be claimed')
+    ticket['generation'] = claim['generation']
+    from panel_effects import account_binding
+    ticket['account_binding'] = account_binding(conn, ticket['account_id'], ticket['panel_id'])
     comment = str(kwargs.get("comment") or "")
     spec = build_create_spec(ticket, comment=comment)
     try:
@@ -386,7 +418,36 @@ async def provision_account(
         conn.commit()
         outcome["dispatch_error"] = type(exc).__name__
         return outcome
-    outcome = finalize_provisioning(conn, ticket, result)
+    state = getattr(result, 'state', None) or (result.get('state') if isinstance(result, Mapping) else None)
+    mapping = None
+    if state == 'success':
+        try:
+            from panel_effects import client_effect, exact_effect
+            client = await adapter.read_created_client(spec)
+            configs = await adapter.get_client_configs(ticket['email'])
+            target = json.loads(conn.execute('SELECT expected_effect_json FROM panel_operations WHERE operation_id=?',
+                                             (ticket['operation_id'],)).fetchone()[0])['target']
+            actual = client_effect(client, account_id=ticket['account_id'], panel_id=ticket['panel_id'], identifier=ticket['email'])
+            uris = [c.uri for c in configs if isinstance(c.uri, str) and '://' in c.uri]
+            if exact_effect(target, actual) is None or not uris or not client.subscription_id:
+                raise ProvisioningError('created account or delivery is incomplete')
+            mapping = (crypto_store.encrypt_secret(client.subscription_id, REQUEST_LABEL), client.expires_at*1000, float(ticket['gb']), ticket['account_id'])
+            ticket['deliverable'] = '\n'.join(uris)
+            ticket['sub_id'] = client.subscription_id
+        except Exception:
+            result = {'state': 'unknown', 'evidence': {'reason': 'creation_delivery_readback_incomplete'}}
+    with _atomic(conn):
+        current = conn.execute('SELECT state,generation,lease_until FROM panel_operations WHERE operation_id=?', (ticket['operation_id'],)).fetchone()
+        if current is None or current['generation'] != ticket['generation']:
+            raise ProvisioningError('dispatch ownership changed during readback')
+        if (current['state'] not in {'dispatching','needs_reconciliation'}
+                or (current['lease_until'] is not None and current['lease_until'] <= int(time.time()))
+                or account_binding(conn, ticket['account_id'], ticket['panel_id']) != ticket['account_binding']):
+            result = {'state': 'unknown', 'evidence': {'reason': 'creation_binding_or_lease_changed'}}
+            mapping = None
+        if mapping is not None and (getattr(result, 'state', None) or (result.get('state') if isinstance(result, Mapping) else None)) == 'success':
+            conn.execute('UPDATE accounts SET sub_id=NULL,sub_id_cipher=?,expiry_time=?,total_gb=?,enable=1 WHERE id=?', mapping)
+        outcome = finalize_provisioning(conn, ticket, result)
     conn.commit()
     outcome["ticket"] = ticket
     return outcome

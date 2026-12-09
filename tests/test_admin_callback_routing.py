@@ -219,13 +219,13 @@ def test_escape_markdown_escapes_classic_markdown_metacharacters():
 def test_admin_users_list_escapes_dynamic_full_name_before_markdown_rendering(monkeypatch):
     update, query, _ = make_update("admin:users")
     monkeypatch.setattr(admin_panel.database, "get_user_role", lambda *_args, **_kwargs: ("super_admin", None))
-    monkeypatch.setattr(admin_panel.database, "get_all_bot_users", lambda: [{
+    monkeypatch.setattr(admin_panel.database, "get_bot_users_page", lambda *args: ([{
         "telegram_id": 501,
         "full_name": "Alice_Test",
         "username": "alice",
         "is_blocked": 0,
         "linked_accounts_count": 1,
-    }])
+    }], 1, 1, 1))
 
     asyncio.run(admin_panel.handle_admin_callbacks(update, SimpleNamespace(user_data={})))
 
@@ -237,8 +237,8 @@ def test_admin_callback_render_exception_answers_query_and_releases_spinner(monk
     update, query, _ = make_update("admin:users")
     monkeypatch.setattr(admin_panel.database, "get_user_role", lambda *_args, **_kwargs: ("super_admin", None))
     monkeypatch.setattr(
-        admin_panel.database, "get_all_bot_users",
-        lambda: (_ for _ in ()).throw(RuntimeError("database unavailable")),
+        admin_panel.database, "get_bot_users_page",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("database unavailable")),
     )
 
     asyncio.run(admin_panel.handle_admin_callbacks(update, SimpleNamespace(user_data={})))

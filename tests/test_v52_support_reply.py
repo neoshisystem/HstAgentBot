@@ -122,7 +122,7 @@ def test_internal_hidden_and_escalation(tmp_path, monkeypatch):
 
         with database.get_db() as conn:
             outbox = conn.execute(
-                "SELECT bot_id,chat_id,thread_id,purpose,state FROM delivery_outbox"
+                "SELECT bot_id,chat_id,thread_id,purpose,state FROM delivery_outbox WHERE purpose='support_reply'"
             ).fetchall()
             before = conn.execute(
                 "SELECT COUNT(*) FROM support_messages WHERE ticket_id=?",

@@ -5,7 +5,7 @@ quote/order/payment services remain the only sources of executable state.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -192,11 +192,47 @@ def _quote_lines(amount: int, quote: Mapping[str, Any], edges: list) -> list[str
                 f"{edge.get('seller_key', '—')} ← {edge.get('buyer_key', '—')}: "
                 f"{_money(edge.get('price_toman', 0)):,} تومان"
             )
-    coupon = quote.get("coupon") or (quote.get("spec") or {}).get("coupon")
+    spec = quote.get("spec") or (quote.get("snapshot") or {}).get("spec", {})
+    coupon = quote.get("coupon") or spec.get("coupon")
     if isinstance(coupon, Mapping):
         # The frozen quote amount already includes the issuer-funded coupon edge.
-        lines.append(f"کوپن ثبت‌شده در snapshot: {coupon.get('code', '—')}؛ تخفیف لحاظ‌شده در quote")
+        lines.append(f"کد تخفیف: {coupon.get('code', '—')}؛ تخفیف: {coupon.get('discount_toman', 0):,} تومان")
+    if spec.get("cashback"):
+        lines.append(f"پاداش پس از تکمیل خرید: {spec['cashback']['amount_toman']:,} تومان")
     return lines
+
+
+def coupon_option(quote):
+    quote_id = quote.get("quote_id", "")
+    spec = quote.get("spec") or (quote.get("snapshot") or {}).get("spec", {})
+    if (isinstance(quote_id, str) and len(quote_id) == 32 and all(c in "0123456789abcdef" for c in quote_id)
+            and not spec.get("coupon") and quote.get("amount_toman", 0) > 0):
+        return [button("ورود کد تخفیف", f"v52:coupon:{quote_id}")]
+    return []
+
+
+def wallet_option(ctx, quote):
+    quote_id = quote.get("quote_id", "")
+    spec = (quote.get("snapshot") or {}).get("spec", {})
+    if (isinstance(quote_id, str) and len(quote_id) == 32 and all(c in "0123456789abcdef" for c in quote_id)
+            and spec.get("payer_tg_id") == _actor(ctx) and quote.get("price_edges")
+            and quote.get("amount_toman", 0) > 0):
+        return [button("پرداخت از کیف پول", f"v52:wallet:{quote_id}")]
+    return []
+
+
+def preview_wallet_checkout(ctx, result):
+    available = result["available"]
+    balance = "اعتبار نامحدود" if available is None else f"{available:,} تومان"
+    body = f"مبلغ کامل سفارش: {result['amount_toman']:,} تومان\nماندهٔ قابل‌مصرف: {balance}"
+    confirmation = result.get("confirmation")
+    if confirmation is None:
+        body += "\nمانده یا اعتبار لازم برای همهٔ بخش‌های پرداخت کافی نیست."
+    return render_page(
+        "تأیید پرداخت کیف‌پولی", body, persona=_persona(ctx), page_kind="preview", parent_callback="v52:orders",
+        rows=[[button("تأیید پرداخت", confirmation["callback_ok"]), button("لغو", confirmation["callback_no"])]]
+        if confirmation else [],
+    )
 
 
 def preview_buy(
@@ -214,13 +250,20 @@ def preview_buy(
         code = str(plan_code or "").strip()
         if not code:
             raise ValueError("plan_code is required")
-        amount, purpose, edges, _snapshot = _quote_values(quote)
+        amount, purpose, edges, snapshot = _quote_values(quote)
         if purpose and purpose not in {"vpn_buy", "sale", "personal_use"}:
             raise ValueError("quote purpose is not a purchase")
         if amount <= 0 and purpose != "personal_use":
             raise ValueError("paid purchase quote must be positive")
         lines = [f"پلن: {code}", *_quote_lines(amount, quote, edges)]
+        spec = snapshot.get("spec", {})
+        if spec.get("panel_name"):
+            lines.insert(1, f"پنل: {spec['panel_name']}")
         rows = [[button("ادامه به انتخاب روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
+        if wallet := wallet_option(ctx, quote):
+            rows.append(wallet)
+        if coupon := coupon_option(quote):
+            rows.append(coupon)
         return render_page("پیش‌نمایش خرید", "\n".join(lines),
                            persona=persona or _persona(ctx), page_kind="preview",
                            parent_callback=parent_callback, rows=rows)
@@ -282,12 +325,32 @@ def preview_renew(
                 rows = [[button("💳 شارژ سریع کیف پول", callback)]]
         else:
             rows = [[button("ادامه", callback)]]
+            if wallet := wallet_option(ctx, quote):
+                rows.append(wallet)
+        if coupon := coupon_option(quote):
+            rows.append(coupon)
         return render_page("پیش‌نمایش تمدید", "\n".join(lines),
                            persona=persona or _persona(ctx), page_kind="preview",
                            parent_callback=parent_callback,
                            rows=rows)
     except (TypeError, ValueError) as exc:
         return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
+
+
+def preview_addon(ctx, account_id: int, *, quote: Mapping[str, Any]):
+    amount, purpose, edges, snapshot = _quote_values(quote)
+    if purpose != "vpn_addon":
+        raise ValueError("پیش‌نمایش قیمت برای خرید افزونه صادر نشده است.")
+    spec = snapshot["spec"]
+    unit = f"{spec['add_bytes'] // 1024**3} GiB" if spec["add_bytes"] else f"{spec['add_days']} روز"
+    body = [f"حساب: {account_id}", f"افزونه: {unit}", *_quote_lines(amount, quote, edges),
+            *_renewal_side_fa("پیش از افزونه", spec["before"]),
+            *_renewal_side_fa("پس از افزونه", spec["after"])]
+    return render_page(
+        "پیش‌نمایش افزونه", "\n".join(body), persona=_persona(ctx), page_kind="preview",
+        parent_callback=f"v52:addon:{account_id}",
+        rows=[[button("ادامه به پرداخت", f"v52:order:{quote['quote_id']}")], wallet_option(ctx, quote)],
+    )
 
 
 def begin_addon(
@@ -297,6 +360,7 @@ def begin_addon(
     value: int | float | None = None,
     *,
     on_hold: bool = False,
+    available_kinds: Collection[str] = ("gib", "day"),
     parent_callback: str | None = None,
     persona: str | None = None,
 ):
@@ -309,8 +373,10 @@ def begin_addon(
         if on_hold and kind == "day":
             raise ValueError("افزودن روز برای حساب معلق مجاز نیست؛ فقط افزایش حجم امکان‌پذیر است.")
         if value is None:
-            rows = [[button("افزایش حجم (GiB)", f"v52:addon:{aid}:gib")]]
-            if not on_hold:
+            rows = []
+            if "gib" in available_kinds:
+                rows.append([button("افزایش حجم (GiB)", f"v52:addon:{aid}:gib")])
+            if "day" in available_kinds and not on_hold:
                 rows.append([button("افزایش زمان (روز)", f"v52:addon:{aid}:day")])
             return render_page(
                 "افزونهٔ حساب",

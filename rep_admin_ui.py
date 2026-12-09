@@ -126,7 +126,8 @@ def show_sub_reps(
                 rows.append([button(f"مدیریت نماینده {child_id}", f"v52:repedit:{child_id}")])
         if not safe:
             lines.append("زیرنمایندهٔ مستقیمی ثبت نشده است.")
-        if _is_root(ctx):
+        parent = database.get_rep_by_id(parent_id) if children is None else None
+        if parent and parent.get("can_create_sub_reps") and int(parent.get("max_sub_reps") or 0)>0:
             rows.append([button("ساخت نماینده", f"v52:repnew:{parent_id}")])
         return render_page("زیرنمایندگان", "\n".join(lines),
                            persona="admin" if _is_root(ctx) else persona,

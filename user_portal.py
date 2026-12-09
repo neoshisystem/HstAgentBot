@@ -33,13 +33,8 @@ logger = logging.getLogger("UserPortal")
 
 
 def _v52_ui_enabled() -> bool:
-    enabled = {"1", "true", "yes", "on", "enabled"}
-    try:
-        value = database.get_setting("v52_ui_enabled", "0")
-    except Exception:
-        value = "0"
-    environment = os.getenv("V52_UI_ENABLED", os.getenv("V52_MIGRATIONS_ENABLED", "0"))
-    return str(value).strip().lower() in enabled or str(environment).strip().lower() in enabled
+    return database.v52_feature_available()
+
 
 
 async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, order_id,
@@ -68,11 +63,12 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
         inbound_ids = provisioning.resolve_inbound_ids(panel)
         if not inbound_ids:
             inbound_ids = await provisioning.discover_inbound_ids(adapter)
-        email = provisioning.build_client_email(panel)
+        email = None
         with database.get_db() as conn:
             outcome = await provisioning.provision_account(
                 adapter, conn,
                 panel=panel, email=email, gb=float(gb), days=int(days),
+                plan_code=plan_code, for_role=for_role,
                 owner_tg_id=int(user.id), actor_tg_id=int(user.id),
                 bot_id=int(getattr(context.bot, "id", 0) or 0),
                 seller_key="root" if rep_id is None else f"rep:{int(rep_id)}",
@@ -94,7 +90,8 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
     state = str(outcome.get("state"))
     if state == "success":
         return {"status": "ok", "state": "success", "dispatched": True,
-                "email": email, "sub_id": None, "data": {},
+                "email": outcome["ticket"]["email"], "account_code": outcome["ticket"]["email"], "sub_id": outcome["ticket"]["sub_id"],
+                "deliverable": outcome["ticket"]["deliverable"], "data": {},
                 "panel_id": int(panel["id"]), "account_id": outcome.get("account_id")}
     if state == "definite_failure":
         return {"status": "failed", "state": "definite_failure", "dispatched": True,
@@ -160,13 +157,6 @@ def ensure_portal_customer_rows(user) -> None:
         return
     try:
         database.ensure_bot_user(user.id, user.username or "", user.full_name or "", role="end_user")
-        with database.get_db() as conn:
-            conn.execute(
-                "INSERT INTO user_wallets(user_id,balance_toman) VALUES(?,0) "
-                "ON CONFLICT(user_id) DO NOTHING",
-                (int(user.id),),
-            )
-            conn.commit()
     except Exception:
         logger.exception("user portal customer-row guarantee failed")
 
@@ -176,7 +166,7 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
     if _v52_ui_enabled():
         rows = [
             [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
-             InlineKeyboardButton("🛍 فروشگاه محصولات دیجیتال", callback_data="v52:shop")],
+             InlineKeyboardButton("🛍 فروشگاه سرویس و محصولات", callback_data="v52:shop")],
             [InlineKeyboardButton("👤 پروفایل‌های اشتراک", callback_data="v52:profiles"),
              InlineKeyboardButton("💳 کیف پول", callback_data="user:wallet")],
             [InlineKeyboardButton("🎫 تیکت‌های من", callback_data="v52:tickets"),
@@ -184,7 +174,7 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
             [InlineKeyboardButton("🚨 گزارش تخلف", callback_data="v52:abuse")],
             [InlineKeyboardButton("🎁 دعوت از دوستان (کد معرف)", callback_data="user:referral")],
             # --- بخش‌های عملیاتی: ادغام‌شده با منوی قدیمی (نه حذف‌شده) ---
-            [InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="user:buy_service"),
+            [InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="v52:shop"),
              InlineKeyboardButton("🔗 اتصال اکانت به تلگرام", callback_data="user:prompt_link")],
             [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
         ]
@@ -297,6 +287,9 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
     user = update.effective_user
     chat = update.effective_chat
 
+    # Any navigation leaves the private referral input step, including Cancel.
+    context.user_data.pop("referral_pending", None)
+
     if database.is_user_blocked(user.id):
         await query.answer("⛔️ دسترسی شما به ربات مسدود شده است.", show_alert=True)
         return
@@ -346,9 +339,13 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         if not renew_intent or renew_intent["action_type"] != "renew":
             await query.answer("⛔️ درخواست تمدید معتبر نیست یا متعلق به شما نیست.", show_alert=True)
             return
-        owned_account = database.get_user_owned_account(
-            user.id, renew_intent.get("account_code") or renew_intent.get("account_email") or ""
-        )
+        try:
+            owned_account = database.get_user_owned_account(
+                user.id, renew_intent.get("account_code") or renew_intent.get("account_email") or ""
+            )
+        except ValueError:
+            await query.answer("چند حساب هم‌نام است؛ از فهرست حساب‌ها انتخاب کنید.", show_alert=True)
+            return
         if (
             not owned_account
             or str(owned_account["account_code"]).lower() != str(renew_intent.get("account_code") or "").lower()
@@ -360,7 +357,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         parts = [parts[0], parts[1], owned_account["email"], renew_intent["plan_code"], intent_id]
     elif action in account_actions:
         requested_identifier = parts[2] if len(parts) > 2 else (parts[1] if action in {"confirm_reset_sub", "do_reset_sub"} else "")
-        owned_account = database.get_user_owned_account(user.id, requested_identifier)
+        try:
+            owned_account = database.get_user_owned_account(user.id, requested_identifier)
+        except ValueError:
+            await query.answer("چند حساب هم‌نام است؛ از فهرست حساب‌ها انتخاب کنید.", show_alert=True)
+            return
         if not owned_account:
             await query.answer("⛔️ این سرویس به حساب تلگرام شما متصل نیست.", show_alert=True)
             return
@@ -406,7 +407,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
             status_dot = "🟢" if a.get("enable") else "🛑"
-            row.append(InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}", callback_data=f"user:view_acc:{a['account_code']}"))
+            row.append(InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name} · #{a['id']}", callback_data=f"v52:account:{int(a['id'])}"))
             if len(row) == 2:
                 extra_btns.append(row)
                 row = []
@@ -784,7 +785,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 return
 
             try:
-                code = xui_manager.extract_account_identifier(email) or email
+                code = alloc_res.get("account_code") or xui_manager.extract_account_identifier(email) or email
                 # The panel-provisioning path already persisted the account row
                 # before dispatch; only the pool path needs it created here.
                 if not database.account_exists_for_email(email):
@@ -818,6 +819,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 database.complete_user_action_intent(
                     intent_id, user.id, lock_key, lock_token,
                     result_note=f"Allocated account {code}",
+                    account_code=code, account_email=email,
                 )
             except Exception:
                 logger.exception("Could not finalize successful purchase intent %s", intent_id)
@@ -825,6 +827,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                     database.mark_user_action_intent_for_reconciliation(
                         intent_id, user.id, lock_key, lock_token,
                         f"X-UI account {code} and local record exist, but intent finalization failed",
+                        account_code=code, account_email=email,
                     )
                 except Exception:
                     logger.exception("Could not mark unfinalized successful purchase for reconciliation (%s)", intent_id)
@@ -832,10 +835,13 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 return
 
             sub_url = alloc_res.get("data", {}).get("sub_link") or sub_manager.get_subscription_url(sub_id or "")
+            from telegram.helpers import escape_markdown
+            direct_configs = str(alloc_res.get("deliverable") or "")
             delivered_link = (
                 f"🔗 **لینک اختصاصی شما:**\n{sub_url}\n\n"
                 if sub_url else
-                "⚠️ لینک عمومی سابسکریپشن در تنظیمات سرور تعریف نشده است. برای دریافت لینک با پشتیبانی تماس بگیرید.\n\n"
+                ("🔗 **کانفیگ اتصال:**\n" + escape_markdown(direct_configs, version=1) + "\n\n" if direct_configs else
+                 "⚠️ لینک عمومی سابسکریپشن در تنظیمات سرور تعریف نشده است. برای دریافت لینک با پشتیبانی تماس بگیرید.\n\n")
             )
             deliv_text = (
                 f"🎉 **سرویس شما با موفقیت فعال و متصل شد!**\n\n"
@@ -995,7 +1001,12 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             return
 
         if action == "referral_code":
-            context.user_data["referral_pending"] = True
+            if chat.type != "private":
+                await query.answer("کد معرف را در گفتگوی خصوصی وارد کنید.", show_alert=True)
+                return
+            context.user_data["referral_pending"] = {
+                "bot_id": int(context.bot.id), "actor_id": int(user.id),
+                "chat_id": int(chat.id), "expires_at": int(time.time()) + 60}
             text, markup = registration_ui.build_referral_code_prompt()
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=markup)
             await query.answer("کد معرف را ارسال کنید")
@@ -1003,8 +1014,15 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
         if action == "referral_list":
             with database.get_db() as conn:
-                referrals = registration_service.list_referrals(conn, user.id)
-            text, markup = registration_ui.build_referral_list_page(referrals)
+                conn.execute("BEGIN")
+                total = registration_service.referral_stats(conn, user.id)["invited"]
+                pages = max(1, (total + 9) // 10)
+                try:
+                    page = max(1, min(int(parts[2]) if len(parts) > 2 else 1, pages))
+                except ValueError:
+                    page = 1
+                referrals = registration_service.list_referrals(conn, user.id, limit=10, offset=(page-1)*10)
+            text, markup = registration_ui.build_referral_list_page(referrals, page=page, pages=pages)
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=markup)
             await query.answer("دوستان دعوت‌شده")
             return
@@ -1547,6 +1565,12 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         except Exception:
             logger.exception("End-user account link failed")
             return await _reply_fsm_validation_error(update, context, user_state, "اتصال سرویس موقتاً ممکن نشد؛ دوباره تلاش کنید.")
+        if isinstance(linked, dict) and linked.get("status") == "ambiguous":
+            import access_ui
+            page = access_ui.show_link_candidates({"actor_tg_id": user.id}, msg_text,
+                                                 persona="user", parent_callback="user:main")
+            await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
         if not (isinstance(linked, dict) and linked.get("status") == "ok"):
             return await _reply_fsm_validation_error(
                 update, context, user_state, "اکانتی با این کد یا ایمیل در محدوده مجاز شما پیدا نشد؛ ورودی را اصلاح کنید."

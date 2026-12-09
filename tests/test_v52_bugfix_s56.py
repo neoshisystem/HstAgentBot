@@ -392,6 +392,8 @@ def test_the_picker_offers_every_active_status_and_marks_the_current_one(
 
 def test_changing_a_status_moves_the_ticket_header_to_the_dynamic_label(
         monkeypatch, tmp_path):
+    import config
+    monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", _root_ctx()["actor_tg_id"])
     with _migrated_db(monkeypatch, tmp_path, filename="s56-set-status.sqlite3"):
         with database.get_db() as conn:
             _apply_migrations(conn)
@@ -420,6 +422,8 @@ def test_changing_a_status_moves_the_ticket_header_to_the_dynamic_label(
 
 
 def test_an_inactive_status_cannot_be_applied(monkeypatch, tmp_path):
+    import config
+    monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", _root_ctx()["actor_tg_id"])
     with _migrated_db(monkeypatch, tmp_path, filename="s56-inactive.sqlite3"):
         with database.get_db() as conn:
             _apply_migrations(conn)
@@ -641,6 +645,7 @@ def _promote(monkeypatch, *, kind, parent_rep_id):
     ``database.DB_PATH`` on exit, so a helper that opened its own context would
     hand the caller a connection to the sentinel path.
     """
+    monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", ROOT_TG_ID)
     with database.get_db() as conn:
         conn.execute(
             "INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter,"
@@ -732,6 +737,7 @@ def test_moving_a_rep_to_a_new_parent_retargets_the_same_edge(monkeypatch, tmp_p
             conn.execute(
                 "INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter) "
                 "VALUES(8,'R8','والد جدید',888,'')")
+            conn.execute("UPDATE representatives SET can_create_sub_reps=1,max_sub_reps=5 WHERE id=8")
             conn.commit()
             rep_tree_service.link_rep_edge(conn, 7, None, now=NOW)
             conn.commit()

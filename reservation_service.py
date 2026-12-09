@@ -54,6 +54,7 @@ def prepare_activation(
     reservation_id: int,
     *,
     now: int | None = None,
+    requester: dict | None = None,
 ) -> dict[str, Any] | None:
     """Claim account then reservation locks and re-read one pending reservation.
 
@@ -67,7 +68,6 @@ def prepare_activation(
         raise TypeError("conn must be a sqlite3.Connection")
     account_id = _positive_id(account_id, "account_id")
     reservation_id = _positive_id(reservation_id, "reservation_id")
-    timestamp = _timestamp(now)
     if conn.in_transaction:
         raise ReservationActivationError(
             "prepare_activation requires a clean connection; panel I/O must not run inside a transaction"
@@ -77,6 +77,8 @@ def prepare_activation(
     reservation_lock = f"reservation-activation:{reservation_id}"
     conn.execute("BEGIN IMMEDIATE")
     try:
+        conn.execute("CREATE TABLE IF NOT EXISTS reservation_activation_claims (reservation_id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, account_token TEXT NOT NULL, reservation_token TEXT NOT NULL)")
+        timestamp = _timestamp(now)
         conn.execute(
             "DELETE FROM operation_locks WHERE expires_at <= ?",
             (timestamp,),
@@ -93,7 +95,7 @@ def prepare_activation(
             return None
 
         account = _row_dict(conn.execute(
-            "SELECT id,account_code,email,deleted_at FROM accounts WHERE id=?",
+            "SELECT * FROM accounts WHERE id=?",
             (account_id,),
         ).fetchone())
         if account is None or account.get("deleted_at") is not None:
@@ -106,15 +108,17 @@ def prepare_activation(
         ):
             raise ReservationActivationError("reservation account identity does not match")
 
-        # Both keys are checked before either is inserted; BEGIN IMMEDIATE makes
-        # this pair acquisition serializable across competing scheduler workers.
-        for key in (account_lock, reservation_lock):
-            if conn.execute(
-                "SELECT 1 FROM operation_locks WHERE lock_key=?",
-                (key,),
-            ).fetchone() is not None:
-                conn.commit()
-                return None
+        if requester is not None:
+            from reservation_dispatch import authorize_manual
+            if not authorize_manual(conn, requester, reservation, account):
+                raise PermissionError('reservation activation permission changed')
+
+        from operation_service import account_operation_busy
+        if account_operation_busy(conn, account_id, account["account_code"], timestamp) or conn.execute(
+            "SELECT 1 FROM operation_locks WHERE lock_key=?", (reservation_lock,),
+        ).fetchone():
+            conn.commit()
+            return None
 
         account_token = secrets.token_hex(16)
         reservation_token = secrets.token_hex(16)
@@ -126,9 +130,12 @@ def prepare_activation(
             "INSERT INTO operation_locks(lock_key,token,expires_at) VALUES(?,?,?)",
             (reservation_lock, reservation_token, PERSISTENT_LOCK_EXPIRY),
         )
+        conn.execute("INSERT INTO reservation_activation_claims VALUES(?,?,?,?) ON CONFLICT(reservation_id) DO UPDATE SET account_id=excluded.account_id,account_token=excluded.account_token,reservation_token=excluded.reservation_token",
+                     (reservation_id, account_id, account_token, reservation_token))
         conn.commit()
         return {
             "state": "prepared",
+            "requester": requester,
             "account_id": account_id,
             "reservation_id": reservation_id,
             "lock_order": [account_lock, reservation_lock],
@@ -151,6 +158,7 @@ def finish_activation(
     prepared: dict[str, Any],
     *,
     outcome: str,
+    _record_readback=None,
 ) -> dict[str, Any]:
     """Finalize a prepared activation without charging again.
 
@@ -226,6 +234,9 @@ def finish_activation(
                 "ledger_debit_created": False,
             }
 
+        if _record_readback is not None:
+            _record_readback(conn)
+
         if normalized == "success" and str(current["status"]) == "pending":
             cursor = conn.execute(
                 "UPDATE reserved_packages SET status='activated',activated_at=CURRENT_TIMESTAMP "
@@ -237,6 +248,20 @@ def finish_activation(
         elif normalized == "definite_failure" and str(current["status"]) != "pending":
             raise ReservationActivationError("a failed activation cannot reopen an activated reservation")
 
+        from reservation_dispatch import finish_operation
+        finish_operation(conn, prepared, normalized)
+        if prepared.get('requester') or prepared.get('operation_id'):
+            import database
+            ctx = prepared.get('requester') or {}
+            actor = ctx.get('actor_tg_id')
+            if actor is None:
+                actor = conn.execute('SELECT actor_tg_id FROM panel_operations WHERE operation_id=?',
+                                     (prepared['operation_id'],)).fetchone()[0]
+            reservation=conn.execute('SELECT * FROM reserved_packages WHERE id=?',(reservation_id,)).fetchone()
+            database._insert_audit(conn.cursor(),reservation['rep_id'],reservation['account_code'],reservation['email'],
+                                   'activate_reservation' if normalized=='success' else 'reservation_activation_rejected',
+                                   int(actor),str(ctx.get('actor_name') or 'Watchdog'),
+                                   {'reservation_id':reservation_id,'operation_id':prepared.get('operation_id'),'outcome':normalized},'success')
         for key, token in zip(expected, tokens):
             cursor = conn.execute(
                 "DELETE FROM operation_locks WHERE lock_key=? AND token=?",
@@ -245,6 +270,7 @@ def finish_activation(
             if cursor.rowcount != 1:
                 raise ReservationActivationError("could not release the exact activation lock pair")
 
+        conn.execute('DELETE FROM reservation_activation_claims WHERE reservation_id=?', (reservation_id,))
         conn.commit()
         final_status = "activated" if normalized == "success" else "pending"
         return {

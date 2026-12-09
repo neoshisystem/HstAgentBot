@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import html
 from typing import Any
 
 import config
@@ -46,6 +47,8 @@ def show_operations(
     operations: Sequence[Mapping[str, Any]],
     *,
     parent_callback: str | None = None,
+    page: int = 1,
+    total_pages: int = 1,
 ):
     """Show sanitized reconciliation records; unknown remains locked for proof-based review."""
     try:
@@ -53,6 +56,7 @@ def show_operations(
             raise PermissionError("reconciliation queue is root-only")
         rows = []
         lines = []
+        uncertain = False
         for operation in operations:
             if not isinstance(operation, Mapping):
                 continue
@@ -61,12 +65,22 @@ def show_operations(
             if not operation_id or len(operation_id.encode("utf-8")) > 64:
                 continue
             state = str(safe.get("state") or "unknown")
-            lines.append(f"عملیات: {operation_id} | وضعیت: {state} | پنل: {safe.get('panel_id', '—')}")
+            lines.append(html.escape(f"عملیات: {operation_id} | وضعیت: {state} | پنل: {safe.get('panel_id', '—')} | بات: {safe.get('bot_id', '—')}"))
             if state in {"unknown", "needs_reconciliation"}:
-                lines.append("اثر نامعلوم است؛ تا دریافت شاهد مثبت/منفی معتبر، قفل حفظ می‌شود و موفقیت فرض نمی‌شود.")
+                uncertain = True
             rows.append([button(f"جزئیات {operation_id[:18]}", f"v52:reconcile:{operation_id}")])
         if not lines:
             lines.append("عملیات معلقی برای تطبیق وجود ندارد.")
+        if uncertain:
+            lines.append("برای عملیات نامعلوم، تا دریافت شاهد مثبت/منفی معتبر، قفل حفظ می‌شود و موفقیت فرض نمی‌شود.")
+        if total_pages > 1:
+            nav = []
+            if page > 1:
+                nav.append(button("صفحهٔ قبل", f"v52:ops:{page-1}"))
+            if page < total_pages:
+                nav.append(button("صفحهٔ بعد", f"v52:ops:{page+1}"))
+            rows.append(nav)
+            lines.append(f"صفحهٔ {page} از {total_pages}")
         return render_page("صف تطبیق عملیات", "\n".join(lines), persona="admin",
                            page_kind="operations", parent_callback=parent_callback, rows=rows)
     except (TypeError, ValueError, PermissionError) as exc:

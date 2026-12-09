@@ -84,7 +84,7 @@ def enqueue_delivery(
 
     resource_cipher = encrypt_secret(resource_id, "hstagent/columns/v1")
     with _atomic(conn):
-        conn.execute(
+        inserted = conn.execute(
             "INSERT INTO delivery_outbox(event_key,bot_id,chat_id,thread_id,purpose,"
             "resource_type,resource_id,state,attempts,next_attempt_at) "
             "VALUES(?,?,?,?,?,?,?,'pending',0,0) "
@@ -105,7 +105,7 @@ def enqueue_delivery(
                   str(row[5]), str(row[6]), stored_resource) if row else None
         if row is None or actual != expected:
             raise OutboxError("delivery idempotency key conflicts with another resource or route")
-        return {"delivery_id": int(row[0]), "state": str(row[8]), "replayed": str(row[8]) != "pending"}
+        return {"delivery_id": int(row[0]), "state": str(row[8]), "replayed": inserted.rowcount == 0}
 
 
 def claim_delivery(

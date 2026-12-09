@@ -9,6 +9,10 @@ from typing import Any
 
 from crypto_store import decrypt_secret
 from operation_service import finalize_failure, finalize_success
+from operation_worker import claim_prepared
+from panel_adapters.base import LookupResult as AdapterLookup, ReconcileResult as AdapterReconcile
+from panel_adapters.models import CanonicalClient
+from panel_effects import account_binding, account_projection, client_effect, exact_effect
 from v52_models import LookupResult, ReconcileResult
 
 
@@ -64,10 +68,6 @@ def _safe_evidence(value: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _matches(expected: Mapping[str, Any], actual: Mapping[str, Any]) -> bool:
-    return all(key in actual and actual[key] == value for key, value in expected.items())
-
-
 def mark_unknown(
     conn: sqlite3.Connection, *, operation_id: str, generation: int,
     evidence: Mapping[str, Any], now: int,
@@ -103,7 +103,7 @@ def mark_unknown(
             raise ReconciliationError("operation changed during unknown transition")
         conn.execute(
             "UPDATE operation_attempts SET finished_at=COALESCE(finished_at,?),"
-            "outcome='unknown',evidence_json=COALESCE(evidence_json,?) "
+            "outcome=COALESCE(outcome,'unknown'),evidence_json=COALESCE(evidence_json,?) "
             "WHERE operation_id=? AND attempt_no=?",
             (now, encoded, operation_id, generation),
         )
@@ -112,106 +112,121 @@ def mark_unknown(
 
 def reconcile_operation(
     conn: sqlite3.Connection, *, operation_id: str,
-    lookup: Callable[[int, str], LookupResult | ReconcileResult],
+    lookup: Callable[[int, str], LookupResult | ReconcileResult | AdapterLookup | AdapterReconcile],
     now: int,
 ) -> dict[str, Any]:
-    """Read the same panel/candidate outside a DB transaction; never redispatch a mutation.
-
-    lookup(panel_id, candidate_id) must be a read-only adapter. A missing client,
-    unavailable panel, old snapshot, or effect conflict remains UNKNOWN.
-    """
+    """Compare a read-only lookup against the sealed identity and effect."""
     now = _epoch(now)
     operation_id = str(operation_id or "").strip()
     if not operation_id or not callable(lookup):
         raise ReconciliationError("operation_id and a read-only lookup adapter are required")
-    row = conn.execute(
-        "SELECT operation_id,panel_id,state,generation,request_cipher,expected_effect_json "
-        "FROM panel_operations WHERE operation_id=?",
-        (operation_id,),
-    ).fetchone()
-    if row is None:
-        raise ReconciliationError("panel operation does not exist")
-    generation = int(row["generation"])
-    if str(row["state"]) not in {"dispatching", "needs_reconciliation"}:
+    if conn.in_transaction:
+        raise ReconciliationError("panel lookup requires an idle connection")
+    row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,)).fetchone()
+    if row is None or row["state"] not in {"dispatching", "needs_reconciliation"}:
         raise ReconciliationError("operation is not awaiting reconciliation")
-    try:
-        request = json.loads(decrypt_secret(str(row["request_cipher"]), "hstagent/columns/v1"))
-        candidate_id = str(request["candidate_id"])
-        expected = json.loads(str(row["expected_effect_json"] or "{}"))
-        target = expected.get("target", {})
-        if not candidate_id or not isinstance(target, Mapping):
-            raise ValueError("stored candidate or target is invalid")
-    except Exception as exc:
-        return mark_unknown(
-            conn, operation_id=operation_id, generation=generation,
-            evidence={"reason": "stored_candidate_unavailable",
-                      "exception_type": type(exc).__name__}, now=now,
-        )
+    if ("idempotency_key" in row.keys() and str(row["idempotency_key"]).startswith("reservation:")
+            or "kind" in row.keys() and row["kind"] == "root_account_adjustment"):
+        raise ReconciliationError("operation requires its workflow-specific lock and audit finalizer")
+    generation = row["generation"]
+    if row["state"] == "dispatching" and row["lease_until"] is not None:
+        if row["lease_until"] > now:
+            raise ReconciliationError("operation still has an active dispatch lease")
+        claim_prepared(conn, operation_id=operation_id, clock=lambda: now)
+
+    def unknown(reason):
+        return mark_unknown(conn, operation_id=operation_id, generation=generation,
+                            evidence={"reason": reason}, now=now)
 
     try:
-        result = lookup(int(row["panel_id"]), candidate_id)
-    except Exception as exc:
-        return mark_unknown(
-            conn, operation_id=operation_id, generation=generation,
-            evidence={"reason": "panel_lookup_unavailable",
-                      "exception_type": type(exc).__name__}, now=now,
-        )
+        request = json.loads(decrypt_secret(row["request_cipher"], "hstagent/columns/v1"))
+        expected = json.loads(row["expected_effect_json"] or "{}")
+        target, snapshot = expected.get("target"), expected.get("snapshot", {})
+        body = request.get("request") or {}
+        binding = body.get("binding") or {}
+        params = body.get("params") or {}
+        identifier = binding.get("email") or params.get("candidate_email") or request.get("candidate_id")
+        account_id = row["account_id"] if "account_id" in row.keys() else snapshot.get("account_id")
+        panel_id = row["panel_id"]
+        if (not isinstance(identifier, str) or not identifier or not isinstance(target, Mapping)
+                or request.get("account_id", account_id) != account_id
+                or request.get("panel_id", panel_id) != panel_id
+                or snapshot.get("account_id", account_id) != account_id
+                or snapshot.get("panel_id", panel_id) != panel_id):
+            return unknown("stored_candidate_unavailable")
+    except (ValueError, TypeError, AttributeError):
+        return unknown("stored_candidate_unavailable")
 
-    if isinstance(result, ReconcileResult):
+    version = account_binding(conn, account_id, panel_id) if "account_id" in row.keys() and account_id else None
+    try:
+        result = lookup(panel_id, identifier)
+    except Exception:
+        return unknown("panel_lookup_unavailable")
+
+    proof = None
+    if isinstance(result, (ReconcileResult, AdapterReconcile)):
+        details = (result.details if isinstance(result, ReconcileResult) else result.evidence) or {}
         if result.state == "not_applied_proven":
-            details = result.details or {}
-            proof = str(details.get("proof") or details.get("proof_id") or "").strip()
-            if not proof:
-                return mark_unknown(
-                    conn, operation_id=operation_id, generation=generation,
-                    evidence={"reason": "not_applied_result_without_proof"}, now=now,
-                )
-            return finalize_failure(
-                conn, operation_id=operation_id, generation=generation,
-                evidence={"not_applied_proven": True, "proof": proof,
-                          "reconciliation_state": "not_applied_proven"}, now=now,
-            )
-        if result.state == "applied":
-            details = result.details or {}
-            actual = details.get("expected_effect", details.get("client", details))
-            if isinstance(actual, Mapping) and _matches(target, actual):
-                return finalize_success(
-                    conn, operation_id=operation_id, generation=generation,
-                    evidence={"outcome": "success", "reconciliation_state": "applied",
-                              "expected_effect": dict(actual)}, account_mapping={}, now=now,
-                )
-            return mark_unknown(
-                conn, operation_id=operation_id, generation=generation,
-                evidence={"reason": "applied_effect_conflict"}, now=now,
-            )
-        return mark_unknown(
-            conn, operation_id=operation_id, generation=generation,
-            evidence={"reason": result.state}, now=now,
-        )
+            proof = details.get("proof") or details.get("proof_id")
+            if not isinstance(proof, str) or not proof.strip():
+                return unknown("not_applied_result_without_proof")
+            observation = None
+        elif result.state == "applied":
+            observation = details.get("expected_effect", details.get("client", details))
+        else:
+            return unknown(result.state)
+    elif isinstance(result, (LookupResult, AdapterLookup)):
+        if result.state != "found":
+            return unknown("client_" + result.state)
+        observation = result.client
+    else:
+        return unknown("invalid_lookup_result")
 
-    if not isinstance(result, LookupResult):
-        return mark_unknown(
-            conn, operation_id=operation_id, generation=generation,
-            evidence={"reason": "invalid_lookup_result"}, now=now,
-        )
-    if result.state != "found":
-        return mark_unknown(
-            conn, operation_id=operation_id, generation=generation,
-            evidence={"reason": "client_" + result.state,
-                      "lookup_evidence": result.evidence or {}}, now=now,
-        )
-    actual = result.client or {}
-    if _matches(target, actual):
+    kind = row['kind'] if 'kind' in row.keys() else None
+    native_observation = observation
+    if kind == 'create_client' and proof is None:
+        # A matching quota/time alone cannot prove that the sealed candidate
+        # credentials were applied to this newly created identity.
+        from panel_adapters.xui_openapi import XUIOpenAPIAdapter
+        credentials = params.get('credentials')
+        if (not isinstance(credentials, Mapping) or not isinstance(observation, CanonicalClient)
+                or not observation.subscription_id
+                or observation.credential_revision != XUIOpenAPIAdapter._credential_revision(credentials)):
+            return unknown('created_candidate_credentials_unverified')
+    if isinstance(observation, CanonicalClient):
+        if "account_id" in row.keys() and version is None:
+            return unknown("client_binding_unavailable")
+        observation = client_effect(observation, account_id=account_id, panel_id=panel_id, identifier=identifier)
+    matched = exact_effect(target, observation) if proof is None else None
+    if proof is None and matched is None:
+        return unknown("client_effect_conflict")
+    with _atomic(conn):
+        current = conn.execute(
+            "SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,),
+        ).fetchone()
+        if (current is None or current["generation"] != generation or current["lease_until"] is not None
+                or current["state"] not in {"dispatching", "needs_reconciliation"}
+                or current["panel_id"] != panel_id
+                or ("account_id" in row.keys() and current["account_id"] != account_id)
+                or current["request_cipher"] != row["request_cipher"]
+                or current["expected_effect_json"] != row["expected_effect_json"]):
+            raise ReconciliationError("the operation changed during read-back")
+        if version is not None and version != account_binding(conn, account_id, panel_id):
+            return unknown("client_binding_changed")
+        if proof is not None:
+            return finalize_failure(
+                conn, operation_id=operation_id, generation=generation, now=now,
+                evidence={"not_applied_proven": True, "proof": "adapter_attested_nonapplication",
+                          "reconciliation_state": "not_applied_proven"},
+            )
+        mapping = account_projection(matched, observation)
+        if kind == 'create_client' and isinstance(native_observation, CanonicalClient):
+            mapping['sub_id'] = native_observation.subscription_id
         return finalize_success(
-            conn, operation_id=operation_id, generation=generation,
-            evidence={"outcome": "success", "reconciliation_state": "applied",
-                      "expected_effect": actual}, account_mapping={}, now=now,
+            conn, operation_id=operation_id, generation=generation, now=now,
+            evidence={"outcome": "success", "reconciliation_state": "applied", "expected_effect": matched},
+            account_mapping=mapping,
         )
-    return mark_unknown(
-        conn, operation_id=operation_id, generation=generation,
-        evidence={"reason": "client_effect_conflict",
-                  "lookup_evidence": result.evidence or {}}, now=now,
-    )
 
 
 __all__ = ["ReconciliationError", "mark_unknown", "reconcile_operation"]

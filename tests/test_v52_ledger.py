@@ -21,19 +21,19 @@ def _load_helpers():
     return module
 
 
-def _prepare(database, root, order_id, *, status="accepted"):
+def _prepare(database, root, order_id, *, status="accepted", merchant="root"):
     with database.get_db() as conn:
         conn.execute(
             "INSERT INTO quotes(quote_id,actor_tg_id,bot_id,merchant_key,purpose,amount_toman,"
             "spec_json,price_edges_json,policy_version,created_at,expires_at,fingerprint) "
-            "VALUES(?,101,9001,'root','vpn_buy',990,'{}','[]','v1.0',1794237000,1794238800,?)",
-            (f"quote-{order_id}", f"fingerprint-{order_id}"),
+            "VALUES(?,101,9001,?,'vpn_buy',990,'{}','[]','v1.0',1794237000,1794238800,?)",
+            (f"quote-{order_id}", merchant, f"fingerprint-{order_id}"),
         )
         conn.execute(
             "INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,"
             "purpose,payment_rail,amount_toman,status,received_toman,created_at,expires_at,revision) "
-            "VALUES(?, ?,101,9001,'root','vpn_buy','wallet',990,?,0,1794237000,1794238800,1)",
-            (order_id, f"quote-{order_id}", status),
+            "VALUES(?, ?,101,9001,?,'vpn_buy','wallet',990,?,0,1794237000,1794238800,1)",
+            (order_id, f"quote-{order_id}", merchant, status),
         )
 
 
@@ -158,3 +158,89 @@ def test_capture_once_preserves_signs(tmp_path, monkeypatch):
 
         assert Path(sentinel) != Path(database.DB_PATH)
     assert network_attempts == []
+
+
+def _seed_financial_context(database, root):
+    _load_helpers().seed_actor(database)
+    with database.get_db() as conn:
+        apply_migrations(conn, root / "migrations", now=100)
+        conn.execute(
+            "INSERT INTO bot_registry(bot_id,is_primary,username,status,revision) "
+            "VALUES(9001,1,'synthetic-primary','active',1)"
+        )
+
+
+def test_edge_opening_survives_capture_and_reversal(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    database, _ = _load_helpers().load_database_module(root, monkeypatch, tmp_path)
+    with _load_helpers().make_db(database, monkeypatch, tmp_path):
+        _seed_financial_context(database, root)
+        _prepare(database, root, "edge-order")
+        _load_helpers().seed_actor(database, actor_tg_id=104, rep_id=204, rep_tg_id=304)
+        with database.get_db() as conn:
+            conn.execute(
+                "INSERT INTO rep_edges(id,parent_key,child_rep_id,billing_mode,debt_toman,"
+                "credit_limit_toman,active,started_at) VALUES(601,'root',202,'credit',40000,50000,1,100),"
+                "(602,'root',204,'prepaid_wallet',-40000,0,1,100)"
+            )
+            conn.executemany(
+                "INSERT INTO financial_ledger(rep_id,edge_id,ledger_scope,transaction_type,"
+                "amount,balance_after,description,actor_id) VALUES(?,?,'edge',?,?,?,'fixture',303)",
+                [(202, 601, "debit", 7_000, 7_000), (202, 601, "opening_anchor", 40_000, 40_000),
+                 (204, 602, "opening_anchor", 40_000, -40_000)],
+            )
+        with database.get_db() as conn:
+            assert financial_service.available_balance(conn, "edge:602") == 40_000
+            assert financial_service.available_balance(conn, "edge:601") == 10_000
+            with pytest.raises(InsufficientFunds):
+                financial_service.reserve_holds(conn, order_id="edge-order", holds={"edge:601": 20_000}, now=101)
+            financial_service.reserve_holds(conn, order_id="edge-order", holds={"edge:601": 10_000}, now=102)
+            conn.execute("BEGIN IMMEDIATE")
+            capture_holds(conn, order_id="edge-order", actor_id=303, now=103)
+            assert capture_holds(conn, order_id="edge-order", actor_id=303, now=104)["replayed"]
+            assert conn.execute("SELECT debt_toman FROM rep_edges WHERE id=601").fetchone()[0] == 50_000
+            assert financial_service.reverse_order(conn, order_id="edge-order", actor_id=303, now=105)["status"] == "refunded"
+            assert financial_service.reverse_order(conn, order_id="edge-order", actor_id=303, now=106)["status"] == "replayed"
+            rows = conn.execute("SELECT balance_after FROM financial_ledger WHERE order_id='edge-order' ORDER BY id")
+            assert [row[0] for row in rows] == [50_000, 40_000]
+            assert conn.execute("SELECT debt_toman FROM rep_edges WHERE id=601").fetchone()[0] == 40_000
+            assert conn.execute("SELECT balance_toman FROM representatives WHERE id=202").fetchone()[0] == 40_000
+
+
+def test_receipt_capture_and_reversal_isolate_merchant_wallets(tmp_path, monkeypatch):
+    from payment_service import _credit_wallet_once
+
+    root = Path(__file__).resolve().parents[1]
+    database, _ = _load_helpers().load_database_module(root, monkeypatch, tmp_path)
+    with _load_helpers().make_db(database, monkeypatch, tmp_path):
+        _seed_financial_context(database, root)
+        _prepare(database, root, "rep-order", merchant="rep:202")
+        _prepare(database, root, "root-order")
+        _hold(database, "root-order", "wallet:root:101", 2_000)
+        _hold(database, "rep-order", "wallet:rep:202:101", 10_000)
+        with database.get_db() as conn:
+            def check_wallets(root_expected, rep_expected):
+                for merchant, expected in [("root", root_expected), ("rep:202", rep_expected)]:
+                    assert financial_service._wallet_balance(conn, merchant, 101) == expected
+                assert conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=101").fetchone()[0] == root_expected
+                rep = conn.execute(
+                    "SELECT balance_toman FROM merchant_wallets WHERE merchant_key='rep:202' AND user_tg_id=101"
+                ).fetchone()
+                assert rep is not None and rep[0] == rep_expected
+
+            conn.execute("BEGIN IMMEDIATE")
+            for receipt, order_id, merchant, amount in [(71, "rep-order", "rep:202", 100_000),
+                                                       (72, "root-order", "root", 30_000)]:
+                args = dict(receipt_id=receipt, order_id=order_id, user_id=101,
+                            merchant_key=merchant, amount=amount, actor_id=303)
+                entry = _credit_wallet_once(conn, **args)
+                assert _credit_wallet_once(conn, **args) == entry
+            check_wallets(30_000, 100_000)
+            capture_holds(conn, order_id="rep-order", actor_id=303, now=102)
+            check_wallets(30_000, 90_000)
+            assert financial_service.reverse_order(conn, order_id="rep-order", actor_id=303, now=103)["status"] == "refunded"
+            check_wallets(30_000, 100_000)
+            capture_holds(conn, order_id="root-order", actor_id=303, now=104)
+            check_wallets(28_000, 100_000)
+            assert financial_service.reverse_order(conn, order_id="root-order", actor_id=303, now=105)["status"] == "refunded"
+            check_wallets(30_000, 100_000)
