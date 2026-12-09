@@ -1559,6 +1559,32 @@ def _v52_cancel_confirmation(ctx, persona: str, nonce: str):
                        persona=persona, page_kind="result", parent_callback=parent)
 
 
+async def _return_to_root_admin(update, context):
+    """Return authenticated Root to the existing admin desk without admitting v5.2."""
+    import identity_service
+
+    query = update.callback_query
+    user, chat = update.effective_user, update.effective_chat
+    if user is None or chat is None or chat.type != "private" or chat.id != user.id:
+        await query.answer("بازگشت به مدیریت فقط در گفت‌وگوی خصوصی خود Root مجاز است.", show_alert=True)
+        return True
+    try:
+        with database.get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            actor = identity_service.resolve_actor(conn, user.id)
+            if not actor.is_root or actor.is_blocked:
+                raise PermissionError("current Root identity is required")
+            conn.execute(
+                "INSERT INTO user_settings(user_id,first_connect_mode,active_persona) VALUES(?,0,'admin') "
+                "ON CONFLICT(user_id) DO UPDATE SET active_persona='admin'", (actor.actor_tg_id,))
+    except (identity_service.UnknownActorError, PermissionError):
+        await query.answer("بازگشت به مدیریت فقط برای Root احرازشده و غیرمسدود مجاز است.", show_alert=True)
+        return True
+    await admin_panel.show_admin_dashboard(update, context, edit_message=True)
+    await query.answer("بازگشت به مدیریت کل")
+    return True
+
+
 async def _switch_v52_persona(update, context, target: str, role, rep):
     """Persist the requested persona and render the matching workspace."""
     import identity_service
@@ -1761,6 +1787,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     if query is None:
         return False
     data = str(query.data or "")
+    # This exact portal escape only restores the existing Root workspace. Other
+    # home/persona routes and every v5.2 capability retain their admission gates.
+    if data == "v52:persona:admin":
+        return await _return_to_root_admin(update, context)
     if _v52_route_is_blocked(context, data) or (
         _v52_route_feature(data) is not None and _legacy_only_runtime(context)
     ):
