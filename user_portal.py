@@ -21,6 +21,7 @@ from telegram.ext import ContextTypes
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import database
+from v52_ui_policy import available_menu_rows
 import nlp_matcher
 import finance_manager
 import sub_manager
@@ -179,7 +180,7 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
             [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
         ]
         rows.extend(persona_switch_rows(base_role))
-        return InlineKeyboardMarkup(rows)
+        return InlineKeyboardMarkup(available_menu_rows(rows))
     rows = [
         [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
          InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="user:buy_service")],

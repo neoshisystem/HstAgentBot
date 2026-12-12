@@ -103,7 +103,7 @@ async def _stop(bot_id, record):
 async def run_registered_bots(
     conn: sqlite3.Connection, *, database: Any, scheduler: Any,
     handler_factory: Callable[..., Any], application_factory=None,
-    runtime=None, worker_start=None, worker_stop=None,
+    runtime=None, worker_start=None, worker_stop=None, startup_hook=None,
 ) -> dict[str, Any]:
     """Reconcile active status and current credential under the lifecycle lock."""
     async with _lock():
@@ -158,6 +158,8 @@ async def run_registered_bots(
                     await _await(app.initialize())
                     if int(app.bot.id) != bot_id:
                         raise MultiBotRuntimeError("initialized Telegram identity differs from registry")
+                    if startup_hook is not None:
+                        await _await(startup_hook(app, bot_id))
                     flags["started"] = True
                     await _await(app.start())
                     flags["polling"] = True

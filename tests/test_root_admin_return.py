@@ -108,7 +108,7 @@ def test_return_rechecks_identity_block_and_private_scope(lab, monkeypatch, case
     assert update.callback_query.answer.call_args.kwargs["show_alert"] is True
 
 
-@pytest.mark.parametrize("callback", ["v52:home:admin", "v52:persona:rep", "v52:persona:user", "v52:panels", "v52:shop"])
+@pytest.mark.parametrize("callback", ["v52:home:admin:extra", "v52:persona:rep:extra", "v52:persona:user:extra", "v52:panels", "v52:shop"])
 @pytest.mark.parametrize("enforce", [False, True])
 def test_return_does_not_bypass_other_navigation_or_feature_gates(lab, callback, enforce):
     update, context = _event("v52:persona:admin", bot_data={
@@ -122,7 +122,7 @@ def test_return_does_not_bypass_other_navigation_or_feature_gates(lab, callback,
     assert _persona() == "admin"
     update.callback_query.edit_message_text.assert_not_called()
     assert update.callback_query.answer.call_args.kwargs["show_alert"] is True
-    assert "شواهد" in update.callback_query.answer.call_args.args[0]
+    assert "خاموش" in update.callback_query.answer.call_args.args[0]
 
 
 def test_ui_on_unready_feature_stays_blocked_after_return(lab):

@@ -244,6 +244,8 @@ def test_portal_main_menu_has_no_per_account_ticket_buttons(monkeypatch):
     monkeypatch.setattr(user_portal.database, "get_user_wallet_balance", lambda _uid: 0)
     monkeypatch.setattr(user_portal.database, "get_user_linked_accounts", lambda _uid: linked)
     monkeypatch.setattr(user_portal, "_v52_ui_enabled", lambda: True)
+    # The menu's support entry requires support readiness as well as the layout.
+    monkeypatch.setattr(user_portal.database, "v52_feature_available", lambda feature=None: True)
 
     sent = {}
     asyncio.run(user_portal.show_user_portal(_portal_update(sent), SimpleNamespace(user_data={})))

@@ -154,6 +154,7 @@ def _seed_gold_rep(conn, *, tier="gold"):
 def test_the_super_admin_menu_carries_one_unified_tariff_entry_point(monkeypatch):
     """The two disconnected tariff menus are merged into a single labelled entry."""
     monkeypatch.setattr(admin_panel, "_v52_admin_enabled", lambda: True)
+    monkeypatch.setattr(admin_panel.database, "v52_feature_available", lambda feature=None: True)
     labels = {button.callback_data: button.text
               for row in admin_panel.build_admin_main_keyboard().inline_keyboard
               for button in row}

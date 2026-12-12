@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import logging
+import sqlite3
 import asyncio
 import time
 import re
@@ -371,6 +372,10 @@ async def _run_multi_bot_runtime():
     scheduler = {"owner_bot_id": primary_id, "watchdog_interval_seconds": _watchdog_interval()}
     runtime = {}
 
+    async def startup(app, bot_id):
+        if bot_id == primary_id:
+            await _bootstrap_v52_startup(app)
+
     def start_workers(app, bot_id):
         _start_application_workers(app, central=bot_id == primary_id)
 
@@ -381,6 +386,7 @@ async def _run_multi_bot_runtime():
                     conn, database=database, scheduler=scheduler, runtime=runtime,
                     handler_factory=lambda app, bot_id: _register_application_handlers(app, bot_id),
                     worker_start=start_workers, worker_stop=runtime_workers.stop,
+                    startup_hook=startup,
                 )
             if runtime.get("failed_bot_ids"):
                 logger.error("Registered bot lifecycle retry required: %s", runtime["failed_bot_ids"])
@@ -1572,7 +1578,8 @@ async def _return_to_root_admin(update, context):
         with database.get_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             actor = identity_service.resolve_actor(conn, user.id)
-            if not actor.is_root or actor.is_blocked:
+            from telegram_identity import retired
+            if not actor.is_root or actor.is_blocked or retired(conn, actor.actor_tg_id):
                 raise PermissionError("current Root identity is required")
             conn.execute(
                 "INSERT INTO user_settings(user_id,first_connect_mode,active_persona) VALUES(?,0,'admin') "
@@ -1585,54 +1592,49 @@ async def _return_to_root_admin(update, context):
     return True
 
 
-async def _switch_v52_persona(update, context, target: str, role, rep):
-    """Persist the requested persona and render the matching workspace."""
+async def _switch_v52_persona(update, context, target: str, role=None, rep=None):
+    """Authorize an exact desk navigation against current identity in one write."""
     import identity_service
-    from ui_v52 import render_error
-    query, user = update.callback_query, update.effective_user
-    selected = {"admin": "admin", "rep": "rep", "user": "end_user"}.get(str(target))
-    if selected is None:
-        await _send_v52_page(query, render_error("نقش درخواستی نامعتبر است.",
-                                                 parent_callback="v52:home:user"))
+    from telegram_identity import retired
+
+    query = update.callback_query
+    user, chat = update.effective_user, update.effective_chat
+    selected = {"admin": "admin", "rep": "rep", "user": "end_user"}.get(target)
+    if selected is None or user is None or chat is None or chat.type != "private" or chat.id != user.id:
+        await query.answer("جابه‌جایی میز فقط در گفت‌وگوی خصوصی خودتان مجاز است.", show_alert=True)
         return True
-    actor_id = int(user.id)
-    is_root = actor_id == int(ADMIN_TELEGRAM_ID)
+    active_rep = None
     try:
         with database.get_db() as conn:
-            actor = identity_service.resolve_actor(conn, actor_id)
-    except Exception:
-        await _send_v52_page(query, render_error(
-            "هویت شما برای تغییر نقش ثبت نشده است؛ ابتدا /start را بزنید.",
-            parent_callback="v52:home:user"))
+            conn.execute("BEGIN IMMEDIATE")
+            actor = identity_service.resolve_actor(conn, user.id)
+            if actor.is_blocked or retired(conn, actor.actor_tg_id):
+                raise PermissionError("blocked or retired actor")
+            if selected == "admin" and not actor.is_root:
+                raise PermissionError("current Root required")
+            if selected == "rep":
+                memberships = conn.execute(
+                    "SELECT * FROM representatives WHERE telegram_id=? AND is_active=1 "
+                    "AND deleted_at IS NULL ORDER BY id", (actor.actor_tg_id,)).fetchall()
+                # Root's personal representative is bootstrapped by /start. Do
+                # not trust a caller-supplied representative or select a peer.
+                if len(memberships) != 1:
+                    raise PermissionError("one current representative membership required")
+                active_rep = dict(memberships[0])
+            conn.execute(
+                "INSERT INTO user_settings(user_id,first_connect_mode,active_persona) VALUES(?,0,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET active_persona=excluded.active_persona",
+                (actor.actor_tg_id, selected))
+    except (identity_service.UnknownActorError, PermissionError):
+        await query.answer("این میز برای هویت و وضعیت فعلی حساب شما مجاز نیست.", show_alert=True)
         return True
-    allowed = {"end_user"}
-    if actor.is_root:
-        allowed.update({"admin", "rep"})
-    with database.get_db() as conn:
-        memberships = conn.execute("SELECT id FROM representatives WHERE telegram_id=? AND is_active=1 AND deleted_at IS NULL", (actor_id,)).fetchall()
-    if len(memberships) == 1 and not actor.is_blocked:
-        allowed.add("rep")
-    if selected not in allowed:
-        await _send_v52_page(query, render_error(
-            "این نقش برای حساب شما مجاز نیست.", parent_callback="v52:home:user"))
-        return True
-    with database.get_db() as conn:
-        conn.execute(
-            "INSERT INTO user_settings(user_id,first_connect_mode,active_persona) VALUES(?,0,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET active_persona=excluded.active_persona",
-            (actor_id, selected))
     if selected == "admin":
         await admin_panel.show_admin_dashboard(update, context, edit_message=True)
     elif selected == "rep":
-        active_rep = _resolve_persona_rep(user, rep)
-        if active_rep is None:
-            await _send_v52_page(query, render_error("میزکار نمایندگی برای شما موجود نیست.",
-                                                     parent_callback="v52:home:user"))
-            return True
         await rep_panel.show_rep_dashboard(update, context, active_rep, edit_message=True)
     else:
         await user_portal.show_user_portal(update, context, edit_message=True)
-    await query.answer("نقش فعال تغییر کرد")
+    await query.answer("میز فعال تغییر کرد")
     return True
 
 
@@ -1726,38 +1728,19 @@ def _legacy_only_runtime(context):
     if not data or data.get("enforce_v52_readiness") or not data.get("legacy_only"):
         return False
     if _runtime_flag("v52_ui_enabled"):
-        from bootstrap_v52 import require_financial_activation
-        with database.get_db() as conn:
-            require_financial_activation(conn)
+        from bootstrap_v52 import BootstrapError, require_financial_activation
+        try:
+            with database.get_db() as conn:
+                require_financial_activation(conn)
+        except BootstrapError:
+            return True
         data["legacy_only"] = False
     return data["legacy_only"]
 
 
 def _v52_route_feature(route):
-    key = route.removeprefix("v52:").split(":", 1)[0]
-    if key in {"ops", "reconcile", "refund", "refunds", "refundstart", "refund_destination",
-               "refundorder", "orders", "order", "fulfill", "goods_manual_secret", "no", "ok", "receipt"}:
-        return None
-    if key.startswith(("shop", "goods", "inventory_digital")) or key in {"inventory", "invok", "invno"}:
-        return "digital"
-    if key.startswith(("support", "ticket", "abuse")) or key in {"newticket", "close", "reopen", "escalate", "p360tkt"}:
-        return "support"
-    if key.startswith("domain"):
-        return "subgateway"
-    if key.startswith("panel") or key in {"poolimport", "poolok", "poolno", "inventory_manual_batch", "root_adjustment"}:
-        return "multipanel"
-    if key.startswith("bot"):
-        return "multibot"
-    if key == "forums":
-        return "forums"
-    if key == "rotate" and "cred" in route.split(":")[2:]:
-        return "uuid_disconnect"
-    if key == "rotate":
-        return "multipanel"
-    if key in {"account", "profile", "profiles", "sub", "cfg", "qr", "allcfg", "grants",
-               "back", "home", "persona", "expiry", "subreps"}:
-        return "preview"
-    return "corefinance"
+    from v52_ui_policy import route_feature
+    return route_feature(route)
 
 
 def _v52_route_is_blocked(context, route):
@@ -1782,19 +1765,45 @@ def _v52_feature_is_blocked(context, feature):
     )
 
 
+def _v52_blocked_notice(context, route):
+    """Explain a closed capability without exposing manifest paths or secrets."""
+    if route.startswith("v52:wz:"):
+        from ui_v52 import wizard_state
+        state = wizard_state(getattr(context, "user_data", {}))
+        if state:
+            route = state["return_callback"]
+    feature = _v52_route_feature(route)
+    label = {
+        "multipanel": "مدیریت پنل‌ها", "corefinance": "خرید و امور مالی",
+        "multibot": "مدیریت بات‌ها", "subgateway": "دامنه و درگاه اشتراک",
+        "digital": "فروشگاه محصولات", "support": "پشتیبانی", "forums": "فروم",
+        "uuid_disconnect": "قطع دسترسی نشست قبلی", "preview": "نمایش حساب و پروفایل",
+    }.get(feature, "این قابلیت")
+    try:
+        ui_requested = database.v52_ui_requested()
+    except (OSError, ValueError, sqlite3.Error):
+        return f"{label}: وضعیت تنظیمات قابل خواندن نیست؛ عملیات انجام نشد."
+    if not ui_requested:
+        return f"{label}: رابط نسخهٔ ۵.۲ خاموش است."
+    if _legacy_only_runtime(context):
+        return f"{label}: فعال‌سازی مالی این اجرا تکمیل نشده است."
+    return f"{label}: شواهد آمادگی همین قابلیت کامل یا معتبر نیست."
+
+
 async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     query = getattr(update, "callback_query", None)
     if query is None:
         return False
     data = str(query.data or "")
-    # This exact portal escape only restores the existing Root workspace. Other
-    # home/persona routes and every v5.2 capability retain their admission gates.
     if data == "v52:persona:admin":
         return await _return_to_root_admin(update, context)
+    navigation = re.fullmatch(r"^v52:(?:persona|home):(admin|rep|user)$", data)
+    if navigation:
+        return await _switch_v52_persona(update, context, navigation.group(1))
     if _v52_route_is_blocked(context, data) or (
         _v52_route_feature(data) is not None and _legacy_only_runtime(context)
     ):
-        await query.answer("این قابلیت هنوز شواهد لازم برای فعال‌سازی را ندارد یا خاموش است.", show_alert=True)
+        await query.answer(_v52_blocked_notice(context, data), show_alert=True)
         return True
     user = update.effective_user
     if data.startswith(("v52:goodsresend:","v52:goodsresendok:")):
@@ -1895,19 +1904,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     return True
                 await query.answer("تحویل کانفیگ‌ها انجام شد.")
                 return True
-            if data == "v52:panels":
-                from ui_v52 import render_page, button
-                with database.get_db() as conn:
-                    rows = conn.execute("SELECT id,name,panel_type,lifecycle,is_default FROM panels ORDER BY is_default DESC,id").fetchall()
-                body = "\n".join(
-                    f"پنل {int(row['id'])}: {row['name']} · {row['panel_type']} · {row['lifecycle']}"
-                    for row in rows
-                ) or "پنلی ثبت نشده است."
-                buttons = [[button("مشاهده پنل " + str(int(row["id"])), "v52:panel:" + str(int(row["id"])))]
-                           for row in rows]
-                buttons.append([button("افزودن پنل", "v52:panelnew")])
-                page = render_page("مدیریت پنل‌ها", body, persona="admin", rows=buttons)
-            elif data == "v52:panelnew":
+            if data == "v52:panelnew":
                 import panel_admin_ui
                 page = panel_admin_ui.begin_add_panel(ctx)
             elif data == "v52:bots":
@@ -1995,6 +1992,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 from ui_v52 import render_page, button, render_error
                 panel_id = int(params["panel_id"])
                 with database.get_db() as conn:
+                    from panel_admin_ui import require_admin_read
+                    conn.execute("BEGIN")
+                    require_admin_read(conn, ctx)
                     row = conn.execute("SELECT * FROM panels WHERE id=?", (panel_id,)).fetchone()
                 if row is None:
                     page = render_error("پنل موردنظر وجود ندارد.", persona="admin", parent_callback="v52:panels")
@@ -2656,6 +2656,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "list_panels":
                 from ui_v52 import render_page, button
                 with database.get_db() as conn:
+                    from panel_admin_ui import require_admin_read
+                    conn.execute("BEGIN")
+                    require_admin_read(conn, ctx)
                     panel_rows = conn.execute(
                         "SELECT id,name,panel_type,lifecycle,is_default FROM panels "
                         "ORDER BY is_default DESC,id").fetchall()
@@ -7959,6 +7962,11 @@ async def _bootstrap_v52_startup(application: Application) -> None:
             logger.exception("Forum synchronization deferred; the sales bot will continue startup")
 
 
+async def _post_init_single_bot(application: Application):
+    await _bootstrap_v52_startup(application)
+    _start_application_workers(application)
+
+
 def main():
     database.init_db()
     multi_bot = _runtime_flag("v52_multi_bot_enabled")
@@ -7989,11 +7997,7 @@ def main():
         logger.warning("Panel-scoped sync skipped %s panel(s): %s",
                        len(startup_sync["skipped"]), startup_sync["skipped"])
 
-    async def post_init(application: Application):
-        await _bootstrap_v52_startup(application)
-        _start_application_workers(application)
-
-    app = (Application.builder().token(BOT_TOKEN).post_init(post_init)
+    app = (Application.builder().token(BOT_TOKEN).post_init(_post_init_single_bot)
            .post_stop(_stop_application_workers).build())
     _register_application_handlers(app)
     logger.info("Starting upgraded HstAgentBot polling with Watchdog...")

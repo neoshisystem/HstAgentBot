@@ -108,6 +108,7 @@ def test_the_super_admin_menu_carries_no_technical_english_label(monkeypatch):
 def test_the_two_plan_buttons_are_unambiguous(monkeypatch):
     """S57 merged the two tariff menus: one entry, one name, both routes alive."""
     monkeypatch.setattr(admin_panel, "_v52_admin_enabled", lambda: True)
+    monkeypatch.setattr(admin_panel.database, "v52_feature_available", lambda feature=None: True)
     rows = admin_panel.build_admin_main_keyboard().inline_keyboard
     by_callback = {button.callback_data: button.text for row in rows for button in row}
     assert by_callback["v52:plans"] == "🏷 مدیریت تعرفه‌ها، دسته‌بندی‌ها و پنل‌ها"

@@ -14,6 +14,7 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 import database
+from v52_ui_policy import available_menu_rows
 import message_edit
 import nlp_matcher
 import service_errors_fa
@@ -503,7 +504,7 @@ async def _dispatch_v52_from_admin(update, context):
 def build_admin_main_keyboard() -> InlineKeyboardMarkup:
     """Return the focused v5.2 admin workspace after rollout."""
     if _v52_admin_enabled():
-        return InlineKeyboardMarkup([
+        return InlineKeyboardMarkup(available_menu_rows([
             [InlineKeyboardButton("🖥 مدیریت پنل‌ها", callback_data="v52:panels"),
              InlineKeyboardButton("🤖 مدیریت بات‌ها", callback_data="v52:bots")],
             [InlineKeyboardButton("🌐 مدیریت دامنه‌ها", callback_data="v52:domains"),
@@ -531,7 +532,7 @@ def build_admin_main_keyboard() -> InlineKeyboardMarkup:
             # --- Persona Switcher ---
             [InlineKeyboardButton("🧑‍💼 ورود به میزکار نمایندگی", callback_data="v52:persona:rep")],
             [InlineKeyboardButton("👤 پورتال کاربری", callback_data="v52:persona:user")],
-        ])
+        ]))
     rows = [
         [InlineKeyboardButton("👥 مدیریت نماینده‌ها", callback_data="admin:reps"),
          InlineKeyboardButton("👤 مدیریت کاربران", callback_data="admin:users")],

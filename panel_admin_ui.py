@@ -32,6 +32,22 @@ PANEL_TYPE_LABELS = dict(PANEL_CORE_TYPES)
 _PANEL_WIZARD_HOME = "v52:home:admin"
 
 
+def require_admin_read(conn, ctx):
+    """Authorize before reading management metadata, in the caller's snapshot."""
+    import identity_service
+    from telegram_identity import retired
+
+    actor_id = _actor_id(ctx)
+    if ctx.get("chat_type") != "private" or ctx.get("chat_id") != actor_id:
+        raise PermissionError("panel administration requires the actor's private chat")
+    try:
+        actor = identity_service.resolve_actor(conn, actor_id)
+    except identity_service.UnknownActorError:
+        raise PermissionError("current Root identity required") from None
+    if not actor.is_root or actor.is_blocked or retired(conn, actor_id):
+        raise PermissionError("current unblocked Root identity required")
+
+
 def _actor_id(ctx) -> int:
     if isinstance(ctx, Mapping):
         value = ctx.get("actor_tg_id", ctx.get("telegram_id"))

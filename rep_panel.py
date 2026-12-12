@@ -22,6 +22,7 @@ from telegram.ext import ContextTypes
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import database
+from v52_ui_policy import available_menu_rows
 import message_edit
 import nlp_matcher
 import profile_360
@@ -103,7 +104,7 @@ def build_rep_main_keyboard(base_role: str | None = None) -> InlineKeyboardMarku
             [InlineKeyboardButton("🏷 تعرفه‌های همکاری", callback_data="rep:pricing")],
         ]
         rows.extend(_persona_switch_rows(base_role))
-        return InlineKeyboardMarkup(rows)
+        return InlineKeyboardMarkup(available_menu_rows(rows))
     rows = [
         [InlineKeyboardButton("🆕 صدور اکانت جدید", callback_data="rep:new_acc_plans"),
          InlineKeyboardButton("📋 لیست اکانت‌های من", callback_data="rep:acc_list:all:1")],
