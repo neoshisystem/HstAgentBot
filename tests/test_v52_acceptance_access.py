@@ -35,6 +35,7 @@ def _load(root, name, monkeypatch):
 
 def test_multibot_grant_profile_revoke(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
+    import config as runtime_config
     helpers = _helpers()
     monkeypatch.setenv(
         "BACKUP_ENCRYPTION_KEY",
@@ -43,6 +44,9 @@ def test_multibot_grant_profile_revoke(tmp_path, monkeypatch):
     database, sentinel = helpers.load_database_module(root, monkeypatch, tmp_path)
     monkeypatch.setitem(sys.modules, "database", database)
     config = sys.modules["config"]
+    for name in runtime_config.PERFORMANCE_SETTINGS:
+        monkeypatch.setattr(config, name, getattr(runtime_config, name), raising=False)
+    monkeypatch.setattr(config, "read_v52_settings", runtime_config.read_v52_settings, raising=False)
     monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", 9090, raising=False)
 
     access = _load(root, "access_service", monkeypatch)

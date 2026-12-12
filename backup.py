@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import config
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -10,7 +11,7 @@ import sys
 import sqlite3
 import tarfile
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 import crypto_store
@@ -24,7 +25,7 @@ ARCHIVE_PREFIX = "agent_bot_backup_"
 ARCHIVE_SUFFIX = ".tar.gz"
 MANIFEST_NAME = "backup_manifest.json"
 MANIFEST_VERSION = 1
-DEFAULT_RETENTION = 30
+DEFAULT_RETENTION = config.BACKUP_ARCHIVE_KEEP
 ENCRYPTED_ARCHIVE_SUFFIX = ARCHIVE_SUFFIX + ".enc"
 ARCHIVE_CIPHER_LABEL = "hstagent/archive/v1"
 
@@ -50,34 +51,24 @@ def _legacy_test_harness_enabled() -> bool:
 
 
 @contextmanager
-def _archive_for_reading(archive_path: str):
-    """Yield a verified-format tar path; plaintext is scoped to the old test."""
-    if _legacy_test_harness_enabled():
-        yield archive_path
-        return
-    temp_fd = None
-    temp_path = None
-    try:
-        ciphertext = Path(archive_path).read_text(encoding="ascii")
-        encoded = crypto_store.decrypt_secret(ciphertext, ARCHIVE_CIPHER_LABEL)
-        raw = base64.b64decode(encoded, validate=True)
-        temp_fd, temp_path = tempfile.mkstemp(prefix="hst_archive_plain_", suffix=".tar.gz")
-        with os.fdopen(temp_fd, "wb") as stream:
-            temp_fd = None
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        yield temp_path
-    except Exception:
-        raise ValueError("Backup archive decryption failed") from None
-    finally:
-        if temp_fd is not None:
-            os.close(temp_fd)
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+def _archive_for_reading(archive_path: str, expected_hash: str):
+    """Verify the exact bytes read from disk and stage a private tar copy."""
+    data = Path(archive_path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_hash:
+        raise ValueError("Backup archive SHA-256 does not match its sidecar")
+    if not _legacy_test_harness_enabled():
+        try:
+            encoded = crypto_store.decrypt_secret(data.decode("ascii"), ARCHIVE_CIPHER_LABEL)
+            data = base64.b64decode(encoded, validate=True)
+            del encoded
+        except ValueError as exc:
+            raise ValueError("Backup archive decryption failed") from exc
+    with tempfile.TemporaryDirectory(prefix="hst_archive_plain_") as directory:
+        path = Path(directory) / "payload.tar.gz"
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(data)
+        del data
+        yield path
 
 
 def _sha256_file(path: str) -> str:
@@ -94,6 +85,8 @@ def _sqlite_integrity_check(path: str) -> None:
         rows = connection.execute("PRAGMA integrity_check").fetchall()
         if not rows or any(row[0] != "ok" for row in rows):
             raise ValueError(f"SQLite integrity_check failed for {path}: {rows[:5]}")
+        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise ValueError(f"SQLite foreign_key_check failed for {path}")
     finally:
         connection.close()
 
@@ -134,42 +127,33 @@ def _archive_members(archive: tarfile.TarFile):
 
 
 def resolve_backup_destination() -> dict:
-    """Where the encrypted archive goes: the backups topic, else the admin DM.
-
-    The live destination is ``system_settings.backups_topic_id`` inside the
-    ``main_group_id`` supergroup. The legacy ``BACKUPS_TOPIC_ID`` env constant is
-    only a fallback for a deployment that never wrote the setting, and a bare
-    topic id with no group falls back to the super-admin direct message so a
-    backup is never silently dropped.
-    """
-    if BACKUPS_TOPIC_ID:
-        # Historical contract: the constant already names a delivery target.
-        return {"configured": True, "target": "legacy_constant",
-                "chat_id": int(BACKUPS_TOPIC_ID), "topic_id": int(BACKUPS_TOPIC_ID)}
+    """Route a positive thread to the configured group, or use the root DM."""
     try:
         import database
+
         group_id = database.get_main_group_id()
-        topic_id = database.get_setting("backups_topic_id", None, cast_type=int) or 0
+        topic_id = database.get_setting("backups_topic_id", None, cast_type=int)
         admin_id = database.get_setting("admin_telegram_id", None, cast_type=int) or 0
-    except Exception as exc:
-        return {"configured": False,
-                "reason": "BACKUPS_TOPIC_ID is not configured and the backups topic "
-                          f"setting is unreadable ({type(exc).__name__})"}
-    if group_id and topic_id:
+        legacy = int(BACKUPS_TOPIC_ID or 0)
+    except (ValueError, TypeError, sqlite3.Error):
+        return {"configured": False, "reason": "Backup destination settings are unreadable"}
+    topic_id = legacy if topic_id is None else topic_id
+    if group_id < 0 and topic_id > 0:
         return {"configured": True, "target": "group_topic",
-                "chat_id": int(group_id), "topic_id": int(topic_id)}
-    if admin_id:
-        # The direct-message fallback must not require a group: a deployment whose
-        # main group is not configured yet still has a super-admin to deliver to,
-        # and a backup must never be dropped for want of a group id.
+                "chat_id": group_id, "topic_id": topic_id}
+    if admin_id > 0:
         return {"configured": True, "target": "admin_dm",
-                "chat_id": int(admin_id), "topic_id": None}
-    return {"configured": False,
-            "reason": "BACKUPS_TOPIC_ID is not configured and no backups topic is registered"}
+                "chat_id": admin_id, "topic_id": None}
+    if legacy < 0 and topic_id == legacy and not group_id:
+        # A historical negative value was sometimes a whole-chat destination.
+        return {"configured": True, "target": "legacy_chat",
+                "chat_id": legacy, "topic_id": None}
+    return {"configured": False, "reason": "Backup destination is not configured"}
 
 
-def verify_backup_archive(archive_path: str) -> dict:
-    """Verify ciphertext hash, authenticated archive envelope and SQLite snapshot."""
+@contextmanager
+def _verified_archive(archive_path: str):
+    """Hold the verified archive open for readers until they finish using it."""
     archive_path = os.path.abspath(archive_path)
     if not os.path.isfile(archive_path):
         raise FileNotFoundError(f"Backup archive does not exist: {archive_path}")
@@ -180,11 +164,8 @@ def verify_backup_archive(archive_path: str) -> dict:
     sidecar = Path(sidecar_path).read_text(encoding="utf-8").strip().split()
     if not sidecar or len(sidecar[0]) != 64:
         raise ValueError("Backup SHA-256 sidecar is malformed")
-    actual_archive_hash = _sha256_file(archive_path)
-    if actual_archive_hash.lower() != sidecar[0].lower():
-        raise ValueError("Backup archive SHA-256 does not match its sidecar")
-
-    with _archive_for_reading(archive_path) as readable_path:
+    actual_archive_hash = sidecar[0].lower()
+    with _archive_for_reading(archive_path, actual_archive_hash) as readable_path:
         try:
             archive = tarfile.open(readable_path, "r:gz")
         except (tarfile.TarError, OSError) as exc:
@@ -261,7 +242,7 @@ def verify_backup_archive(archive_path: str) -> dict:
                 except FileNotFoundError:
                     pass
 
-            return {
+            verification = {
                 "archive": archive_path,
                 "sha256": actual_archive_hash,
                 "manifest": manifest,
@@ -269,6 +250,14 @@ def verify_backup_archive(archive_path: str) -> dict:
                 "payload_bytes": total_bytes,
                 "sqlite_integrity": "ok",
             }
+
+            yield verification, archive, members, root
+
+
+def verify_backup_archive(archive_path: str) -> dict:
+    """Verify ciphertext hash, authenticated archive envelope and SQLite snapshot."""
+    with _verified_archive(archive_path) as (verification, _, _, _):
+        return verification
 
 
 def _write_sha256_sidecar(archive_path: str, digest: str) -> str:
@@ -303,98 +292,142 @@ def restore_backup_archive(archive_path: str, destination_dir: str) -> dict:
     This function never starts a worker, dispatcher, bot application or network
     integration. Pending/UNKNOWN/outbox records remain inert database content.
     """
-    verification = verify_backup_archive(archive_path)
-    destination_dir = os.path.abspath(os.path.expanduser(destination_dir))
-    production_db_dir = os.path.dirname(os.path.abspath(DB_PATH))
-    configured_backup_dir = os.path.abspath(BACKUP_DIR)
-
-    if os.path.islink(destination_dir):
+    destination = Path(os.path.abspath(os.path.expanduser(destination_dir)))
+    for path, label in ((Path(DB_PATH).absolute().parent, "production database"),
+                        (Path(BACKUP_DIR).absolute(), "backup")):
+        if _is_path_overlap(destination, path):
+            raise ValueError(f"Restore destination overlaps the configured {label} directory")
+    if destination.is_symlink():
         raise ValueError("Restore destination cannot be a symlink")
-    if _is_path_overlap(destination_dir, production_db_dir):
-        raise ValueError("Restore destination overlaps the configured production database directory")
-    if _is_path_overlap(destination_dir, configured_backup_dir):
-        raise ValueError("Restore destination overlaps the configured backup directory")
+    destination_existed = destination.is_dir()
+    if destination.exists() and (not destination_existed or any(destination.iterdir())):
+        raise ValueError("Restore destination must be a new or empty directory")
 
-    destination_existed = os.path.isdir(destination_dir)
-    if os.path.exists(destination_dir):
-        if not destination_existed or os.listdir(destination_dir):
-            raise ValueError("Restore destination must be a new or empty directory")
-    else:
-        os.makedirs(destination_dir, exist_ok=False)
+    with _verified_archive(archive_path) as (verification, archive, members, root):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".hst_restore_", dir=destination.parent) as temporary:
+            stage = Path(temporary)
+            for member in members:
+                target = stage.joinpath(*_safe_member_name(member.name).parts)
+                if member.isdir():
+                    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    continue
+                # Tar permits omitted directory members. The staging root remains private.
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise ValueError(f"Cannot extract archive member: {member.name}")
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with source, os.fdopen(fd, "wb") as stream:
+                    shutil.copyfileobj(source, stream)
 
-    restored_root = None
-    try:
-        with _archive_for_reading(archive_path) as readable_path:
-            with tarfile.open(readable_path, "r:gz") as archive:
-                members, root = _archive_members(archive)
-                for member in members:
-                    safe_path = _safe_member_name(member.name)
-                    target_path = os.path.realpath(
-                        os.path.join(destination_dir, *safe_path.parts)
-                    )
-                    if not _is_path_overlap(target_path, destination_dir) or target_path == destination_dir:
-                        raise ValueError(f"Archive path escapes restore destination: {member.name}")
-                    if member.isdir():
-                        os.makedirs(target_path, exist_ok=True)
-                        continue
-                    os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                    source = archive.extractfile(member)
-                    if source is None:
-                        raise ValueError(f"Cannot extract archive member: {member.name}")
-                    with source, open(target_path, "xb") as target:
-                        shutil.copyfileobj(source, target)
+            restored = stage / root
+            _sqlite_integrity_check(str(restored / "agent_bot.db"))
+            # mkdir(parents=True) can assign default permissions to implicit parents.
+            for folder, dirs, _ in os.walk(restored):
+                for child in dirs:
+                    (Path(folder) / child).chmod(0o700)
+            restored.chmod(0o700)
 
-        restored_root = os.path.join(destination_dir, root)
-        restored_db = os.path.join(restored_root, "agent_bot.db")
-        if not os.path.isfile(restored_db):
-            raise ValueError("Restored SQLite database is missing")
-        _sqlite_integrity_check(restored_db)
-        return {
-            "status": "restored",
-            "destination": restored_root,
-            "sha256": verification["sha256"],
-            "sqlite_integrity": "ok",
-            "file_count": verification["file_count"],
-            "workers_started": 0,
-            "network_calls": 0,
-        }
-    except Exception:
-        if restored_root and os.path.isdir(restored_root):
-            shutil.rmtree(restored_root, ignore_errors=True)
-        if not destination_existed and os.path.isdir(destination_dir):
+            if destination_existed:
+                if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
+                    raise ValueError("Restore destination changed during extraction")
+            else:
+                destination.mkdir(mode=0o700)
             try:
-                os.rmdir(destination_dir)
+                restored.rename(destination / root)
             except OSError:
-                pass
-        raise
+                if not destination_existed:
+                    try:
+                        destination.rmdir()
+                    except OSError:
+                        pass
+                raise
+
+    return {
+        "status": "restored",
+        "destination": str(destination / root),
+        "sha256": verification["sha256"],
+        "sqlite_integrity": "ok",
+        "file_count": verification["file_count"],
+        "workers_started": 0,
+        "network_calls": 0,
+    }
 
 
-def prune_old_backups(backup_dir: str | None = None, keep: int = DEFAULT_RETENTION) -> list[str]:
-    """Prune only verified archives and always keep at least one verified backup."""
+def _pending_backup_paths(conn):
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_outbox'"
+    ).fetchone():
+        return set()
+    paths = set()
+    rows = conn.execute(
+        "SELECT resource_id FROM delivery_outbox WHERE resource_type='encrypted_backup' "
+        "AND NOT (state='sent' AND COALESCE(message_id,0)>0) "
+        "AND state NOT IN ('cancelled','definite_failure')"
+    )
+    for (cipher,) in rows:
+        resource = json.loads(crypto_store.decrypt_secret(cipher, "hstagent/columns/v1"))
+        path = resource["path"]
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise ValueError("invalid queued backup reference")
+        paths.add(os.path.realpath(path))
+    return paths
+
+
+def prune_old_backups(backup_dir: str | None = None, keep: int | None = None, *, queue_db=None) -> list[str]:
+    """Remove verified older backups after checking the durable delivery references."""
+    keep = config.BACKUP_ARCHIVE_KEEP if keep is None else keep
+    if type(keep) is not int or keep < 1:
+        raise ValueError("archive keep must be positive")
     backup_dir = os.path.abspath(backup_dir or BACKUP_DIR)
-    keep = max(1, int(keep))
     verified = []
     for filename in os.listdir(backup_dir):
-        if not (filename.startswith(ARCHIVE_PREFIX) and (filename.endswith(ARCHIVE_SUFFIX) or filename.endswith(ENCRYPTED_ARCHIVE_SUFFIX))):
+        if not filename.startswith(ARCHIVE_PREFIX) or not filename.endswith((ARCHIVE_SUFFIX, ENCRYPTED_ARCHIVE_SUFFIX)):
             continue
-        archive_path = os.path.join(backup_dir, filename)
+        path = os.path.join(backup_dir, filename)
         try:
-            verify_backup_archive(archive_path)
+            if os.path.islink(path):
+                continue
+            verify_backup_archive(path)
+            verified.append((os.path.getmtime(path), path))
         except Exception:
-            # Unverified/legacy archives are preserved for manual inspection.
+            # Preserve archives that fail verification for manual inspection.
             continue
-        verified.append((os.path.getmtime(archive_path), archive_path))
+    candidates = [path for _, path in sorted(verified, reverse=True)[max(1, int(keep)):]]
 
-    verified.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    deleted = []
-    for _, archive_path in verified[keep:]:
-        # verified[0:keep] always includes the newest valid archive.
-        os.remove(archive_path)
-        sidecar_path = archive_path + ".sha256"
-        if os.path.exists(sidecar_path):
-            os.remove(sidecar_path)
-        deleted.append(archive_path)
-    return deleted
+    def remove(paths, pinned=frozenset()):
+        deleted = []
+        for path in paths:
+            if os.path.realpath(path) in pinned:
+                continue
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                continue
+            try:
+                os.remove(path + ".sha256")
+            except FileNotFoundError:
+                pass
+            deleted.append(path)
+        return deleted
+
+    if not any(path.endswith(ENCRYPTED_ARCHIVE_SUFFIX) for path in candidates):
+        return remove(candidates)
+    if queue_db is None:
+        import database
+        queue_db = database.DB_PATH
+    try:
+        uri = Path(queue_db).resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=30)) as conn:
+            # Serialize the protection check and unlink with archive enqueue.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                pinned = _pending_backup_paths(conn)
+                return remove(candidates, pinned)
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+        # An unreadable queue cannot prove the archive is unreferenced.
+        return []
 
 
 def _build_manifest(temp_dir: str, created_at: str) -> dict:
@@ -421,30 +454,51 @@ def _build_manifest(temp_dir: str, created_at: str) -> dict:
     }
 
 
-def run_backup():
+def _filter_inventory_staging(snapshot):
+    """Apply retention only to the private copy, then compact removed payloads."""
+    from inventory_import_service import purge_expired
+
+    with closing(sqlite3.connect(snapshot)) as conn:
+        if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+            raise ValueError("Backup snapshot journal could not be made self-contained")
+        conn.execute("PRAGMA secure_delete=ON")
+        removed = 0
+        while True:
+            batch = purge_expired(conn)
+            removed += batch
+            if not batch:
+                break
+        # A runtime sweep may already have deleted rows, leaving bytes in free
+        # pages that the SQLite Backup API copies. Compact even if this pass found none.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_import_staging'").fetchone():
+            conn.execute("VACUUM")
+        return removed
+
+
+def run_backup(*, source_db=None, backup_dir=None, upload: bool = True):
+    source_db = DB_PATH if source_db is None else source_db
+    backup_dir = BACKUP_DIR if backup_dir is None else backup_dir
     legacy_harness = _legacy_test_harness_enabled()
     if not legacy_harness:
         # Validate configuration before creating directories or touching data.
         crypto_store.load_master_key()
-    os.makedirs(BACKUP_DIR, exist_ok=True)
+    os.makedirs(backup_dir, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     created_at = datetime.now(timezone.utc).isoformat()
     temp_dir = tempfile.mkdtemp(prefix="hst_bot_backup_")
-    stage_dir = tempfile.mkdtemp(prefix="hst_archive_stage_")
+    stage_dir = None
 
     try:
+        stage_dir = tempfile.mkdtemp(prefix=".hst_archive_stage_", dir=backup_dir)
         # 1. Create a consistent SQLite snapshot; missing DB is a hard failure.
         temp_db = os.path.join(temp_dir, "agent_bot.db")
-        if not os.path.isfile(DB_PATH):
-            raise FileNotFoundError(f"Configured SQLite database does not exist: {DB_PATH}")
-        src = sqlite3.connect(DB_PATH, timeout=30)
-        dst = sqlite3.connect(temp_db)
-        try:
+        if not os.path.isfile(source_db):
+            raise FileNotFoundError(f"Configured SQLite database does not exist: {source_db}")
+        source_uri = Path(source_db).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(source_uri, uri=True, timeout=30)) as src, closing(sqlite3.connect(temp_db)) as dst:
             src.backup(dst)
             dst.commit()
-        finally:
-            dst.close()
-            src.close()
+        pruned_staging_rows = _filter_inventory_staging(temp_db)
         _sqlite_integrity_check(temp_db)
 
         # 2. Copy source files and optional document registry.
@@ -472,24 +526,34 @@ def run_backup():
             archive.add(temp_dir, arcname=f"backup_{timestamp}")
 
         suffix = ARCHIVE_SUFFIX if legacy_harness else ENCRYPTED_ARCHIVE_SUFFIX
-        archive_path = os.path.join(BACKUP_DIR, f"{ARCHIVE_PREFIX}{timestamp}{suffix}")
+        filename = f"{ARCHIVE_PREFIX}{timestamp}{suffix}"
+        archive_path = os.path.join(backup_dir, filename)
+        candidate = os.path.join(stage_dir, filename)
         if legacy_harness:
             # Compatibility is available only to the exact historical test file.
-            os.replace(staged_plain_archive, archive_path)
+            os.replace(staged_plain_archive, candidate)
         else:
             with open(staged_plain_archive, "rb") as source:
                 payload_b64 = base64.b64encode(source.read()).decode("ascii")
             envelope = crypto_store.encrypt_secret(payload_b64, ARCHIVE_CIPHER_LABEL)
-            fd = os.open(archive_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="ascii") as target:
                 target.write(envelope)
 
-        size_kb = round(os.path.getsize(archive_path) / 1024, 2)
-        sha256_hash = _sha256_file(archive_path)
-        _write_sha256_sidecar(archive_path, sha256_hash)
+        size_kb = round(os.path.getsize(candidate) / 1024, 2)
+        sha256_hash = _sha256_file(candidate)
+        candidate_sidecar = _write_sha256_sidecar(candidate, sha256_hash)
 
-        # 4. Reopen and validate the exact artifact before upload or pruning.
-        verification = verify_backup_archive(archive_path)
+        # Verify the exact bytes under a private directory before making the
+        # archive visible. The checksum is present when the archive appears.
+        verification = verify_backup_archive(candidate)
+        sidecar = archive_path + ".sha256"
+        os.link(candidate_sidecar, sidecar)
+        try:
+            os.link(candidate, archive_path)
+        except BaseException:
+            Path(sidecar).unlink(missing_ok=True)
+            raise
 
         caption = (
             f"📦 <b>بکاپ کامل دیتابیس و تنظیمات ربات (@HstAgent_bot)</b>\n\n"
@@ -503,7 +567,9 @@ def run_backup():
         )
         upload_status = "not_configured"
         upload_error = ""
-        destination = resolve_backup_destination()
+        delivery_id = None
+        message_id = None
+        destination = resolve_backup_destination() if upload else {"configured": False, "reason": "upload_disabled"}
         if destination["configured"]:
             try:
                 # Pass the resolved destination explicitly. Only the topic id used
@@ -516,11 +582,23 @@ def run_backup():
                     chat_id=destination["chat_id"], thread_id=destination["topic_id"],
                 )
                 if isinstance(upload_res, dict) and upload_res.get("ok"):
-                    upload_status = "sent"
+                    delivery_id = upload_res.get("delivery_id")
+                    state = upload_res.get("state")
+                    acknowledged = upload_res.get("message_id")
+                    if type(acknowledged) is int and acknowledged > 0 and state in (None, "sent"):
+                        upload_status, message_id = "sent", acknowledged
+                    elif state == "delivery_blocked":
+                        upload_status = "blocked"
+                    elif state == "delivery_unknown":
+                        upload_status = "unknown"
+                    elif upload_res.get("queued") and state in (None, "pending", "sending"):
+                        upload_status = "queued"
+                    else:
+                        upload_status = "unknown"
                 else:
                     upload_status = "failed"
                     upload_error = (
-                        str(upload_res.get("description") or upload_res)
+                        str(upload_res.get("description") or upload_res.get("error") or "Backup queue rejected the document")
                         if isinstance(upload_res, dict)
                         else f"Unexpected upload result type: {type(upload_res).__name__}"
                     )
@@ -531,7 +609,12 @@ def run_backup():
             upload_error = destination["reason"]
 
         # 5. Retain only verified archives. The current valid archive is included.
-        pruned = prune_old_backups(BACKUP_DIR, keep=DEFAULT_RETENTION)
+        if upload:
+            pruned = prune_old_backups(backup_dir, keep=config.BACKUP_ARCHIVE_KEEP)
+        elif os.path.realpath(source_db) == os.path.realpath(DB_PATH):
+            pruned = prune_old_backups(backup_dir, keep=config.BACKUP_ARCHIVE_KEEP, queue_db=source_db)
+        else:
+            pruned = []
 
         return {
             "status": "ok",
@@ -544,12 +627,16 @@ def run_backup():
             "verified_files": verification["file_count"],
             "sqlite_integrity": verification["sqlite_integrity"],
             "telegram_upload_status": upload_status,
+            "telegram_delivery_id": delivery_id,
+            "telegram_message_id": message_id,
             "telegram_upload_error": upload_error,
             "pruned_archives": pruned,
+            "pruned_staging_rows": pruned_staging_rows,
         }
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

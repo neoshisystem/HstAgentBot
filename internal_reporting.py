@@ -49,6 +49,11 @@ def _queue(logical_key: str, *, purpose: str, resource_type: str,
             actor = int(row["telegram_id"]) if row and row["telegram_id"] is not None else 0
         event.update({"rep_id": int(rep_id), "actor_tg_id": int(actor)})
     with database.get_db() as conn:
+        if resource_type == "encrypted_backup":
+            conn.execute("BEGIN IMMEDIATE")
+            archive = json.loads(resource_id)["path"]
+            if not os.path.isfile(archive) or not os.path.isfile(archive + ".sha256"):
+                raise ValueError("verified archive is no longer available")
         if chat_id is None:
             route = route_event(event, conn=conn)
             bot_id = int(route["bot_id"])
@@ -62,9 +67,10 @@ def _queue(logical_key: str, *, purpose: str, resource_type: str,
         event_hash = hashlib.sha256(
             (logical_key + "\0" + str(destination_chat) + "\0" + resource_id).encode("utf-8")
         ).hexdigest()
+        suffix = str(destination_thread) if resource_type == "encrypted_backup" else uuid.uuid4().hex[:12]
         queued = enqueue_delivery(
             conn,
-            event_key=f"w19:{logical_key}:{event_hash}:{uuid.uuid4().hex[:12]}",
+            event_key=f"w19:{logical_key}:{event_hash}:{suffix}",
             bot_id=bot_id,
             chat_id=destination_chat,
             thread_id=destination_thread,
@@ -72,13 +78,66 @@ def _queue(logical_key: str, *, purpose: str, resource_type: str,
             resource_type=resource_type,
             resource_id=resource_id,
         )
+        acknowledged = None
+        if queued["state"] == "sent":
+            row = conn.execute("SELECT message_id FROM delivery_outbox WHERE id=?",
+                               (queued["delivery_id"],)).fetchone()
+            acknowledged = row[0] if row else None
     return {
         "ok": True,
         "queued": True,
         "state": queued["state"],
         "delivery_id": queued["delivery_id"],
+        "message_id": acknowledged,
         "logical_key": logical_key,
     }
+
+
+def _html_chunks(text, limit=140):
+    """Close/reopen markup at boundaries and keep entities atomic."""
+    tokens = re.findall(r"<[^>]*>|&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);|[^<&]|[<&]", text)
+    stack, chunk, result = [], "", []
+    def closing():
+        return "".join("</" + name + ">" for name, tag in reversed(stack))
+    for token in tokens:
+        old = list(stack)
+        if token.startswith("</"):
+            name = token[2:-1].strip().lower()
+            if not stack or stack[-1][0] != name:
+                raise ValueError("unbalanced report HTML")
+            stack.pop()
+        elif token.startswith("<") and token.endswith(">"):
+            name = token[1:-1].split()[0].lower()
+            stack.append((name, token))
+        if len(json.dumps(chunk + token + closing(), ensure_ascii=False)) > limit:
+            result.append(chunk + "".join("</"+name+">" for name,tag in reversed(old)))
+            chunk = "".join(tag for name,tag in old)
+            if len(json.dumps(chunk + token + closing(), ensure_ascii=False)) > limit:
+                raise ValueError("report HTML wrapper exceeds queue capacity")
+        chunk += token
+    if stack:
+        raise ValueError("unbalanced report HTML")
+    if chunk: result.append(chunk)
+    return result or [""]
+
+
+def _plain_html_with_links(text):
+    from html.parser import HTMLParser
+    class Visible(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.parts, self.links = [], []
+        def handle_starttag(self, tag, attrs):
+            if tag == "a": self.links.append(dict(attrs).get("href", ""))
+        def handle_endtag(self, tag):
+            if tag == "a" and self.links:
+                url = self.links.pop()
+                if url: self.parts.append(" (" + url + ")")
+        def handle_data(self, data): self.parts.append(data)
+    parser = Visible()
+    parser.feed(text)
+    parser.close()
+    return "".join(parser.parts)
 
 
 def send_telegram_message(target_topic, text=None, parse_mode=None, *,
@@ -96,7 +155,15 @@ def send_telegram_message(target_topic, text=None, parse_mode=None, *,
     # resource_id is capped at 240 characters by the outbox schema. Store the
     # JSON envelope for a bounded piece of text, never a truncated full report.
     safe_message = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", safe_message)
-    chunks = [safe_message[index:index + 80] for index in range(0, len(safe_message), 80)] or [""]
+    if parse_mode == "HTML":
+        try:
+            chunks = _html_chunks(safe_message)
+        except ValueError:
+            safe_message = _plain_html_with_links(safe_message)
+            parse_mode = None
+            chunks = [safe_message[i:i+64] for i in range(0, len(safe_message), 64)] or [""]
+    else:
+        chunks = [safe_message[i:i+80] for i in range(0, len(safe_message), 80)] or [""]
     deliveries = []
     try:
         for index, chunk in enumerate(chunks):

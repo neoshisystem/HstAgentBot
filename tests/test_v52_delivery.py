@@ -11,7 +11,7 @@ import pytest
 import config
 from crypto_store import encrypt_secret
 from outbox_service import enqueue_delivery
-from outbox_worker import StaleDeliveryLease, deliver_one
+from outbox_worker import DeliveryError, StaleDeliveryLease, deliver_one
 
 
 def _db(monkeypatch):
@@ -52,6 +52,7 @@ def _db(monkeypatch):
         "INSERT INTO bot_registry VALUES(9002,202,0,?,'rep','disabled',10,1)",
         (encrypt_secret("synthetic-rep-token", "hstagent/columns/v1"),),
     )
+    conn.commit()
     return conn
 
 
@@ -158,6 +159,7 @@ def test_retry_after_no_refund(monkeypatch):
     # A revoked grant is checked immediately before resource resolution.
     conn.execute("INSERT INTO account_access_grants VALUES(303,101,999)")
     private_id = _enqueue(conn, "revoked-private", kind="private", resource="303")
+    conn.commit()
     resolved = []
     blocked_private = deliver_one(
         conn, delivery_id=private_id, now=300,
@@ -202,4 +204,22 @@ def test_retry_after_no_refund(monkeypatch):
         "SELECT state,message_id,lease_token FROM delivery_outbox WHERE id=?", (stale_id,)
     ).fetchone()[:] == ("sending", None, "new-owner")
     assert network_attempts == []
+    conn.close()
+
+
+def test_open_transaction_does_not_send_or_commit(monkeypatch):
+    conn = _db(monkeypatch)
+    delivery_id = _enqueue(conn, "transaction-fence")
+    conn.execute("INSERT INTO payment_orders VALUES('uncommitted', 'accepted')")
+    with pytest.raises(DeliveryError, match="idle connection"):
+        deliver_one(
+            conn, delivery_id=delivery_id, now=100,
+            send=lambda *_: pytest.fail("send inside a caller transaction"),
+            resolve_resource=lambda *_: {"text": "never resolved"},
+            authorize_delivery=lambda *_: True,
+        )
+    assert conn.in_transaction
+    conn.rollback()
+    assert conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0] == 0
+    assert conn.execute("SELECT state FROM delivery_outbox").fetchone()[0] == "pending"
     conn.close()

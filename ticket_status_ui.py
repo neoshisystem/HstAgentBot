@@ -395,7 +395,18 @@ def set_ticket_status(ctx: Any, ticket_id: str, code: str, *,
     """Change one ticket's status to an active catalog code."""
     try:
         import support_service
-        with _db() as conn:
+        with _db() as conn, support_service._atomic(conn):
+            actor = support_service._actor_id(ctx)
+            blocked = conn.execute("SELECT is_blocked FROM bot_users WHERE telegram_id=?", (actor,)).fetchone()
+            if blocked is not None and blocked[0]:
+                raise PermissionError("عامل مسدود است.")
+            ticket = conn.execute("SELECT * FROM support_tickets WHERE ticket_id=?", (str(ticket_id),)).fetchone()
+            if ticket is None:
+                raise ValueError("تیکت موردنظر یافت نشد.")
+            root = support_service._is_root(ctx)
+            if (not root and (ticket["ticket_type"] == "abuse_report" or
+                              not support_service._operator_for_ticket(conn, ctx, ticket))):
+                raise PermissionError("انتساب جاری تیکت اجازهٔ تغییر وضعیت نمی‌دهد.")
             if not _service().is_active_code(conn, code):
                 raise ValueError("این وضعیت فعال نیست؛ ابتدا آن را در تنظیمات روشن کنید.")
             current = conn.execute(
@@ -408,7 +419,6 @@ def set_ticket_status(ctx: Any, ticket_id: str, code: str, *,
                 "WHERE ticket_id=?",
                 (str(code).strip().lower(), str(ticket_id)),
             )
-            conn.commit()
             label = _service().label_for(conn, code)
         return render_page(
             "✅ وضعیت تیکت تغییر کرد",

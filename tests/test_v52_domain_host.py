@@ -79,7 +79,10 @@ def test_brand_isolation_and_disable(tmp_path, monkeypatch):
                 "(3,404,'Brand B',0,1,203,9001,'hash-b','cipher',1800000000)"
             )
 
-        activate = _confirmation(database, 303, "domain.activate", domain_a, 1800000100, 1800000102)
+        from v52_helpers import verify_domain_fixture
+        with database.get_db() as conn:
+            revision=verify_domain_fixture(conn,domain_a,monkeypatch,1800000100)
+        activate = _confirmation(database, 303, "domain.activate", domain_a, revision, 1800000102)
         with database.get_db() as conn:
             active = domain_service.activate_domain(
                 conn, 303, domain_a, nonce=activate["nonce"], bot_id=9001, now=1800000102
@@ -96,7 +99,7 @@ def test_brand_isolation_and_disable(tmp_path, monkeypatch):
             assert not domain_service.resolve_profile_host(conn, profiles[3], "brand-a.example", "canonical.example")
             assert domain_service.resolve_profile_host(conn, profiles[2], "canonical.example", "canonical.example")
 
-        disable = _confirmation(database, 303, "domain.disable", domain_a, 1800000102, 1800000103)
+        disable = _confirmation(database, 303, "domain.disable", domain_a, 1800000100, 1800000103)
         with database.get_db() as conn:
             disabled = domain_service.disable_domain(
                 conn, 303, domain_a, nonce=disable["nonce"], bot_id=9001, now=1800000103

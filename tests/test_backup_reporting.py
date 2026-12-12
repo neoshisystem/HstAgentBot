@@ -38,7 +38,7 @@ def isolate_backup_environment(monkeypatch):
     """
     monkeypatch.delenv("BACKUP_ENCRYPTION_KEY", raising=False)
     monkeypatch.setattr(database, "get_main_group_id", lambda: 0)
-    monkeypatch.setattr(database, "get_setting", lambda key, default=None, **kwargs: 0)
+    monkeypatch.setattr(database, "get_setting", lambda key, default=None, **kwargs: default)
 
 
 def prepare_backup(tmp_path, monkeypatch, upload_result):

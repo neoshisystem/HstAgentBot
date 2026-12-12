@@ -219,6 +219,10 @@ def test_representative_nlp_issuance_creates_durable_intent_before_financial_cla
 
 
 def test_rep_issue_conflicting_xui_signals_do_not_refund(monkeypatch):
+    async def issue(*args, **kwargs):
+        return rep_panel.xui_manager.allocate_pool_client()
+    monkeypatch.setattr('legacy_rep_issuance.issue', issue)
+
     update, query = callback_update("rep:issue_acc_direct:rep-intent:noname")
     rep = {"id": 5, "name": "Rep", "scope_filter": "all"}
     started_intent = {
@@ -230,6 +234,7 @@ def test_rep_issue_conflicting_xui_signals_do_not_refund(monkeypatch):
         "days": 30,
         "customer_name": "Customer",
         "plan_name": "20G 30D",
+        "plan_code": "20gb_30d",
     }
     monkeypatch.setattr(
         rep_panel.database, "get_rep_action_intent",
@@ -266,6 +271,10 @@ def test_rep_issue_conflicting_xui_signals_do_not_refund(monkeypatch):
 
 
 def test_rep_issue_success_with_local_upsert_failure_retains_intent_and_lock(monkeypatch):
+    async def issue(*args, **kwargs):
+        return rep_panel.xui_manager.allocate_pool_client()
+    monkeypatch.setattr('legacy_rep_issuance.issue', issue)
+
     update, query = callback_update("rep:issue_acc_direct:rep-intent:noname")
     rep = {"id": 5, "name": "Rep", "scope_filter": "all"}
     started_intent = {
@@ -277,6 +286,7 @@ def test_rep_issue_success_with_local_upsert_failure_retains_intent_and_lock(mon
         "days": 30,
         "customer_name": "Customer",
         "plan_name": "20G 30D",
+        "plan_code": "20gb_30d",
     }
     monkeypatch.setattr(
         rep_panel.database, "get_rep_action_intent",
@@ -344,6 +354,9 @@ def test_rep_reservation_conflicting_response_retains_activation_lock(monkeypatc
     )
     update, query = callback_update("rep:do_force_res:7:ABCD", user_id=88001)
 
+    async def activate_manual(*args,**kwargs):
+        events.append('acquire');return {'state':'unknown'}
+    monkeypatch.setattr('reservation_dispatch.activate_manual',activate_manual)
     asyncio.run(rep_panel.handle_rep_callbacks(update, SimpleNamespace(user_data={}), rep))
 
     assert events == ["acquire"]
@@ -412,6 +425,9 @@ def test_rep_reservation_local_state_write_failure_retains_activation_lease(monk
     )
     update, query = callback_update("rep:do_force_res:7:ABCD", user_id=88001)
 
+    async def activate_manual(*args,**kwargs):
+        return {'state':'unknown','reason':'local_finalization_failed'}
+    monkeypatch.setattr('reservation_dispatch.activate_manual',activate_manual)
     asyncio.run(rep_panel.handle_rep_callbacks(update, SimpleNamespace(user_data={}), rep))
 
     assert not events

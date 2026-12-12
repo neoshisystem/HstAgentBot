@@ -565,8 +565,9 @@ def test_the_scoped_tier_picker_sets_the_sub_representative_tier(monkeypatch, tm
         with database.get_db() as conn:
             tier = conn.execute(
                 "SELECT tier FROM representatives WHERE id=?", (CHILD_REP_ID,)).fetchone()
-        assert tier["tier"] == "gold"
-        assert any(cb.startswith("p360:sc_tier:") for cb in _page_callbacks(query))
+        assert tier["tier"] == "normal"
+        assert query.answers and "مدیر کل" in query.answers[-1][0]
+        assert query.answers
 
 
 def test_the_scoped_tier_refuses_an_unknown_code_and_a_non_representative(
@@ -574,7 +575,7 @@ def test_the_scoped_tier_refuses_an_unknown_code_and_a_non_representative(
     with _profile_db(monkeypatch, tmp_path, filename="s58-tier-denied.sqlite3"):
         query, _context = _press(
             monkeypatch, f"p360:sc_tier_do_platinum:{CHILD_REP_TG_ID}:repnet:{REP_ID}")
-        assert query.answers and "تعریف نشده" in query.answers[-1][0]
+        assert query.answers and "مدیر کل" in query.answers[-1][0]
         with database.get_db() as conn:
             tier = conn.execute(
                 "SELECT tier FROM representatives WHERE id=?", (CHILD_REP_ID,)).fetchone()
@@ -583,7 +584,7 @@ def test_the_scoped_tier_refuses_an_unknown_code_and_a_non_representative(
         # A customer who is not a representative yet has no tier to set.
         query, _context = _press(
             monkeypatch, f"p360:sc_tier_do_gold:{CUSTOMER_TG_ID}:repnet:{REP_ID}")
-        assert query.answers and "هنوز نماینده نیست" in query.answers[-1][0]
+        assert query.answers and "مدیر کل" in query.answers[-1][0]
 
 
 # --------------------------------------------------------------------------

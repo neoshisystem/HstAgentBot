@@ -177,6 +177,11 @@ def test_card_scope_snapshot_and_limit(tmp_path, monkeypatch):
         # A child representative's settlement may use its parent's explicitly
         # settlement-scoped card, but never an unrelated root/rep card.
         with database.get_db() as conn:
+            from financial_service import post_entry
+            conn.execute("BEGIN IMMEDIATE")
+            post_entry(conn, rep_id=204, user_id=None, transaction_type="debit", amount=100,
+                       balance_after=100, description="Fixture child invoice", actor_id=404,
+                       business_key="fixture-child-debt", merchant_key="rep:202", ledger_scope="edge", edge_id=602)
             child_quote = _quote(
                 conn,actor=404,bot=9003,merchant="rep:204",
                 purpose="rep_settlement",amount=100,now=now+3,

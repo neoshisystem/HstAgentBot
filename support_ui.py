@@ -49,20 +49,28 @@ def tickets_page(
     ctx: Any,
     *,
     group: str = "open",
+    page: int = 1,
     service=None,
     parent_callback: str | None = None,
 ):
     """Render the support queue with an explicit new-ticket entry and status filters."""
     try:
-        if service is None:
-            import support_service as service
         selected = str(group or "open").strip().lower()
         if selected not in {key for key, _ in _TICKET_GROUPS}:
             selected = "open"
-        tickets = service.list_tickets(ctx, status=selected)
+        import support_workflows
+        if service is None:
+            tickets, total, page, pages = support_workflows.queue_page(ctx, group=selected, page=page)
+        else:
+            all_tickets = service.list_tickets(ctx, status=selected)
+            total = len(all_tickets)
+            pages = max(1, (total+11)//12)
+            page = max(1, min(int(page), pages))
+            tickets = all_tickets[(page-1)*12:page*12]
         rows = [[button(f"{str(item['ticket_id'])[:8]} · {item['status']}",
                         "v52:ticket:" + str(item["ticket_id"]))]
-                for item in tickets[:12]]
+                for item in tickets]
+        rows += support_workflows.navigation(f"v52:tickets:{selected}", page, pages)
         rows.append([button("➕ ارسال تیکت جدید", "v52:newticket")])
         if _root(ctx):
             # The status catalog is the operator's own surface; it is offered from
@@ -74,7 +82,7 @@ def tickets_page(
         rows.append([button(label, callback) for label, callback in marks[2:]])
         body = (
             f"وضعیت نمایش: {selected}\n"
-            f"تعداد تیکت‌های قابل مشاهده: {len(tickets)}\n"
+            f"تعداد تیکت‌های قابل مشاهده: {total}\nصفحهٔ {page} از {pages}\n"
             "گزارش‌های تخلف مسیر جداگانه‌ای دارند و در این صف نمایش داده نمی‌شوند."
         )
         return render_page("تیکت‌های پشتیبانی", body, persona=_persona(ctx), rows=rows,

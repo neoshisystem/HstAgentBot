@@ -81,8 +81,15 @@ def test_last_item_and_hold_lifetime(tmp_path, monkeypatch):
         second = reserve_inventory(
             product["id"], "W13-ORDER-B", hold_seconds=60, now=1794237061
         )
+        assert second is None
+        assert not release_inventory("W13-ORDER-A")
+        with database.get_db() as conn:
+            conn.execute("UPDATE payment_orders SET status='cancelled' WHERE order_id='W13-ORDER-A'")
+        second = reserve_inventory(product["id"], "W13-ORDER-B", hold_seconds=60, now=1794237061)
         assert second["inventory_id"] == inventory_ids[0]
         assert second["order_id"] == "W13-ORDER-B"
+        with database.get_db() as conn:
+            conn.execute("UPDATE payment_orders SET status='cancelled' WHERE order_id='W13-ORDER-B'")
         assert release_inventory("W13-ORDER-B")
         with database.get_db() as conn:
             row = conn.execute(

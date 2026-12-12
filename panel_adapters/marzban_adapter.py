@@ -36,6 +36,8 @@ class MarzbanAdapter(BasePanelAdapter):
         self._contract = deepcopy(dict(contract or {}))
         self._transport, self._account_id_resolver = transport, account_id_resolver
         self._operation_preflight, self._clock = operation_preflight, clock
+        # In-instance fence only; durable retries remain owned by operation_worker.
+        self._dispatched_creates: set[str] = set()
         self._capability_specs = self._contract.get("capability")
         if not isinstance(self._capability_specs, Mapping):
             self._capability_specs = {}
@@ -151,6 +153,8 @@ class MarzbanAdapter(BasePanelAdapter):
         if time_mode not in {"dated","unlimited","on_hold","unknown"} or time_mode == "unknown":
             raise AdapterUnavailable("client expiry state is unavailable")
         expires_at = self._expiry_to_seconds(wire.get(self._field("expires_at"))) if time_mode == "dated" else None
+        if time_mode == "dated" and expires_at is None:
+            raise AdapterUnavailable("dated client expiry is unavailable")
         used_raw = wire.get(self._field("used_bytes"))
         used_bytes = self._volume_from_panel(used_raw)
         subscription_id = wire.get(self._field("subscription_id"))
@@ -267,7 +271,7 @@ class MarzbanAdapter(BasePanelAdapter):
         return request,expected
 
     async def _update_and_verify(self,identifier:str,capability:str,payload:Mapping[str,Any],operation_id:str,
-                                 expected:Mapping[str,Any],preserve:tuple[str,...]=())->MutationResult:
+                                 expected:Mapping[str,Any],preserve:tuple[str,...]=(), *, before_write=None)->MutationResult:
         if not isinstance(operation_id,str) or not operation_id:
             return MutationResult("definite_failure",{"reason":"invalid_operation_id","network_call_made":False})
         state,before_wire=await self._read_wire(identifier)
@@ -275,6 +279,8 @@ class MarzbanAdapter(BasePanelAdapter):
         try:
             before=self._canonical(before_wire)
             request={"identifier":identifier,**dict(payload),"operation_id":operation_id}
+            if before_write is not None and not before_write():
+                return MutationResult("definite_failure", {"network_call_made": False})
             written=await self._invoke(capability,request,operation_id)
         except (AdapterUnavailable,UnsupportedCapability,ValueError):
             return MutationResult("definite_failure",{"stage":"preflight","network_call_made":False})
@@ -292,6 +298,22 @@ class MarzbanAdapter(BasePanelAdapter):
             {"stage":"readback","expected_fields_match":matches,"unrelated_fields_preserved":preserved},
             {"operation_id":operation_id,"read_back":True})
 
+    def _create_matches(self, wire, spec, identifier):
+        """Verify a stable order target in canonical bytes and UTC seconds."""
+        canonical = self._canonical(wire)
+        candidate = spec["candidate_credentials"]
+        actual = wire.get(self._field("credentials"))
+        op_field = self._contract["client_fields"].get("operation_id")
+        return (canonical.ref[2] == identifier
+                and isinstance(actual, Mapping)
+                and all(actual.get(k) == v for k, v in candidate.items())
+                and bool(op_field) and wire.get(op_field) == spec["operation_id"]
+                and canonical.quota_mode == spec["quota_mode"]
+                and canonical.quota_bytes == spec.get("quota_bytes")
+                and canonical.time_mode == "dated"
+                and canonical.expires_at == spec["expires_at"]
+                and canonical.enabled is spec.get("enable", True))
+
     async def create_client(self,spec:ClientCreateSpec)->MutationResult:
         if not isinstance(spec,Mapping): return MutationResult("definite_failure",{"reason":"invalid_create_spec"})
         op,candidate=spec.get("operation_id"),spec.get("candidate_credentials")
@@ -299,19 +321,39 @@ class MarzbanAdapter(BasePanelAdapter):
         if not isinstance(identifier,str) or not identifier: identifier=spec.get("email")
         if not isinstance(identifier,str) or not identifier or not isinstance(candidate,Mapping) or not candidate:
             return MutationResult("definite_failure",{"reason":"stable_identifier_or_credentials_missing"})
+        spec = deepcopy(dict(spec))
+        candidate = spec["candidate_credentials"]
+        # A duration alone cannot prove the same absolute target on replay.
+        expiry, duration = spec.get("expires_at"), spec.get("duration_seconds")
+        quota = spec.get("quota_bytes")
+        if (identifier != spec.get("email")
+                or not self._positive(expiry) or not self._positive(duration)
+                or spec.get("on_first_connect") is not False
+                or spec.get("quota_mode") not in {"finite", "unlimited"}
+                or (spec["quota_mode"] == "finite" and (type(quota) is not int or quota < 0))
+                or (spec["quota_mode"] == "unlimited" and quota is not None)
+                or type(spec.get("enable", True)) is not bool):
+            return MutationResult("definite_failure", {"reason":"stable_create_target_missing", "network_call_made":False})
         if not self._candidate_ready(op,candidate,"create_client"):
             return MutationResult("definite_failure",{"reason":"stable_candidate_not_persisted","network_call_made":False})
         state,prior=await self._read_wire(identifier)
         if state=="found":
             op_field=self._contract["client_fields"].get("operation_id")
-            if op_field and prior.get(op_field)==op: return MutationResult("success",{"stage":"idempotent_readback","existing_operation":True})
+            if op_field and prior.get(op_field)==op:
+                try: matches = self._create_matches(prior, spec, identifier)
+                except AdapterUnavailable: matches = False
+                return MutationResult("success" if matches else "unknown",
+                    {"stage":"idempotent_readback", "order_matches":matches})
             return MutationResult("definite_failure",{"reason":"identifier_owned_by_another_client","network_call_made":False})
         if state!="not_found": return MutationResult("unknown",{"stage":"collision_preflight","lookup":state})
+        if op in self._dispatched_creates:
+            return MutationResult("unknown", {"stage":"create_already_dispatched"})
         try:
             request={"identifier":identifier,"operation_id":op,"quota_mode":spec.get("quota_mode"),
                 "quota_bytes":self._volume_to_panel(spec.get("quota_bytes")) if spec.get("quota_mode")=="finite" else None,
                 "duration_seconds":spec.get("duration_seconds"),"on_first_connect":spec.get("on_first_connect"),
                 "inbound_ids":list(spec.get("inbound_ids") or ()),"comment":spec.get("comment",""),"credentials":dict(candidate)}
+            self._dispatched_creates.add(op)
             result=await self._invoke("create_client",request,op)
         except (AdapterUnavailable,UnsupportedCapability,ValueError):
             return MutationResult("definite_failure",{"reason":"create_contract_preflight_failed","network_call_made":False})
@@ -322,12 +364,9 @@ class MarzbanAdapter(BasePanelAdapter):
         if read_state!="found" or created is None: return MutationResult("unknown",{"stage":"create_readback","lookup":read_state})
         try: canonical=self._canonical(created)
         except AdapterUnavailable: return MutationResult("unknown",{"stage":"create_readback_malformed"})
-        actual=created.get(self._field("credentials"))
-        op_field=self._contract["client_fields"].get("operation_id")
-        credentials_match=isinstance(actual,Mapping) and all(actual.get(k)==v for k,v in candidate.items())
-        op_match=not op_field or created.get(op_field)==op
-        return MutationResult("success" if credentials_match and op_match else "unknown",
-            {"stage":"create_readback","credentials_match":credentials_match,"operation_match":op_match},
+        matches = self._create_matches(created, spec, identifier)
+        return MutationResult("success" if matches else "unknown",
+            {"stage":"create_readback", "order_matches":matches},
             {"canonical_ref":canonical.ref,"operation_id":op})
 
     async def renew_client(self,identifier:str,target:dict,operation_id:str)->MutationResult:
@@ -406,7 +445,7 @@ class MarzbanAdapter(BasePanelAdapter):
         return await self._update_and_verify(identifier,"set_client_enabled",{"enabled":enabled},operation_id,{"enabled":enabled},
             ("quota_mode","quota_bytes","used_bytes","time_mode","expires_at","subscription_id"))
 
-    async def set_traffic(self,identifier:str,mode:str,value:int|None,operation_id:str)->MutationResult:
+    async def set_traffic(self,identifier:str,mode:str,value:int|None,operation_id:str, *, before_write=None)->MutationResult:
         if mode=="unlimited": qm,qb="unlimited",None
         elif mode=="set_quota_bytes":
             if isinstance(value,bool) or not isinstance(value,int) or value<0:
@@ -416,13 +455,15 @@ class MarzbanAdapter(BasePanelAdapter):
         try: wire_q=self._volume_to_panel(qb)
         except (AdapterUnavailable,ValueError): return MutationResult("definite_failure",{"reason":"invalid_quota_units","network_call_made":False})
         return await self._update_and_verify(identifier,"set_traffic",{"quota_mode":qm,"quota_bytes":wire_q},operation_id,
-            {"quota_mode":qm,"quota_bytes":qb},("enabled","used_bytes","time_mode","expires_at","subscription_id"))
+            {"quota_mode":qm,"quota_bytes":qb},("enabled","used_bytes","time_mode","expires_at","subscription_id"),
+            before_write=before_write)
 
-    async def set_expiry(self,identifier:str,expires_at:int|None,operation_id:str)->MutationResult:
+    async def set_expiry(self,identifier:str,expires_at:int|None,operation_id:str, *, before_write=None)->MutationResult:
         try: mode="unlimited" if expires_at is None else "dated"; wire_expiry=self._expiry_from_seconds(expires_at)
         except (AdapterUnavailable,ValueError): return MutationResult("definite_failure",{"reason":"invalid_expiry","network_call_made":False})
         return await self._update_and_verify(identifier,"set_expiry",{"time_mode":mode,"expires_at":wire_expiry},operation_id,
-            {"time_mode":mode,"expires_at":expires_at},("enabled","quota_mode","quota_bytes","used_bytes","subscription_id"))
+            {"time_mode":mode,"expires_at":expires_at},("enabled","quota_mode","quota_bytes","used_bytes","subscription_id"),
+            before_write=before_write)
 
     async def delete_client(self,identifier:str,operation_id:str)->MutationResult:
         if not isinstance(operation_id,str) or not operation_id: return MutationResult("definite_failure",{"reason":"invalid_operation_id","network_call_made":False})

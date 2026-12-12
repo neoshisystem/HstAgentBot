@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
+from functools import wraps
 from typing import Any, Mapping
 
 # Modes an operator may configure.
@@ -43,6 +44,15 @@ class RegistrationError(ValueError):
 
 class RegistrationConflict(RegistrationError):
     """The requested transition was already applied or is not allowed."""
+
+
+def _serialized(function):
+    @wraps(function)
+    def write(conn, *args, **kwargs):
+        from operation_service import _atomic
+        with _atomic(conn):
+            return function(conn, *args, **kwargs)
+    return write
 
 
 def normalize_mode(value: Any) -> str:
@@ -122,6 +132,43 @@ def ensure_tenant_columns(conn: sqlite3.Connection) -> None:
                 f"ALTER TABLE {table} ADD COLUMN registration_mode "
                 "TEXT NOT NULL DEFAULT 'inherit'"
             )
+        if "referral_requires_approval" not in present:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN referral_requires_approval INTEGER")
+
+
+def registration_tenant(conn, bot_id):
+    row=conn.execute("SELECT rep_id,is_primary,status FROM bot_registry WHERE bot_id=?",(int(bot_id),)).fetchone()
+    if row is None or row[2]!="active" or (row[1] and row[0] is not None):
+        raise RegistrationError("بات ثبت‌نام فعال و معتبر نیست.")
+    if row[0] is not None:
+        rep=conn.execute("SELECT 1 FROM representatives WHERE id=? AND is_active=1 AND deleted_at IS NULL",(row[0],)).fetchone()
+        if rep is None:
+            raise RegistrationError("فروشندهٔ بات فعال نیست.")
+        return int(row[0])
+    if not row[1]:
+        raise RegistrationError("مالک بات مشخص نیست.")
+    return None
+
+
+def requires_approval(conn, *, bot_id=None, rep_id=None):
+    ensure_tenant_columns(conn)
+    for table,column,value in (("representatives","id",rep_id),("bot_registry","bot_id",bot_id)):
+        if value is not None:
+            row=conn.execute(f"SELECT referral_requires_approval FROM {table} WHERE {column}=?",(value,)).fetchone()
+            if row is not None and row[0] is not None:
+                return bool(row[0])
+    return _flag(conn,"referral_requires_approval")
+
+
+def set_requires_approval(conn, enabled, *, bot_id=None, rep_id=None):
+    ensure_tenant_columns(conn)
+    if rep_id is not None:
+        conn.execute("UPDATE representatives SET referral_requires_approval=? WHERE id=?",(int(bool(enabled)),rep_id))
+    elif bot_id is not None:
+        conn.execute("UPDATE bot_registry SET referral_requires_approval=? WHERE bot_id=?",(int(bool(enabled)),bot_id))
+    else:
+        conn.execute("INSERT INTO system_settings(key,value) VALUES('referral_requires_approval',?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(int(bool(enabled))),))
 
 
 def resolve_mode(
@@ -282,6 +329,7 @@ def _stamp_privileged(conn: sqlite3.Connection, actor: int) -> None:
     )
 
 
+@_serialized
 def register(
     conn: sqlite3.Connection,
     *,
@@ -306,6 +354,13 @@ def register(
     row = _current(conn, actor)
     if row is None:
         raise RegistrationError("actor row must exist before registration is decided")
+
+    # An undecided applicant cannot bypass the first tenant's policy by opening
+    # another bot. Already admitted customers retain their global admission.
+    if row.get("origin_bot_id") and row.get("registration_status") != STATUS_APPROVED:
+        bot_id = int(row["origin_bot_id"])
+        rep_id = row.get("assigned_rep_id")
+        mode = resolve_mode(conn, bot_id=bot_id, rep_id=rep_id)
 
     status = str(row.get("registration_status") or STATUS_APPROVED)
 
@@ -355,7 +410,7 @@ def register(
     else:  # referral_only
         if not already_referred:
             target = STATUS_AWAITING_REFERRAL
-        elif _flag(conn, "referral_requires_approval", "0"):
+        elif requires_approval(conn, bot_id=bot_id, rep_id=rep_id):
             target = STATUS_PENDING if undecided else status
         else:
             target = STATUS_APPROVED
@@ -364,9 +419,12 @@ def register(
     if status == STATUS_REJECTED:
         target = STATUS_REJECTED
 
-    changed = target != status
+    changed = target != status or (fresh and target==STATUS_APPROVED)
     if changed:
         _apply_status(conn, actor, target)
+    if target==STATUS_APPROVED:
+        from referral_reward_pipeline import stage_signup
+        stage_signup(conn,actor,actor_id=actor)
     conn.execute(
         "UPDATE bot_users SET origin_bot_id=COALESCE(origin_bot_id, ?), "
         "assigned_rep_id=COALESCE(assigned_rep_id, ?) WHERE telegram_id=?",
@@ -379,9 +437,11 @@ def register(
         "changed": changed,
         "referrer": referrer,
         "privileged": False,
+        "rep_id": rep_id,
     }
 
 
+@_serialized
 def approve(
     conn: sqlite3.Connection, *, user_id: int, actor_id: int | None = None
 ) -> dict[str, Any]:
@@ -392,10 +452,13 @@ def approve(
     if str(row.get("registration_status")) == STATUS_APPROVED:
         return {"status": STATUS_APPROVED, "changed": False, "user": row}
     _apply_status(conn, int(user_id), STATUS_APPROVED, decided_by=actor_id)
+    from referral_reward_pipeline import stage_signup
+    stage_signup(conn,int(user_id),actor_id=actor_id or int(user_id))
     row["registration_status"] = STATUS_APPROVED
     return {"status": STATUS_APPROVED, "changed": True, "user": row}
 
 
+@_serialized
 def reject(
     conn: sqlite3.Connection, *, user_id: int, actor_id: int | None = None
 ) -> dict[str, Any]:
@@ -419,11 +482,7 @@ def _pending_scope(
     sees everything. Without a scope the queue is global.
     """
     if rep_id is not None:
-        return (
-            "AND (u.assigned_rep_id=? OR u.origin_bot_id IN "
-            "(SELECT bot_id FROM bot_registry WHERE rep_id=?))",
-            [int(rep_id), int(rep_id)],
-        )
+        return "AND u.assigned_rep_id=?",[int(rep_id)]
     if bot_id is not None:
         return "AND u.origin_bot_id=?", [int(bot_id)]
     return "", []
@@ -431,7 +490,7 @@ def _pending_scope(
 
 def list_pending(
     conn: sqlite3.Connection, *, bot_id: int | None = None, rep_id: int | None = None,
-    limit: int = 50,
+    limit: int = 50, offset: int = 0,
 ) -> list[dict[str, Any]]:
     """Users waiting for approval or for a referral code, newest first."""
     clause, params = _pending_scope(bot_id, rep_id)
@@ -440,8 +499,8 @@ def list_pending(
         "u.referral_code, u.referred_by_code, u.origin_bot_id, u.assigned_rep_id, "
         "u.created_at FROM bot_users u "
         "WHERE u.registration_status IN ('pending_approval','awaiting_referral') "
-        f"{clause} ORDER BY u.created_at DESC LIMIT ?",
-        (*params, max(1, int(limit))),
+        f"{clause} ORDER BY u.created_at DESC,u.telegram_id DESC LIMIT ? OFFSET ?",
+        (*params, max(1, min(int(limit),100)),max(0,int(offset))),
     ).fetchall()
     return [_row(r) for r in rows]
 
@@ -460,8 +519,10 @@ def pending_count(
 
 
 def referral_stats(conn: sqlite3.Connection, user_id: int) -> dict[str, Any]:
-    """Invite totals and paid rewards for one referrer."""
-    actor = int(user_id)
+    """Invite totals and paid rewards for one identity family."""
+    from telegram_identity import current
+
+    actor = current(conn, int(user_id))
     invited = conn.execute(
         "SELECT COUNT(*) AS total, "
         "SUM(CASE WHEN registration_status='approved' THEN 1 ELSE 0 END) AS approved "
@@ -482,12 +543,12 @@ def referral_stats(conn: sqlite3.Connection, user_id: int) -> dict[str, Any]:
 
 
 def list_referrals(
-    conn: sqlite3.Connection, user_id: int, *, limit: int = 20
+    conn: sqlite3.Connection, user_id: int, *, limit: int = 20, offset: int = 0
 ) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT telegram_id, full_name, username, registration_status, created_at "
-        "FROM bot_users WHERE referred_by_user_id=? ORDER BY created_at DESC LIMIT ?",
-        (int(user_id), max(1, int(limit))),
+        "FROM bot_users WHERE referred_by_user_id=? ORDER BY created_at DESC,telegram_id DESC LIMIT ? OFFSET ?",
+        (int(user_id), max(1, min(int(limit),100)),max(0,int(offset))),
     ).fetchall()
     return [_row(r) for r in rows]
 
@@ -497,7 +558,7 @@ def reward_plan(conn: sqlite3.Connection, *, order_amount: int = 0) -> dict[str,
     signup = max(0, _int_setting(conn, "referral_signup_bonus", 0))
     first_purchase = max(0, _int_setting(conn, "referral_first_purchase_bonus", 0))
     percent = max(0, min(100, _int_setting(conn, "referral_purchase_reward_percent", 0)))
-    percent_amount = (max(0, int(order_amount)) * percent) // 100
+    percent_amount = (max(0, int(order_amount)) * percent + 50) // 100
     return {
         "signup_bonus": signup,
         "first_purchase_bonus": first_purchase,
@@ -508,6 +569,9 @@ def reward_plan(conn: sqlite3.Connection, *, order_amount: int = 0) -> dict[str,
 
 def referral_of(conn: sqlite3.Connection, user_id: int) -> int | None:
     """The referrer of one actor, if any."""
+    from telegram_identity import current
+
+    user_id = current(conn, user_id)
     row = conn.execute(
         "SELECT referred_by_user_id FROM bot_users WHERE telegram_id=?", (int(user_id),)
     ).fetchone()
@@ -520,6 +584,10 @@ def referral_of(conn: sqlite3.Connection, user_id: int) -> int | None:
 def reward_already_paid(
     conn: sqlite3.Connection, *, referrer_user_id: int, referred_user_id: int, reward_type: str
 ) -> bool:
+    from telegram_identity import current
+
+    referrer_user_id = current(conn, referrer_user_id)
+    referred_user_id = current(conn, referred_user_id)
     row = conn.execute(
         "SELECT 1 FROM referral_rewards WHERE referrer_user_id=? AND "
         "referred_user_id=? AND reward_type=?",
@@ -566,59 +634,15 @@ def parse_start_payload(args: Any) -> str:
         return ""
 
 
-def pay_signup_bonus(
-    referred_user_id: int, *, actor_id: int = 0, actor_name: str = "Registration"
-) -> dict[str, Any]:
-    """Credit the configured signup bonus to the referrer of an approved user.
-
-    Runs after the approval is committed so the wallet credit and the reward row
-    are their own atomic unit; a disabled or already-paid reward is reported, not
-    silently swallowed.
-    """
-    import database
-
-    with database.get_db() as conn:
-        referrer = referral_of(conn, referred_user_id)
-        if not referrer:
-            return {"status": "no_referrer"}
-        amount = reward_plan(conn)["signup_bonus"]
-    if amount <= 0:
-        return {"status": "disabled", "referrer_user_id": referrer}
-    result = database.credit_referral_reward(
-        referrer, int(referred_user_id), REWARD_SIGNUP, amount,
-        f"هدیه تایید عضویت زیرمجموعه {int(referred_user_id)}",
-        actor_id=actor_id, actor_name=actor_name,
-    )
-    result["referrer_user_id"] = referrer
-    return result
+def pay_signup_bonus(referred_user_id: int, *, actor_id: int = 0, actor_name: str = "Registration") -> dict:
+    from referral_reward_pipeline import pay
+    return pay(int(referred_user_id),"signup",actor_id=actor_id)
 
 
-def pay_first_purchase_reward(
-    referred_user_id: int, *, order_amount: int, order_id: str | None = None,
-    actor_id: int = 0, actor_name: str = "ReferralReward",
-) -> dict[str, Any]:
-    """Credit the first-purchase reward to the referrer of a buying user.
-
-    The fixed bonus and the percentage reward are paid as one ``first_purchase``
-    reward, which is also the idempotency key: a second purchase pays nothing.
-    """
-    import database
-
-    with database.get_db() as conn:
-        referrer = referral_of(conn, referred_user_id)
-        if not referrer:
-            return {"status": "no_referrer"}
-        plan = reward_plan(conn, order_amount=order_amount)
-    amount = int(plan["first_purchase_bonus"]) + int(plan["purchase_amount"])
-    if amount <= 0:
-        return {"status": "disabled", "referrer_user_id": referrer}
-    result = database.credit_referral_reward(
-        referrer, int(referred_user_id), REWARD_FIRST_PURCHASE, amount,
-        f"پاداش اولین خرید زیرمجموعه {int(referred_user_id)}",
-        order_id=order_id, actor_id=actor_id, actor_name=actor_name,
-    )
-    result["referrer_user_id"] = referrer
-    return result
+def pay_first_purchase_reward(referred_user_id: int, *, order_amount: int, order_id: str | None = None,
+                              actor_id: int = 0, actor_name: str = "ReferralReward") -> dict:
+    from referral_reward_pipeline import pay
+    return pay(int(referred_user_id),"first_purchase",actor_id=actor_id,order_id=order_id,order_amount=order_amount)
 
 
 __all__ = [

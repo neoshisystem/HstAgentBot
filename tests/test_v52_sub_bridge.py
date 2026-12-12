@@ -44,6 +44,8 @@ def test_sub_id_cipher_and_panel_specific_url(tmp_path, monkeypatch):
                 "VALUES(501,202,'W18-ACC','w18@example.invalid','W18 customer','',?,1,10,0,101,77)",
                 (crypto_store.encrypt_secret("ciphertext-sub-marker", "hstagent/columns/v1"),),
             )
+        with database.get_db() as conn:
+            conn.execute("INSERT INTO panel_rep_assignments(panel_id,rep_id,effect,assigned_by) VALUES(77,202,'allow',1)")
         monkeypatch.setitem(sys.modules, "database", database)
 
         binding = database.get_account_panel_binding(account_id=501)

@@ -6,9 +6,11 @@ import base64
 import hashlib
 import ipaddress
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+import config
 import domain_service
 
 
@@ -18,7 +20,10 @@ class GatewayResult:
     body: bytes = b""
     profile_id: int | None = None
     failures: int = 0
+    outcome: str = "unavailable"
 
+
+_FLIGHTS = {}
 
 _CONFIG_CACHE: dict[tuple[int, int, str], tuple[float, tuple[str, ...]]] = {}
 
@@ -26,6 +31,8 @@ _CONFIG_CACHE: dict[tuple[int, int, str], tuple[float, tuple[str, ...]]] = {}
 def _host(value: str) -> str:
     if not isinstance(value, str) or not value or "," in value:
         raise ValueError("invalid host")
+    if any(unicodedata.category(ch).startswith("C") for ch in value):
+        raise ValueError("invalid IDNA host")
     value = value.strip()
     if "://" in value or "@" in value or "/" in value or "?" in value or "#" in value:
         raise ValueError("invalid host")
@@ -94,40 +101,71 @@ def invalidate_cache(account_id: int | None = None) -> None:
                 _CONFIG_CACHE.pop(key, None)
 
 
+def prune_cache(cache=None, *, now=None):
+    selected = _CONFIG_CACHE if cache is None else cache
+    stamp = time.monotonic() if now is None else now
+    for key, value in tuple(selected.items()):
+        if value[0] <= stamp:
+            selected.pop(key, None)
+
+
 async def collect_configs(
     accounts: list[Any], adapter_factory: Any, *,
-    timeout: float = 5.0, cache_ttl: float = 30.0, concurrency: int = 8,
-    cache: dict | None = None,
+    timeout=None, cache_ttl=None, concurrency=None, cache=None, max_entries=None,
 ) -> tuple[list[str], int]:
-    """Fetch account configs with bounded parallelism; cache payloads, never ACL decisions."""
+    """The deadline includes semaphore wait, adapter resolution and HTTP retries."""
+    from panel_adapters.read_deadline import deadline
+
+    timeout = config.SUB_GATEWAY_PANEL_TIMEOUT_SECONDS if timeout is None else timeout
+    cache_ttl = config.SUB_GATEWAY_CACHE_TTL_SECONDS if cache_ttl is None else cache_ttl
+    concurrency = config.SUB_GATEWAY_READ_CONCURRENCY if concurrency is None else concurrency
+    max_entries = config.SUB_GATEWAY_CACHE_MAX_ENTRIES if max_entries is None else max_entries
     selected_cache = _CONFIG_CACHE if cache is None else cache
-    now = time.monotonic()
+    prune_cache(selected_cache)
     semaphore = asyncio.Semaphore(max(1, min(int(concurrency), 32)))
+    end = time.monotonic() + float(timeout)
+
+    async def fetch(account, key):
+        marker = deadline.set(end)
+        try:
+            async with asyncio.timeout_at(asyncio.get_running_loop().time() + max(0, end-time.monotonic())):
+                async with semaphore:
+                    adapter = adapter_factory.resolve_account_adapter(int(account["id"]))
+                    if asyncio.iscoroutine(adapter):
+                        adapter = await adapter
+                    configs = await adapter.get_client_configs(str(account["email"]))
+                uris = [node.uri for node in configs or () if isinstance(getattr(node, "uri", None), str)
+                        and node.uri and "\n" not in node.uri and "\r" not in node.uri]
+                if cache_ttl > 0:
+                    prune_cache(selected_cache)
+                    while len(selected_cache) >= max_entries:
+                        selected_cache.pop(next(iter(selected_cache)))
+                    selected_cache[key] = (time.monotonic() + min(float(cache_ttl), 30), tuple(uris))
+                return uris, False
+        except Exception:
+            return [], True
+        finally:
+            deadline.reset(marker)
 
     async def one(account):
         key = _cache_key(account)
         cached = selected_cache.get(key)
-        if cached and cached[0] > now:
+        if cache_ttl > 0 and cached and cached[0] > time.monotonic():
             return list(cached[1]), False
-        if cached:
-            selected_cache.pop(key, None)
-        async with semaphore:
-            try:
-                adapter = adapter_factory.resolve_account_adapter(int(account["id"]))
-                if asyncio.iscoroutine(adapter):
-                    adapter = await adapter
-                configs = await asyncio.wait_for(
-                    adapter.get_client_configs(str(account["email"])), timeout=float(timeout)
-                )
-                uris = []
-                for node in configs or ():
-                    uri = getattr(node, "uri", None)
-                    if isinstance(uri, str) and uri and "\n" not in uri and "\r" not in uri:
-                        uris.append(uri)
-                selected_cache[key] = (now + min(float(cache_ttl), 30.0), tuple(uris))
-                return uris, False
-            except Exception:
-                return [], True
+        flight_key = (id(asyncio.get_running_loop()), id(selected_cache), id(adapter_factory), key)
+        task = _FLIGHTS.get(flight_key)
+        if task is None:
+            task = asyncio.create_task(fetch(account, key))
+            _FLIGHTS[flight_key] = task
+            def finished(completed):
+                if _FLIGHTS.get(flight_key) is completed:
+                    _FLIGHTS.pop(flight_key, None)
+            task.add_done_callback(finished)
+        try:
+            async with asyncio.timeout(max(0, end-time.monotonic())):
+                return await asyncio.shield(task)
+        except TimeoutError:
+            return [], True
 
     results = await asyncio.gather(*(one(account) for account in accounts))
     ordered, seen, failures = [], set(), 0
@@ -144,7 +182,7 @@ async def resolve_subscription_request(
     conn, token: str, host: str, *, canonical_host: str,
     forwarded_host: str | None = None, remote_ip: str | None = None,
     trusted_proxy_cidrs: Iterable[str] = (), adapter_factory: Any = None,
-    cache: dict | None = None,
+    cache: dict | None = None, timeout=None, cache_ttl=None, concurrency=None, max_entries=None,
 ) -> GatewayResult:
     """Validate routing and current per-account ACLs before any cache lookup or panel read."""
     try:
@@ -173,14 +211,28 @@ async def resolve_subscription_request(
     # even when the panel config cache is warm.
     authorized = [account for account in accounts if _can_view_account(conn, int(profile["owner_tg_id"]), account)]
     if not authorized:
-        return GatewayResult(200, b"", int(profile["profile_id"]))
+        return GatewayResult(200, b"", int(profile["profile_id"]), outcome="healthy_empty")
     if adapter_factory is None:
-        return GatewayResult(503, profile_id=int(profile["profile_id"]))
-    uris, failures = await collect_configs(authorized, adapter_factory, cache=cache)
-    if failures and not uris:
-        return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=failures)
+        return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=len(authorized), outcome="all_sources_failed")
+    uris, failures = await collect_configs(authorized, adapter_factory, cache=cache, timeout=timeout,
+                                           cache_ttl=cache_ttl, concurrency=concurrency, max_entries=max_entries)
+    current = conn.execute("SELECT * FROM subscription_profiles WHERE profile_id=? AND enabled=1 AND deleted_at IS NULL",
+                           (profile["profile_id"],)).fetchone()
+    if (current is None or current["token_hash"] != token_hash
+            or current["owner_tg_id"] != profile["owner_tg_id"]
+            or not domain_service.resolve_profile_host(conn, current, selected_host, canonical)):
+        return GatewayResult(404)
+    for account in authorized:
+        fresh = conn.execute("SELECT a.* FROM accounts a JOIN subscription_profile_accounts m ON m.account_id=a.id "
+                             "WHERE a.id=? AND m.profile_id=?", (account["id"], profile["profile_id"])).fetchone()
+        if (fresh is None or not _can_view_account(conn, int(current["owner_tg_id"]), fresh)
+                or _cache_key(fresh) != _cache_key(account) or fresh["email"] != account["email"]):
+            return GatewayResult(404)
+    if failures == len(authorized):
+        return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=failures, outcome="all_sources_failed")
     return GatewayResult(200, "\n".join(uris).encode("utf-8"),
-                         int(profile["profile_id"]), failures)
+                         int(profile["profile_id"]), failures,
+                         "partial_failure" if failures else "success" if uris else "healthy_empty")
 
 
 def encode_subscription(uris_or_body: Iterable[str] | bytes, format_name: str) -> bytes:

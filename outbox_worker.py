@@ -9,11 +9,15 @@ from datetime import timedelta
 from typing import Any, Callable, Mapping
 
 from crypto_store import decrypt_secret
-from outbox_service import claim_delivery
+from outbox_service import _atomic, claim_delivery
 
 
 class DeliveryError(RuntimeError):
     """A delivery could not be performed safely."""
+
+
+class DeliveryRejected(DeliveryError):
+    """The transport reported a definitive, non-retryable rejection."""
 
 
 class StaleDeliveryLease(DeliveryError):
@@ -53,13 +57,13 @@ def _default_rate_delay(bot_id: int, chat_id: int, *, interval: float = 1.0) -> 
 def _update_owned(
     conn: sqlite3.Connection, *, delivery_id: int, lease_token: str,
     state: str, next_attempt_at: int | None = None,
-    message_id: int | None = None, error_code: str | None = None,
+    message_id: int | None = None, error_code: str | None = None, now: int,
 ) -> None:
     changed = conn.execute(
         "UPDATE delivery_outbox SET state=?,lease_until=NULL,lease_token=NULL,"
         "next_attempt_at=COALESCE(?,next_attempt_at),message_id=COALESCE(?,message_id),"
-        "last_error_code=? WHERE id=? AND state='sending' AND lease_token=?",
-        (state, next_attempt_at, message_id, error_code, delivery_id, lease_token),
+        "last_error_code=? WHERE id=? AND state='sending' AND lease_token=? AND lease_until>?",
+        (state, next_attempt_at, message_id, error_code, delivery_id, lease_token, now),
     )
     if changed.rowcount != 1:
         raise StaleDeliveryLease("delivery lease changed before result could be recorded")
@@ -91,6 +95,8 @@ def deliver_one(
     rate_limiter: Callable[[int, int], int | float] | None = None,
     notify_backlog: Callable[[int, int, Mapping[str, Any]], Any] | None = None,
     lease_seconds: int = 30,
+    on_record: Callable[[sqlite3.Connection, Mapping[str, Any], str], None] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Claim, re-authorize and send one reference-backed delivery outside transactions.
 
@@ -100,8 +106,11 @@ def deliver_one(
     """
     if isinstance(now, bool) or not isinstance(now, int) or now < 0:
         raise DeliveryError("now must be a non-negative UTC epoch integer")
+    if conn.in_transaction:
+        raise DeliveryError("delivery requires an idle connection")
     if not callable(send) or not callable(resolve_resource) or not callable(authorize_delivery):
         raise TypeError("send, resolve_resource and authorize_delivery callbacks are required")
+    read_clock = clock or (lambda: now)
     claim = claim_delivery(conn, delivery_id=delivery_id, now=now, lease_seconds=lease_seconds)
     if claim is None:
         return {"delivery_id": delivery_id, "state": "not_claimed"}
@@ -114,11 +123,13 @@ def deliver_one(
 
     def record(state: str, *, next_at: int | None = None, error: str | None = None,
                message_id: int | None = None) -> dict[str, Any]:
-        with conn:
+        with _atomic(conn):
             _update_owned(
                 conn, delivery_id=delivery_id, lease_token=lease_token, state=state,
-                next_attempt_at=next_at, message_id=message_id, error_code=error,
+                next_attempt_at=next_at, message_id=message_id, error_code=error, now=int(read_clock()),
             )
+            if on_record is not None:
+                on_record(conn, claim, state)
         if state in {"pending", "delivery_unknown", "delivery_blocked"}:
             _notify_backlog(
                 notify_backlog, bot_id=bot_id, delivery_id=delivery_id,
@@ -160,22 +171,30 @@ def deliver_one(
     if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait) or wait < 0:
         return record("delivery_blocked", error="invalid_rate_limit_result")
     if wait > 0:
-        return record("pending", next_at=now + max(1, math.ceil(wait)), error="rate_limited")
+        return record("pending", next_at=int(read_clock()) + max(1, math.ceil(wait)), error="rate_limited")
 
+    owns_lease = conn.execute(
+        "SELECT 1 FROM delivery_outbox WHERE id=? AND state='sending' AND lease_token=? AND lease_until>?",
+        (delivery_id, lease_token, int(read_clock())),
+    ).fetchone()
+    if owns_lease is None:
+        raise StaleDeliveryLease("delivery lease expired before send")
     try:
         response = send(bot_id, token, chat_id, thread_id, resource)
     except Exception as exc:
+        if isinstance(exc, DeliveryRejected):
+            return record("delivery_blocked", error="telegram_delivery_rejected")
         retry_after = getattr(exc, "retry_after", None)
         if retry_after is not None:
             delay = retry_delay(attempts, retry_after=retry_after)
-            return record("pending", next_at=now + delay, error="telegram_rate_limited")
+            return record("pending", next_at=int(read_clock()) + delay, error="telegram_rate_limited")
         name = type(exc).__name__.casefold()
         if isinstance(exc, (TimeoutError,)) or "timeout" in name or name in {"timedout", "networktimeout"}:
             return record("delivery_unknown", error="send_timeout_effect_unknown")
         if "forbidden" in name or bool(getattr(exc, "forbidden", False)):
             return record("delivery_blocked", error="telegram_forbidden")
         delay = retry_delay(attempts)
-        return record("pending", next_at=now + delay, error="telegram_transient_error")
+        return record("pending", next_at=int(read_clock()) + delay, error="telegram_transient_error")
 
     message_id = response.get("message_id") if isinstance(response, Mapping) else getattr(response, "message_id", response)
     if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
@@ -184,5 +203,5 @@ def deliver_one(
 
 
 __all__ = [
-    "DeliveryError", "StaleDeliveryLease", "retry_delay", "deliver_one",
+    "DeliveryError", "DeliveryRejected", "StaleDeliveryLease", "retry_delay", "deliver_one",
 ]

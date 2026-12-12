@@ -30,15 +30,20 @@ def _helpers():
 
 
 def _create_order(conn, order_id, product_id, now):
+    import json,hashlib
+    from digital_checkout import product_terms
+    from crypto_store import encrypt_secret
+    product=conn.execute("SELECT * FROM digital_products WHERE id=?",(product_id,)).fetchone()
+    terms=product_terms(product)
     quote_id = "Q-" + order_id
     conn.execute(
         """
         INSERT INTO quotes(
             quote_id,actor_tg_id,bot_id,merchant_key,purpose,product_id,amount_toman,
             spec_json,price_edges_json,policy_version,created_at,expires_at,fingerprint
-        ) VALUES(?,101,9001,'root','digital_product_buy',?,0,'{}','[]','v1.0',?,?,?)
+        ) VALUES(?,101,9001,'root','digital_product_buy',?,0,?,'[]','v1.0',?,?,?)
         """,
-        (quote_id, product_id, now, now + 1800, "fp-" + order_id),
+        (quote_id, product_id, json.dumps({"spec":terms}), now, now + 1800, "fp-" + order_id),
     )
     conn.execute(
         """

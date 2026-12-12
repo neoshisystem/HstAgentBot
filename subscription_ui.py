@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from io import BytesIO
 from html import escape
+import time
 from typing import Any, Mapping
 
 import config
@@ -113,6 +114,10 @@ def _private(ctx: Any, chat_type: str | None) -> bool:
     return str(selected or "private").lower() == "private"
 
 
+def _profile_source_bot(ctx: Any) -> int | None:
+    return ctx.get("bot_id") if isinstance(ctx, Mapping) else getattr(ctx, "bot_id", None)
+
+
 def _canonical_host(canonical_host: str | None = None) -> str:
     raw = canonical_host if canonical_host is not None else getattr(config, "SUB_DOMAIN", "")
     return str(raw or "").strip().lower().rstrip(".")
@@ -135,7 +140,7 @@ def _profile_host(conn, profile, canonical_host: str | None = None) -> str | Non
         brand_id = profile["brand_rep_id"]
         if brand_id is not None:
             row = conn.execute(
-                "SELECT hostname FROM sub_domains WHERE rep_id=? AND status='active' "
+                "SELECT hostname FROM sub_domains WHERE rep_id=? AND status='active' AND role='subscription' "
                 "ORDER BY is_primary DESC, verified_at DESC, domain_id DESC LIMIT 1",
                 (int(brand_id),),
             ).fetchone()
@@ -396,10 +401,11 @@ def add_member(ctx: Any, profile_id: int, account_id: int, *, now: int | None = 
 def _make_preview(
     conn, actor: int, profile, action: str, now: int,
     *, target_type: str = "subscription_profile", target_id: str | int | None = None,
-    payload: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None, source_bot_id: int | None = None,
 ) -> dict[str, Any]:
     return create_confirmation(
-        conn, actor_tg_id=actor, bot_id=int(profile["created_bot_id"]),
+        conn, actor_tg_id=actor,
+        bot_id=int(profile["created_bot_id"]) if source_bot_id is None else source_bot_id,
         action=action, target_type=target_type,
         target_id=int(profile["profile_id"]) if target_id is None else target_id,
         expected_revision=int(profile["revision"]),
@@ -419,6 +425,8 @@ def preview_remove(
 ) -> ProfilePreview:
     """Create a revision-bound, one-use remove preview; no membership is changed."""
     actor = _actor_id(ctx)
+    if not _private(ctx, None):
+        raise ProfileUIAccessDenied("profile actions are available only in a private chat")
     with database.get_db() as conn:
         profile = _require_profile_owner(conn, actor, int(profile_id), target_owner_tg_id)
         _authorize_account(ctx, int(account_id))
@@ -426,6 +434,7 @@ def preview_remove(
         try:
             confirmation = _make_preview(
                 conn, actor, profile, "profile.member.remove", int(now),
+                source_bot_id=_profile_source_bot(ctx),
                 target_type="subscription_profile_account",
                 target_id=f"{int(profile_id)}:{int(account_id)}",
                 payload={"profile_id": int(profile_id), "account_id": int(account_id),
@@ -439,6 +448,9 @@ def preview_remove(
     page = render_page(
         "پیش‌نمایش حذف عضویت", f"حساب {int(account_id)} فقط از این پروفایل جدا می‌شود.",
         persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}",
+        page_kind="preview", rows=[[
+            button("تأیید", confirmation["callback_ok"]), button("لغو", confirmation["callback_no"]),
+        ]],
     )
     return ProfilePreview(int(profile_id), "member.remove", confirmation["nonce"],
                           confirmation["callback_ok"], confirmation["callback_no"],
@@ -473,6 +485,7 @@ def preview_profile_action(
         try:
             confirmation = _make_preview(
                 conn, actor, profile, actions[selected], int(now),
+                source_bot_id=_profile_source_bot(ctx),
                 payload={"profile_id": int(profile_id), "revision": int(profile["revision"]),
                          "action": selected},
             )
@@ -484,6 +497,9 @@ def preview_profile_action(
     page = render_page(
         "تأیید عملیات پروفایل", f"عملیات «{selected}» برای پروفایل {int(profile_id)} آمادهٔ تأیید است.",
         persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}",
+        page_kind="preview", rows=[[
+            button("تأیید", confirmation["callback_ok"]), button("لغو", confirmation["callback_no"]),
+        ]],
     )
     return ProfilePreview(int(profile_id), selected, confirmation["nonce"],
                           confirmation["callback_ok"], confirmation["callback_no"],
@@ -496,30 +512,38 @@ def execute_profile_action(
     action: str,
     nonce: str,
     *,
-    now: int,
+    now: int | None = None,
     enabled: bool | None = None,
     chat_type: str | None = None,
+    account_id: int | None = None,
 ):
     actor = _actor_id(ctx)
     if not _private(ctx, chat_type):
         raise ProfileUIAccessDenied("profile actions are available only in a private chat")
     selected = str(action).strip().lower()
+    source_bot_id = _profile_source_bot(ctx)
     with database.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = int(time.time()) if now is None else int(now)
+        if selected == "member.remove" and account_id is not None:
+            return subscription_service.remove_profile_member(
+                conn, actor, int(profile_id), int(account_id), nonce=nonce, now=now, source_bot_id=source_bot_id,
+            )
         if selected == "rotate":
             return subscription_service.rotate_profile_token(
-                conn, actor, int(profile_id), nonce=nonce, now=int(now),
+                conn, actor, int(profile_id), nonce=nonce, now=now, source_bot_id=source_bot_id,
             )
         if selected in {"pause", "resume"}:
             return subscription_service.set_profile_enabled(
-                conn, actor, int(profile_id), selected == "resume", nonce=nonce, now=int(now),
+                conn, actor, int(profile_id), selected == "resume", nonce=nonce, now=now, source_bot_id=source_bot_id,
             )
         if selected == "delete":
             return subscription_service.delete_profile(
-                conn, actor, int(profile_id), nonce=nonce, now=int(now),
+                conn, actor, int(profile_id), nonce=nonce, now=now, source_bot_id=source_bot_id,
             )
         if selected == "clear":
             return subscription_service.clear_profile(
-                conn, actor, int(profile_id), nonce=nonce, now=int(now),
+                conn, actor, int(profile_id), nonce=nonce, now=now, source_bot_id=source_bot_id,
             )
     raise ValueError("unsupported profile action")
 

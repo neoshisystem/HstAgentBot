@@ -5,6 +5,7 @@ service handlers. FSM identity includes bot, human actor and chat to prevent
 cross-bot or cross-chat draft leakage.
 """
 from __future__ import annotations
+import config
 
 from dataclasses import dataclass
 import re
@@ -22,10 +23,12 @@ _NONCE = re.compile(r"^[A-Za-z0-9_-]{16,40}$")
 #: because ``DraftFSM.set`` and ``DraftFSM.consume`` must agree exactly: a state
 #: accepted by one and not the other silently swallows the operator's answer.
 TEXT_STATES: frozenset[str] = frozenset({
+    "account_form",
     "goods_manual_secret", "support_ticket_body", "support_reply",
     "panel_connection_url", "panel_connection_token",
     "inventory_manual_batch", "inventory_digital_batch",
-    "ownership_transfer", "goods_product_draft",
+    "addon_quantity", "root_adjustment",
+    "ownership_transfer", "ownership_transfer_reason", "goods_product_draft",
     "goods_product_price", "goods_product_guide",
     "panel_connection_name",
     "ticket_status_new", "ticket_status_edit",
@@ -35,7 +38,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     # admin-initiated refund destination.
     "plan_category_new", "plan_category_edit",
     "tier_plan_price", "refund_destination",
-    "coupon_new", "coupon_edit",
+    "coupon_new", "coupon_edit", "checkout_coupon", "rep_lifecycle",
     "panel_advanced",
     # S60: the private-DM answer that carries a dedicated bot's token. Without it the
     # "send me the token" form was a dead end — the state was never settable, so the
@@ -43,6 +46,8 @@ TEXT_STATES: frozenset[str] = frozenset({
     "bot_register_token",
     # S62: the subscription-domain wizard step for panels.
     "panel_connection_suburl",
+    "additional_payment",
+    "refund_review", "refund_reopen",
 })
 
 #: Draft states that also accept a photo attachment.
@@ -88,6 +93,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:prename:([1-9][0-9]{0,17})$"), "begin_rename", "owner/root", lambda m: {"profile_id": int(m[1])}),
     (re.compile(r"^v52:rotate:(sub|cred):([1-9][0-9]{0,17})$"), "preview_rotation", "manager/owner/seller/root", lambda m: {"rotation_type": m[1], "account_id": int(m[2])}),
     (re.compile(r"^v52:rotate:confirm:(sub|cred):([1-9][0-9]{0,17})$"), "confirm_rotation", "manager/owner/seller/root", lambda m: {"rotation_type": m[1], "account_id": int(m[2])}),
+    (re.compile(r"^v52:traffic:([1-9][0-9]{0,17}):(reset_usage|set_quota_bytes|unlimited_quota)$"), "root_adjustment", "root DM", lambda m: {"account_id": int(m[1]), "mode": m[2]}),
+    (re.compile(r"^v52:expiry:([1-9][0-9]{0,17}):(set_expiry_utc|set_remaining_days|unlimited_time)$"), "root_adjustment", "root DM", lambda m: {"account_id": int(m[1]), "mode": m[2]}),
     (re.compile(r"^v52:traffic:([1-9][0-9]{0,17})$"), "begin_traffic", "root", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:expiry:([1-9][0-9]{0,17})$"), "begin_expiry", "root", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:grants:([1-9][0-9]{0,17})$"), "show_grants", "owner/seller/root", lambda m: {"account_id": int(m[1])}),
@@ -126,6 +133,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     # shadow ``^v52:bot:(<id>)$`` above because none of them is all-digits after
     # ``v52:bot:``.
     (re.compile(r"^v52:bot:view:([1-9][0-9]{0,17})$"), "bot_view", "root", lambda m: {"bot_id": int(m[1])}),
+    (re.compile(r"^v52:bot:pending:([1-9][0-9]{0,17})$"), "bot_pending_preview", "root DM", lambda m: {"bot_id": int(m[1])}),
     (re.compile(r"^v52:bot:enable:([1-9][0-9]{0,17})$"), "bot_enable", "root DM", lambda m: {"bot_id": int(m[1])}),
     (re.compile(r"^v52:bot:disable:([1-9][0-9]{0,17})$"), "bot_disable", "root DM", lambda m: {"bot_id": int(m[1])}),
     (re.compile(r"^v52:bot:reassign:([1-9][0-9]{0,17})$"), "bot_reassign_pick", "root DM", lambda m: {"bot_id": int(m[1])}),
@@ -141,6 +149,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:domainpanel:(none|[1-9][0-9]{0,17})$"), "domain_register_panel", "owner/root", lambda m: {"panel_id": None if m[1] == "none" else int(m[1])}),
     (re.compile(r"^v52:domainprimary:(0|1)$"), "domain_register_primary", "owner/root", lambda m: {"is_primary": m[1] == "1"}),
     (re.compile(r"^v52:domainverify:([1-9][0-9]{0,17})$"), "domain_verify", "owner/root", lambda m: {"domain_id": int(m[1])}),
+    (re.compile(r"^v52:domainconfirm:([A-Za-z0-9_-]{24})$"), "domain_confirm_activation", "owner/root", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:domainactivate:([1-9][0-9]{0,17})$"), "domainactivate", "owner/root", lambda m: {"domain_id": int(m[1])}),
     (re.compile(r"^v52:domainlife:([1-9][0-9]{0,17})$"), "preview_domain_lifecycle", "owner/root", lambda m: {"domain_id": int(m[1])}),
     (re.compile(r"^v52:domainlife:([1-9][0-9]{0,17}):(active|drain|disabled)$"), "preview_domain_lifecycle", "owner/root", lambda m: {"domain_id": int(m[1]), "state": m[2]}),
@@ -151,24 +160,38 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:card:new$"), "begin_bank_card_new", "root DM", lambda m: {}),
     (re.compile(r"^v52:plans$"), "plan_hub", "root", lambda m: {}),
     (re.compile(r"^v52:finance$"), "show_finance", "root", lambda m: {}),
+    (re.compile(r"^v52:settle:([1-9][0-9]{0,17})$"), "preview_edge_settlement", "same rep/root DM", lambda m: {"edge_id":int(m[1])}),
+    (re.compile(r"^v52:edgepay:([1-9][0-9]{0,17})$"), "manual_edge_payment", "root DM", lambda m: {"edge_id":int(m[1])}),
+    (re.compile(r"^v52:extra:([A-Za-z0-9._-]{1,36})$"), "begin_additional_payment", "root DM", lambda m: {"order_id":m[1]}),
+    (re.compile(r"^v52:extraok:([A-Za-z0-9_-]{24})$"), "confirm_additional_payment", "root DM", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:orders$"), "list_orders", "actor", lambda m: {}),
     (re.compile(r"^v52:account:([1-9][0-9]{0,17})$"), "open_account_profiles", "view_config", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:subreps:([1-9][0-9]{0,17})$"), "show_sub_reps", "root", lambda m: {"rep_id": int(m[1])}),
+    (re.compile(r"^v52:repnew:([1-9][0-9]{0,17})$"), "rep_begin", "own parent/root", lambda m: {"rep_id":int(m[1])}),
+    (re.compile(r"^v52:repnew:([1-9][0-9]{0,17}):(credit|prepaid_wallet)$"), "rep_form", "own parent/root DM", lambda m: {"rep_id":int(m[1]),"action":"create","mode":m[2]}),
+    (re.compile(r"^v52:repedit:([1-9][0-9]{0,17})$"), "rep_edit", "root DM", lambda m: {"rep_id":int(m[1])}),
+    (re.compile(r"^v52:(reppar|repcredit|reparch):([1-9][0-9]{0,17})$"), "rep_form", "root DM", lambda m: {"rep_id":int(m[2]),"action":{"reppar":"parent","repcredit":"credit","reparch":"archive"}[m[1]]}),
+    (re.compile(r"^v52:repcf:([A-Za-z0-9_-]{24})$"), "rep_confirm", "actor DM", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:receipt:([0-9a-fA-F-]{16,40})$"), "open_receipt", "payer", lambda m: {"attempt_id": m[1]}),
     (re.compile(r"^v52:life:([1-9][0-9]{0,17}):(active|sold_out|hidden|drain|maintenance)$"), "preview_lifecycle", "root", lambda m: {"panel_id": int(m[1]), "lifecycle": m[2]}),
     (re.compile(r"^v52:life-confirm:([1-9][0-9]{0,17}):(active|sold_out|hidden|drain|maintenance)$"), "confirm_lifecycle", "root", lambda m: {"panel_id": int(m[1]), "lifecycle": m[2]}),
-    (re.compile(r"^v52:buy:([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "preview_buy", "seller route", lambda m: {"plan_code": m[1]}),
+    (re.compile(r"^v52:buy:([A-Za-z0-9][A-Za-z0-9._-]{0,47})(?::([1-9][0-9]{0,17}))?$"), "preview_buy", "seller route", lambda m: {"plan_code": m[1], "panel_id": int(m[2]) if m[2] else None}),
     (re.compile(r"^v52:plan:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):all_explicit$"), "edit_plan_all_explicit", "root", lambda m: {"plan_code": m[1]}),
     (re.compile(r"^v52:plan:([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "plan_detail", "root", lambda m: {"plan_code": m[1]}),
     (re.compile(r"^v52:persona:(admin|rep|user)$"), "switch_persona", "actor", lambda m: {"persona": m[1]}),
+    (re.compile(r"^v52:renew:([1-9][0-9]{0,17}):catalog$"), "show_renewal_menu", "manager/owner/seller/root", lambda m: {"account_id": int(m[1]), "show_all": True}),
+    (re.compile(r"^v52:renewplans:([1-9][0-9]{0,17}):([1-9][0-9]{0,8})$"), "show_renewal_menu", "manager/owner/seller/root", lambda m: {"account_id": int(m[1]), "show_all": True, "page": int(m[2])}),
     (re.compile(r"^v52:renew:([1-9][0-9]{0,17}):([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "preview_renew", "manager/owner/seller/root", lambda m: {"account_id": int(m[1]), "plan_code": m[2]}),
     (re.compile(r"^v52:renew:([1-9][0-9]{0,17})$"), "show_renewal_menu", "manager/owner/seller/root", lambda m: {"account_id": int(m[1])}),
-    (re.compile(r"^v52:addon:([1-9][0-9]{0,17}):(gib|day)$"), "begin_addon", "owner/seller/root", lambda m: {"account_id": int(m[1]), "addon_type": m[2]}),
+    (re.compile(r"^v52:addon:([1-9][0-9]{0,17})(?::(gib|day))?$"), "begin_addon", "owner/seller/root", lambda m: {"account_id": int(m[1]), "addon_type": m[2]}),
     (re.compile(r"^v52:order:([A-Za-z0-9._:-]{1,36})$"), "begin_order", "payer", lambda m: {"quote_id": m[1]}),
+    (re.compile(r"^v52:wallet:([0-9a-f]{32})$"), "preview_wallet_checkout", "payer", lambda m: {"quote_id": m[1]}),
     (re.compile(r"^v52:pay:([A-Za-z0-9._:-]{1,36}):(wallet|card)$"), "choose_rail", "payer", lambda m: {"order_id": m[1], "rail": m[2]}),
     (re.compile(r"^v52:receipt:(approve|reject):([A-Za-z0-9._:-]{1,36})$"), "preview_receipt", "reviewer/root", lambda m: {"decision": m[1], "receipt_id": m[2]}),
     (re.compile(r"^v52:shop$"), "show_catalog", "actor", lambda m: {}),
     (re.compile(r"^v52:goods:([1-9][0-9]{0,17})$"), "preview_product", "actor+seller", lambda m: {"product_id": int(m[1])}),
+    (re.compile(r"^v52:goodsresend:([A-Za-z0-9._:-]{1,36})$"), "goods_resend_preview", "seller/root DM", lambda m: {"order_id":m[1]}),
+    (re.compile(r"^v52:goodsresendok:([A-Za-z0-9_-]{24})$"), "goods_resend_confirm", "seller/root DM", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:fulfill:([A-Za-z0-9._:-]{1,36})$"), "prepare_manual_delivery", "assigned seller/root", lambda m: {"order_id": m[1]}),
     # Admin shop-management surface. Every callback emitted by goods_ui's admin
     # pages must resolve here or the button dead-ends in the "W18 bridge" error.
@@ -221,12 +244,15 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:pp:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):([1-9][0-9]{0,17})$"), "toggle_plan_panel", "root", lambda m: {"plan_code": m[1], "panel_id": int(m[2])}),
     (re.compile(r"^v52:pa:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):(end_user|rep)$"), "toggle_plan_audience", "root", lambda m: {"plan_code": m[1], "audience": m[2]}),
     (re.compile(r"^v52:pk:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):(fixed|unlimited|custom)$"), "set_plan_kind", "root", lambda m: {"plan_code": m[1], "kind": m[2]}),
+    (re.compile(r"^v52:tassign:([A-Za-z0-9_-]{24})$"), "confirm_tier_assignment", "root DM", lambda m: {"nonce":m[1]}),
+    (re.compile(r"^v52:tpl:(edit|clear):([A-Za-z0-9_-]{24})$"), "follow_tier_price_link", "root DM", lambda m: {"action":m[1],"nonce":m[2]}),
     # --- S57: tier-specific plan price matrix ------------------------------- #
     (re.compile(r"^v52:tierprices:(rep|end_user):([a-z][a-z0-9_]{1,29})$"), "tier_price_matrix", "root", lambda m: {"actor_type": m[1], "code": m[2]}),
     (re.compile(r"^v52:tierprice:(rep|end_user):([a-z][a-z0-9_]{1,29}):([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "begin_tier_plan_price", "root DM", lambda m: {"actor_type": m[1], "code": m[2], "plan_code": m[3]}),
     (re.compile(r"^v52:tierpriceclear:(rep|end_user):([a-z][a-z0-9_]{1,29}):([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "clear_tier_plan_price", "root", lambda m: {"actor_type": m[1], "code": m[2], "plan_code": m[3]}),
     # --- S57: coupons and admin refunds ------------------------------------- #
     (re.compile(r"^v52:coupons$"), "list_coupons", "root", lambda m: {}),
+    (re.compile(r"^v52:coupon:([0-9a-f]{32})$"), "begin_checkout_coupon", "actor DM", lambda m: {"quote_id": m[1]}),
     (re.compile(r"^v52:couponnew$"), "begin_coupon_new", "root DM", lambda m: {}),
     (re.compile(r"^v52:couponedit:([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "begin_coupon_edit", "root DM", lambda m: {"code": m[1]}),
     (re.compile(r"^v52:coupontoggle:([A-Za-z0-9][A-Za-z0-9._-]{0,47})$"), "toggle_coupon", "root", lambda m: {"code": m[1]}),
@@ -234,19 +260,29 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:refunds$"), "list_refunds", "root", lambda m: {}),
     (re.compile(r"^v52:refundorder:([A-Za-z0-9._:-]{1,36})$"), "preview_order_refund", "root", lambda m: {"order_id": m[1]}),
     (re.compile(r"^v52:refundstart:([A-Za-z0-9._:-]{1,36})$"), "begin_refund_destination", "root DM", lambda m: {"order_id": m[1]}),
-    (re.compile(r"^v52:tickets:(open|answered|closed|all)$"), "list_tickets", "actor", lambda m: {"group": m[1]}),
+    (re.compile(r"^v52:tickets:(open|answered|closed|all)(?::([1-9][0-9]{0,5}))?$"), "list_tickets", "actor", lambda m: {"group": m[1], "page": int(m[2] or 1)}),
     (re.compile(r"^v52:newticket$"), "begin_new_ticket", "actor", lambda m: {}),
     (re.compile(r"^v52:support:([0-9]{1,18})$"), "begin_ticket", "view authorized", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:abuse$"), "begin_abuse", "all actors; private root destination", lambda m: {}),
-    (re.compile(r"^v52:abuse:list$"), "list_abuse", "root", lambda m: {}),
+    (re.compile(r"^v52:abuse:list(?::([1-9][0-9]{0,5}))?$"), "list_abuse", "root", lambda m: {"page": int(m[1] or 1)}),
+    (re.compile(r"^v52:abuse:view:([A-Za-z0-9_-]{1,32})$"), "view_abuse", "root", lambda m: {"ticket_id": m[1]}),
+    (re.compile(r"^v52:ticketfile:([1-9][0-9]{0,17})$"), "support_attachment", "message scope", lambda m: {"message_id": int(m[1])}),
     (re.compile(r"^v52:close:([A-Za-z0-9_-]{1,32})$"), "close_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:reopen:([A-Za-z0-9_-]{1,32})$"), "reopen_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:ticket:([A-Za-z0-9_-]{1,32})$"), "reply_or_escalate", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:escalate:([A-Za-z0-9_-]{1,32})$"), "reply_or_escalate", "assigned seller/root", lambda m: {"ticket_id": m[1], "action": "escalate"}),
     (re.compile(r"^v52:transfer:([1-9][0-9]{0,17})$"), "reply_or_escalate", "root preview", lambda m: {"account_id": int(m[1]), "action": "transfer"}),
     (re.compile(r"^v52:ops$"), "show_operations", "root", lambda m: {}),
+    (re.compile(r"^v52:ops:([1-9][0-9]{0,8})$"), "show_operations", "root", lambda m: {"page": int(m[1])}),
     (re.compile(r"^v52:reconcile:([A-Za-z0-9._:-]{1,36})$"), "show_operations", "root", lambda m: {"operation_id": m[1]}),
-    (re.compile(r"^v52:refund:([A-Za-z0-9._:-]{1,36})$"), "preview_refund", "payer/root", lambda m: {"refund_id": m[1]}),
+    (re.compile(r"^v52:refund:([A-Za-z0-9._:-]{1,53})$"), "preview_refund", "payer/root", lambda m: {"refund_id": m[1]}),
+    (re.compile(r"^v52:rf:([A-Za-z0-9_-]{16})$"), "review_refund", "root DM", lambda m: {"token":m[1]}),
+    (re.compile(r"^v52:refundpage:([0-9]{1,5})$"), "refund_page", "root DM", lambda m: {"page":int(m[1])}),
+    (re.compile(r"^v52:rfdec:([A-Za-z0-9_-]{16}):(settled|rejected|unknown)$"), "begin_refund_review", "root DM", lambda m: {"token":m[1],"decision":m[2]}),
+    (re.compile(r"^v52:rfreopen:([A-Za-z0-9_-]{16})$"), "reopen_refund", "root DM", lambda m: {"token":m[1]}),
+    (re.compile(r"^v52:rfok:([A-Za-z0-9_-]{24})$"), "confirm_refund_review", "root DM", lambda m: {"nonce":m[1]}),
+    (re.compile(r"^v52:claim:([A-Za-z0-9_-]{16})$"), "review_claim", "root DM", lambda m: {"token":m[1]}),
+    (re.compile(r"^v52:claimdec:([A-Za-z0-9_-]{16}):(collect|waive)$"), "begin_claim_review", "root DM", lambda m: {"token":m[1],"decision":m[2]}),
     (re.compile(r"^v52:forums:([A-Za-z0-9._:-]{1,36})$"), "sync_topics", "root", lambda m: {"owner_key": m[1]}),
     (re.compile(r"^v52:poolimport:([1-9][0-9]{0,17})$"), "begin_manual_import", "root DM", lambda m: {"panel_id": int(m[1])}),
     (re.compile(r"^v52:inventory:([1-9][0-9]{0,17})$"), "begin_digital_import", "root DM", lambda m: {"product_id": int(m[1])}),
@@ -268,7 +304,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:wz:cancel$"), "wizard_cancel", "actor DM", lambda m: {}),
     (re.compile(r"^v52:wz:prev$"), "wizard_prev", "actor DM", lambda m: {}),
     (re.compile(r"^v52:wz:edit$"), "wizard_edit", "actor DM", lambda m: {}),
-    (re.compile(r"^v52:wz:confirm$"), "wizard_confirm", "actor DM", lambda m: {}),
+    (re.compile(r"^v52:wz:confirm(?::([A-Za-z0-9_-]{16}))?$"), "wizard_confirm", "actor DM", lambda m: {"version": m[1]}),
+    (re.compile(r"^v52:link:([1-9][0-9]{0,17})$"), "claim_link", "actor DM", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:wz:pick:([0-9]{1,2}):([0-9]{1,2})$"), "wizard_pick", "actor DM", lambda m: {"step": int(m[1]), "choice": int(m[2])}),
     (re.compile(r"^v52:wz:done:([0-9]{1,2})$"), "wizard_done", "actor DM", lambda m: {"step": int(m[1])}),
     (re.compile(r"^v52:wz:skip:([0-9]{1,2})$"), "wizard_skip", "actor DM", lambda m: {"step": int(m[1])}),
@@ -324,7 +361,8 @@ def route_callback(callback_data: str, *, context: Any = None):
 
 class DraftFSM:
     """Small TTL-bound in-memory FSM; callers may persist it in bot/chat-scoped storage."""
-    def __init__(self, *, ttl_seconds: int = DEFAULT_TTL_SECONDS):
+    def __init__(self, *, ttl_seconds: int | None = None):
+        ttl_seconds = config.FSM_TTL_SECONDS if ttl_seconds is None else ttl_seconds
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 1 <= ttl_seconds <= 86_400:
             raise ValueError("ttl_seconds must be 1..86400")
         self.ttl_seconds = ttl_seconds
@@ -363,8 +401,30 @@ class DraftFSM:
         self._entries.pop((entry.bot_id, entry.telegram_id, entry.chat_id), None)
         return entry
 
+    def restore(self, context: Any, entry: FSMEntry | None, *, now: int) -> bool:
+        """Restore a failed submission without extending TTL or replacing a new form."""
+        key = _identity(context)
+        if entry is None or key != (entry.bot_id, entry.telegram_id, entry.chat_id):
+            return False
+        if now >= entry.expires_at or key in self._entries:
+            return False
+        self._entries[key] = entry
+        return True
+
     def clear(self, context: Any) -> bool:
         return self._entries.pop(_identity(context), None) is not None
+
+    def sweep(self, *, now: int, bot_id: int | None = None) -> int:
+        """Expire untouched forms; optional scope cannot affect another bot."""
+        if isinstance(now, bool) or not isinstance(now, int) or now < 0:
+            raise ValueError("now must be non-negative epoch seconds")
+        if bot_id is not None:
+            bot_id = _positive(bot_id, "bot_id")
+        expired = [key for key, entry in self._entries.items()
+                   if now >= entry.expires_at and (bot_id is None or entry.bot_id == bot_id)]
+        for key in expired:
+            self._entries.pop(key, None)
+        return len(expired)
 
 
 DEFAULT_FSM = DraftFSM()

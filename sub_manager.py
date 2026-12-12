@@ -44,12 +44,12 @@ def _panel_subscription_base(account_ref) -> str:
         binding = database.get_account_panel_binding(account_id=account_id)
         if not isinstance(binding, dict) or not binding.get("panel_id"):
             return ""
+        import domain_service
         with database.get_db() as conn:
-            row = conn.execute(
-                "SELECT sub_base_url FROM panels WHERE id=? AND lifecycle='active'",
-                (int(binding["panel_id"]),),
-            ).fetchone()
-        return str(row["sub_base_url"] or "").strip() if row else ""
+            account=conn.execute("SELECT rep_id,owner_tg_id FROM accounts WHERE id=? AND panel_id=? AND deleted_at IS NULL",
+                (account_id,int(binding['panel_id']))).fetchone()
+            if account is None or account['owner_tg_id'] is None:return ""
+            return domain_service.panel_subscription_base(conn,int(binding['panel_id']),rep_id=account['rep_id'],account_scope=True)
     except Exception:
         logger.exception("Panel-scoped subscription URL resolution failed")
         return ""

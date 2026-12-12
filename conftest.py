@@ -13,9 +13,8 @@ flag in a developer's ``.env`` leaks into the test session. That is not cosmetic
 
 CI has no ``.env``, so the canonical run sees these flags unset. This module pins them
 before ``config`` is first imported; ``load_dotenv`` does not override a variable that
-is already present, so the CI behaviour is reproduced exactly. ``setdefault`` is used
-deliberately: a flag the caller exported on purpose is left alone, and a test that
-needs one of them can still set it with ``monkeypatch.setenv``.
+is already present. Valid explicit test settings are honored, while malformed
+routing identifiers fall back to the defaults used in CI.
 """
 from __future__ import annotations
 
@@ -27,8 +26,20 @@ _LEAKED_FLAGS = ("V52_MIGRATIONS_ENABLED", "V52_UI_ENABLED", "BACKUP_ENCRYPTION_
 for _flag in _LEAKED_FLAGS:
     os.environ.setdefault(_flag, "")
 
-# ``config`` parses this one with ``int(...)``, so an empty string would raise; CI sees
-# the ``"0"`` default that ``os.getenv("ADMIN_TELEGRAM_ID", "0")`` falls back to.
-os.environ.setdefault("ADMIN_TELEGRAM_ID", "0")
+_ROUTING_DEFAULTS = {
+    "ADMIN_TELEGRAM_ID": "0",
+    "MAIN_GROUP_ID": "0",
+    "SANDBOX_GROUP_ID": "0",
+    "OPERATIONAL_LOGS_TOPIC_ID": "10",
+    "BACKUPS_TOPIC_ID": "20",
+    "ADMIN_DM_LOGS_TOPIC_ID": "0",
+    "REP_LOGS_TOPIC_ID": "0",
+}
 
-del _flag
+for _name, _default in _ROUTING_DEFAULTS.items():
+    try:
+        int(os.environ.setdefault(_name, _default))
+    except ValueError:
+        os.environ[_name] = _default
+
+del _flag, _name, _default

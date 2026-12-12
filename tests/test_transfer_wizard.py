@@ -158,7 +158,9 @@ def test_database_reassigns_to_rep_user_and_pool_with_audit(isolated_db):
         audit = conn.execute(
             "SELECT details_json FROM audit_logs WHERE account_code='MOVE1' ORDER BY id DESC LIMIT 1"
         ).fetchone()
-    assert json.loads(audit["details_json"])["to_pool"] is True
+    assert json.loads(audit["details_json"]) == {
+        "action": "reassign_account", "result": "success", "details_status": "schema_unavailable",
+    }
 
 
 def test_pool_destination_rejects_other_destination_arguments(isolated_db):

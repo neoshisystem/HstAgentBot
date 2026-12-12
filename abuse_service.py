@@ -27,6 +27,16 @@ def _is_root(ctx: Any) -> bool:
     return support._is_root(ctx)
 
 
+def _reader_id(ctx):
+    """Representatives never gain report access through the reporter exception."""
+    actor = _actor_id(ctx)
+    if not _is_root(ctx):
+        with database.get_db() as conn:
+            if support._rep_ids_for_actor(conn, actor):
+                return -1
+    return actor
+
+
 def _timestamp(now: int | None = None) -> int:
     try:
         return support._timestamp(now)
@@ -119,7 +129,7 @@ def create_abuse_report(
 
 def list_abuse_reports(ctx: Any) -> list[dict]:
     """Root sees all reports; every other actor sees only reports they submitted."""
-    actor_id = _actor_id(ctx)
+    actor_id = _reader_id(ctx)
     root = int(_is_root(ctx))
     with database.get_db() as conn:
         rows = conn.execute(
@@ -140,7 +150,7 @@ def list_abuse_reports(ctx: Any) -> list[dict]:
 
 
 def count_abuse_reports(ctx: Any) -> int:
-    actor_id = _actor_id(ctx)
+    actor_id = _reader_id(ctx)
     root = int(_is_root(ctx))
     with database.get_db() as conn:
         row = conn.execute(
@@ -152,7 +162,7 @@ def count_abuse_reports(ctx: Any) -> int:
 
 
 def search_abuse_reports(ctx: Any, query: str) -> list[dict]:
-    actor_id = _actor_id(ctx)
+    actor_id = _reader_id(ctx)
     root = int(_is_root(ctx))
     needle = str(query or "").strip()
     if not needle:
@@ -178,7 +188,7 @@ def search_abuse_reports(ctx: Any, query: str) -> list[dict]:
 
 def list_abuse_messages(ctx: Any, ticket_id: str) -> list[dict]:
     exact = str(ticket_id or "").strip()
-    actor_id = _actor_id(ctx)
+    actor_id = _reader_id(ctx)
     root = _is_root(ctx)
     with database.get_db() as conn:
         ticket = conn.execute(
@@ -201,7 +211,7 @@ def list_abuse_messages(ctx: Any, ticket_id: str) -> list[dict]:
 
 def export_abuse_report(ctx: Any, ticket_id: str) -> dict:
     exact = str(ticket_id or "").strip()
-    actor_id = _actor_id(ctx)
+    actor_id = _reader_id(ctx)
     root = _is_root(ctx)
     with database.get_db() as conn:
         ticket = conn.execute(
@@ -225,6 +235,7 @@ def export_abuse_report(ctx: Any, ticket_id: str) -> dict:
 def reply_abuse_report(
     ctx: Any, ticket_id: str, body: str, *,
     visibility: str = "customer", now: int | None = None,
+    attachment_file_id: str | None = None, attachment_bot_id: int | None = None,
 ) -> dict:
     if not _is_root(ctx):
         raise PermissionError("only the configured root may respond to abuse reports")
@@ -244,7 +255,8 @@ def reply_abuse_report(
         message_id = support._insert_message(
             conn, ticket_id=exact, actor_tg_id=actor_id,
             visibility=selected, body=body,
-            attachment_file_id=None, attachment_bot_id=None, now=timestamp,
+            attachment_file_id=attachment_file_id,
+            attachment_bot_id=attachment_bot_id or support._bot_id(ctx), now=timestamp,
         )
         conn.execute(
             "UPDATE support_tickets SET updated_at=? WHERE ticket_id=?",

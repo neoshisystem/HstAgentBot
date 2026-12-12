@@ -210,6 +210,11 @@ def test_second_stage_force_activation_uses_existing_lock_and_success_path(monke
     )
     update, query = make_callback("rep:do_force_res:7:ABCD")
 
+    async def activate_manual(res_id,ctx):
+        assert res_id==7 and ctx['rep_id']==rep['id']
+        events.extend(['activate','release'])
+        return {'state':'success'}
+    monkeypatch.setattr('reservation_dispatch.activate_manual',activate_manual)
     asyncio.run(rep_panel.handle_rep_callbacks(update, SimpleNamespace(user_data={}), rep))
 
     assert events == ["activate", "release"]

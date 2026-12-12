@@ -32,6 +32,22 @@ PANEL_TYPE_LABELS = dict(PANEL_CORE_TYPES)
 _PANEL_WIZARD_HOME = "v52:home:admin"
 
 
+def require_admin_read(conn, ctx):
+    """Authorize before reading management metadata, in the caller's snapshot."""
+    import identity_service
+    from telegram_identity import retired
+
+    actor_id = _actor_id(ctx)
+    if ctx.get("chat_type") != "private" or ctx.get("chat_id") != actor_id:
+        raise PermissionError("panel administration requires the actor's private chat")
+    try:
+        actor = identity_service.resolve_actor(conn, actor_id)
+    except identity_service.UnknownActorError:
+        raise PermissionError("current Root identity required") from None
+    if not actor.is_root or actor.is_blocked or retired(conn, actor_id):
+        raise PermissionError("current unblocked Root identity required")
+
+
 def _actor_id(ctx) -> int:
     if isinstance(ctx, Mapping):
         value = ctx.get("actor_tg_id", ctx.get("telegram_id"))
@@ -340,14 +356,15 @@ def preview_panel_config(
     )
 
 
-def lifecycle_flags(lifecycle: str) -> dict[str, bool]:
+def lifecycle_flags(lifecycle: str, *, stored_lifecycle: str | None = None) -> dict[str, bool]:
     """Derive every display flag from the single canonical lifecycle enum."""
     state = str(lifecycle or "").strip().lower()
     if state not in PANEL_LIFECYCLES:
         raise ValueError("unknown panel lifecycle")
+    effective = stored_lifecycle if state == "hidden" and stored_lifecycle else state
     return {
         "new_sales": state == "active",
-        "renewals": state in {"active", "sold_out", "hidden"},
+        "renewals": effective in {"active", "capacity", "sold_out"},
         "draining": state == "drain",
         "maintenance": state == "maintenance",
         "sellable": state == "active",
@@ -381,11 +398,16 @@ def preview_lifecycle(
             exact_id = _positive(panel_id, "panel_id")
         except ValueError as exc:
             return render_error(str(exc), persona=persona, parent_callback=parent_callback)
+    if selected_panel is None:
+        import database
+        with database.get_db() as conn:
+            row = conn.execute('SELECT * FROM panels WHERE id=?', (exact_id,)).fetchone()
+        selected_panel = dict(row) if row is not None else None
     if lifecycle is None and selected_panel is not None:
         lifecycle = selected_panel.get("lifecycle")
     try:
         state = str(lifecycle or "").strip().lower()
-        flags = lifecycle_flags(state)
+        flags = lifecycle_flags(state, stored_lifecycle=selected_panel.get("lifecycle") if selected_panel else None)
     except ValueError as exc:
         return render_error(str(exc), persona=persona, parent_callback=parent_callback)
     body = (

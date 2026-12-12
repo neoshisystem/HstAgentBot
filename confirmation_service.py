@@ -1,5 +1,6 @@
 """One-use actor/bot-bound confirmations for HstAgentBot v5.2."""
 from __future__ import annotations
+import config
 import json
 import re
 import secrets
@@ -24,6 +25,36 @@ class ConfirmationStale(ConfirmationError):
     """The confirmed resource revision no longer matches."""
 class ConfirmationConsumed(ConfirmationError):
     """A consumed confirmation has no resolvable operation."""
+
+def cancel_confirmation(
+    conn: sqlite3.Connection, *, nonce: str, actor_tg_id: int, bot_id: int, now: int,
+) -> None:
+    """Invalidate a pending confirmation using the same write boundary as consume."""
+    _require_transaction(conn)
+    actor_tg_id = _positive(actor_tg_id, "actor_tg_id")
+    bot_id = _positive(bot_id, "bot_id")
+    now = _timestamp(now)
+    if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
+        raise ConfirmationMismatch("confirmation does not exist")
+    row = conn.execute(
+        "SELECT consumed_at,operation_id,expires_at FROM action_confirmations "
+        "WHERE nonce=? AND actor_tg_id=? AND bot_id=?", (nonce, actor_tg_id, bot_id),
+    ).fetchone()
+    if row is None:
+        raise ConfirmationMismatch("confirmation does not exist")
+    if row[0] is not None:
+        if row[1] is None:
+            return
+        raise ConfirmationConsumed("confirmation was already used")
+    if int(row[2]) <= now:
+        raise ConfirmationExpired("confirmation has expired")
+    updated = conn.execute(
+        "UPDATE action_confirmations SET consumed_at=? WHERE nonce=? "
+        "AND actor_tg_id=? AND bot_id=? AND consumed_at IS NULL AND expires_at>?",
+        (now, nonce, actor_tg_id, bot_id, now),
+    )
+    if updated.rowcount != 1:
+        raise ConfirmationStale("confirmation changed before cancellation")
 
 def _positive(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -75,7 +106,7 @@ def _require_transaction(conn: sqlite3.Connection) -> None:
 def create_confirmation(
     conn: sqlite3.Connection, *, actor_tg_id: int, bot_id: int, action: str,
     target_type: str, target_id: str | int, expected_revision: int,
-    payload: Mapping[str, Any], now: int, ttl_seconds: int = 300,
+    payload: Mapping[str, Any], now: int, ttl_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Persist a cryptographically random 24-character nonce in the caller transaction."""
     _require_transaction(conn)
@@ -83,6 +114,7 @@ def create_confirmation(
     bot_id = _positive(bot_id, "bot_id")
     expected_revision = _positive(expected_revision, "expected_revision")
     now = _timestamp(now)
+    ttl_seconds = config.ACTION_CONFIRMATION_TTL_SECONDS if ttl_seconds is None else ttl_seconds
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 1 <= ttl_seconds <= 3600:
         raise ConfirmationError("ttl_seconds must be between 1 and 3600")
     action = str(action or "").strip()
@@ -149,7 +181,7 @@ def consume_confirmation(
     if row[7] is not None:
         prior_operation = str(row[8] or "")
         if not prior_operation:
-            raise ConfirmationConsumed("consumed confirmation has no operation_id")
+            raise ConfirmationConsumed("confirmation was cancelled or has no operation link")
         return {"nonce": nonce, "operation_id": prior_operation, "consumed_at": int(row[7]), "replayed": True}
     if int(row[6]) <= now:
         raise ConfirmationExpired("confirmation has expired")
@@ -173,5 +205,6 @@ def consume_confirmation(
 
 __all__ = [
     "ConfirmationError", "ConfirmationMismatch", "ConfirmationExpired",
-    "ConfirmationStale", "ConfirmationConsumed", "create_confirmation", "consume_confirmation",
+    "ConfirmationStale", "ConfirmationConsumed", "create_confirmation",
+    "consume_confirmation", "cancel_confirmation",
 ]

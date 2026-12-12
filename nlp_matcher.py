@@ -13,11 +13,7 @@ def _v52_ui_enabled(capabilities=None, explicit=None) -> bool:
         return bool(explicit)
     if isinstance(capabilities, dict) and any(bool(capabilities.get(k)) for k in ("v52", "v5_2", "profiles", "config_delivery")):
         return True
-    try:
-        value = database.get_setting("v52_ui_enabled", "0")
-    except Exception:
-        value = "0"
-    return str(value).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+    return database.v52_feature_available("multipanel")
 
 
 def normalize_text(text: str) -> str:

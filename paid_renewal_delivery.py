@@ -1,0 +1,131 @@
+"""Deliver terminal panel operation notices through their registered bot."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import time
+
+import database
+from runtime_workers import run_in_thread
+from access_service import _actor, _authorize_row
+from outbox_worker import DeliveryRejected, StaleDeliveryLease, deliver_one
+
+
+_PURPOSE = "panel_operation_result"
+_OUTCOMES = {"succeeded": "succeeded", "definite_failure": "failed"}
+_ORDER_STATES = {
+    "succeeded": {"completed"},
+    "definite_failure": {"cancelled", "closed_refunded", "exception"},
+}
+
+
+def _notice(conn, row):
+    if row["thread_id"] is not None or row["purpose"] != _PURPOSE or row["resource_type"] != "operation":
+        return None
+    operation = conn.execute(
+        "SELECT p.operation_id,p.state,p.order_id,p.account_id,p.panel_id,"
+        "u.rep_id AS actor_rep_id,b.is_primary,b.rep_id AS bot_rep_id "
+        "FROM panel_operations p "
+        "JOIN bot_users u ON u.telegram_id=p.actor_tg_id AND u.is_blocked=0 "
+        "JOIN bot_registry b ON b.bot_id=p.bot_id AND b.status='active' "
+        "WHERE p.operation_id=? AND p.bot_id=? AND p.actor_tg_id=?",
+        (row["resource_id"], row["bot_id"], row["chat_id"]),
+    ).fetchone()
+    if operation is None or operation["state"] not in _OUTCOMES:
+        return None
+    state = operation["state"]
+    if row["event_key"] != f"panel-operation:{operation['operation_id']}:{_OUTCOMES[state]}":
+        return None
+    rep_id = operation["bot_rep_id"]
+    if bool(operation["is_primary"]) != (rep_id is None):
+        return None
+    merchant = "root" if rep_id is None else f"rep:{rep_id}"
+    if operation["order_id"] is None:
+        account = conn.execute(
+            "SELECT id,rep_id,owner_tg_id FROM accounts "
+            "WHERE id=? AND panel_id=? AND seller_key=? AND deleted_at IS NULL",
+            (operation["account_id"], operation["panel_id"], merchant),
+        ).fetchone()
+        actor = _actor({"actor_tg_id": row["chat_id"], "rep_id": operation["actor_rep_id"]})
+        if not _authorize_row(conn, actor, account, "view_config"):
+            return None
+        return {"text": "عملیات حساب با موفقیت انجام شد." if state == "succeeded" else "عملیات حساب انجام نشد."}
+
+    order = conn.execute(
+        "SELECT o.order_id,o.status,o.purpose,o.payment_rail,a.id AS account_id FROM payment_orders o "
+        "LEFT JOIN accounts a ON a.id=? AND a.owner_tg_id=o.actor_tg_id "
+        "AND a.seller_key=o.merchant_key AND a.deleted_at IS NULL "
+        "WHERE o.order_id=? AND o.bot_id=? AND o.actor_tg_id=? AND o.merchant_key=? "
+        "AND o.purpose IN ('vpn_renew','vpn_addon','vpn_buy')",
+        (operation["account_id"], operation["order_id"], row["bot_id"], row["chat_id"], merchant),
+    ).fetchone()
+    if order is None or order["status"] not in _ORDER_STATES[state]:
+        return None
+    if order["status"] == "closed_refunded":
+        return {"text": f"مبلغ سفارش {order['order_id']} به کیف پول شما نزد همان فروشنده برگشت."}
+    if order["status"] == "cancelled" and order["payment_rail"] == "wallet":
+        return {"text": f"سفارش {order['order_id']} انجام نشد و رزرو کیف پول آزاد شد."}
+    if state == "definite_failure":
+        return {"text": f"عملیات سفارش {order['order_id']} انجام نشد."}
+    if order["purpose"] == "vpn_buy":
+        return {"text": f"حساب سفارش {order['order_id']} ساخته شد.", "account_id": order["account_id"]}
+    kind = "افزونهٔ" if order["purpose"] == "vpn_addon" else "تمدید"
+    return {"text": f"{kind} سفارش {order['order_id']} تکمیل شد."}
+
+
+def _allowed(conn, row):
+    return _notice(conn, row) is not None
+
+
+def _resource(conn, row):
+    notice = _notice(conn, row)
+    if notice is None:
+        raise ValueError("panel notice route changed")
+    return notice
+
+
+def _deliver(bot_id, send, now, limit):
+    with database.get_db() as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='delivery_outbox'").fetchone() is None:
+            return
+        selected = int(now())
+        rows = conn.execute(
+            "SELECT id FROM delivery_outbox WHERE bot_id=? AND purpose=? AND resource_type='operation' "
+            "AND ((state='pending' AND next_attempt_at<=?) OR (state='sending' AND lease_until<=?)) "
+            "ORDER BY next_attempt_at,id LIMIT ?", (bot_id, _PURPOSE, selected, selected, limit),
+        ).fetchall()
+        for row in rows:
+            try:
+                deliver_one(conn, delivery_id=row[0], now=int(now()), authorize_delivery=_allowed,
+                            resolve_resource=_resource, send=send, lease_seconds=60, clock=now)
+            except StaleDeliveryLease:
+                # The expired claim is picked up as UNKNOWN on the next cycle.
+                continue
+
+
+async def deliver_pending(bot, *, clock=time.time, limit=5):
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram.error import BadRequest, NetworkError, RetryAfter
+
+    loop = asyncio.get_running_loop()
+
+    def send(_bot_id, token, chat_id, _thread_id, resource):
+        if not hmac.compare_digest(token, bot.token):
+            raise DeliveryRejected("registered bot credential does not match the running bot")
+        message = {"chat_id": chat_id, "text": resource["text"]}
+        if account_id := resource.get("account_id"):
+            message["reply_markup"] = InlineKeyboardMarkup([[
+                InlineKeyboardButton("باز کردن حساب", callback_data=f"v52:account:{account_id}"),
+            ]])
+        result = asyncio.run_coroutine_threadsafe(bot.send_message(**message), loop)
+        try:
+            return result.result(timeout=30)
+        except RetryAfter:
+            raise
+        except BadRequest as exc:
+            raise DeliveryRejected("Telegram rejected the renewal notice") from exc
+        except (NetworkError, TimeoutError) as exc:
+            result.cancel()
+            raise TimeoutError("panel notice result is unknown") from exc
+
+    await run_in_thread(_deliver, int(bot.id), send, clock, limit)

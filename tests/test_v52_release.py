@@ -31,3 +31,12 @@ def test_release_fails_on_missing_evidence():
     assert result["status"] == "FAIL"
     assert result["checks"]["evidence_complete"] is False
     assert result["missing_evidence_ids"] == ["EV-04"]
+
+
+def test_release_rejects_existing_test_sources_without_report():
+    root = Path(__file__).resolve().parents[1]
+    result = _load_release_checker(root).check_release(root)
+    assert not result["checks"]["pytest"]
+    assert not result["checks"]["evidence_complete"]
+    assert result["evidence_sha256"] == {}
+    assert result["evidence_errors"] == {"manifest": "missing_manifest"}

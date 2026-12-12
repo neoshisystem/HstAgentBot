@@ -4,14 +4,14 @@ from test_v52_marzban_contract import FakeTransport, make_adapter, make_client
 
 def test_recorded_create_and_timeout():
     candidate={"uuid":"REDACTED:SYNTHETIC-NEW-UUID"}
-    created=make_client(username="synthetic-user-002",operation_id="SYNTHETIC-CREATE-001",credentials=candidate)
+    created=make_client(username="synthetic-user-002",operation_id="SYNTHETIC-CREATE-001",credentials=candidate,data_limit=2097152,expire=1800086500000)
     transport=FakeTransport()
     transport.queue("client.read",{"state":"not_found"},{"state":"success","data":{"client":created}})
     transport.queue("client.create",{"state":"success"})
     persisted=[]
     adapter=make_adapter(transport,operation_preflight=lambda op, creds, cap:persisted.append((op,creds,cap)) or True)
     spec={"operation_id":"SYNTHETIC-CREATE-001","email":"synthetic-user-002","quota_mode":"finite",
-          "quota_bytes":2097152,"duration_seconds":86400,"on_first_connect":False,"inbound_ids":(11,),
+          "quota_bytes":2097152,"duration_seconds":86400,"expires_at":1800086500,"on_first_connect":False,"inbound_ids":(11,),
           "comment":"synthetic","candidate_credentials":candidate}
     result=asyncio.run(adapter.create_client(spec))
     assert result.state=="success"

@@ -40,7 +40,7 @@ def _add(conn, operation_id, *, state="dispatching", generation=3):
         "target": {"quota_bytes": 200, "expires_at": 900},
     })
     conn.execute(
-        "INSERT INTO panel_operations VALUES(?,?,?,?,?,?,NULL,500,1,?,?)",
+        "INSERT INTO panel_operations VALUES(?,?,?,?,?,?,NULL,NULL,1,?,?)",
         (operation_id, 501, state, generation,
          encrypt_secret(payload, "hstagent/columns/v1"), expected,
          "account:303", "owner-" + operation_id),
@@ -57,6 +57,7 @@ def test_absence_not_proof_and_effect_check(monkeypatch):
     conn = _db(monkeypatch)
     for operation_id in ("absent", "old", "applied", "proven", "manual"):
         _add(conn, operation_id)
+    conn.commit()
     calls = []
     def lookup_absent(panel_id, candidate_id):
         calls.append((panel_id, candidate_id))
@@ -121,8 +122,9 @@ def test_absence_not_proof_and_effect_check(monkeypatch):
     )
     assert applied["state"] == "succeeded"
     assert finalized[-1][0] == "success"
-    assert finalized[-1][1]["account_mapping"] == {}
+    assert finalized[-1][1]["account_mapping"] == {"total_gb": 200 / 1024**3, "expiry_time": 900_000}
     assert finalized[-1][1]["evidence"]["reconciliation_state"] == "applied"
+    conn.commit()
 
     proven = reconcile_operation(
         conn, operation_id="proven",
@@ -134,6 +136,7 @@ def test_absence_not_proof_and_effect_check(monkeypatch):
     assert proven["state"] == "definite_failure"
     assert finalized[-1][0] == "failure"
     assert finalized[-1][1]["evidence"]["not_applied_proven"] is True
+    conn.commit()
 
     conflict = reconcile_operation(
         conn, operation_id="manual",

@@ -1,0 +1,361 @@
+"""Lab activation package: real callback, menu and lifecycle entry points, fake IO."""
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import admin_panel
+import config
+import database
+import identity_service
+import multi_bot_runtime as runtime
+import rep_bot
+import rep_panel
+import user_portal
+from test_callback_confirmations import BOT, OWNER, ROOT, OTHER_BOT, db
+from test_root_admin_return import _event, _persona
+from test_session47_runtime import App
+
+
+@pytest.fixture
+def lab(db, monkeypatch):
+    monkeypatch.setattr(database, "ADMIN_TELEGRAM_ID", ROOT)
+    with database.get_db() as conn:
+        identity_service.ensure_personal_identity(conn, ROOT)
+        conn.execute("UPDATE system_settings SET value='1' WHERE key='v52_persona_switcher_enabled'")
+        conn.execute("UPDATE system_settings SET value='0' WHERE key='v52_ui_enabled'")
+        conn.execute("INSERT INTO panels(id,panel_code,name,panel_type,lifecycle,raw_url) "
+                     "VALUES(801,'SYN801','SYNTHETIC_PRIVATE_PANEL','3x-ui','active',"
+                     "'https://synthetic-private.invalid/control')")
+    runtime._ACTIVE.clear()
+    yield
+    runtime._ACTIVE.clear()
+
+
+def output(query):
+    return " ".join(str(c.args) + str(c.kwargs) for c in
+                    query.edit_message_text.call_args_list + query.answer.call_args_list)
+
+
+@pytest.mark.parametrize("callback", ["v52:panels", "v52:panel", "v52:panel:801", "v52:panel:802"])
+@pytest.mark.parametrize("case", ["ordinary", "forged_role", "blocked_root", "group", "other_private", "unknown_root"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_c11_ready_panel_reads_require_current_root_private(lab, monkeypatch, callback, case, direct):
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: True)
+    actor = OWNER if case in {"ordinary", "forged_role"} else ROOT
+    if case == "forged_role":
+        with database.get_db() as conn:
+            conn.execute("UPDATE bot_users SET role='super_admin' WHERE telegram_id=?", (actor,))
+    if case == "blocked_root":
+        with database.get_db() as conn:
+            conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?", (ROOT,))
+    if case == "unknown_root":
+        actor = ROOT + 100
+        monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", actor)
+    update, context = _event(callback, actor=actor,
+        chat_type="group" if case == "group" else "private",
+        chat_id=OWNER if case == "other_private" else None,
+        bot_data={"enforce_v52_readiness": True})
+    if direct:
+        asyncio.run(rep_bot._dispatch_v52_callback(update, context, role="super_admin"))
+    else:
+        asyncio.run(rep_bot.handle_callback(update, context))
+    text = output(update.callback_query)
+    assert "SYNTHETIC_PRIVATE_PANEL" not in text
+    assert "synthetic-private.invalid" not in text
+    assert "پنل موردنظر وجود ندارد" not in text  # no existence oracle
+    assert any(word in text for word in ("مجاز", "مسدود", "دسترسی"))
+
+
+@pytest.mark.parametrize("callback,expected", [("v52:panels", "SYNTHETIC_PRIVATE_PANEL"),
+                                               ("v52:panel:801", "synthetic-private.invalid")])
+def test_c11_ready_root_reads_still_work(lab, monkeypatch, callback, expected):
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: True)
+    update, context = _event(callback, bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    assert expected in output(update.callback_query)
+
+
+@pytest.mark.parametrize("prefix", ["persona", "home"])
+@pytest.mark.parametrize("ui", [0, 1])
+@pytest.mark.parametrize("enforce", [False, True])
+def test_c01_root_roundtrip_uses_real_desk_buttons(lab, prefix, ui, enforce):
+    with database.get_db() as conn:
+        conn.execute("UPDATE system_settings SET value=? WHERE key='v52_ui_enabled'", (str(ui),))
+    update, context = _event("v52:persona:admin", bot_data={
+        "enforce_v52_readiness": enforce, "legacy_only": not enforce})
+    for target, stored in [("admin", "admin"), ("rep", "rep"), ("user", "end_user"),
+                           ("rep", "rep"), ("admin", "admin"), ("user", "end_user"), ("admin", "admin")]:
+        update.callback_query.data = f"v52:{prefix}:{target}"
+        update.callback_query.edit_message_text.reset_mock()
+        asyncio.run(rep_bot.handle_callback(update, context))
+        assert _persona() == stored
+        assert update.callback_query.edit_message_text.called
+        markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+        callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+        if target != "admin":
+            assert "v52:persona:admin" in callbacks
+    assert not database.v52_feature_available("multipanel")
+    update.callback_query.data = "v52:panels"
+    update.callback_query.edit_message_text.reset_mock()
+    asyncio.run(rep_bot.handle_callback(update, context))
+    update.callback_query.edit_message_text.assert_not_called()
+
+
+@pytest.mark.parametrize("prefix", ["persona", "home"])
+@pytest.mark.parametrize("target", ["admin", "rep", "user"])
+@pytest.mark.parametrize("case", ["blocked", "group", "other_private", "forged_role"])
+def test_c01_navigation_rechecks_scope_and_identity(lab, prefix, target, case):
+    actor = OWNER if case == "forged_role" else ROOT
+    if case == "forged_role":
+        with database.get_db() as conn:
+            conn.execute("UPDATE bot_users SET role='super_admin' WHERE telegram_id=?", (OWNER,))
+    if case == "blocked":
+        with database.get_db() as conn:
+            conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?", (ROOT,))
+    update, context = _event(f"v52:{prefix}:{target}", actor=actor,
+        chat_type="group" if case == "group" else "private",
+        chat_id=OWNER if case == "other_private" else None,
+        bot_data={"enforce_v52_readiness": True})
+    before = _persona(actor)
+    asyncio.run(rep_bot._dispatch_v52_callback(update, context, role="super_admin"))
+    if case == "forged_role" and target == "user":
+        assert _persona(actor) == "end_user"  # an ordinary user may use their own desk
+    else:
+        assert _persona(actor) == before
+        update.callback_query.edit_message_text.assert_not_called()
+        assert update.callback_query.answer.call_args.kwargs["show_alert"]
+
+
+def test_c01_representative_can_return_from_own_customer_desk(lab):
+    with database.get_db() as conn:
+        conn.execute("UPDATE representatives SET telegram_id=? WHERE id=202", (OWNER,))
+    update, context = _event("v52:persona:rep", actor=OWNER, bot_data={"enforce_v52_readiness": True})
+    for target in ("rep", "user", "rep"):
+        update.callback_query.data = "v52:persona:" + target
+        asyncio.run(rep_bot.handle_callback(update, context))
+        assert _persona(OWNER) == ("end_user" if target == "user" else target)
+    with database.get_db() as conn:
+        conn.execute("UPDATE representatives SET is_active=0 WHERE id=202")
+    update.callback_query.data = "v52:persona:rep"
+    update.callback_query.edit_message_text.reset_mock()
+    asyncio.run(rep_bot._dispatch_v52_callback(update, context, role="rep", rep={"id": 202}))
+    update.callback_query.edit_message_text.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["no_membership", "ambiguous", "inactive", "deleted"])
+def test_c01_caller_supplied_representative_never_authorizes_navigation(lab, case):
+    with database.get_db() as conn:
+        if case != "no_membership":
+            conn.execute("UPDATE representatives SET telegram_id=? WHERE id=202", (OWNER,))
+        if case == "ambiguous":
+            conn.execute("INSERT INTO representatives(rep_code,name,telegram_id,scope_filter) VALUES('SYN2','Synthetic',?,'')", (OWNER,))
+        if case == "inactive":
+            conn.execute("UPDATE representatives SET is_active=0 WHERE id=202")
+        if case == "deleted":
+            conn.execute("UPDATE representatives SET deleted_at=1 WHERE id=202")
+    before = _persona(OWNER)
+    update, context = _event("v52:persona:rep", actor=OWNER, bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot._dispatch_v52_callback(update, context, role="super_admin", rep={"id": 202}))
+    assert _persona(OWNER) == before
+    update.callback_query.edit_message_text.assert_not_called()
+
+
+@pytest.mark.parametrize("ready", ["corefinance", "multipanel", "multibot", "subgateway", "digital", "support", "forums", "uuid_disconnect"])
+def test_c02_three_menus_only_offer_ready_feature_callbacks(lab, monkeypatch, ready):
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, ready})
+    for keyboard in (admin_panel.build_admin_main_keyboard(), rep_panel.build_rep_main_keyboard(),
+                     user_portal.build_user_portal_keyboard()):
+        for row in keyboard.inline_keyboard:
+            for button in row:
+                route = button.callback_data or ""
+                if route.startswith("v52:") and not route.startswith("v52:persona:"):
+                    gate = rep_bot._v52_route_feature(route)
+                    assert gate in {None, "preview", ready}, route
+    root = {b.callback_data for row in admin_panel.build_admin_main_keyboard().inline_keyboard for b in row}
+    if ready == "support":
+        assert "v52:tickets" in root and "v52:panels" not in root
+    if ready == "multipanel":
+        assert "v52:panels" in root and "v52:tickets" not in root
+
+
+@pytest.mark.parametrize("ui,expected", [(0, "خاموش"), (1, "شواهد")])
+def test_c02_callback_message_distinguishes_ui_from_feature_evidence(lab, ui, expected):
+    with database.get_db() as conn:
+        conn.execute("UPDATE system_settings SET value=? WHERE key='v52_ui_enabled'", (str(ui),))
+    update, context = _event("v52:panels", bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    text = update.callback_query.answer.call_args.args[0]
+    assert expected in text
+    assert "مدیریت پنل" in text
+    assert "یا خاموش" not in text
+
+
+class ForumBot:
+    def __init__(self, *, timeout=False, rights=True):
+        self.id = BOT
+        self.creates = []
+        self.edits = []
+        self.timeout, self.rights = timeout, rights
+        self.get_me = AsyncMock(return_value=SimpleNamespace(id=BOT, username="synthetic_primary"))
+
+    async def get_chat(self, **kwargs):
+        return {"type": "supergroup", "is_forum": True}
+
+    async def get_chat_member(self, **kwargs):
+        return {"status": "administrator", "can_manage_topics": self.rights, "can_pin_messages": True}
+
+    async def create_forum_topic(self, **kwargs):
+        self.creates.append(kwargs)
+        if self.timeout:
+            raise TimeoutError("synthetic uncertain create")
+        return {"message_thread_id": 710 + len(self.creates)}
+
+    async def edit_forum_topic(self, **kwargs):
+        self.edits.append(kwargs)
+
+
+def setup_startup(monkeypatch, *, ready=True, migrations=True, group=-100001):
+    monkeypatch.setattr(config, "read_v52_settings", lambda: SimpleNamespace(migrations_enabled=migrations))
+    monkeypatch.setattr(database, "bootstrap_v52_installation", lambda **kwargs: {"synthetic": True})
+    monkeypatch.setattr(database, "get_main_group_id", lambda: group)
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: ready)
+
+
+@pytest.mark.parametrize("timeout,rights", [(False, True), (True, True), (False, False)])
+def test_c09_single_startup_repeat_has_no_duplicate_topics(lab, monkeypatch, timeout, rights):
+    setup_startup(monkeypatch)
+    bot = ForumBot(timeout=timeout, rights=rights)
+    app = SimpleNamespace(bot=bot, bot_data={})
+    workers = []
+    monkeypatch.setattr(rep_bot, "_start_application_workers", lambda app: workers.append(app))
+    async def exercise():
+        await rep_bot._post_init_single_bot(app)
+        await rep_bot._post_init_single_bot(app)
+    asyncio.run(exercise())
+    assert len(bot.creates) == (6 if rights else 0)
+    with database.get_db() as conn:
+        states = [r[0] for r in conn.execute("SELECT state FROM forum_topics")]
+    assert states == (["unknown" if timeout else "active"] * 6 if rights else [])
+    assert not bot.edits
+    assert workers == [app, app]
+
+
+@pytest.mark.parametrize("ready,migrations,group", [(False, True, -100001), (True, False, -100001), (True, True, 0)])
+def test_c09_startup_still_respects_each_gate(lab, monkeypatch, ready, migrations, group):
+    setup_startup(monkeypatch, ready=ready, migrations=migrations, group=group)
+    bot = ForumBot()
+    asyncio.run(rep_bot._bootstrap_v52_startup(SimpleNamespace(bot=bot, bot_data={})))
+    assert not bot.creates
+
+
+def test_c09_real_multibot_loop_runs_primary_startup_once_per_application(lab, monkeypatch):
+    from crypto_store import encrypt_secret
+    setup_startup(monkeypatch)
+    with database.get_db() as conn:
+        for bot_id in (BOT, OTHER_BOT):
+            conn.execute("UPDATE bot_registry SET token_cipher=? WHERE bot_id=?", (
+                encrypt_secret(f"{bot_id}:synthetic", "hstagent/columns/v1"), bot_id))
+    bot = ForumBot()
+    made = []
+    real_run = runtime.run_registered_bots
+    def factory(token):
+        app = App(token)
+        if app.bot.id == BOT:
+            app.bot = bot
+        app.add_error_handler = lambda handler: None
+        made.append(app)
+        return app
+    async def reconcile(conn, **kwargs):
+        return await real_run(conn, application_factory=factory, **kwargs)
+    cycles = []
+    async def tick(seconds):
+        cycles.append(seconds)
+        if len(cycles) == 1:
+            with database.get_db() as conn:
+                conn.execute("UPDATE bot_registry SET status='disabled' WHERE bot_id=?", (BOT,))
+        elif len(cycles) == 2:
+            with database.get_db() as conn:
+                conn.execute("UPDATE bot_registry SET status='active' WHERE bot_id=?", (BOT,))
+        elif len(cycles) == 4:
+            raise asyncio.CancelledError()
+    monkeypatch.setattr(runtime, "run_registered_bots", reconcile)
+    monkeypatch.setattr(rep_bot, "BOT_TOKEN", f"{BOT}:synthetic")
+    monkeypatch.setattr(rep_bot, "_start_application_workers", lambda *a, **kw: None)
+    monkeypatch.setattr(rep_bot.asyncio, "sleep", tick)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(rep_bot._run_multi_bot_runtime())
+    assert len(bot.creates) == 6  # includes recovery and another normal reconciliation
+    assert bot.get_me.await_count == 2  # only primary Application startup/recovery
+    assert len(made) == 3 and not runtime._ACTIVE
+
+
+@pytest.mark.parametrize("failure", ["identity", "hook", "cancel"])
+def test_c09_hook_runs_after_identity_and_cleans_partial_start(lab, failure):
+    from crypto_store import encrypt_secret
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_registry SET token_cipher=? WHERE bot_id=?", (
+            encrypt_secret(f"{BOT}:synthetic", "hstagent/columns/v1"), BOT))
+        conn.execute("UPDATE bot_registry SET status='disabled' WHERE bot_id<>?", (BOT,))
+    made, calls = [], []
+    def factory(token):
+        app = App(token)
+        if failure == "identity":
+            app.bot.id = BOT + 1
+        made.append(app)
+        return app
+    async def hook(app, bot_id):
+        calls.append(bot_id)
+        assert [e[0] for e in app.events] == ["initialize"]
+        if failure == "cancel":
+            raise asyncio.CancelledError()
+        raise RuntimeError("synthetic startup failure")
+    async def exercise():
+        with database.get_db() as conn:
+            state = await runtime.run_registered_bots(conn, database=database, scheduler=object(),
+                handler_factory=lambda *a: [], application_factory=factory, startup_hook=hook)
+            assert state["failed_bot_ids"] == [BOT] and not state["applications"]
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(exercise())
+    else:
+        asyncio.run(exercise())
+    assert calls == ([] if failure == "identity" else [BOT])
+    assert [e[0] for e in made[0].events] == ["initialize", "shutdown"]
+    assert not runtime._ACTIVE
+
+
+def test_c09_failed_cleanup_retains_application_before_retry(lab):
+    from crypto_store import encrypt_secret
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_registry SET token_cipher=? WHERE bot_id=?", (
+            encrypt_secret(f"{BOT}:synthetic", "hstagent/columns/v1"), BOT))
+        conn.execute("UPDATE bot_registry SET status='disabled' WHERE bot_id<>?", (BOT,))
+    made, calls = [], []
+    def factory(token):
+        app = App(token)
+        app.fail_shutdown = not made
+        made.append(app)
+        return app
+    async def hook(app, bot_id):
+        calls.append(bot_id)
+        if len(calls) == 1:
+            raise RuntimeError("synthetic hook failure")
+    async def exercise():
+        with database.get_db() as conn:
+            args = dict(database=database, scheduler=object(), handler_factory=lambda *a: [],
+                        application_factory=factory, startup_hook=hook)
+            first = await runtime.run_registered_bots(conn, **args)
+            again = await runtime.run_registered_bots(conn, **args)
+            assert len(made) == 1 and calls == [BOT]
+            assert first["records"][BOT]["application"] is again["records"][BOT]["application"]
+            made[0].fail_shutdown = False
+            recovered = await runtime.run_registered_bots(conn, **args)
+            repeat = await runtime.run_registered_bots(conn, **args)
+            assert calls == [BOT, BOT] and len(made) == 2
+            assert recovered["applications"][BOT] is repeat["applications"][BOT]
+            assert [e[0] for e in made[1].events] == ["initialize", "start", "poll"]
+            await runtime.stop_registered_bots(repeat)
+    asyncio.run(exercise())
+    assert not runtime._ACTIVE

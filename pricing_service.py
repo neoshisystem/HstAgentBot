@@ -156,7 +156,10 @@ def _rep_cost(conn: sqlite3.Connection, rep_id: int, plan: dict, seen: set[int])
         cost, revision = custom
 
     discount = _tier_discount(conn, "rep", str(rep[2] or "normal"))
-    final_price = round_toman(Decimal(cost) * Decimal(10000 - discount) / Decimal(10000))
+    fixed = _tier_custom_price(
+        conn, "rep", str(rep[2] or "normal"), plan["plan_code"]
+    ) if _table_present(conn, "tier_plan_prices") else None
+    final_price = fixed if fixed is not None else round_toman(Decimal(cost) * Decimal(10000 - discount) / Decimal(10000))
     edge_item = {
         "edge_id": int(edge[0]),
         "seller_key": seller_key,
@@ -168,6 +171,7 @@ def _rep_cost(conn: sqlite3.Connection, rep_id: int, plan: dict, seen: set[int])
         "price_toman": final_price,
         "revision": int(revision),
         "custom": custom_used,
+        "tier_fixed_toman": fixed,
         "plan_code": plan["plan_code"],
     }
     return final_price, [*upstream_edges, edge_item]
@@ -271,41 +275,25 @@ def price_chain(
         if actor is None or bool(actor[1]):
             raise PricingError("buyer user identity is unavailable")
         discount = _tier_discount(conn, "end_user", str(actor[0] or "normal"))
-        amount = round_toman(
-            Decimal(base) * Decimal(10000 - discount) / Decimal(10000)
-        )
-        edges[-1] = {**edges[-1], "discount_bps": discount, "price_toman": amount}
+        fixed = _tier_custom_price(
+            conn, "end_user", str(actor[0] or "normal"), plan["plan_code"]
+        ) if _table_present(conn, "tier_plan_prices") else None
+        amount = fixed if fixed is not None else round_toman(Decimal(base) * Decimal(10000 - discount) / Decimal(10000))
+        edges[-1] = {**edges[-1], "discount_bps": discount, "price_toman": amount, "tier_fixed_toman": fixed}
         buyer_key = f"user:{buyer_tg_id}"
 
     coupon_result = None
     if coupon_code is not None:
         if not isinstance(coupon_code, str) or not coupon_code.strip():
             raise PricingError("coupon_code must be a non-empty string")
-        coupon = conn.execute(
-            "SELECT issuer_key,discount_toman,budget_toman,used_toman,max_uses,expires_at,is_active "
-            "FROM coupons WHERE code=?",
-            (coupon_code.strip(),),
-        ).fetchone()
-        if coupon is None or not bool(coupon[6]):
-            raise PricingError("coupon is unavailable")
-        if str(coupon[0]) != seller_key:
-            raise PricingError("coupon must be funded by the selling merchant")
-        uses = int(conn.execute(
-            "SELECT COUNT(*) FROM coupon_uses WHERE code=? AND state IN ('held','used')",
-            (coupon_code.strip(),),
-        ).fetchone()[0])
-        discount = round_toman(coupon[1])
-        budget_left = int(coupon[2]) - int(coupon[3])
-        issuer_margin = amount if seller_key == "root" else max(0, amount - upstream_cost)
-        if timestamp >= int(coupon[5]) or uses >= int(coupon[4]):
-            raise PricingError("coupon is expired or exhausted")
-        if discount > budget_left or discount > issuer_margin:
-            raise PricingError("coupon discount is not fully funded by issuer margin and budget")
-        amount -= discount
-        coupon_result = {
-            "code": coupon_code.strip(), "issuer_key": seller_key,
-            "discount_toman": discount, "budget_remaining_before_toman": budget_left,
-        }
+        from promotion_service import coupon_snapshot, PromotionError
+        try:
+            coupon_result = coupon_snapshot(conn, code=coupon_code, seller_key=seller_key,
+                                            price_toman=amount, upstream_cost=upstream_cost, now=timestamp)
+        except PromotionError as exc:
+            raise PricingError(str(exc)) from exc
+        amount = coupon_result["price_after_coupon_toman"]
+        edges[-1] = {**edges[-1], "price_toman": amount}
 
     return {
         "plan_code": plan["plan_code"], "merchant_key": seller_key,
@@ -800,7 +788,7 @@ def _tier_custom_price(
         "WHERE tier_key=? AND role_scope=? AND plan_code=?",
         (tier_code, role_scope, plan_code),
     ).fetchone()
-    return None if row is None else round_toman(row["custom_price_toman"])
+    return None if row is None else round_toman(row[0])
 
 
 def resolve_tier_plan_price(

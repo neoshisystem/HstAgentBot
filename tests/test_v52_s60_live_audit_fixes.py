@@ -458,6 +458,10 @@ def test_every_bot_route_name_has_a_dispatcher_branch():
         assert f'name == "{name}"' in source or f'"{name}"' in source, name
 
 
+def _root_confirmation_context():
+    return {"actor_tg_id": ROOT_ID, "bot_id": 9001, "chat_id": ROOT_ID, "chat_type": "private"}
+
+
 def test_the_confirmation_consumer_actually_enables_a_disabled_bot(conn, monkeypatch):
     """The core Task 2.2 defect: the nonce was consumed but nothing ever happened."""
     import rep_bot
@@ -468,7 +472,7 @@ def test_the_confirmation_consumer_actually_enables_a_disabled_bot(conn, monkeyp
     nonce = prepared["confirmation"]["nonce"]
     conn.commit()
 
-    page = rep_bot._v52_consume_confirmation({"actor_tg_id": ROOT_ID}, "admin", nonce)
+    page = rep_bot._v52_consume_confirmation(_root_confirmation_context(), "admin", nonce)
 
     assert conn.execute("SELECT status FROM bot_registry WHERE bot_id=9001"
                         ).fetchone()["status"] == "active"
@@ -488,14 +492,14 @@ def test_the_confirmation_consumer_reassigns_from_the_stored_payload(conn, monke
     nonce = prepared["confirmation"]["nonce"]
     conn.commit()
 
-    rep_bot._v52_consume_confirmation({"actor_tg_id": ROOT_ID}, "admin", nonce)
+    rep_bot._v52_consume_confirmation(_root_confirmation_context(), "admin", nonce)
 
     assert conn.execute("SELECT rep_id FROM bot_registry WHERE bot_id=9001"
                         ).fetchone()["rep_id"] is None
 
 
-def test_the_confirmation_consumer_still_consumes_a_non_bot_action(conn, monkeypatch):
-    """Actions with no transition of their own keep the previous behaviour."""
+def test_the_confirmation_consumer_does_not_consume_an_unimplemented_action(conn, monkeypatch):
+    """An unimplemented action stays pending and receives an explicit failure."""
     import rep_bot
     monkeypatch.setattr(database, "get_db", lambda: _FakeDB(conn))
     from confirmation_service import create_confirmation
@@ -508,11 +512,11 @@ def test_the_confirmation_consumer_still_consumes_a_non_bot_action(conn, monkeyp
     nonce = confirmation["nonce"]
     conn.commit()
 
-    page = rep_bot._v52_consume_confirmation({"actor_tg_id": ROOT_ID}, "admin", nonce)
+    page = rep_bot._v52_consume_confirmation(_root_confirmation_context(), "admin", nonce)
 
-    assert "تأیید ثبت شد" in page.text
+    assert "هنوز مسیر اجرای تأییدشده ندارد" in page.text
     assert conn.execute("SELECT consumed_at FROM action_confirmations WHERE nonce=?",
-                        (nonce,)).fetchone()["consumed_at"] is not None
+                        (nonce,)).fetchone()["consumed_at"] is None
 
 
 def test_the_token_form_arms_the_private_dm_state(conn, monkeypatch):

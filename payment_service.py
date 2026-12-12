@@ -179,6 +179,11 @@ def select_card(
     ).fetchone()[0]):
         raise AttemptExpired("payment order has expired")
     parent = _parent_merchant(conn, rep_id) if rep_id is not None else None
+    settlement = None
+    if order[3] == "rep_settlement":
+        from settlement_service import order_edge
+        settlement = order_edge(conn, order_id)
+        parent = settlement["parent_key"]
     date = _tehran_date(now)
     cards = conn.execute(
         "SELECT id,merchant_key,card_number_cipher,sheba_cipher,card_holder,bank_name,"
@@ -187,6 +192,9 @@ def select_card(
     ).fetchall()
     for card in cards:
         card_merchant = str(card[1])
+        if settlement is not None:
+            if card_merchant != parent:
+                continue
         if card_merchant not in {merchant, parent}:
             continue
         if not _scope_allowed(
@@ -258,11 +266,14 @@ def create_card_attempt(
     now = _timestamp(now)
     with _atomic(conn):
         order = conn.execute(
-            "SELECT actor_tg_id,bot_id,status,expires_at,merchant_key,amount_toman FROM payment_orders WHERE order_id=?",
+            "SELECT actor_tg_id,bot_id,status,expires_at,merchant_key,amount_toman,payment_rail "
+            "FROM payment_orders WHERE order_id=?",
             (order_id,),
         ).fetchone()
         if order is None or int(order[0]) != actor_tg_id or int(order[1]) != bot_id:
             raise PaymentError("payment order is missing or belongs to another actor/bot")
+        if str(order[6]) != "card_to_card":
+            raise PaymentError("order is bound to a different payment rail")
         if str(order[2]) != "awaiting_payment" or now >= int(order[3]):
             raise AttemptExpired("payment order is no longer open for card attempts")
         existing_receipt = conn.execute(
@@ -330,6 +341,7 @@ def submit_receipt(
     receipt_photo_id: str,
     now: int,
     media_group_id: str | None = None,
+    photo_fingerprint: bytes | None = None,
 ) -> dict:
     """Insert one receipt for one active attempt with cross-bot cooldown under a write lock."""
     actor_tg_id = _positive(actor_tg_id, "actor_tg_id")
@@ -349,18 +361,20 @@ def submit_receipt(
     except ValueError as exc:
         raise PaymentError("attempt UUID is invalid") from exc
 
+    from telegram_identity import current
+
     with _atomic(conn):
         attempt = conn.execute(
             "SELECT a.attempt_id,a.order_id,a.rail,a.merchant_key,a.assigned_card_id,"
             "a.amount_toman,a.state,a.created_at,o.actor_tg_id,o.bot_id,o.status,"
-            "o.expires_at,o.purpose,o.merchant_key "
+            "o.expires_at,o.purpose,o.merchant_key,o.payment_rail "
             "FROM payment_attempts a JOIN payment_orders o ON o.order_id=a.order_id "
             "WHERE a.attempt_id=?",
             (attempt_id,),
         ).fetchone()
-        if attempt is None or int(attempt[8]) != actor_tg_id or int(attempt[9]) != bot_id:
+        if attempt is None or current(conn, attempt[8]) != actor_tg_id or int(attempt[9]) != bot_id:
             raise PaymentError("payment attempt is missing or belongs to another actor/bot")
-        if str(attempt[2]) != "card_to_card" or str(attempt[3]) != str(attempt[13]):
+        if attempt[2] != attempt[14] or attempt[2] != "card_to_card" or str(attempt[3]) != str(attempt[13]):
             raise PaymentError("payment attempt rail/merchant binding is invalid")
 
         # Idempotent duplicate delivery is resolved before checking terminal attempt
@@ -418,6 +432,10 @@ def submit_receipt(
             ),
         )
         receipt_id = int(cur.lastrowid)
+        if photo_fingerprint is not None:
+            from receipt_file_evidence import remember
+            remember(conn, receipt_id=receipt_id, bot_id=bot_id, fingerprint=photo_fingerprint,
+                     merchant_key=review_merchant(conn, attempt[1], str(attempt[13])))
         conn.execute(
             "UPDATE payment_attempts SET state='submitted' "
             "WHERE attempt_id=? AND state='pending'",
@@ -442,6 +460,15 @@ def submit_receipt(
                 from order_service import release_order_resources
                 release_order_resources(conn, order_id=str(attempt[1]), now=now)
 
+        card = conn.execute("SELECT daily_limit_toman FROM bank_cards WHERE id=?", (attempt[4],)).fetchone()
+        spent = conn.execute(
+            "SELECT COALESCE(SUM(amount_toman),0) FROM payment_receipts WHERE bank_card_id=? "
+            "AND submitted_tehran_date=? AND status IN ('pending','approved')", (attempt[4], submitted_date),
+        ).fetchone()[0]
+        if card is not None and card[0] > 0 and spent > card[0]:
+            _amount_exception(conn, receipt_id=receipt_id, order_id=str(attempt[1]),
+                              expected=int(attempt[5]), received=amount_toman, now=now, reason="card_daily_limit")
+
         # Resolve the finance topic destination NOW, from the live settings and
         # forum bindings. Reading the config constants captured at import time is
         # what left every receipt in the Super Admin DM while the group topic sat
@@ -462,27 +489,38 @@ def submit_receipt(
         return {
             "receipt_id": receipt_id, "tracking_code": tracking_code,
             "attempt_id": attempt_id, "status": "pending", "replayed": False,
-            "order_status": (
-                "expired" if str(attempt[10]) == "expired" or now >= int(attempt[11])
-                else "pending_review"
-            ),
+            "order_status": conn.execute("SELECT status FROM payment_orders WHERE order_id=?",
+                                         (attempt[1],)).fetchone()[0],
         }
 
 
 def _reviewer_authorized(
     conn: sqlite3.Connection, *, reviewer_tg_id: int, merchant_key: str,
 ) -> bool:
+    import config
+    from telegram_identity import retired
+
+    if retired(conn, reviewer_tg_id):
+        return False
     row = conn.execute(
         "SELECT role,rep_id,is_blocked FROM bot_users WHERE telegram_id=?",
         (reviewer_tg_id,),
     ).fetchone()
-    if row is None or bool(row[2]):
+    if row is not None and bool(row[2]):
+        return False
+    if reviewer_tg_id == config.ADMIN_TELEGRAM_ID:
+        return True
+    if row is None:
         return False
     role = str(row[0]).strip().lower()
     if role in {"admin", "super_admin"}:
         return True
     match = re.fullmatch(r"rep:([1-9][0-9]*)", merchant_key)
-    return role == "rep" and match is not None and row[1] is not None and int(row[1]) == int(match.group(1))
+    return (role == "rep" and match is not None and row[1] is not None
+            and int(row[1]) == int(match.group(1)) and conn.execute(
+                "SELECT 1 FROM representatives WHERE id=? AND telegram_id=? AND is_active=1 AND deleted_at IS NULL",
+                (int(row[1]), reviewer_tg_id),
+            ).fetchone() is not None)
 
 
 def _consume_nonce(
@@ -514,11 +552,19 @@ def _consume_nonce(
         raise ReviewConflict("review nonce was consumed by another action")
 
 
+def review_merchant(conn, order_id, fallback):
+    purpose = conn.execute("SELECT purpose FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
+    if purpose is not None and purpose[0] == "rep_settlement":
+        from settlement_service import order_edge
+        return order_edge(conn, order_id)["parent_key"]
+    return fallback
+
+
 def _receipt_context(conn: sqlite3.Connection, receipt_id: int):
     return conn.execute(
         "SELECT r.id,r.status,r.amount_toman,r.user_id,r.order_id,r.payment_attempt_id,"
         "r.bot_id,r.merchant_key,o.status,o.purpose,o.amount_toman,o.received_toman,"
-        "o.expires_at,o.actor_tg_id,o.merchant_key,a.assigned_card_id "
+        "o.expires_at,o.actor_tg_id,o.merchant_key,a.assigned_card_id,o.payment_rail "
         "FROM payment_receipts r JOIN payment_orders o ON o.order_id=r.order_id "
         "LEFT JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id WHERE r.id=?",
         (receipt_id,),
@@ -530,6 +576,9 @@ def _credit_wallet_once(
     user_id: int, merchant_key: str, amount: int,
     actor_id: int, policy_version: str = "v1.0",
 ) -> int:
+    from telegram_identity import current
+
+    user_id = current(conn, user_id)
     existing = conn.execute(
         "SELECT id,amount,merchant_key,ledger_scope,user_id FROM financial_ledger "
         "WHERE business_key=?",
@@ -539,7 +588,7 @@ def _credit_wallet_once(
         if (
             int(existing[1]) != amount or str(existing[2]) != merchant_key
             or str(existing[3]) != "wallet" or existing[4] is None
-            or int(existing[4]) != user_id
+            or current(conn, existing[4]) != user_id
         ):
             raise ReviewConflict("receipt wallet posting key belongs to another posting")
         return int(existing[0])
@@ -564,14 +613,9 @@ def _post_rep_settlement(
     conn: sqlite3.Connection, *, receipt_id: int, order_id: str,
     merchant_key: str, amount: int, actor_id: int,
 ) -> int:
-    rep_id = int(merchant_key.split(":", 1)[1])
-    edge = conn.execute(
-        "SELECT id,parent_key FROM rep_edges WHERE child_rep_id=? AND active=1",
-        (rep_id,),
-    ).fetchall()
-    if len(edge) != 1:
-        raise ReviewConflict("representative settlement edge is missing or ambiguous")
-    edge_id, parent_key = int(edge[0][0]), str(edge[0][1])
+    from settlement_service import order_edge
+    edge = order_edge(conn, order_id)
+    rep_id, edge_id, parent_key = edge["child_rep_id"], edge["edge_id"], edge["parent_key"]
     debt = _edge_debt(conn, edge_id)
     if amount > debt:
         raise ReviewConflict("settlement exceeds the recorded edge debt; operator review required")
@@ -608,12 +652,63 @@ def _queue_fulfillment(conn: sqlite3.Connection, *, order_id: str, receipt_id: i
         raise ReviewConflict("fulfilment job key is already bound to another receipt")
 
 
+def approved_card_receipts(conn, order):
+    """Return exact, successful receipts for this order's paid card attempt."""
+    from telegram_identity import current
+
+    return conn.execute(
+        "SELECT r.id FROM payment_receipts r JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id "
+        "WHERE r.order_id=? AND a.order_id=r.order_id "
+        "AND r.user_id=? AND r.bot_id=? AND r.merchant_key=? AND a.merchant_key=r.merchant_key "
+        "AND r.status='approved' AND a.state='succeeded' AND a.rail='card_to_card' "
+        "AND r.amount_toman=? AND a.amount_toman=r.amount_toman "
+        "AND a.verified_at>=? AND a.verified_at<?",
+        (order["order_id"], current(conn, order["actor_tg_id"]), order["bot_id"],
+         order["merchant_key"], order["amount_toman"], order["created_at"], order["expires_at"]),
+    ).fetchall()
+
+
+def compensate_card_order(conn, *, order, operation_id, actor_id, bot_id):
+    """Credit verified receipts once, within the caller's terminal-operation transaction."""
+    if not conn.in_transaction:
+        raise ReviewConflict("card compensation requires the finalization transaction")
+    order_id = order["order_id"]
+    amount, merchant, customer = order["received_toman"], order["merchant_key"], order["actor_tg_id"]
+    if (order["status"] != "accepted" or order["payment_rail"] != "card_to_card"
+            or amount <= 0 or amount != order["amount_toman"]
+            or actor_id != customer or bot_id != order["bot_id"]
+            or len(approved_card_receipts(conn, order)) != 1):
+        raise ReviewConflict("card compensation has no unique approved payment")
+    if conn.execute(
+        "SELECT 1 FROM financial_holds WHERE order_id=? AND state IN ('active','captured') LIMIT 1",
+        (order_id,),
+    ).fetchone() or conn.execute(
+        "SELECT 1 FROM refund_requests WHERE order_id=? AND state!='rejected' LIMIT 1", (order_id,),
+    ).fetchone():
+        raise ReviewConflict("card compensation conflicts with a hold or refund")
+    rep_id = None if merchant == "root" else int(merchant.removeprefix("rep:"))
+    post_entry(
+        conn, rep_id=rep_id, user_id=customer, transaction_type="credit", amount=amount,
+        balance_after=_wallet_balance(conn, merchant, customer) + amount,
+        description="Verified non-application of paid card order", actor_id=actor_id,
+        business_key=f"order:{order_id}:card-compensation", merchant_key=merchant,
+        ledger_scope="wallet", order_id=order_id, operation_id=operation_id,
+    )
+    _sync_projection_cache(conn, ledger_scope="wallet", merchant_key=merchant, user_id=customer)
+    updated = conn.execute(
+        "UPDATE payment_orders SET status='closed_refunded',revision=revision+1 "
+        "WHERE order_id=? AND status='accepted'", (order_id,),
+    )
+    if updated.rowcount != 1:
+        raise ReviewConflict("card order changed during compensation")
+
+
 def _amount_exception(conn: sqlite3.Connection, *, receipt_id: int, order_id: str,
-                      expected: int, received: int, now: int) -> dict:
+                      expected: int, received: int, now: int, reason="amount_mismatch") -> dict:
     payload = json.dumps(
         {"receipt_id": receipt_id, "order_id": order_id,
          "expected_toman": expected, "received_toman": received,
-         "requires_operator_review": True},
+         "requires_operator_review": True, "reason": reason},
         sort_keys=True, separators=(",", ":"),
     )
     conn.execute(
@@ -634,7 +729,7 @@ def _amount_exception(conn: sqlite3.Connection, *, receipt_id: int, order_id: st
     }
 
 
-def approve_order_receipt(
+def _approve_order_receipt(
     conn: sqlite3.Connection,
     *,
     receipt_id: int,
@@ -650,9 +745,9 @@ def approve_order_receipt(
     now = _timestamp(now)
     with _atomic(conn):
         row = _receipt_context(conn, receipt_id)
-        if row is None or str(row[1]) != "pending" or int(row[6]) != bot_id:
+        if row is None or str(row[1]) != "pending" or int(row[6]) != bot_id or row[16] != "card_to_card":
             raise ReviewConflict("receipt is missing, not pending or belongs to another bot")
-        if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=str(row[7])):
+        if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=review_merchant(conn, row[4], str(row[7]))):
             raise ReviewerNotAuthorized("reviewer is not root admin or an operator of this merchant")
         _consume_nonce(
             conn, nonce=nonce, reviewer_tg_id=reviewer_tg_id,
@@ -708,6 +803,21 @@ def approve_order_receipt(
             if moved.rowcount != 1:
                 raise ReviewConflict("order is no longer pending review")
 
+        if late_expired and purpose in {"vpn_buy", "vpn_renew", "vpn_addon", "digital_product_buy"}:
+            entry_id = _credit_wallet_once(
+                conn, receipt_id=receipt_id, order_id=order_id,
+                user_id=int(row[3]), merchant_key=merchant_key,
+                amount=received, actor_id=reviewer_tg_id,
+            )
+            conn.execute(
+                "UPDATE payment_orders SET status='closed_refunded',received_toman=?,revision=revision+1 "
+                "WHERE order_id=?", (received, order_id),
+            )
+            return {
+                "receipt_id": receipt_id, "order_id": order_id,
+                "status": "closed_refunded", "late_payment": True,
+                "wallet_ledger_id": entry_id, "wallet_credit": received, "panel_job": False,
+            }
         if late_expired and purpose != "wallet_topup":
             return {
                 "receipt_id": receipt_id, "order_id": order_id,
@@ -748,7 +858,7 @@ def approve_order_receipt(
         raise ReviewConflict("receipt purpose is not supported by W08-B01")
 
 
-def reject_order_receipt(
+def _reject_order_receipt(
     conn: sqlite3.Connection,
     *,
     receipt_id: int,
@@ -766,7 +876,7 @@ def reject_order_receipt(
         row = _receipt_context(conn, receipt_id)
         if row is None or str(row[1]) != "pending" or int(row[6]) != bot_id:
             raise ReviewConflict("receipt is missing, not pending or already reviewed")
-        if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=str(row[7])):
+        if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=review_merchant(conn, row[4], str(row[7]))):
             raise ReviewerNotAuthorized("reviewer is not authorized for this merchant")
         _consume_nonce(
             conn, nonce=nonce, reviewer_tg_id=reviewer_tg_id,
@@ -786,12 +896,24 @@ def reject_order_receipt(
                 "WHERE attempt_id=? AND state='submitted'",
                 (str(row[5]),),
             )
-        if str(row[8]) == "pending_review" and now < int(row[12]):
+        if str(row[8]) in {"pending_review", "exception"} and now < int(row[12]):
             conn.execute(
                 "UPDATE payment_orders SET status='awaiting_payment',revision=revision+1 "
-                "WHERE order_id=? AND status='pending_review'",
+                "WHERE order_id=? AND status IN ('pending_review','exception')",
                 (str(row[4]),),
             )
+        elif str(row[8]) in {"pending_review", "exception"}:
+            changed = conn.execute(
+                "UPDATE payment_orders SET status='expired',revision=revision+1 "
+                "WHERE order_id=? AND status IN ('pending_review','exception')", (str(row[4]),),
+            )
+            if changed.rowcount:
+                from order_service import release_order_resources
+                release_order_resources(conn, order_id=str(row[4]), now=now)
+        conn.execute(
+            "UPDATE scheduled_jobs SET state='complete' WHERE job_key=? AND state='operator_review'",
+            (f"payment-amount-exception:{receipt_id}",),
+        )
         return {
             "receipt_id": receipt_id, "order_id": str(row[4]),
             "status": "rejected", "attempt_reusable": False,
@@ -812,6 +934,13 @@ def _additional_root_admin_id() -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ReviewerNotAuthorized("configured root administrator identity is unavailable")
     return value
+
+
+def additional_confirmation_payload(payment):
+    """Bind bank evidence without retaining its plaintext in public nonce data."""
+    import hashlib
+    encoded = json.dumps(payment, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return {"payment_digest": hashlib.sha256(encoded).hexdigest()}
 
 
 def handle_additional_received_payment(
@@ -893,7 +1022,7 @@ def handle_additional_received_payment(
             raise ReviewConflict("confirmed destination does not match the immutable attempt card snapshot")
 
         confirmation = conn.execute(
-            "SELECT action,target_type,target_id,expected_revision,expires_at,consumed_at,bot_id,actor_tg_id "
+            "SELECT action,target_type,target_id,expected_revision,expires_at,consumed_at,bot_id,actor_tg_id,payload_json "
             "FROM action_confirmations WHERE nonce=?",
             (nonce,),
         ).fetchone()
@@ -905,6 +1034,9 @@ def handle_additional_received_payment(
             or int(confirmation[7]) != reviewer_tg_id
         ):
             raise ReviewConflict("root confirmation is invalid, stale, expired or already consumed")
+        if json.loads(confirmation[8]) != additional_confirmation_payload(
+            {"external_payment_key":reference, "destination":target, "amount_toman":amount_toman, "evidence_note":note}):
+            raise ReviewConflict("bank evidence and amount do not match the confirmation")
 
         attempt_id = str(uuid.uuid4())
         evidence = {
@@ -972,3 +1104,26 @@ def handle_additional_received_payment(
 
 
 __all__.append("handle_additional_received_payment")
+
+
+def _review_with_audit(conn, action, **kwargs):
+    import database
+    with _atomic(conn):
+        handler = {"approve": _approve_order_receipt, "reject": _reject_order_receipt}[action]
+        result = handler(conn, **kwargs)
+        receipt = conn.execute("SELECT * FROM payment_receipts WHERE id=?", (kwargs["receipt_id"],)).fetchone()
+        database._insert_audit(
+            conn.cursor(), receipt["rep_id"], receipt["tracking_code"], "",
+            "payment_receipt_order_reviewed", kwargs["reviewer_tg_id"], "Receipt reviewer",
+            {"receipt_id": receipt["id"], "order_id": receipt["order_id"],
+             "action": action, "result": result}, result["status"],
+        )
+        return result
+
+
+def approve_order_receipt(conn, **kwargs):
+    return _review_with_audit(conn, "approve", **kwargs)
+
+
+def reject_order_receipt(conn, **kwargs):
+    return _review_with_audit(conn, "reject", **kwargs)

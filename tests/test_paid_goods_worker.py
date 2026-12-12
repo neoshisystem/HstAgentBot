@@ -1,0 +1,324 @@
+"""Checkout, paid stock and Telegram delivery with a real SQLite database."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+from telegram.error import Forbidden, RetryAfter
+
+import database
+import goods_delivery
+import paid_goods
+import rep_bot
+from goods_service import import_inventory, save_product
+from test_account_rotation_worker import ProcessInterrupted
+from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT, _button, _press, _select, _type_as_root, db
+from test_paid_renewal_worker import _approve_card, panel
+
+
+ITEM = "OFFLINE-GOODS-<item>&"
+
+
+@pytest.fixture
+def product(panel, monkeypatch):
+    monkeypatch.setattr("outbox_worker._default_rate_delay", lambda *_: 0)
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")
+    return _product("auto_inventory")
+
+
+def _product(kind, **fields):
+    product = save_product(product_code=kind, title=f"Synthetic {kind}", category_id=7,
+                           delivery_type=kind, user_price=23000, rep_price=17000, **fields)
+    if kind == "auto_inventory":
+        import_inventory(product["id"], [ITEM])
+    return product
+
+
+def _preview(product, *, actor=OWNER, bot=BOT):
+    return _press(f"v52:goods:{product['id']}", actor=actor, bot=bot)
+
+
+def _order_page(product):
+    preview = _preview(product)
+    assert "23,000" in preview.text, preview.text
+    selection = _press(_button(preview, "v52:order:"))
+    assert "انتخاب روش پرداخت" in selection.text, selection.text
+    return selection
+
+
+def _buy(product):
+    _, now = _approve_card(_order_page(product))
+    return now
+
+
+def _state():
+    return tuple(_select(sql)[0] for sql in (
+        "SELECT status FROM payment_orders", "SELECT state FROM goods_fulfillments",
+        "SELECT state FROM delivery_outbox WHERE purpose='digital_goods'",
+        "SELECT state FROM scheduled_jobs WHERE kind='fulfill_order'",
+    ))
+
+
+def _stage(now):
+    paid_goods.process_pending(clock=lambda: now)
+
+
+def _bot(sender, *, bot=BOT, token="offline-telegram-token"):
+    return SimpleNamespace(id=bot, token=token, send_message=sender, send_document=sender)
+
+
+def _deliver(sender, now, **bot_options):
+    asyncio.run(goods_delivery.deliver_pending(_bot(sender, **bot_options), clock=lambda: now))
+
+
+def test_last_item_has_one_order_and_unpaid_expiry_reopens_stock(product):
+    callbacks = [_button(_preview(product, actor=actor), "v52:order:") for actor in (OWNER, 102)]
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = [workers.submit(_press, callback, actor=actor) for callback, actor in zip(callbacks, (OWNER, 102))]
+        pages = [result.result(timeout=5) for result in results]
+    assert sum("انتخاب روش پرداخت" in page.text for page in pages) == 1
+    assert sum("موجودی این کالا تمام شده" in page.text for page in pages) == 1
+    order = _select("SELECT order_id,actor_tg_id,expires_at FROM payment_orders")
+    assert tuple(_select("SELECT order_id,sold_to_tg_id,reservation_until FROM digital_inventory")) == tuple(order)
+    assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 1
+    _stage(order["expires_at"])
+    assert _select("SELECT status FROM payment_orders")[0] == "expired"
+    assert tuple(_select("SELECT status,order_id FROM digital_inventory")) == ("available", None)
+
+
+def test_paid_reservation_survives_expiry_and_recovers_atomic_enqueue(product):
+    other = _button(_preview(product, actor=102), "v52:order:")
+    selected = _order_page(product)
+    _, now = _approve_card(selected)
+    assert now > _select("SELECT reservation_until FROM digital_inventory")[0]
+    with database.get_db() as conn:
+        conn.execute("CREATE TRIGGER fail_goods_queue BEFORE INSERT ON delivery_outbox "
+                     "WHEN NEW.purpose='digital_goods' BEGIN SELECT RAISE(ABORT,'fixture outage'); END")
+    _stage(now)
+    assert tuple(_select("SELECT status,sold_to_tg_id,exposed_at FROM digital_inventory")) == ("reserved", OWNER, None)
+    assert _select("SELECT state FROM scheduled_jobs WHERE kind='fulfill_order'")[0] == "pending"
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+    assert "موجودی این کالا تمام شده" in _press(other, actor=102).text
+    with database.get_db() as conn:
+        conn.execute("DROP TRIGGER fail_goods_queue")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        list(workers.map(_stage, [now + 1, now + 1]))
+    assert _state() == ("accepted", "ready", "pending", "running")
+    assert tuple(_select("SELECT status,sold_to_tg_id FROM digital_inventory")) == ("sold", OWNER)
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 1
+    stored = _select("SELECT resource_id FROM delivery_outbox")[0]
+    assert ITEM not in stored and _select("SELECT order_id FROM payment_orders")[0] not in stored
+
+
+@pytest.mark.parametrize("result", ["success", "timeout", "missing_ack", "forbidden", "retry_after"])
+def test_delivery_acknowledgment_controls_completion_and_send_replay(product, result):
+    now = _buy(product)
+    _stage(now)
+    calls = []
+
+    async def send(**request):
+        calls.append(request)
+        if result == "timeout":
+            raise TimeoutError
+        if result == "forbidden":
+            raise Forbidden("fixture rejection")
+        if result == "retry_after" and len(calls) == 1:
+            raise RetryAfter(9)
+        if result != "missing_ack":
+            return SimpleNamespace(message_id=80)
+
+    _deliver(send, now, bot=OTHER_BOT)
+    assert not calls
+    _deliver(send, now)
+    if result == "retry_after":
+        assert _state() == ("accepted", "ready", "pending", "running")
+        _deliver(send, now + 8)
+        assert len(calls) == 1
+        _deliver(send, now + 9)
+    _deliver(send, now + 120)
+    assert len(calls) == (2 if result == "retry_after" else 1)
+    assert all(call["chat_id"] == OWNER and "OFFLINE-GOODS-&lt;item&gt;&amp;" in call["text"] for call in calls)
+    success = result in {"success", "retry_after"}
+    expected = ("completed", "delivered", "sent", "complete") if success else (
+        "accepted", "exception", "delivery_blocked" if result == "forbidden" else "delivery_unknown", "operator_review",
+    )
+    assert _state() == expected
+    assert _select("SELECT message_id FROM delivery_outbox")[0] == (80 if success else None)
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+
+
+def test_two_delivery_workers_share_one_live_claim(product):
+    now = _buy(product)
+    _stage(now)
+    calls = []
+
+    async def race():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(**request):
+            calls.append(request)
+            entered.set()
+            await release.wait()
+            return SimpleNamespace(message_id=81)
+
+        bot = _bot(send)
+        task = asyncio.create_task(goods_delivery.deliver_pending(bot, clock=lambda: now))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        try:
+            await goods_delivery.deliver_pending(bot, clock=lambda: now)
+            assert len(calls) == 1
+        finally:
+            release.set()
+            await task
+
+    asyncio.run(race())
+    assert _state() == ("completed", "delivered", "sent", "complete")
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_restart_after_send_or_rolled_back_ack_never_resends(product, interrupted):
+    now = _buy(product)
+    _stage(now)
+    calls = []
+
+    def send(*args):
+        calls.append(args)
+        if interrupted:
+            raise ProcessInterrupted
+        return {"message_id": 82}
+
+    if interrupted:
+        with pytest.raises(ProcessInterrupted):
+            goods_delivery._deliver(BOT, send, lambda: now, 1)
+    else:
+        with database.get_db() as conn:
+            conn.execute("CREATE TRIGGER fail_goods_ack BEFORE UPDATE OF state ON goods_fulfillments "
+                         "WHEN NEW.state='delivered' BEGIN SELECT RAISE(ABORT,'fixture ack outage'); END")
+        goods_delivery._deliver(BOT, send, lambda: now, 1)
+    assert _state() == ("accepted", "ready", "sending", "running")
+    assert _select("SELECT message_id FROM delivery_outbox")[0] is None
+    goods_delivery._deliver(BOT, send, lambda: now + 60, 1)
+    assert len(calls) == 1
+    assert _state() == ("accepted", "exception", "delivery_unknown", "operator_review")
+
+
+def test_file_is_bound_to_registered_origin_and_sent_as_document(product):
+    file_id = "OFFLINE-TELEGRAM-FILE"
+    file_product = _product("file_document", file_telegram_id=file_id, file_bot_id=BOT)
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_registry SET rep_id=202 WHERE bot_id=?", (OTHER_BOT,))
+    assert "بات" in _preview(file_product, bot=OTHER_BOT).text
+    now = _buy(file_product)
+    _stage(now)
+    calls = []
+
+    async def send(**request):
+        calls.append(request)
+        return SimpleNamespace(message_id=83)
+
+    _deliver(send, now)
+    assert calls == [{"chat_id": OWNER, "document": file_id}]
+    assert _state() == ("completed", "delivered", "sent", "complete")
+    assert file_id not in _select("SELECT spec_json FROM quotes")[0]
+
+
+def test_manual_delivery_requires_seller_confirmation_and_uses_same_queue(product, monkeypatch):
+    monkeypatch.setattr(rep_bot, "_persona_aware_role", lambda *args: ("super_admin", None))
+    now = _buy(_product("manual_fulfill"))
+    _stage(now)
+    assert _select("SELECT state FROM goods_fulfillments")[0] == "awaiting_manual"
+    order_id = _select("SELECT order_id FROM payment_orders")[0]
+    callback = f"v52:fulfill:{order_id}"
+    assert "مجاز نیست" in _press(callback).text
+    operator = _press("v52:orders", actor=ROOT, role="super_admin")
+    assert _button(operator, "v52:fulfill:") == callback
+    assert "گفت‌وگوی خصوصی" in _press(callback, actor=ROOT, role="super_admin").text
+    preview = _type_as_root(ITEM)
+    assert ITEM not in preview.text
+    assert _select("SELECT payload_cipher FROM goods_fulfillments")[0] is None
+    assert "ثبت تحویل دستی" in _press(_button(preview, "v52:fulfill:"), actor=ROOT, role="super_admin").text
+    _stage(now)
+    calls = []
+
+    async def send(**request):
+        calls.append(request)
+        return SimpleNamespace(message_id=84)
+
+    _deliver(send, now)
+    assert len(calls) == 1 and calls[0]["chat_id"] == OWNER
+    assert _state() == ("completed", "delivered", "sent", "complete")
+
+
+def test_restart_recovers_an_already_expired_outbox_without_sending(product):
+    from outbox_service import claim_delivery
+
+    now = _buy(product)
+    _stage(now)
+    delivery_id = _select("SELECT id FROM delivery_outbox")[0]
+    with database.get_db() as conn:
+        assert claim_delivery(conn, delivery_id=delivery_id, now=now, lease_seconds=60)
+        assert claim_delivery(conn, delivery_id=delivery_id, now=now + 60) is None
+    assert _state() == ("accepted", "ready", "delivery_unknown", "running")
+
+    async def send(**_):
+        pytest.fail("an expired delivery may already have been sent")
+
+    _deliver(send, now + 61)
+    assert _state() == ("accepted", "exception", "delivery_unknown", "operator_review")
+
+
+def test_dedicated_seller_bot_is_the_only_sender(product):
+    from crypto_store import encrypt_secret
+
+    rep_token = "offline-representative-bot-token"
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_registry SET rep_id=202,token_cipher=? WHERE bot_id=?",
+                     (encrypt_secret(rep_token, "hstagent/columns/v1"), OTHER_BOT))
+        conn.execute("UPDATE bank_cards SET merchant_key='rep:202'")
+    preview = _preview(product, bot=OTHER_BOT)
+    order = _press(_button(preview, "v52:order:"), bot=OTHER_BOT)
+    _, now = _approve_card(order, bot=OTHER_BOT)
+    _stage(now)
+    calls = []
+
+    async def send(**request):
+        calls.append(request)
+        return SimpleNamespace(message_id=85)
+
+    _deliver(send, now, bot=BOT)
+    assert not calls
+    _deliver(send, now, bot=OTHER_BOT, token=rep_token)
+    assert len(calls) == 1 and calls[0]["chat_id"] == OWNER
+    assert _state() == ("completed", "delivered", "sent", "complete")
+
+
+def test_pending_receipt_keeps_stock_until_authorized_rejection(product):
+    from confirmation_service import create_confirmation
+    from payment_service import reject_order_receipt, submit_receipt
+
+    payment = _order_page(product)
+    _press(_button(payment, "v52:pay:"))
+    order = _select("SELECT * FROM payment_orders")
+    attempt = _select("SELECT attempt_id FROM payment_attempts")
+    now = order["created_at"] + 1
+    with database.get_db() as conn:
+        receipt = submit_receipt(
+            conn, attempt_id=attempt["attempt_id"], actor_tg_id=OWNER, bot_id=BOT,
+            amount_toman=order["amount_toman"], receipt_photo_id="offline-receipt", now=now,
+        )
+    expires = order["expires_at"]
+    _stage(expires)
+    assert _select("SELECT status FROM payment_orders")[0] == "pending_review"
+    assert _select("SELECT status FROM digital_inventory")[0] == "reserved"
+    with database.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        nonce = create_confirmation(
+            conn, actor_tg_id=ROOT, bot_id=BOT, action="receipt.reject", target_type="receipt",
+            target_id=receipt["receipt_id"], expected_revision=1, payload={}, now=expires + 1,
+        )
+    with database.get_db() as conn:
+        reject_order_receipt(conn, receipt_id=receipt["receipt_id"], reviewer_tg_id=ROOT,
+                             bot_id=BOT, nonce=nonce["nonce"], now=expires + 2)
+    assert _select("SELECT status FROM payment_orders")[0] == "expired"
+    assert tuple(_select("SELECT status,order_id FROM digital_inventory")) == ("available", None)

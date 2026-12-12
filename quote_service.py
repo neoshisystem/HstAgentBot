@@ -168,7 +168,20 @@ def create_quote(
     clean_spec = _clean_json(dict(spec))
     payer_tg_id = clean_spec.get("payer_tg_id", actor_tg_id)
     payer_tg_id = _positive_id(payer_tg_id, "payer_tg_id")
+    from telegram_identity import retired
+
+    if retired(conn, actor_tg_id) or retired(conn, payer_tg_id):
+        raise QuoteTenantMismatch("a retired Telegram identity cannot create a quote")
     clean_spec["payer_tg_id"] = payer_tg_id
+    from checkout_promotions import freeze_policy
+    freeze_policy(conn, spec=clean_spec, purpose=purpose, merchant_key=merchant_key,
+                  payer_tg_id=payer_tg_id, plan_code=plan_code, amount=amount_toman, account_id=account_id)
+    if purpose == "rep_settlement":
+        from settlement_service import freeze_quote_edge
+        clean_spec["settlement"] = freeze_quote_edge(
+            conn, actor_id=actor_tg_id, merchant_key=merchant_key, spec=clean_spec)
+        if amount_toman <= 0 or amount_toman > clean_spec["settlement"]["debt_toman"]:
+            raise QuoteError("settlement amount must not exceed this edge debt")
     if clean_spec.get("purpose", purpose) != purpose:
         raise QuoteError("spec purpose conflicts with quote purpose")
     clean_edges = _clean_json(list(price_edges))
@@ -254,6 +267,10 @@ def load_quote_for_actor(
     if not isinstance(quote_id, str) or re.fullmatch(r"[0-9a-f]{32}", quote_id) is None:
         raise QuoteError("quote_id is invalid")
 
+    from telegram_identity import retired
+
+    if retired(conn, actor_tg_id):
+        raise QuoteTenantMismatch("a retired Telegram identity cannot use a quote")
     row = conn.execute(
         "SELECT quote_id,actor_tg_id,bot_id,merchant_key,purpose,account_id,plan_code,"
         "product_id,panel_id,amount_toman,spec_json,price_edges_json,policy_version,"

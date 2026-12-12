@@ -116,11 +116,14 @@ def test_tier_wizard_previews_then_creates_only_on_confirm(wizard_env):
     assert _choose_and_text(state, "v52:wz:pick:0:0")[0] == "step"
     assert ui_v52.wizard_apply_text(state, "کاربر الماس")[0] == "step"
     state["values"]["tier_code"] = "diamond_user"
-    assert _choose_and_text(state, "v52:wz:pick:2:2")[0] == "preview"
+    assert _choose_and_text(state, "v52:wz:pick:2:2")[0] == "step"
+    for value in ("0", "0", "1", "0", "0"):
+        outcome = ui_v52.wizard_apply_text(state, value)
+    assert outcome[0] == "preview"
     preview = ui_v52.render_wizard_preview(state)
     assert "پیش‌نمایش" in preview.text
     assert "الماس" in preview.text
-    assert "v52:wz:confirm" in _callback_data(preview)
+    assert any(c.startswith("v52:wz:confirm:") for c in _callback_data(preview))
     assert database.get_db
     with database.get_db() as conn:
         assert conn.execute("SELECT 1 FROM tier_policies WHERE actor_type='end_user' AND tier_code='diamond_user'").fetchone() is None
@@ -139,7 +142,7 @@ def test_ticket_status_wizard_previews_then_creates_only_on_confirm(wizard_env):
     state["values"]["code"] = "needs_followup"
     preview = ui_v52.render_wizard_preview(state)
     assert "پیش‌نمایش" in preview.text and "پیگیری" in preview.text
-    assert "v52:wz:confirm" in _callback_data(preview)
+    assert any(c.startswith("v52:wz:confirm:") for c in _callback_data(preview))
     with database.get_db() as conn:
         assert conn.execute("SELECT 1 FROM ticket_statuses WHERE code='needs_followup'").fetchone() is None
     ui_v52.wizard_confirm(state, {"id": ROOT_TG_ID, "name": "operator", "username": ""})

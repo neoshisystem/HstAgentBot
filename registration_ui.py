@@ -144,7 +144,7 @@ def build_referral_page(
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
-def build_referral_list_page(referrals: Sequence[Mapping[str, Any]]) -> tuple[str, InlineKeyboardMarkup]:
+def build_referral_list_page(referrals: Sequence[Mapping[str, Any]], *, page=1, pages=1) -> tuple[str, InlineKeyboardMarkup]:
     lines = ["📋 **دوستان دعوت‌شده توسط شما:**\n"]
     if not referrals:
         lines.append("• هنوز کسی را دعوت نکرده‌اید. لینک دعوت خود را برای دوستانتان بفرستید.")
@@ -153,8 +153,14 @@ def build_referral_list_page(referrals: Sequence[Mapping[str, Any]]) -> tuple[st
             status = _STATUS_LABELS.get(
                 str(_value(item, "registration_status") or ""), "نامشخص")
             joined = str(_value(item, "created_at") or "")[:16]
-            lines.append(f"• {_md(_display_name(item))} — {status} | `{_md_code(joined)}`")
-    return "\n".join(lines), InlineKeyboardMarkup([
+            lines.append(f"• {_md(_display_name(item)[:80])} — {status} | `{_md_code(joined)}`")
+    lines.append(f"\nصفحهٔ {page} از {pages}")
+    navigation = []
+    if page > 1:
+        navigation.append(InlineKeyboardButton("قبلی", callback_data=f"user:referral_list:{page-1}"))
+    if page < pages:
+        navigation.append(InlineKeyboardButton("بعدی", callback_data=f"user:referral_list:{page+1}"))
+    return "\n".join(lines), InlineKeyboardMarkup(([navigation] if navigation else []) + [
         [InlineKeyboardButton("↩️ بازگشت به صفحه دعوت", callback_data="user:referral")],
         [InlineKeyboardButton("🏠 منوی اصلی کاربری", callback_data="user:main")],
     ])
@@ -193,7 +199,8 @@ def build_rep_approval_card(user: Mapping[str, Any]) -> tuple[str, InlineKeyboar
 
 
 def build_pending_registrations_page(
-    pending: Sequence[Mapping[str, Any]], *, scope: str = "admin"
+    pending: Sequence[Mapping[str, Any]], *, scope: str = "admin",
+    page=1, pages=1, total=None, batch_nonce=None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Queue listing with per-row approve/reject and a bulk-approve action."""
     lines = ["⏳ **درخواست‌های عضویت در انتظار:**\n"]
@@ -207,13 +214,24 @@ def build_pending_registrations_page(
             user_id = int(_value(item, "telegram_id") or 0)
             status = _STATUS_LABELS.get(
                 str(_value(item, "registration_status") or ""), "نامشخص")
-            lines.append(f"• `{user_id}` — {_md(_display_name(item))} | {status}")
+            lines.append(f"• `{user_id}` — {_md(_display_name(item)[:80])} | {status}")
             rows.append([
                 InlineKeyboardButton(f"✅ تایید {user_id}", callback_data=f"{prefix}:reg_approve:{user_id}"),
                 InlineKeyboardButton(f"❌ رد {user_id}", callback_data=f"{prefix}:reg_reject:{user_id}"),
             ])
-        rows.append([InlineKeyboardButton(
-            f"✅ تایید دسته‌جمعی همه ({len(pending)})", callback_data=f"{prefix}:reg_approve_all")])
+        if batch_nonce:
+            rows.append([InlineKeyboardButton(
+                f"✅ تایید همین صفحه ({len(pending)})", callback_data=f"{prefix}:reg_approve_all:{batch_nonce}")])
+    prefix = "admin" if scope == "admin" else "rep"
+    lines.append(f"\nصفحهٔ {page} از {pages} | کل: {len(pending) if total is None else total}")
+    navigation = []
+    if page > 1:
+        navigation.append(InlineKeyboardButton("قبلی", callback_data=f"{prefix}:pending_reg:{page-1}"))
+    if page < pages:
+        navigation.append(InlineKeyboardButton("بعدی", callback_data=f"{prefix}:pending_reg:{page+1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton("↩️ تنظیمات عضویت", callback_data=f"{prefix}:reg_settings")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
@@ -221,7 +239,7 @@ def build_referral_code_prompt() -> tuple[str, InlineKeyboardMarkup]:
     text = (
         "🎁 **ثبت کد معرف**\n\n"
         "کد معرف خود را ارسال کنید (مثال: `AB12CD34`).\n\n"
-        "⏱ مهلت ارسال: ۶۰ ثانیه (یا بنویسید `cancel`)"
+        "⏱ مهلت ارسال: ۶۰ ثانیه از شروع فرم (یا بنویسید `cancel`)"
     )
     return text, InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ انصراف", callback_data="user:main")],

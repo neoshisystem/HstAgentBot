@@ -6,12 +6,12 @@ import asyncio
 import inspect
 import hmac
 import logging
-from concurrent.futures import ThreadPoolExecutor
+import math
 import json
 import secrets
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 
 logger = logging.getLogger("Database")
@@ -23,8 +23,11 @@ from config import (
     MAIN_GROUP_ID,
     OPERATIONAL_LOGS_TOPIC_ID,
     BACKUPS_TOPIC_ID,
-    ADMIN_DM_LOGS_TOPIC_ID
+    ADMIN_DM_LOGS_TOPIC_ID,
+    INVENTORY_STAGING_RETENTION_KEY,
+    parse_inventory_staging_retention,
 )
+from private_db_paths import ensure_db_parent
 MY_PROJECT_GROUP_ID = int(MAIN_GROUP_ID)
 
 from server_integrations import load_integration
@@ -131,6 +134,8 @@ DEFAULT_STORE_SAMPLES: tuple[tuple[str, str, str, str, str, int, int, str, tuple
 )
 
 DEFAULT_SETTINGS = [
+    (INVENTORY_STAGING_RETENTION_KEY, "inherit", "نگهداری staging موجودی (ثانیه)",
+     "مدت نگهداری پس از پایان معتبر. inherit از ENV می‌خواند. صفر یعنی بدون انتظار اضافه پس از انقضای پیش‌نمایش."),
     ("rollover_max_gb", "2.0", "سقف رول‌اوور حجم (GB)", "سقف حجم مجاز باقیمانده برای تمدید مستقیم تجمیعی به گیگابایت"),
     ("rollover_max_days", "2.0", "سقف رول‌اوور زمان (روز)", "سقف زمان مجاز باقیمانده برای تمدید مستقیم تجمیعی به روز (معادل ۴۸ ساعت)"),
     ("reserve_trigger_gb", "0.15", "آستانه فعال‌سازی رزرو (GB)", "آستانه اتمام حجم جهت فعال‌سازی خودکار بسته رزرو به گیگابایت"),
@@ -153,7 +158,7 @@ DEFAULT_SETTINGS = [
     # the policy registry with a value only, so they used to reach the settings
     # centre with no Persian title and no explanation. Listing them here gives the
     # operator a readable name, a practical description and a readable value.
-    ("v52_ui_enabled", "1", "رابط کاربری نسخهٔ ۵.۲",
+    ("v52_ui_enabled", "0", "رابط کاربری نسخهٔ ۵.۲",
      "با فعال بودن (۱) منوها و صفحات نسخهٔ ۵.۲ — پروفایل ۳۶۰ درجه، فروشگاه دیجیتال، سطوح قیمت‌گذاری و وضعیت‌های پویا — نمایش داده می‌شود؛ با غیرفعال کردن (۰) رابط قدیمی برمی‌گردد"),
     ("v52_persona_switcher_enabled", "1", "جابه‌جایی بین میزکار مدیر کل، نمایندگی و کاربر",
      "با فعال بودن (۱) مدیر کل می‌تواند از منوی اصلی بین سه میزکار جابه‌جا شود؛ با غیرفعال کردن (۰) این دکمه‌ها پنهان می‌شوند"),
@@ -169,35 +174,28 @@ DEFAULT_SETTINGS = [
 
 
 def _insert_audit(cur, rep_id, account_code, email, action, actor_id, actor_name, details, result_status):
-    """Delegate encrypted audit writes; legacy schemas receive redacted metadata only."""
+    """Keep audit details encrypted or record the event with metadata alone."""
     import audit_service
+    import crypto_store
 
     columns = {row[1] for row in cur.connection.execute("PRAGMA table_info(audit_logs)")}
-    encryption_ready = "details_cipher" in columns
-    if encryption_ready:
+    details_status = "schema_unavailable"
+    if "details_cipher" in columns:
+        details_status = None
         try:
-            import crypto_store
-            crypto_store.load_master_key()
-        except Exception:
-            encryption_ready = False
+            if details is not None:
+                crypto_store.load_master_key()
+        except crypto_store.CryptoStoreError:
+            details_status = "key_unavailable"
 
-    if not encryption_ready:
-        safe_details = audit_service.redact_sensitive(details)
-        if isinstance(safe_details, dict):
-            safe_metadata = dict(safe_details)
-        else:
-            safe_metadata = {"details": safe_details} if safe_details is not None else {}
-        safe_metadata["_audit_action"] = str(action)
-        safe_metadata["_audit_result"] = str(result_status)
-        details_json = json.dumps(
-            safe_metadata, ensure_ascii=False, sort_keys=True, default=str,
-        )
+    if details_status is not None:
+        metadata = {"action": str(action), "result": str(result_status), "details_status": details_status}
         cur.execute(
             "INSERT INTO audit_logs(rep_id,account_code,email,action,actor_id,actor_name,details_json,result_status) "
             "VALUES(?,?,?,?,?,?,?,?)",
             (
                 rep_id, str(account_code or ""), str(email or ""), str(action),
-                int(actor_id or 0), actor_name, details_json, str(result_status),
+                int(actor_id or 0), actor_name, json.dumps(metadata, ensure_ascii=False), str(result_status),
             ),
         )
         return int(cur.lastrowid)
@@ -278,7 +276,16 @@ def get_db():
     explicitly commit within the context when a result must be durable before
     a subsequent operation.
     """
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    db_path = DB_PATH
+    if db_path and db_path != ":memory:":
+        ensure_db_parent(db_path)
+        try:
+            fd = os.open(db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout = 30000")
@@ -291,10 +298,9 @@ def get_db():
         raise
     finally:
         conn.close()
+
+
 def init_db():
-    db_parent = os.path.dirname(DB_PATH)
-    if db_parent:
-        os.makedirs(db_parent, exist_ok=True)
     with get_db() as conn:
         cur = conn.cursor()
         
@@ -492,14 +498,39 @@ def init_db():
         )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_receipts_status ON payment_receipts(status)")
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS receipt_file_fingerprints (
+            receipt_id INTEGER PRIMARY KEY REFERENCES payment_receipts(id) ON DELETE CASCADE,
+            source_bot_id INTEGER NOT NULL CHECK(source_bot_id>0),
+            merchant_key TEXT NOT NULL,
+            sha256 BLOB NOT NULL CHECK(typeof(sha256)='blob' AND length(sha256)=32)
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_receipt_file_fingerprints_hash "
+                    "ON receipt_file_fingerprints(sha256,receipt_id)")
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS legacy_receipt_confirmations (
+            nonce TEXT PRIMARY KEY,
+            receipt_id INTEGER NOT NULL REFERENCES payment_receipts(id) ON DELETE CASCADE,
+            actor_tg_id INTEGER NOT NULL,
+            bot_id INTEGER NOT NULL,
+            action TEXT NOT NULL CHECK(action IN ('approve','reject')),
+            reason TEXT,
+            expires_at INTEGER NOT NULL,
+            consumed_at INTEGER
+        )
+        """)
 
         # Durable delivery state for each submitted receipt's admin notification.
         cur.execute("""
         CREATE TABLE IF NOT EXISTS receipt_notification_outbox (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             receipt_id INTEGER NOT NULL UNIQUE,
+            source_bot_id INTEGER,
             recipient_chat_id INTEGER,
             recipient_thread_id INTEGER,
+            finance_chat_id INTEGER,
+            finance_thread_id INTEGER,
             sender_name TEXT NOT NULL DEFAULT '',
             sender_username TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'pending'
@@ -521,7 +552,39 @@ def init_db():
             "ON receipt_notification_outbox(status, next_attempt_at, lease_until, id)"
         )
 
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS receipt_message_copies(
+                receipt_id INTEGER NOT NULL REFERENCES payment_receipts(id),
+                bot_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                is_photo INTEGER NOT NULL, displayed_status TEXT NOT NULL DEFAULT 'pending',
+                last_attempt_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(bot_id,chat_id,message_id)
+            )
+        """)
+        if "last_attempt_at" not in {row[1] for row in cur.execute("PRAGMA table_info(receipt_message_copies)")}:
+            cur.execute("ALTER TABLE receipt_message_copies ADD COLUMN last_attempt_at INTEGER NOT NULL DEFAULT 0")
+
         # 13. Cross-process operation locks for sensitive portal actions
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS receipt_bank_evidence(
+                reference_hash TEXT PRIMARY KEY,
+                receipt_id INTEGER NOT NULL UNIQUE REFERENCES payment_receipts(id)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS additional_payment_drafts(
+                nonce TEXT PRIMARY KEY REFERENCES action_confirmations(nonce) ON DELETE CASCADE,
+                evidence_cipher TEXT NOT NULL
+            )
+        """)
+        cur.execute("""CREATE TABLE IF NOT EXISTS financial_review_targets(
+            token TEXT PRIMARY KEY, kind TEXT NOT NULL, resource_key TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1, UNIQUE(kind,resource_key))""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS refund_review_drafts(
+            nonce TEXT PRIMARY KEY REFERENCES action_confirmations(nonce) ON DELETE CASCADE,
+            evidence_cipher TEXT NOT NULL)""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS refund_bank_references(
+            reference_hash TEXT PRIMARY KEY, refund_id TEXT NOT NULL UNIQUE REFERENCES refund_requests(refund_id))""")
         cur.execute("""
         CREATE TABLE IF NOT EXISTS operation_locks (
             lock_key TEXT PRIMARY KEY,
@@ -774,17 +837,10 @@ def init_db():
         if "cancelled_at" not in cols_receipts:
             cur.execute("ALTER TABLE payment_receipts ADD COLUMN cancelled_at TIMESTAMP")
 
-        # Release pending receipt notifications blocked by an invalid Telegram topic/thread.
-        # This migration changes delivery metadata only; it does not touch receipts or financial state.
-        cur.execute("""
-            UPDATE receipt_notification_outbox
-            SET recipient_thread_id = NULL,
-                next_attempt_at = 0,
-                lease_token = NULL,
-                lease_until = NULL
-            WHERE status = 'pending'
-              AND LOWER(COALESCE(last_error, '')) LIKE '%thread%'
-        """)
+        cols_receipt_outbox = [c[1] for c in cur.execute("PRAGMA table_info(receipt_notification_outbox)")]
+        for name in ("source_bot_id", "finance_chat_id", "finance_thread_id"):
+            if name not in cols_receipt_outbox:
+                cur.execute(f"ALTER TABLE receipt_notification_outbox ADD COLUMN {name} INTEGER")
 
         led_info = cur.execute("PRAGMA table_info(financial_ledger)").fetchall()
         rep_col = next((c for c in led_info if c[1] == "rep_id"), None)
@@ -853,19 +909,18 @@ def init_db():
                     rep_info["scope_filter"]
                 ))
             
-        # Seed default pricing plans
-        for p in DEFAULT_PLANS:
-            cur.execute("""
-            INSERT INTO pricing_plans (plan_code, name, gb, days, rep_price, user_price, is_quick, sort_order)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(plan_code) DO UPDATE SET
-                name = excluded.name,
-                gb = excluded.gb,
-                days = excluded.days,
-                is_quick = excluded.is_quick,
-                sort_order = excluded.sort_order
-            """, p)
-            
+        seed_plans = cur.execute(
+            "INSERT INTO system_settings(key,value) VALUES('v52.seed.initial_pricing_plans','1') "
+            "ON CONFLICT(key) DO NOTHING"
+        )
+        if seed_plans.rowcount:
+            cur.executemany("""
+                INSERT INTO pricing_plans
+                    (plan_code,name,gb,days,rep_price,user_price,is_quick,sort_order)
+                VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(plan_code) DO NOTHING
+            """, DEFAULT_PLANS)
+
         conn.commit()
 
         # Versioned schema rollout is opt-in.  The legacy schema transaction
@@ -882,6 +937,9 @@ def init_db():
             )
             apply_migrations(conn, migration_dir, now=int(time.time()))
 
+        from domain_service import ensure_domain_columns
+        ensure_domain_columns(conn)
+
         # Objects added after the migration count was frozen at 18. They are still
         # created lazily by the code that reads them (a restored backup or an audit
         # clone never runs ``init_db``), but creating them here too means a plain
@@ -892,12 +950,16 @@ def init_db():
         import inventory_import_service
         inventory_import_service.ensure_staging_table(conn)
         ensure_product_usage_guide_column(conn)
-        # Plan catalogue, tier price matrix and the staging sample ecosystem. All
-        # three are idempotent, so a restart repairs a partially provisioned
-        # database without ever rewriting an operator's own rows.
         ensure_plan_catalog_schema(conn)
         ensure_tier_plan_prices_table(conn)
-        _seed_default_sample_ecosystem(conn)
+        import checkout_promotions
+        checkout_promotions.ensure_schema(conn)
+        import referral_reward_pipeline
+        referral_reward_pipeline.ensure_schema(conn)
+        if os.getenv("HSTAGENTBOT_SEED_STAGING_SAMPLES", "").strip().lower() in {
+            "1", "true", "yes", "on"
+        }:
+            _seed_default_sample_ecosystem(conn)
         conn.commit()
 
 
@@ -996,16 +1058,7 @@ def ensure_tier_plan_prices_table(conn) -> None:
 
 
 def _seed_default_sample_ecosystem(conn) -> dict:
-    """Seed the staging ecosystem once, without ever clobbering operator data.
-
-    This installation is an active staging deployment where the super admin
-    exercises all four hierarchy levels (super admin, master rep, sub-rep, end
-    user). An empty catalogue makes the store, the tariff matrix and the tier
-    ladder untestable, so a realistic sample is created — but only where nothing
-    exists yet. Every statement is an ``INSERT ... ON CONFLICT DO NOTHING`` or is
-    guarded by a ``COUNT(*)``, so a restart never rewrites an operator's edit and
-    a restored backup is never re-seeded.
-    """
+    """Provision fixtures for an explicitly selected staging environment."""
     seeded = {"plan_categories": 0, "plan_links": 0, "plan_panels": 0,
               "tiers": 0, "tier_plan_prices": 0, "store_products": 0,
               "store_inventory": 0, "coupons": 0, "sub_reps": 0}
@@ -1044,43 +1097,12 @@ def _seed_default_sample_ecosystem(conn) -> dict:
         )
         seeded["plan_links"] += 1
 
-    # 2. Default plan -> default panel binding.
-    #
-    # ``bootstrap_v52_installation`` writes one ``plan_panels`` row per plan for
-    # the default panel through ``fill_required``, which supplies ``0`` for the
-    # NOT NULL integer ``allowed`` column. The result is an explicit *denial* of
-    # every plan on the only active panel, so ``eligibility_service`` refuses every
-    # sale and ``panel_provisioning_service`` falls back to the unscoped list. The
-    # repair below is deliberately narrow: it only touches a seeded plan that has
-    # no allowed panel anywhere, which is exactly the state the bootstrap creates
-    # and never the state an operator reaches on purpose (a deliberate withdrawal
-    # uses ``sale_status``/``is_active``).
     if _table_present(conn, "plan_panels") and _table_present(conn, "panels"):
-        default_panel = conn.execute(
-            "SELECT id FROM panels WHERE is_default=1 ORDER BY id LIMIT 1").fetchone()
-        if default_panel is None:
-            default_panel = conn.execute(
-                "SELECT id FROM panels WHERE lifecycle='active' ORDER BY id LIMIT 1").fetchone()
-        if default_panel is not None:
-            panel_id = int(default_panel["id"])
-            for plan_code, _name, _gb, _days, _rep, _user, _quick, _order in DEFAULT_PLANS:
-                any_allowed = conn.execute(
-                    "SELECT 1 FROM plan_panels WHERE plan_code=? AND allowed=1 LIMIT 1",
-                    (plan_code,),
-                ).fetchone()
-                if any_allowed is not None:
-                    continue
-                cursor = conn.execute(
-                    "UPDATE plan_panels SET allowed=1 WHERE plan_code=? AND panel_id=? AND allowed=0",
-                    (plan_code, panel_id),
-                )
-                if cursor.rowcount != 1:
-                    cursor = conn.execute(
-                        "INSERT INTO plan_panels(plan_code,panel_id,allowed) VALUES(?,?,1) "
-                        "ON CONFLICT(plan_code,panel_id) DO NOTHING",
-                        (plan_code, panel_id),
-                    )
-                seeded["plan_panels"] += max(cursor.rowcount, 0)
+        from bootstrap_v52 import seed_default_panel_offers
+
+        panel = conn.execute("SELECT id FROM panels WHERE is_default=1").fetchone()
+        if panel is not None:
+            seeded["plan_panels"] = seed_default_panel_offers(conn, int(panel["id"]))
 
     # 3. Default tier ladder. A tier that already exists is left alone unless it
     #    is *provably untouched*: every configurable field still sits at its zero
@@ -1258,7 +1280,7 @@ def _ensure_digital_category(conn, title: str) -> int:
     return int(cursor.lastrowid)
 
 
-def bootstrap_v52_installation(*, bot_id: int, username: str, token: str) -> dict:
+def bootstrap_v52_installation(*, bot_id: int, username: str, token: str, offline_cutover: bool = False) -> dict:
     """Idempotently seed v5.2 policies, the primary bot, root identity and default panel."""
     if isinstance(bot_id, bool) or not isinstance(bot_id, int) or bot_id <= 0:
         raise ValueError("Telegram getMe bot_id must be a positive integer")
@@ -1281,103 +1303,15 @@ def bootstrap_v52_installation(*, bot_id: int, username: str, token: str) -> dic
     token_cipher = encrypt_secret(token_value, "hstagent/columns/v1")
     now = int(time.time())
 
-    def fill_required(columns, defaults):
-        values = dict(defaults)
-        for column in columns:
-            name = str(column["name"])
-            if name in values or bool(column["pk"]):
-                continue
-            if bool(column["notnull"]) and column["dflt_value"] is None:
-                kind = str(column["type"] or "").upper()
-                if name in {"created_at", "updated_at", "verified_at"}:
-                    values[name] = now
-                elif name.endswith("_json") or name.endswith("_json_text"):
-                    values[name] = "{}"
-                elif "INT" in kind or "REAL" in kind or "NUM" in kind:
-                    values[name] = 0
-                else:
-                    values[name] = ""
-        return values
+    from bootstrap_v52 import bootstrap_installation_panel, prepare_financial_activation
 
     with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         seed_approved_policies(conn)
         seed_tier_defaults(conn)
         seed_feature_defaults(conn)
 
-        panels_exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='panels'"
-        ).fetchone()
-        if panels_exists is None:
-            raise RuntimeError("panels table is missing after v5.2 migrations")
-        panel_count = int(conn.execute("SELECT COUNT(*) FROM panels").fetchone()[0])
-        if panel_count == 0:
-            columns = conn.execute("PRAGMA table_info(panels)").fetchall()
-            defaults = {
-                "panel_code": "default-panel",
-                "name": "پنل اصلی (نیازمند تنظیم اتصال)",
-                "panel_type": "3x-ui",
-                "lifecycle": "maintenance",
-                "is_default": 1,
-                "raw_url": "",
-                "base_url": "",
-                "base_path": "",
-                "auth_cipher": "",
-                "api_token_cipher": "",
-                "adapter_version": "xui-openapi-v1",
-                "revision": 1,
-                "is_active": 0,
-                "enabled": 0,
-                "deleted_at": None,
-                "created_at": now,
-                "updated_at": now,
-            }
-            values = fill_required(columns, defaults)
-            names = [str(c["name"]) for c in columns if str(c["name"]) in values]
-            required = {"panel_code", "name", "panel_type", "lifecycle", "is_default"}
-            if not required.issubset(names):
-                raise RuntimeError("panels schema cannot store the approved default-panel record")
-            conn.execute(
-                f"INSERT INTO panels({','.join(names)}) VALUES({','.join('?' for _ in names)})",
-                tuple(values[name] for name in names),
-            )
-
-        default_panel = conn.execute(
-            "SELECT id FROM panels WHERE panel_code='default-panel' ORDER BY id LIMIT 1"
-        ).fetchone()
-        if default_panel is None:
-            default_panel = conn.execute(
-                "SELECT id FROM panels WHERE is_default=1 ORDER BY id LIMIT 1"
-            ).fetchone()
-        if default_panel is None:
-            raise RuntimeError("the installation has no resolvable default panel")
-        default_panel_id = int(default_panel["id"])
-
-        relation_exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_panels'"
-        ).fetchone()
-        if relation_exists is None:
-            raise RuntimeError("plan_panels table is missing after v5.2 migrations")
-        relation_columns = conn.execute("PRAGMA table_info(plan_panels)").fetchall()
-        relation_defaults = fill_required(relation_columns, {
-            "panel_id": default_panel_id, "plan_code": "",
-            "active": 1, "is_active": 1, "enabled": 1, "sale_enabled": 1,
-            "revision": 1, "created_at": now, "updated_at": now,
-        })
-        relation_names = [str(c["name"]) for c in relation_columns
-                          if str(c["name"]) in relation_defaults]
-        if not {"panel_id", "plan_code"}.issubset(relation_names):
-            raise RuntimeError("plan_panels schema is missing panel_id/plan_code")
-        plans = conn.execute(
-            "SELECT plan_code FROM pricing_plans ORDER BY sort_order,plan_code"
-        ).fetchall()
-        for plan in plans:
-            relation_values = dict(relation_defaults)
-            relation_values["plan_code"] = str(plan["plan_code"])
-            conn.execute(
-                f"INSERT OR IGNORE INTO plan_panels({','.join(relation_names)}) "
-                f"VALUES({','.join('?' for _ in relation_names)})",
-                tuple(relation_values[name] for name in relation_names),
-            )
+        default_panel_id = bootstrap_installation_panel(conn, now)["panel_id"]
 
         existing = conn.execute(
             "SELECT bot_id,is_primary,token_cipher,status FROM bot_registry WHERE bot_id=?",
@@ -1406,10 +1340,7 @@ def bootstrap_v52_installation(*, bot_id: int, username: str, token: str) -> dic
 
         identity = identity_service.ensure_personal_identity(conn, root_id)
         profiles = bootstrap_profiles.backfill_profiles(conn)
-        conn.execute(
-            "INSERT INTO system_settings(key,value) VALUES('v52_ui_enabled','1') "
-            "ON CONFLICT(key) DO UPDATE SET value='1'"
-        )
+        prepare_financial_activation(conn, offline_cutover=offline_cutover, now=now)
         conn.commit()
 
     return {
@@ -1472,7 +1403,7 @@ def update_panel_connection(panel_id: int, raw_url: str, api_token: str) -> dict
             "auth_type": credential.kind}
 
 
-def set_panel_lifecycle(panel_id: int, lifecycle: str) -> dict:
+def set_panel_lifecycle(panel_id: int, lifecycle: str, *, expected_revision: int | None = None) -> dict:
     """Set the canonical lifecycle; activation requires saved connection details.
 
     The stored CHECK enum is ``('active','capacity','drain','maintenance')``, which
@@ -1489,9 +1420,12 @@ def set_panel_lifecycle(panel_id: int, lifecycle: str) -> dict:
     stored_states = {"active": "active", "sold_out": "capacity",
                      "drain": "drain", "maintenance": "maintenance"}
     with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM panels WHERE id=?", (panel_id,)).fetchone()
         if row is None:
             raise ValueError("panel does not exist")
+        if expected_revision is not None and int(row["revision"]) != int(expected_revision):
+            raise ValueError("panel configuration changed after the connection test; test again")
         keys = set(row.keys())
         # "hidden" is a visibility flag, not a lifecycle: keep the current state.
         stored = stored_states.get(state)
@@ -1519,12 +1453,12 @@ def set_panel_lifecycle(panel_id: int, lifecycle: str) -> dict:
 
 # --- Dynamic System Settings Management ---
 
-def get_setting(key: str, default=None, cast_type=None):
-    with get_db() as conn:
+def get_setting(key: str, default=None, cast_type=None, *, conn=None):
+    with (get_db() if conn is None else nullcontext(conn)) as conn:
         row = conn.cursor().execute("SELECT value FROM system_settings WHERE key = ?", (key,)).fetchone()
-        if not row or row["value"] is None:
+        if not row or row[0] is None:
             return default
-        val = row["value"]
+        val = row[0]
         if cast_type is not None:
             try:
                 if cast_type is bool:
@@ -1534,15 +1468,65 @@ def get_setting(key: str, default=None, cast_type=None):
                 return default
         return val
 
+def _runtime_readiness(conn):
+    from pathlib import Path
+    from urllib.parse import urlsplit
+    from readiness_service import deployment_readiness
+
+    build_file = Path(__file__).with_name(".build_info")
+    commit = build_file.read_text(encoding="ascii").strip() if build_file.is_file() else os.getenv("BUILD_COMMIT")
+    host = urlsplit(os.getenv("SUB_GATEWAY_BASE_URL", "")).hostname
+    return deployment_readiness(
+        conn, manifest_path=os.getenv("V52_READINESS_MANIFEST"), commit=commit,
+        targets={"host": host, "panel_version": os.getenv("V52_PANEL_VERSION"),
+                 "xray_version": os.getenv("V52_XRAY_VERSION")},
+    )
+
+
+def v52_ui_requested() -> bool:
+    setting = get_setting("v52_ui_enabled", None)
+    if setting is None:
+        setting = os.getenv("V52_UI_ENABLED", "0")
+    return str(setting).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+
+
+def v52_feature_available(feature=None) -> bool:
+    try:
+        if not v52_ui_requested():
+            return False
+        with get_db() as conn:
+            features = _runtime_readiness(conn)["features"]
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    selected = features.values() if feature is None else (features[feature],)
+    return any(item["enabled_effective"] for item in selected)
+
+
+
 def set_setting(key: str, value, actor_id=0, actor_name="admin"):
     str_val = str(value).strip()
+    if key == INVENTORY_STAGING_RETENTION_KEY and str_val != "inherit":
+        str_val = str(parse_inventory_staging_retention(str_val))
     if key in GROUP_ID_SETTING_KEYS:
         # A bare ``100…`` id is a supergroup id missing its minus; storing it raw
         # makes every send target a chat that does not exist.
         str_val = str(normalize_group_chat_id(str_val))
     with get_db() as conn:
+        if key in {"v52_ui_enabled", "v52_multi_bot_enabled"} and str_val.lower() in {
+            "1", "true", "yes", "on", "enabled"
+        }:
+            conn.execute("BEGIN IMMEDIATE")
+            features = _runtime_readiness(conn)["features"]
+            selected = ("multibot",) if key == "v52_multi_bot_enabled" else tuple(features)
+            if not any(features[name]["enabled_effective"] for name in selected):
+                reasons = ", ".join(f"{name}={features[name]['reasons']}" for name in selected)
+                raise ValueError(f"v5.2 readiness blocked: {reasons}")
         cur = conn.cursor()
-        cur.execute("UPDATE system_settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?", (str_val, key))
+        if key in {"v52_ui_enabled", "v52_multi_bot_enabled"}:
+            cur.execute("INSERT INTO system_settings(key,value) VALUES(?,?) ON CONFLICT(key) "
+                        "DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP", (key, str_val))
+        else:
+            cur.execute("UPDATE system_settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?", (str_val, key))
         conn.commit()
     log_audit(
         rep_id=None, account_code=None, email=None, action="update_setting",
@@ -1599,49 +1583,40 @@ def account_exists_for_email(email: str) -> bool:
 def credit_referral_reward(
     referrer_user_id: int, referred_user_id: int, reward_type: str, amount_toman: int,
     description: str, *, order_id: str | None = None, actor_id: int = 0,
-    actor_name: str = "ReferralReward",
+    actor_name: str = "ReferralReward", conn=None,
 ) -> dict:
-    """Credit one referral reward to the referrer's wallet and ledger atomically.
-
-    The ``referral_rewards`` row is the idempotency guard: a second call for the
-    same (referrer, referred, reward_type) triple credits nothing and reports
-    ``already_paid``. The wallet credit and the ledger row are written in the same
-    transaction, so a crash cannot pay twice or pay without a ledger entry.
-    """
+    """One Root-program wallet credit and its reward marker in the caller transaction."""
+    from contextlib import nullcontext
+    from operation_service import _atomic
     import registration_service
-
-    amount = int(amount_toman)
-    if amount <= 0:
-        return {"status": "skipped", "reason": "reward_amount_is_zero"}
-    referrer = int(referrer_user_id)
-    referred = int(referred_user_id)
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        if registration_service.reward_already_paid(
-            cur, referrer_user_id=referrer, referred_user_id=referred,
-            reward_type=reward_type,
-        ):
-            return {"status": "already_paid", "amount_toman": amount}
-        new_balance = _credit_user_wallet(
-            cur, referrer, amount, description, int(actor_id), str(actor_name)
-        )
-        ledger = cur.execute(
-            "SELECT id FROM financial_ledger WHERE user_id=? ORDER BY id DESC LIMIT 1",
-            (referrer,),
-        ).fetchone()
-        ledger_id = int(ledger["id"]) if ledger is not None else None
-        recorded = registration_service.record_reward(
-            cur, referrer_user_id=referrer, referred_user_id=referred,
-            reward_type=reward_type, amount_toman=amount, ledger_id=ledger_id,
-            order_id=order_id,
-        )
-        if not recorded:
+    if type(amount_toman) is not int or amount_toman <= 0:
+        return {"status":"skipped","reason":"reward_amount_is_zero"}
+    referrer,referred=int(referrer_user_id),int(referred_user_id)
+    from telegram_identity import current
+    with (get_db() if conn is None else nullcontext(conn)) as db,_atomic(db):
+        referrer, referred = current(db, referrer), current(db, referred)
+        if referrer == referred:
+            raise ValueError("referrer and referred must belong to different identities")
+        prior=db.execute("SELECT amount_toman,ledger_id FROM referral_rewards WHERE referrer_user_id=? AND referred_user_id=? AND reward_type=?",
+                         (referrer,referred,reward_type)).fetchone()
+        if prior:
+            return {"status":"already_paid","amount_toman":int(prior[0]),"ledger_id":prior[1]}
+        columns={r[1] for r in db.execute("PRAGMA table_info(financial_ledger)")}
+        if {"ledger_scope","business_key","edge_id"} <= columns:
+            from financial_service import _wallet_balance, post_entry, _sync_projection_cache
+            ledger_order = order_id if db.execute("SELECT 1 FROM payment_orders WHERE order_id=?", (order_id,)).fetchone() else None
+            balance=_wallet_balance(db,"root",referrer)+amount_toman
+            ledger_id=post_entry(db,rep_id=None,user_id=referrer,transaction_type="credit",amount=amount_toman,
+                balance_after=balance,description=description,actor_id=int(actor_id or referred),
+                business_key=f"referral:{reward_type}:{referrer}:{referred}",merchant_key="root",ledger_scope="wallet",order_id=ledger_order)
+            _sync_projection_cache(db,ledger_scope="wallet",merchant_key="root",user_id=referrer)
+        else:
+            balance=_credit_user_wallet(db.cursor(),referrer,amount_toman,description,int(actor_id),actor_name)
+            ledger_id=db.execute("SELECT id FROM financial_ledger WHERE user_id=? ORDER BY id DESC LIMIT 1",(referrer,)).fetchone()[0]
+        if not registration_service.record_reward(db,referrer_user_id=referrer,referred_user_id=referred,
+                reward_type=reward_type,amount_toman=amount_toman,ledger_id=ledger_id,order_id=order_id):
             raise RuntimeError("referral reward could not be recorded")
-        return {
-            "status": "credited", "amount_toman": amount,
-            "new_balance": new_balance, "ledger_id": ledger_id,
-        }
+        return {"status":"credited","amount_toman":amount_toman,"new_balance":balance,"ledger_id":ledger_id}
 
 
 def list_unresolved_user_action_intents(limit: int = 30, user_id: int | None = None) -> list:
@@ -1895,6 +1870,18 @@ def resolve_reservation_activation(
         ).fetchone()
         if not lock:
             raise ValueError("No active activation lock exists for this reservation")
+        claim = None
+        if cur.execute("SELECT 1 FROM sqlite_master WHERE name='reservation_activation_claims'").fetchone():
+            claim = cur.execute('SELECT * FROM reservation_activation_claims WHERE reservation_id=?', (res_id,)).fetchone()
+        if claim is not None:
+            owned_account = cur.execute('SELECT token FROM operation_locks WHERE lock_key=?',
+                                        (f"account:{claim['account_id']}",)).fetchone()
+            if (str(lock['token']) != claim['reservation_token'] or owned_account is None
+                    or str(owned_account['token']) != claim['account_token']):
+                raise ValueError('Activation lock ownership changed; reconciliation cannot release another operation')
+        elif reservation.get('account_id') and cur.execute('SELECT 1 FROM operation_locks WHERE lock_key=?',
+                                                         (f"account:{reservation['account_id']}",)).fetchone():
+            raise ValueError('Legacy account lock has no ownership proof')
         if choice == "NOT_APPLIED" and reservation["status"] == "activated":
             raise ValueError("Reservation is already marked activated; NOT_APPLIED would contradict local state")
 
@@ -1914,6 +1901,27 @@ def resolve_reservation_activation(
         if cur.rowcount != 1:
             raise RuntimeError("Could not consume exact reservation activation lock")
 
+        if claim is not None:
+            cur.execute('DELETE FROM operation_locks WHERE lock_key=? AND token=?',
+                        (f"account:{claim['account_id']}", claim['account_token']))
+            if cur.rowcount != 1:
+                raise RuntimeError('Could not release owned account activation lock')
+            cur.execute('DELETE FROM reservation_activation_claims WHERE reservation_id=?', (res_id,))
+        if claim is not None and cur.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone():
+            operation = cur.execute('SELECT * FROM panel_operations WHERE idempotency_key=?',
+                                    (f"reservation:{res_id}:{claim['reservation_token']}",)).fetchone()
+            if operation is not None:
+                terminal = 'succeeded' if choice == 'APPLIED' else 'definite_failure'
+                if operation['state'] in {'succeeded','definite_failure'} and operation['state'] != terminal:
+                    raise ValueError('Reservation resolution contradicts its recorded panel operation')
+                if choice == 'APPLIED':
+                    from panel_effects import account_projection
+                    target = json.loads(operation['expected_effect_json'])['target']
+                    mapping = account_projection(target)
+                    for column,value in mapping.items():
+                        cur.execute(f'UPDATE accounts SET {column}=?,revision=revision+1 WHERE id=?', (value,claim['account_id']))
+                cur.execute('UPDATE panel_operations SET state=?,lease_until=NULL,evidence_json=?,updated_at=? WHERE operation_id=?',
+                            (terminal,json.dumps({'manual_resolution':choice,'reservation_id':res_id}),int(time.time()),operation['operation_id']))
         final_status = "activated" if choice == "APPLIED" else "pending"
         _insert_audit(
             cur, reservation.get("rep_id"), reservation["account_code"], reservation["email"],
@@ -2098,18 +2106,37 @@ def get_all_active_reps():
 
 def add_or_update_rep(rep_code, name, telegram_id, group_id, topic_id, scope_filter):
     with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("""
-        INSERT INTO representatives (rep_code, name, telegram_id, group_id, topic_id, scope_filter, is_active)
-        VALUES (?, ?, ?, ?, ?, ?, 1)
-        ON CONFLICT(rep_code) DO UPDATE SET
-            name = excluded.name,
-            telegram_id = excluded.telegram_id,
-            group_id = excluded.group_id,
-            topic_id = excluded.topic_id,
-            scope_filter = excluded.scope_filter
-        """, (rep_code, name, telegram_id, group_id, topic_id, scope_filter))
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO representatives(rep_code,name,telegram_id,group_id,topic_id,scope_filter,is_active) "
+                     "VALUES(?,?,?,?,?,?,1) ON CONFLICT(rep_code) DO UPDATE SET name=excluded.name,"
+                     "telegram_id=excluded.telegram_id,group_id=excluded.group_id,topic_id=excluded.topic_id,scope_filter=excluded.scope_filter",
+                     (rep_code,name,telegram_id,group_id,topic_id,scope_filter))
+        if _table_present(conn,"rep_edges"):
+            import rep_tree_service
+            row = conn.execute("SELECT * FROM representatives WHERE rep_code=?",(rep_code,)).fetchone()
+            rep_tree_service.link_rep_edge(conn,int(row["id"]),row["parent_rep_id"],
+                billing_mode=row["billing_mode"],credit_limit_toman=int(row["credit_limit_toman"] or 0))
+
+
+def get_bot_users_page(page=1, page_size=10):
+    """Count and read one deterministic page from the same SQLite snapshot."""
+    size = max(1, min(int(page_size), 100))
+    with get_db() as conn:
+        conn.execute("BEGIN")
+        total = int(conn.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0])
+        pages = max(1, (total + size - 1) // size)
+        selected = max(1, min(int(page), pages))
+        rows = conn.execute("""
+            WITH page AS (
+                SELECT * FROM bot_users ORDER BY created_at DESC,telegram_id DESC LIMIT ? OFFSET ?
+            )
+            SELECT u.*, r.name AS rep_name,
+                (SELECT COUNT(*) FROM accounts a WHERE a.owner_tg_id=u.telegram_id) AS linked_accounts_count
+            FROM page u LEFT JOIN representatives r ON u.rep_id=r.id
+            ORDER BY u.created_at DESC,u.telegram_id DESC
+        """, (size, (selected-1)*size)).fetchall()
+        return [dict(row) for row in rows], total, selected, pages
+
 
 def get_all_bot_users():
     with get_db() as conn:
@@ -2155,7 +2182,8 @@ def get_account_by_code_or_email(identifier: str) -> dict | None:
             "SELECT " + ",".join(selected) + """
             FROM accounts AS a
             LEFT JOIN representatives AS r ON r.id=a.rep_id
-            WHERE LOWER(a.account_code)=LOWER(?) OR LOWER(a.email)=LOWER(?)
+            WHERE (LOWER(a.account_code)=LOWER(?) OR LOWER(a.email)=LOWER(?))
+            """ + (" AND a.deleted_at IS NULL " if "deleted_at" in columns else "") + """
             ORDER BY a.id
             """,
             (value, value),
@@ -2237,6 +2265,17 @@ def reassign_account(account_code, new_rep_id=None, new_owner_tg_id=None, to_poo
             'success',
         )
         return {'status': 'ok', 'account_code': row['account_code'], 'destination': destination}
+def _legacy_account_renewal_busy(conn, lock_key, now):
+    """Fence legacy renewal aliases against the canonical account lock."""
+    if not lock_key.startswith("account-renewal:"):
+        return False
+    from operation_service import account_operation_busy
+
+    code = lock_key.removeprefix("account-renewal:")
+    rows = conn.execute("SELECT id FROM accounts WHERE LOWER(account_code)=?", (code,)).fetchall()
+    return any(account_operation_busy(conn, row[0], code, now) for row in rows)
+
+
 def acquire_operation_lock(lock_key: str, ttl_seconds: int | None = 300) -> str | None:
     """Acquire a DB-backed operation lease.
 
@@ -2247,20 +2286,18 @@ def acquire_operation_lock(lock_key: str, ttl_seconds: int | None = 300) -> str 
     key = str(lock_key or "").strip()
     if not key:
         raise ValueError("Operation lock key is required")
-    if ttl_seconds is None:
-        expires_at = 253402300799.0  # 9999-12-31 UTC; effectively persistent
-    else:
-        expires_at = time.time() + max(1, int(ttl_seconds))
-    now = time.time()
+    ttl = None if ttl_seconds is None else max(1, int(ttl_seconds))
     token = uuid.uuid4().hex
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        expires_at = 253402300799.0 if ttl is None else now + ttl
         cur.execute("DELETE FROM operation_locks WHERE expires_at <= ?", (now,))
         row = cur.execute(
             "SELECT token FROM operation_locks WHERE lock_key = ?", (key,)
         ).fetchone()
-        if row:
+        if row or _legacy_account_renewal_busy(conn, key, now):
             return None
         cur.execute(
             "INSERT INTO operation_locks (lock_key, token, expires_at) VALUES (?, ?, ?)",
@@ -2441,18 +2478,12 @@ def record_ledger_entry(rep_id, account_code, email, plan_code, tx_type, amount,
             "success"
         )
         return new_balance
-def register_rep_payment(rep_id, amount, description, actor_id, actor_name):
-    return record_ledger_entry(
-        rep_id=rep_id,
-        account_code="",
-        email="",
-        plan_code="",
-        tx_type="credit",
-        amount=amount,
-        description=description,
-        actor_id=actor_id,
-        actor_name=actor_name
-    )
+def register_rep_payment(rep_id, amount, description, actor_id, actor_name, *, edge_id=None, business_key=None):
+    from settlement_service import manual_payment
+    with get_db() as conn:
+        return manual_payment(conn, rep_id=rep_id, amount=amount, description=description,
+                              actor_id=actor_id, actor_name=actor_name, edge_id=edge_id,
+                              business_key=business_key)
 
 record_payment = register_rep_payment
 
@@ -2478,10 +2509,31 @@ def get_rep_financial_summary(rep_id):
         total_debits = cur.execute("SELECT COALESCE(SUM(amount), 0) FROM financial_ledger WHERE rep_id = ? AND transaction_type = 'debit'", (rep_id,)).fetchone()[0]
         total_credits = cur.execute("SELECT COALESCE(SUM(amount), 0) FROM financial_ledger WHERE rep_id = ? AND transaction_type = 'credit'", (rep_id,)).fetchone()[0]
         tx_count = cur.execute("SELECT COUNT(*) FROM financial_ledger WHERE rep_id = ?", (rep_id,)).fetchone()[0]
+        edges = cur.execute("SELECT id FROM rep_edges WHERE child_rep_id=?", (rep_id,)).fetchall() if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rep_edges'").fetchone() else []
+        opening_debt = other_credits = 0
+        balance = rep["balance_toman"] or 0
+        if edges:
+            from financial_service import _edge_debt
+            balance = sum(_edge_debt(conn, row[0]) for row in edges)
+            totals = cur.execute(
+                "SELECT COALESCE(SUM(CASE WHEN transaction_type='debit' THEN amount ELSE 0 END),0),"
+                "COALESCE(SUM(CASE WHEN transaction_type='credit' AND (business_key LIKE 'manual-settlement:%' "
+                "OR business_key LIKE 'receipt:%:rep-settlement') THEN amount ELSE 0 END),0),"
+                "COALESCE(SUM(CASE WHEN transaction_type='credit' AND NOT (COALESCE(business_key,'') LIKE 'manual-settlement:%' "
+                "OR COALESCE(business_key,'') LIKE 'receipt:%:rep-settlement') THEN amount ELSE 0 END),0) "
+                "FROM financial_ledger WHERE edge_id IN (SELECT id FROM rep_edges WHERE child_rep_id=?) "
+                "AND ledger_scope='edge'", (rep_id,),
+            ).fetchone()
+            total_debits, total_credits, other_credits = totals
+            opening_debt = sum((cur.execute("SELECT balance_after FROM financial_ledger WHERE edge_id=? "
+                              "AND ledger_scope='edge' AND transaction_type='opening_anchor' ORDER BY id DESC LIMIT 1",
+                              (row[0],)).fetchone() or [0])[0] for row in edges)
         return {
             "rep_name": rep["name"],
             "rep_code": rep["rep_code"],
-            "balance_toman": rep["balance_toman"] or 0,
+            "balance_toman": balance,
+            "opening_debt": opening_debt,
+            "other_edge_credits": other_credits,
             "total_debits": total_debits,
             "total_credits": total_credits,
             "tx_count": tx_count
@@ -2712,9 +2764,9 @@ def get_financial_ledger_paginated(
 ) -> tuple[list, int, int]:
     """Read a merchant/edge-scoped ledger page; root-wide access must be explicit.
 
-    scope='rep' includes that merchant's own rows, active child edges, and
+    scope='rep' includes that merchant's own historical rows and
     identifiable legacy rows. It never widens to another merchant's rows.
-    scope='edge' pins one active edge.
+    scope='edge' pins one edge's postings owned by the specified historical merchant.
     """
     page_size = max(1, min(int(page_size), 100))
     page = max(1, int(page))
@@ -2737,16 +2789,12 @@ def get_financial_ledger_paginated(
             raise PermissionError("representative cannot read another merchant")
         base_where = (
             "(l.merchant_key=? OR "
-            "l.edge_id IN (SELECT e.id FROM rep_edges e WHERE e.parent_key=? AND e.active=1) OR "
             "(l.rep_id=? AND l.ledger_scope='legacy'))"
         )
-        params.extend((selected_merchant, selected_merchant, int(rep_id)))
+        params.extend((selected_merchant, int(rep_id)))
         if edge_id is not None:
-            base_where += (
-                " AND l.edge_id=? AND EXISTS (SELECT 1 FROM rep_edges e "
-                "WHERE e.id=? AND e.parent_key=? AND e.active=1)"
-            )
-            params.extend((int(edge_id), int(edge_id), selected_merchant))
+            base_where += " AND l.edge_id=? AND l.merchant_key=?"
+            params.extend((int(edge_id), selected_merchant))
     elif selected_scope == "merchant":
         selected_merchant = str(merchant_key or "").strip()
         if not selected_merchant or len(selected_merchant) > 200:
@@ -2761,10 +2809,7 @@ def get_financial_ledger_paginated(
         selected_merchant = str(merchant_key or "").strip()
         if not selected_merchant:
             raise ValueError("edge scope requires the owning merchant_key")
-        base_where = (
-            "l.edge_id=? AND EXISTS (SELECT 1 FROM rep_edges e WHERE e.id=l.edge_id "
-            "AND e.active=1 AND e.parent_key=?)"
-        )
+        base_where = "l.edge_id=? AND l.merchant_key=?"
         params.extend((int(edge_id), selected_merchant))
 
     with get_db() as conn:
@@ -3013,12 +3058,15 @@ def get_user_owned_account(user_id: int, account_code_or_email: str) -> dict | N
     if not identifier:
         return None
     with get_db() as conn:
-        row = conn.execute("""
+        active = " AND deleted_at IS NULL" if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")) else ""
+        rows = conn.execute("""
             SELECT * FROM accounts
             WHERE owner_tg_id = ? AND (LOWER(account_code) = ? OR LOWER(email) = ?)
-            LIMIT 1
-        """, (int(user_id), identifier, identifier)).fetchone()
-        return dict(row) if row else None
+            """ + active + """ ORDER BY id
+        """, (int(user_id), identifier, identifier)).fetchall()
+        if len(rows) > 1:
+            raise ValueError("Account identifier is ambiguous")
+        return dict(rows[0]) if rows else None
 
 
 def link_user_to_account(account_code: str, user_tg_id: int, username: str = "", full_name: str = "", allow_reassign: bool = False) -> dict:
@@ -3029,13 +3077,17 @@ def link_user_to_account(account_code: str, user_tg_id: int, username: str = "",
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        acc = cur.execute("""
+        active = " AND deleted_at IS NULL" if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")) else ""
+        matches = cur.execute("""
             SELECT * FROM accounts
-            WHERE LOWER(account_code) = ? OR LOWER(email) = ?
-            ORDER BY id DESC LIMIT 1
-        """, (identifier, identifier)).fetchone()
-        if not acc:
+            WHERE (LOWER(account_code) = ? OR LOWER(email) = ?)
+            """ + active + """ ORDER BY id
+        """, (identifier, identifier)).fetchall()
+        if len(matches) > 1:
+            return {"status": "ambiguous", "message": "چند حساب هم‌نام وجود دارد؛ حساب را صریحاً انتخاب کنید."}
+        if not matches:
             return {"status": "error", "message": "Account not found"}
+        acc = matches[0]
         owner_id = acc["owner_tg_id"]
         if owner_id is not None and int(owner_id) != int(user_tg_id) and not allow_reassign:
             return {"status": "error", "message": "Account is already linked to another Telegram user"}
@@ -3054,7 +3106,8 @@ def link_user_to_account(account_code: str, user_tg_id: int, username: str = "",
 def get_user_accounts(user_tg_id: int) -> list:
     with get_db() as conn:
         cur = conn.cursor()
-        rows = cur.execute("SELECT * FROM accounts WHERE owner_tg_id = ?", (user_tg_id,)).fetchall()
+        active = " AND deleted_at IS NULL" if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")) else ""
+        rows = cur.execute("SELECT * FROM accounts WHERE owner_tg_id = ?" + active + " ORDER BY id", (user_tg_id,)).fetchall()
         return [dict(r) for r in rows]
 
 get_user_linked_accounts = get_user_accounts
@@ -3064,16 +3117,16 @@ get_user_linked_accounts = get_user_accounts
 
 def _run_panel_adapter_call(value):
     """Resolve one adapter read without ever running it under a DB write transaction."""
-    if not inspect.isawaitable(value):
-        return value
+    return asyncio.run(value) if inspect.isawaitable(value) else value
+
+
+def _require_sync_worker():
+    """Keep synchronous inventory work off an active event loop."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(value)
-    # Some legacy callers invoke this synchronous API from an asyncio handler.
-    # Run the coroutine on a dedicated thread rather than nesting asyncio.run().
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(asyncio.run, value).result()
+        return
+    raise RuntimeError("run inventory sync in a worker or use sync_all_active_reps_async()")
 
 
 def _panel_account_id(panel_id, email):
@@ -3086,7 +3139,7 @@ def _panel_account_id(panel_id, email):
     return int(row["id"]) if row is not None else None
 
 
-def _get_panel_adapter(panel_id):
+def _get_panel_adapter(panel_id, *, operation_preflight=None):
     """Build the canonical adapter bound to exactly one persisted panel."""
     from panel_adapters.factory import PanelAdapterFactory
     from panel_adapters.manual_pool import ManualPoolRepository
@@ -3117,6 +3170,7 @@ def _get_panel_adapter(panel_id):
         # still rejects a caller that supplies a transaction-aware probe reporting True.
         transaction_probe=lambda: False,
         account_id_resolver=_panel_account_id,
+        operation_preflight=operation_preflight,
     )
     return factory.get_adapter(int(panel_id))
 
@@ -3127,7 +3181,8 @@ def get_account_panel_binding(*, account_id=None, email=None, account_code=None)
         if account_id is not None:
             rows = conn.execute(
                 "SELECT a.id,a.panel_id,a.email,a.account_code,a.rep_id,a.owner_tg_id,"
-                "a.seller_key,a.is_personal_use,a.revision,p.lifecycle "
+                "a.seller_key,a.is_personal_use,a.revision,a.acl_revision,a.rollover_enabled,p.lifecycle,"
+                "p.revision AS panel_revision,p.panel_type "
                 "FROM accounts a LEFT JOIN panels p ON p.id=a.panel_id "
                 "WHERE a.id=? AND a.deleted_at IS NULL",
                 (int(account_id),),
@@ -3139,7 +3194,8 @@ def get_account_panel_binding(*, account_id=None, email=None, account_code=None)
                 return None
             rows = conn.execute(
                 "SELECT a.id,a.panel_id,a.email,a.account_code,a.rep_id,a.owner_tg_id,"
-                "a.seller_key,a.is_personal_use,a.revision,p.lifecycle "
+                "a.seller_key,a.is_personal_use,a.revision,a.acl_revision,a.rollover_enabled,p.lifecycle,"
+                "p.revision AS panel_revision,p.panel_type "
                 "FROM accounts a LEFT JOIN panels p ON p.id=a.panel_id "
                 "WHERE a.deleted_at IS NULL AND "
                 "(LOWER(a.email)=? OR LOWER(a.account_code)=?) ORDER BY a.id",
@@ -3197,10 +3253,16 @@ def _sync_panel_rows(target_reps):
         return {"status": "error", "count": 0, "ambiguous": 0, "unmatched": 0,
                 "message": "No registered panels are available for adapter sync"}
 
+    versions = {}
+    panel_versions = {}
     panel_clients = {}
     skipped_panels = []
     for panel_id in panel_ids:
         try:
+            with get_db() as conn:
+                versions[panel_id] = {str(r['email']).casefold(): tuple(r) for r in conn.execute('SELECT * FROM accounts WHERE panel_id=?', (panel_id,))}
+                panel_row = conn.execute('SELECT * FROM panels WHERE id=?', (panel_id,)).fetchone()
+                panel_versions[panel_id] = tuple(panel_row) if panel_row else None
             adapter = _get_panel_adapter(panel_id)
             clients = _run_panel_adapter_call(adapter.list_clients())
             if not isinstance(clients, list):
@@ -3228,13 +3290,38 @@ def _sync_panel_rows(target_reps):
     with get_db() as conn:
         # Network reads have completed. No panel request is allowed below BEGIN IMMEDIATE.
         conn.execute("BEGIN IMMEDIATE")
+        conn.execute('CREATE TABLE IF NOT EXISTS account_sync_observations (account_id INTEGER PRIMARY KEY REFERENCES accounts(id), observed_at INTEGER NOT NULL, state_json TEXT)')
+        if 'state_json' not in {r[1] for r in conn.execute('PRAGMA table_info(account_sync_observations)')}:
+            conn.execute('ALTER TABLE account_sync_observations ADD COLUMN state_json TEXT')
+        pending_sales = set()
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone():
+            pending_sales = {(row["panel_id"], row["email"].casefold()) for row in conn.execute(
+                "SELECT a.panel_id,a.email FROM panel_operations p JOIN accounts a ON a.id=p.account_id "
+                "WHERE p.state IN ('prepared','dispatching','needs_reconciliation')"
+            )}
         for panel_id, clients in panel_clients.items():
+            current_panel = conn.execute('SELECT * FROM panels WHERE id=?', (panel_id,)).fetchone()
+            if current_panel is None or tuple(current_panel) != panel_versions[panel_id]:
+                continue
             for client in clients:
                 try:
                     account_id, client_panel_id, email = _sync_client_identity(client, panel_id)
                 except (TypeError, ValueError):
                     continue
                 email_l = email.casefold()
+                if (panel_id, email_l) in pending_sales:
+                    continue
+                existing_row = conn.execute('SELECT * FROM accounts WHERE panel_id=? AND email=? COLLATE NOCASE', (panel_id,email)).fetchone()
+                before = versions[panel_id].get(email_l)
+                if (existing_row is not None and existing_row['deleted_at'] is not None
+                        or (tuple(existing_row) if existing_row else None) != before
+                        or (existing_row is not None and account_id > 0 and existing_row['id'] != account_id)):
+                    continue
+                observed_at = _sync_client_value(client, 'observed_at', 0)
+                observed_at = observed_at if type(observed_at) is int and observed_at >= 0 else 0
+                prior_observation = conn.execute('SELECT observed_at FROM account_sync_observations WHERE account_id=?', (existing_row['id'],)).fetchone() if existing_row else None
+                if prior_observation is not None and observed_at < prior_observation[0]:
+                    continue
                 prior_row = conn.execute(
                     "SELECT id,rep_id,account_code,customer_name,enable,total_gb,"
                     "expiry_time,owner_tg_id,seller_key,is_personal_use "
@@ -3260,9 +3347,8 @@ def _sync_panel_rows(target_reps):
                         ambiguous += 1
                         continue
                 elif prior is not None:
-                    # A previously assigned account may no longer match the current
-                    # rep scope; keep its existing owner unless a new unique scope
-                    # claimed it above.
+                    # A previously imported account may no longer match the
+                    # current representative scope.
                     unmatched += 1
                     selected_rep_id = previous_rep_id
                 else:
@@ -3294,8 +3380,10 @@ def _sync_panel_rows(target_reps):
                     expiry_time = int(prior.get("expiry_time") or 0) if prior else 0
 
                 sub_id = _sync_client_value(client, "subscription_id")
-                if not isinstance(sub_id, str) or not sub_id:
-                    sub_id = ""
+                sub_id_cipher = None
+                if isinstance(sub_id, str) and sub_id:
+                    from crypto_store import encrypt_secret
+                    sub_id_cipher = encrypt_secret(sub_id, "hstagent/columns/v1")
                 account_code = str(prior.get("account_code") or email) if prior else email
                 customer_name = str(prior.get("customer_name") or "") if prior else ""
                 owner_tg_id = prior.get("owner_tg_id") if prior else None
@@ -3303,23 +3391,28 @@ def _sync_panel_rows(target_reps):
                 # A discovered client (account_id 0) has no local row yet: pass
                 # NULL so the INTEGER PRIMARY KEY AUTOINCREMENT column assigns
                 # the real id. An already-bound client keeps its explicit id and
-                # the ON CONFLICT(panel_id,email) branch leaves it untouched.
+                # assignment through ON CONFLICT(panel_id,email).
                 insert_id = account_id if account_id > 0 else None
                 conn.execute(
-                    "INSERT INTO accounts(id,rep_id,account_code,email,customer_name,sub_id,enable,"
+                    "INSERT INTO accounts(id,rep_id,account_code,email,customer_name,sub_id_cipher,enable,"
                     "total_gb,expiry_time,owner_tg_id,panel_id,updated_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
                     "ON CONFLICT(panel_id,email COLLATE NOCASE) DO UPDATE SET "
-                    "rep_id=excluded.rep_id, "
                     "account_code=CASE WHEN accounts.account_code='' THEN excluded.account_code ELSE accounts.account_code END, "
                     "customer_name=CASE WHEN excluded.customer_name<>'' THEN excluded.customer_name ELSE accounts.customer_name END, "
-                    "sub_id=CASE WHEN excluded.sub_id<>'' THEN excluded.sub_id ELSE accounts.sub_id END, "
+                    "sub_id=CASE WHEN excluded.sub_id_cipher IS NOT NULL THEN NULL ELSE accounts.sub_id END, "
+                    "sub_id_cipher=COALESCE(excluded.sub_id_cipher,accounts.sub_id_cipher), "
                     "enable=excluded.enable,total_gb=excluded.total_gb,expiry_time=excluded.expiry_time, "
-                    "owner_tg_id=CASE WHEN excluded.owner_tg_id IS NOT NULL THEN excluded.owner_tg_id ELSE accounts.owner_tg_id END, "
-                    "updated_at=CURRENT_TIMESTAMP",
-                    (insert_id, selected_rep_id, account_code, email, customer_name, sub_id,
+                    "revision=accounts.revision+1,updated_at=CURRENT_TIMESTAMP",
+                    (insert_id, selected_rep_id, account_code, email, customer_name, sub_id_cipher,
                      enabled, total_gb, expiry_time, owner_tg_id, panel_id),
                 )
+                synced = conn.execute('SELECT id,revision FROM accounts WHERE panel_id=? AND email=? COLLATE NOCASE AND deleted_at IS NULL', (panel_id,email)).fetchone()
+                if synced is None:
+                    continue
+                metadata = {k: _sync_client_value(client,k) for k in ('quota_mode','quota_bytes','used_bytes','time_mode','expires_at','enabled')}
+                metadata['account_revision'] = synced['revision']
+                conn.execute('INSERT INTO account_sync_observations(account_id,observed_at,state_json) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET observed_at=excluded.observed_at,state_json=excluded.state_json', (synced['id'],observed_at,json.dumps(metadata,sort_keys=True)))
                 count += 1
 
     return {"status": "success", "count": count, "ambiguous": ambiguous,
@@ -3365,6 +3458,8 @@ def _sync_legacy_schema(target_reps):
     # This adapter writes the pre-v5.2 UNIQUE(email) schema. Never let it run
     # against migration-003's panel-scoped account key.
     with get_db() as schema_conn:
+        legacy_rows = schema_conn.execute("SELECT * FROM accounts").fetchall()
+        legacy_versions = {str(r["email"]).strip().lower(): tuple(r) for r in legacy_rows}
         account_columns = {
             str(row["name"])
             for row in schema_conn.execute("PRAGMA table_info(accounts)").fetchall()
@@ -3389,7 +3484,7 @@ def _sync_legacy_schema(target_reps):
                 "message": f"Legacy panel adapter read failed ({type(exc).__name__})"}
 
     with get_db() as conn:
-        rows = conn.execute("SELECT id,email,rep_id,owner_tg_id FROM accounts").fetchall()
+        rows = legacy_rows
         existing = {str(row["email"]).strip().lower(): dict(row) for row in rows}
 
     scopes = []
@@ -3442,16 +3537,19 @@ def _sync_legacy_schema(target_reps):
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         for item in records:
+            current = conn.execute('SELECT * FROM accounts WHERE email=? COLLATE NOCASE', (item[2],)).fetchone()
+            if (tuple(current) if current else None) != legacy_versions.get(item[2].lower()):
+                continue
+            if current is not None and 'deleted_at' in current.keys() and current['deleted_at'] is not None:
+                continue
             conn.execute(
                 "INSERT INTO accounts(rep_id,account_code,email,customer_name,sub_id,enable,"
                 "total_gb,expiry_time,owner_tg_id,updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
-                "ON CONFLICT(email) DO UPDATE SET rep_id=excluded.rep_id,"
+                "ON CONFLICT(email) DO UPDATE SET "
                 "account_code=excluded.account_code,customer_name=excluded.customer_name,"
                 "sub_id=excluded.sub_id,enable=excluded.enable,total_gb=excluded.total_gb,"
-                "expiry_time=excluded.expiry_time,owner_tg_id=CASE "
-                "WHEN excluded.owner_tg_id IS NOT NULL THEN excluded.owner_tg_id "
-                "ELSE accounts.owner_tg_id END,updated_at=CURRENT_TIMESTAMP",
+                "expiry_time=excluded.expiry_time,updated_at=CURRENT_TIMESTAMP",
                 item,
             )
             count += 1
@@ -3462,6 +3560,7 @@ def _sync_legacy_schema(target_reps):
 
 def sync_rep_accounts(rep_code=None):
     """Refresh one representative through registered adapters or the legacy read adapter."""
+    _require_sync_worker()
     with get_db() as conn:
         if rep_code:
             rows = conn.execute(
@@ -3479,8 +3578,15 @@ def sync_rep_accounts(rep_code=None):
 
 def sync_all_active_reps_detailed() -> dict:
     """Reconcile via panel-scoped adapters; legacy databases use a read-only transition adapter."""
+    _require_sync_worker()
     reps = get_all_active_reps()
     return _sync_legacy_schema(reps) if not _has_panel_registry() else _sync_panel_rows(reps)
+
+
+async def sync_all_active_reps_async() -> dict:
+    """Run adapter reads and the ensuing SQLite work outside the bot event loop."""
+    return await asyncio.to_thread(sync_all_active_reps_detailed)
+
 
 def sync_all_active_reps() -> int:
     """Backward-compatible wrapper for callers that only need a count."""
@@ -3615,13 +3721,16 @@ def upsert_account_record(
             where_sql = "panel_id = ? AND email = ? COLLATE NOCASE"
             where_params = (selected_panel_id, email_value)
 
+        from crypto_store import encrypt_secret
+        sub_id_cipher = encrypt_secret(str(sub_id), "hstagent/columns/v1") if sub_id else None
         cur = conn.execute(
             f"""
             UPDATE accounts
             SET rep_id = ?,
                 account_code = ?,
                 customer_name = CASE WHEN ? != '' THEN ? ELSE accounts.customer_name END,
-                sub_id = CASE WHEN ? != '' THEN ? ELSE accounts.sub_id END,
+                sub_id = CASE WHEN ? IS NOT NULL THEN NULL ELSE accounts.sub_id END,
+                sub_id_cipher = COALESCE(?,accounts.sub_id_cipher),
                 enable = ?,
                 total_gb = CASE WHEN ? > 0 THEN ? ELSE accounts.total_gb END,
                 expiry_time = ?,
@@ -3635,7 +3744,7 @@ def upsert_account_record(
                 rep_id,
                 account_code_value,
                 customer_name, customer_name,
-                sub_id, sub_id,
+                sub_id_cipher, sub_id_cipher,
                 enable,
                 total_gb, total_gb,
                 expiry_time,
@@ -3647,13 +3756,13 @@ def upsert_account_record(
             conn.execute(
                 """
                 INSERT INTO accounts (
-                    rep_id, account_code, email, customer_name, sub_id, enable,
+                    rep_id, account_code, email, customer_name, sub_id_cipher, enable,
                     total_gb, expiry_time, owner_tg_id, panel_id, updated_at
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 """,
                 (
-                    rep_id, account_code_value, email_value, customer_name, sub_id,
+                    rep_id, account_code_value, email_value, customer_name, sub_id_cipher,
                     enable, total_gb, expiry_time, owner_tg_id, selected_panel_id,
                 ),
             )
@@ -3677,21 +3786,7 @@ def is_account_in_rep_scope(rep_id, query):
 
 def log_audit(rep_id, account_code, email, action, actor_id, actor_name, details, result_status):
     with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("""
-        INSERT INTO audit_logs (rep_id, account_code, email, action, actor_id, actor_name, details_json, result_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            rep_id,
-            str(account_code),
-            str(email or ""),
-            action,
-            actor_id,
-            actor_name,
-            json.dumps(details, ensure_ascii=False) if isinstance(details, (dict, list)) else str(details),
-            result_status
-        ))
-        conn.commit()
+        _insert_audit(conn.cursor(), rep_id, account_code, email, action, actor_id, actor_name, details, result_status)
 
 
 # ==========================================
@@ -3771,21 +3866,38 @@ def get_card_info() -> dict:
             "card_holder": "مدیریت حساب", "bank_name": "بانک ملی", "source": "default"}
 
 
-def update_card_info(card_number: str, card_holder: str, bank_name: str):
-    """Write the canonical root card to both stores inside one transaction.
+def add_bank_card(card_number, card_holder, bank_name, *, actor_id):
+    """Create a new root card without editing an existing destination."""
+    import config
+    from crypto_store import encrypt_secret
+    if actor_id != config.ADMIN_TELEGRAM_ID:
+        raise PermissionError("افزودن کارت فقط برای مدیر کل مجاز است.")
+    number = str(card_number).strip()
+    if not number.isdecimal() or not 12 <= len(number) <= 19 or not str(card_holder).strip() or not str(bank_name).strip():
+        raise ValueError("اطلاعات کارت بانکی کامل و معتبر نیست.")
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.cursor()
+        cur.execute("INSERT INTO bank_cards(merchant_key,card_number_cipher,card_holder,bank_name,target_scope,priority,daily_limit_toman,is_active) "
+                    "VALUES('root',?,?,?,'all',1,0,1)",
+                    (encrypt_secret(number, "hstagent/columns/v1"), str(card_holder).strip(), str(bank_name).strip()))
+        card_id = cur.lastrowid
+        _insert_audit(cur, None, "", "", "bank_card_created", actor_id, "Admin",
+                      {"card_id":card_id, "last_four":number[-4:]}, "recorded")
+        return card_id
 
-    ``card_settings`` keeps the readable singleton the legacy menus render, while
-    ``bank_cards`` receives the encrypted row the payment rail selects from. A
-    missing root card is created on first save, so editing the card from
-    ``admin:finance`` immediately makes it eligible for card-to-card payment
-    instead of leaving the payer with no selectable card.
-    """
+
+def update_card_info(card_number: str, card_holder: str, bank_name: str):
+    """Use the encrypted payment store once the payment schema is available."""
     number = str(card_number or "").strip()
     if not number:
         raise ValueError("card_number is required")
     holder = str(card_holder or "").strip()
     bank = str(bank_name or "").strip()
     with get_db() as conn:
+        encrypted_store = "merchant_key" in {
+            row[1] for row in conn.execute("PRAGMA table_info(bank_cards)")
+        }
         cur = conn.cursor()
         cur.execute("""
         INSERT INTO card_settings (id, card_number, card_holder, bank_name, updated_at)
@@ -3795,8 +3907,8 @@ def update_card_info(card_number: str, card_holder: str, bank_name: str):
             card_holder = excluded.card_holder,
             bank_name = excluded.bank_name,
             updated_at = CURRENT_TIMESTAMP
-        """, (number, holder, bank))
-        if _table_present(conn, "bank_cards"):
+        """, ("[REDACTED]" if encrypted_store else number, holder, bank))
+        if encrypted_store:
             from crypto_store import encrypt_secret
             cipher = encrypt_secret(number, "hstagent/columns/v1")
             existing = cur.execute(
@@ -3817,9 +3929,11 @@ def update_card_info(card_number: str, card_holder: str, bank_name: str):
         conn.commit()
 
 def get_user_wallet_balance(user_id: int) -> int:
+    from telegram_identity import current
+
     with get_db() as conn:
-        cur = conn.cursor()
-        row = cur.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
+        row = conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?",
+                           (current(conn, user_id),)).fetchone()
         return row["balance_toman"] if row else 0
 
 
@@ -4025,7 +4139,7 @@ def begin_user_action_intent(
         existing = cur.execute(
             "SELECT 1 FROM operation_locks WHERE lock_key = ?", (lock_key,)
         ).fetchone()
-        if existing:
+        if existing or _legacy_account_renewal_busy(conn, lock_key, now):
             cur.execute(
                 "UPDATE user_action_intents SET status = 'cancelled', result_note = ?, "
                 "updated_at = CURRENT_TIMESTAMP WHERE intent_id = ? AND status = 'pending'",
@@ -4063,6 +4177,11 @@ def begin_user_action_intent(
              f"تمدید سرویس {intent['account_code']} ({intent['plan_name']})"),
             int(user_id)
         ))
+
+        from referral_reward_pipeline import ensure_schema as ensure_referral_schema
+        ledger_id = cur.lastrowid
+        ensure_referral_schema(conn)
+        cur.execute("INSERT INTO referral_legacy_debits(intent_id,ledger_id) VALUES(?,?)", (key, ledger_id))
 
         lock_token = uuid.uuid4().hex
         cur.execute(
@@ -4107,14 +4226,32 @@ def _verify_user_action_lock(cur, intent_id: str, user_id: int, lock_key: str, t
     return intent
 
 
+def _bind_completed_user_account(cur, intent, user_id, account_code, account_email):
+    """Attach the exact locally-owned delivery before freezing its reward."""
+    if account_code is None and account_email is None:
+        return
+    if not account_code or not account_email:
+        raise ValueError("Both account identifiers are required")
+    account = cur.execute("SELECT owner_tg_id FROM accounts WHERE account_code=? AND email=?",
+                          (str(account_code), str(account_email))).fetchone()
+    if account is None or account[0] != int(user_id):
+        raise ValueError("Completed account is not owned by the intent's user")
+    if intent["account_code"] and (intent["account_code"] != account_code or intent["account_email"] != account_email):
+        raise ValueError("Completed account differs from the frozen intent")
+    cur.execute("UPDATE user_action_intents SET account_code=?,account_email=? WHERE intent_id=? AND user_id=?",
+                (str(account_code),str(account_email),intent["intent_id"],int(user_id)))
+
+
 def complete_user_action_intent(
-    intent_id: str, user_id: int, lock_key: str, token: str, result_note: str = ""
+    intent_id: str, user_id: int, lock_key: str, token: str, result_note: str = "", *,
+    account_code: str | None = None, account_email: str | None = None,
 ) -> bool:
     """Atomically mark a user action successful and release its exact owned lock."""
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        _verify_user_action_lock(cur, intent_id, user_id, lock_key, token)
+        intent = _verify_user_action_lock(cur, intent_id, user_id, lock_key, token)
+        _bind_completed_user_account(cur, intent, user_id, account_code, account_email)
         cur.execute(
             "DELETE FROM operation_locks WHERE lock_key = ? AND token = ?",
             (str(lock_key), str(token))
@@ -4130,11 +4267,14 @@ def complete_user_action_intent(
         """, (str(result_note or "")[:500], str(intent_id), int(user_id)))
         if cur.rowcount != 1:
             raise RuntimeError("Could not finalize the user action intent")
+        from referral_reward_pipeline import stage_purchase
+        stage_purchase(conn, int(user_id), str(intent_id), actor_id=int(user_id))
         return True
 
 
 def mark_user_action_intent_for_reconciliation(
-    intent_id: str, user_id: int, lock_key: str, token: str, result_note: str
+    intent_id: str, user_id: int, lock_key: str, token: str, result_note: str, *,
+    account_code: str | None = None, account_email: str | None = None,
 ) -> bool:
     """Mark an uncertain external outcome without releasing its persistent lock."""
     note = str(result_note or "").strip()
@@ -4143,7 +4283,8 @@ def mark_user_action_intent_for_reconciliation(
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        _verify_user_action_lock(cur, intent_id, user_id, lock_key, token)
+        intent = _verify_user_action_lock(cur, intent_id, user_id, lock_key, token)
+        _bind_completed_user_account(cur, intent, user_id, account_code, account_email)
         cur.execute("""
             UPDATE user_action_intents
             SET status = 'needs_reconciliation', result_note = ?,
@@ -4242,7 +4383,7 @@ def begin_rep_renewal_intent(
             )
         if cur.execute(
             "SELECT 1 FROM operation_locks WHERE lock_key=?", (lock_key,)
-        ).fetchone():
+        ).fetchone() or _legacy_account_renewal_busy(conn, lock_key, now):
             return {"status": "busy"}
 
         new_balance = _record_rep_ledger_entry(
@@ -4306,8 +4447,10 @@ def begin_admin_renewal_confirmation(
             plan_code, plan_name, gb, days, amount,
             confirmation_rep_id=confirmation_rep_id,
         )
-        cur.execute("DELETE FROM operation_locks WHERE expires_at <= ?", (time.time(),))
-        if cur.execute("SELECT 1 FROM operation_locks WHERE lock_key=?", (lock_key,)).fetchone():
+        now = time.time()
+        cur.execute("DELETE FROM operation_locks WHERE expires_at <= ?", (now,))
+        if (cur.execute("SELECT 1 FROM operation_locks WHERE lock_key=?", (lock_key,)).fetchone()
+                or _legacy_account_renewal_busy(conn, lock_key, now)):
             return {"status": "busy"}
         cur.execute(
             "INSERT INTO operation_locks (lock_key, token, expires_at) VALUES (?, ?, ?)",
@@ -5249,6 +5392,10 @@ def resolve_user_action_intent(
         if cur.rowcount != 1:
             raise RuntimeError("Could not finalize the user action intent resolution")
 
+        if new_status == "succeeded":
+            from referral_reward_pipeline import stage_purchase
+            stage_purchase(conn, int(intent["user_id"]), key, actor_id=int(actor_id))
+
         _insert_audit(
             cur,
             rep_id=None,
@@ -5393,16 +5540,17 @@ def create_payment_receipt(user_id: int, role: str, amount_toman: int, rep_id: i
 
 def _insert_receipt_notification_outbox_cur(
     cur, receipt_id: int, recipient_chat_id=None, recipient_thread_id=None,
-    sender_name: str = "", sender_username: str = ""
+    sender_name: str = "", sender_username: str = "", source_bot_id: int | None = None,
 ):
     """Insert the single canonical admin notification row for a submitted receipt."""
     cur.execute("""
         INSERT OR IGNORE INTO receipt_notification_outbox
-        (receipt_id, recipient_chat_id, recipient_thread_id, sender_name, sender_username,
+        (receipt_id, source_bot_id, recipient_chat_id, recipient_thread_id, sender_name, sender_username,
          status, attempts, next_attempt_at)
-        VALUES (?, ?, ?, ?, ?, 'pending', 0, 0)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0)
     """, (
         int(receipt_id),
+        source_bot_id,
         int(recipient_chat_id) if recipient_chat_id else None,
         int(recipient_thread_id) if recipient_thread_id else None,
         str(sender_name or "")[:200],
@@ -5414,6 +5562,8 @@ def _insert_receipt_notification_outbox_cur(
     ).fetchone()
     if not row:
         raise RuntimeError("Receipt notification outbox row was not persisted")
+    if source_bot_id is not None and row["source_bot_id"] not in (None, source_bot_id):
+        raise PermissionError("Receipt photo belongs to a different bot")
     return dict(row)
 
 
@@ -5429,6 +5579,8 @@ def submit_payment_receipt(
     recipient_thread_id=None,
     sender_name: str = "",
     sender_username: str = "",
+    source_bot_id: int | None = None,
+    photo_fingerprint: bytes | None = None,
 ) -> dict:
     """Persist a submitted receipt and its admin notification in one SQLite transaction.
 
@@ -5449,6 +5601,8 @@ def submit_payment_receipt(
         raise ValueError("Representative receipt requires a representative ID")
     if not photo_id:
         raise ValueError("A Telegram receipt photo file_id is required")
+    if source_bot_id is not None and (type(source_bot_id) is not int or source_bot_id <= 0):
+        raise ValueError("Receipt source bot must be a positive Telegram ID")
 
     with get_db() as conn:
         cur = conn.cursor()
@@ -5514,14 +5668,20 @@ def submit_payment_receipt(
         if not stored or stored["status"] != "pending" or not stored["receipt_photo_id"]:
             raise RuntimeError("Submitted receipt could not be verified after persistence")
 
-        _insert_receipt_notification_outbox_cur(
+        route = _insert_receipt_notification_outbox_cur(
             cur,
             receipt_id=receipt_id,
             recipient_chat_id=recipient_chat_id,
             recipient_thread_id=recipient_thread_id,
             sender_name=sender_name,
             sender_username=sender_username,
+            source_bot_id=source_bot_id,
         )
+        if photo_fingerprint is not None and source_bot_id is not None and route["source_bot_id"] == source_bot_id:
+            from receipt_file_evidence import remember
+            # Legacy deposits and settlements both display the global bank card.
+            remember(cur, receipt_id=receipt_id, bot_id=source_bot_id,
+                     merchant_key="root", fingerprint=photo_fingerprint)
         return dict(stored)
 
 
@@ -5534,14 +5694,19 @@ def get_receipt_notification_outbox(receipt_id: int) -> dict | None:
         return dict(row) if row else None
 
 
-def claim_next_receipt_notification(now: float | None = None, lease_seconds: int = 120) -> dict | None:
+def claim_next_receipt_notification(
+    now: float | None = None, lease_seconds: int = 120, *, bot_id: int,
+) -> dict | None:
     """Claim one due notification under an immediate transaction and a finite lease."""
-    now = time.time() if now is None else float(now)
     lease_seconds = max(30, int(lease_seconds))
     token = uuid.uuid4().hex
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
+        now = time.time() if now is None else float(now)
+        receipt_columns = {row[1] for row in cur.execute("PRAGMA table_info(payment_receipts)")}
+        # Order receipts already carry the submitting bot from migration 010.
+        source = "COALESCE(r.bot_id,n.source_bot_id)" if "bot_id" in receipt_columns else "n.source_bot_id"
         # Do not send stale review notifications after a receipt was already settled.
         cur.execute("""
             UPDATE receipt_notification_outbox
@@ -5554,15 +5719,15 @@ def claim_next_receipt_notification(now: float | None = None, lease_seconds: int
                     AND r.status != 'pending'
               )
         """)
-        row = cur.execute("""
-            SELECT id
-            FROM receipt_notification_outbox
-            WHERE status = 'pending'
-              AND next_attempt_at <= ?
-              AND (lease_until IS NULL OR lease_until <= ?)
-            ORDER BY next_attempt_at ASC, id ASC
+        row = cur.execute(f"""
+            SELECT n.id
+            FROM receipt_notification_outbox n JOIN payment_receipts r ON r.id = n.receipt_id
+            WHERE n.status = 'pending' AND r.status = 'pending' AND {source} = ?
+              AND n.next_attempt_at <= ?
+              AND (n.lease_until IS NULL OR n.lease_until <= ?)
+            ORDER BY n.next_attempt_at ASC, n.id ASC
             LIMIT 1
-        """, (now, now)).fetchone()
+        """, (bot_id, now, now)).fetchone()
         if not row:
             return None
         notification_id = int(row["id"])
@@ -5575,16 +5740,20 @@ def claim_next_receipt_notification(now: float | None = None, lease_seconds: int
         """, (token, now + lease_seconds, notification_id, now))
         if cur.rowcount != 1:
             return None
-        item = cur.execute("""
+        item = cur.execute(f"""
             SELECT
                 n.id AS notification_id,
                 n.receipt_id,
                 n.recipient_chat_id,
                 n.recipient_thread_id,
+                n.finance_chat_id,
+                n.finance_thread_id,
                 n.sender_name,
                 n.sender_username,
                 n.attempts,
                 n.lease_token,
+                n.delivery_method,
+                {source} AS source_bot_id,
                 r.tracking_code,
                 r.user_id,
                 r.role,
@@ -5617,8 +5786,34 @@ def mark_receipt_notification_sent(
         return cur.rowcount == 1
 
 
+def checkpoint_receipt_notification_dm(notification_id: int, lease_token: str, method: str) -> bool:
+    """Persist the DM outcome while keeping the finance delivery pending."""
+    with get_db() as conn:
+        result = conn.execute("""
+            UPDATE receipt_notification_outbox
+            SET delivery_method = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'pending' AND lease_token = ?
+        """, (method, notification_id, lease_token))
+        return result.rowcount == 1
+
+
+def bind_receipt_notification_finance_route(
+    notification_id: int, lease_token: str, chat_id: int, thread_id: int,
+) -> bool:
+    """Pin the first finance destination under the active receipt claim."""
+    with get_db() as conn:
+        result = conn.execute("""
+            UPDATE receipt_notification_outbox
+            SET finance_chat_id = ?, finance_thread_id = ?
+            WHERE id = ? AND status = 'pending' AND lease_token = ?
+              AND finance_chat_id IS NULL AND finance_thread_id IS NULL
+        """, (chat_id, thread_id, notification_id, lease_token))
+        return result.rowcount == 1
+
+
 def retry_receipt_notification(
-    notification_id: int, lease_token: str, error: str, now: float | None = None
+    notification_id: int, lease_token: str, error: str, now: float | None = None,
+    *, retry_after: float | None = None,
 ) -> bool:
     """Release a failed claim and persist capped exponential retry backoff."""
     now = time.time() if now is None else float(now)
@@ -5632,6 +5827,10 @@ def retry_receipt_notification(
             return False
         attempts = max(1, int(row["attempts"] or 1))
         delay = min(60 * (2 ** min(attempts - 1, 6)), 3600)
+        if retry_after is not None:
+            if isinstance(retry_after, bool) or not math.isfinite(retry_after) or retry_after < 0:
+                raise ValueError("retry_after must be finite and non-negative")
+            delay = max(delay, math.ceil(retry_after))
         cur.execute("""
             UPDATE receipt_notification_outbox
             SET next_attempt_at = ?, last_error = ?,
@@ -5700,32 +5899,80 @@ def _approve_order_linked_receipt(receipt, admin_tg_id, admin_name, *, nonce, no
         ).fetchone()
         if updated is None:
             raise RuntimeError("approved receipt disappeared after payment-service delegation")
-        cur = conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        _insert_audit(
-            cur, receipt.get("rep_id"), receipt.get("tracking_code"), "",
-            "payment_receipt_order_reviewed", int(admin_tg_id),
-            admin_name or "Admin",
-            {
-                "receipt_id": int(receipt["id"]),
-                "order_id": str(receipt.get("order_id") or ""),
-                "amount_toman": int(receipt.get("amount_toman") or 0),
-                "payment_status": str(result.get("status") or "unknown"),
-                "wallet_credit": int(result.get("wallet_credit") or 0),
-                "panel_job": bool(result.get("panel_job")),
-            },
-            str(result.get("status") or "unknown"),
-        )
-        latest = cur.execute(
-            "SELECT * FROM payment_receipts WHERE id=?",
-            (int(receipt["id"]),),
-        ).fetchone()
+        latest = conn.execute("SELECT * FROM payment_receipts WHERE id=?", (receipt["id"],)).fetchone()
         response = dict(latest)
         response.update({
             "status": str(result.get("status") or "unknown"),
             "payment_result": dict(result),
         })
         return response
+
+
+def _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, *, action, reason=None):
+    """Apply a legacy decision inside the caller's locked review transaction."""
+    cur = conn.cursor()
+    if receipt.get("order_id"):
+        raise ValueError("An order receipt cannot use the legacy decision writer")
+    if receipt["status"] != "pending":
+        return receipt
+    if action == "reject":
+        cur.execute(
+            "UPDATE payment_receipts SET status='rejected',rejection_reason=?,reviewed_by=?,"
+            "reviewed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'",
+            (reason, admin_tg_id, receipt["id"]),
+        )
+        _insert_audit(
+            cur, receipt.get("rep_id"), receipt["tracking_code"], "", "payment_receipt_rejected",
+            admin_tg_id, admin_name, {"receipt_id": receipt["id"], "reason": reason}, "rejected",
+        )
+        return dict(_receipt_row(cur, receipt["id"]))
+    if action != "approve":
+        raise ValueError("Unsupported legacy receipt decision")
+    amount = int(receipt["amount_toman"])
+    if amount <= 0:
+        raise ValueError("Receipt has an invalid amount")
+    receipt_columns = {
+        column[1] for column in cur.execute("PRAGMA table_info(payment_receipts)")
+    }
+    invoice_guard = " AND order_id IS NULL" if "order_id" in receipt_columns else ""
+    changed = cur.execute(
+        "UPDATE payment_receipts "
+        "SET status='approved',reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP "
+        "WHERE id=? AND status='pending'" + invoice_guard,
+        (int(admin_tg_id), int(receipt["id"])),
+    )
+    if changed.rowcount != 1:
+        latest = _receipt_row(cur, receipt["id"])
+        return dict(latest) if latest else receipt
+    if receipt["role"] == "rep":
+        if receipt.get("rep_id") is None:
+            raise ValueError("Representative receipt has no representative account")
+        _record_rep_ledger_entry(
+            cur, receipt["rep_id"], "", "", "", "credit", amount,
+            f"تسویه فیش کارت‌به‌کارت {receipt['tracking_code']}",
+            int(admin_tg_id), admin_name,
+        )
+    elif receipt["role"] == "end_user":
+        _credit_user_wallet(
+            cur, receipt["user_id"], amount,
+            f"شارژ کیف پول با فیش {receipt['tracking_code']}",
+            int(admin_tg_id), admin_name,
+        )
+    else:
+        raise ValueError("Receipt role is invalid")
+    _insert_audit(
+        cur, receipt.get("rep_id"), receipt.get("tracking_code"), "",
+        "payment_receipt_approved", int(admin_tg_id), admin_name or "Admin",
+        {
+            "receipt_id": int(receipt["id"]),
+            "tracking_code": str(receipt["tracking_code"]),
+            "amount_toman": amount,
+            "role": str(receipt["role"]),
+        },
+        "approved",
+    )
+    updated = _receipt_row(cur, receipt["id"])
+    return dict(updated)
 
 
 def approve_payment_receipt(
@@ -5755,53 +6002,7 @@ def approve_payment_receipt(
         if receipt.get("order_id"):
             conn.rollback()
         else:
-            if receipt["status"] != "pending":
-                return receipt
-            amount = int(receipt["amount_toman"])
-            if amount <= 0:
-                raise ValueError("Receipt has an invalid amount")
-            receipt_columns = {
-                column[1] for column in cur.execute("PRAGMA table_info(payment_receipts)")
-            }
-            invoice_guard = " AND order_id IS NULL" if "order_id" in receipt_columns else ""
-            changed = cur.execute(
-                "UPDATE payment_receipts "
-                "SET status='approved',reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP "
-                "WHERE id=? AND status='pending'" + invoice_guard,
-                (int(admin_tg_id), int(receipt["id"])),
-            )
-            if changed.rowcount != 1:
-                latest = _receipt_row(cur, receipt["id"])
-                return dict(latest) if latest else receipt
-            if receipt["role"] == "rep":
-                if receipt.get("rep_id") is None:
-                    raise ValueError("Representative receipt has no representative account")
-                _record_rep_ledger_entry(
-                    cur, receipt["rep_id"], "", "", "", "credit", amount,
-                    f"تسویه فیش کارت‌به‌کارت {receipt['tracking_code']}",
-                    int(admin_tg_id), admin_name,
-                )
-            elif receipt["role"] == "end_user":
-                _credit_user_wallet(
-                    cur, receipt["user_id"], amount,
-                    f"شارژ کیف پول با فیش {receipt['tracking_code']}",
-                    int(admin_tg_id), admin_name,
-                )
-            else:
-                raise ValueError("Receipt role is invalid")
-            _insert_audit(
-                cur, receipt.get("rep_id"), receipt.get("tracking_code"), "",
-                "payment_receipt_approved", int(admin_tg_id), admin_name or "Admin",
-                {
-                    "receipt_id": int(receipt["id"]),
-                    "tracking_code": str(receipt["tracking_code"]),
-                    "amount_toman": amount,
-                    "role": str(receipt["role"]),
-                },
-                "approved",
-            )
-            updated = _receipt_row(cur, receipt["id"])
-            return dict(updated)
+            return _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, action="approve")
 
     # The receipt was linked while this call waited for the SQLite write lock.
     with get_db() as conn:
@@ -5853,26 +6054,27 @@ def cancel_payment_receipt(receipt_id_or_code, user_id: int) -> dict:
         return dict(latest) if latest else receipt
 
 
-def reject_payment_receipt(receipt_id_or_code, admin_tg_id: int, reason: str = "عدم تطابق با گردش حساب") -> dict:
+def reject_payment_receipt(receipt_id_or_code, admin_tg_id: int, reason: str = "عدم تطابق با گردش حساب", *, nonce=None, now=None) -> dict:
     """Reject a pending receipt once; repeated callbacks are read-only."""
+    receipt = get_payment_receipt(receipt_id_or_code)
+    if receipt is not None and receipt.get("order_id"):
+        if not nonce:
+            raise ValueError("Order receipt rejection requires a payment-service nonce")
+        import payment_service
+        with get_db() as conn:
+            payment_service.reject_order_receipt(
+                conn, receipt_id=receipt["id"], reviewer_tg_id=admin_tg_id,
+                bot_id=receipt["bot_id"], nonce=nonce, now=int(time.time()) if now is None else now,
+            )
+            return dict(conn.execute("SELECT * FROM payment_receipts WHERE id=?", (receipt["id"],)).fetchone())
     with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        if isinstance(receipt_id_or_code, int) or str(receipt_id_or_code).isdigit():
-            row = cur.execute("SELECT * FROM payment_receipts WHERE id = ?", (int(receipt_id_or_code),)).fetchone()
-        else:
-            row = cur.execute("SELECT * FROM payment_receipts WHERE tracking_code = ?", (str(receipt_id_or_code),)).fetchone()
-        if not row:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _receipt_row(conn.cursor(), receipt_id_or_code)
+        if row is None:
             raise ValueError("Receipt not found")
-        if row["status"] != "pending":
-            return dict(row)
-        cur.execute("""
-            UPDATE payment_receipts
-            SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND status = 'pending'
-        """, (reason, admin_tg_id, row["id"]))
-        latest = cur.execute("SELECT * FROM payment_receipts WHERE id = ?", (row["id"],)).fetchone()
-        return dict(latest) if latest else dict(row)
+        return _review_legacy_receipt(conn, dict(row), admin_tg_id, "Receipt reviewer",
+                                      action="reject", reason=reason)
+
 def get_rep_credit_limit(rep_id: int) -> int:
     with get_db() as conn:
         cur = conn.cursor()
@@ -5880,14 +6082,24 @@ def get_rep_credit_limit(rep_id: int) -> int:
         return row["credit_limit_toman"] if row and row["credit_limit_toman"] is not None else 5000000
 
 def update_rep_credit_limit(rep_id: int, credit_limit: int):
+    if type(credit_limit) is not int:
+        raise ValueError("Credit limit must be an integer")
     credit_limit = int(credit_limit)
     if credit_limit < 0:
         raise ValueError("Credit limit cannot be negative; use 0 for unlimited")
     with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("UPDATE representatives SET credit_limit_toman = ? WHERE id = ?", (credit_limit, rep_id))
-        if cur.rowcount != 1:
+        conn.execute("BEGIN IMMEDIATE")
+        if _table_present(conn,"rep_edges"):
+            import rep_tree_service
+            edges = conn.execute("SELECT id,billing_mode FROM rep_edges WHERE child_rep_id=? AND active=1",(rep_id,)).fetchall()
+            if len(edges)!=1:
+                raise ValueError("Representative requires one active financial edge")
+            rep_tree_service._check_credit_limit(conn,int(edges[0][0]),str(edges[0][1]),credit_limit)
+            conn.execute("UPDATE rep_edges SET credit_limit_toman=? WHERE id=?",(credit_limit,edges[0][0]))
+        changed = conn.execute("UPDATE representatives SET credit_limit_toman=? WHERE id=?",(credit_limit,rep_id))
+        if changed.rowcount != 1:
             raise ValueError("Representative not found")
+
 def check_rep_credit_limit(rep_id: int, pending_charge: int) -> tuple[bool, int, int]:
     with get_db() as conn:
         cur = conn.cursor()
@@ -5907,6 +6119,7 @@ def check_rep_credit_limit(rep_id: int, pending_charge: int) -> tuple[bool, int,
 
 def ensure_bot_user(user_id: int, username: str = "", full_name: str = "", role: str = "end_user", rep_id: int = None) -> dict:
     with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
         cur.execute("""
         INSERT INTO bot_users (telegram_id, role, rep_id, username, full_name, is_blocked)
@@ -5915,15 +6128,28 @@ def ensure_bot_user(user_id: int, username: str = "", full_name: str = "", role:
             username = CASE WHEN excluded.username != '' THEN excluded.username ELSE bot_users.username END,
             full_name = CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE bot_users.full_name END
         """, (user_id, role, rep_id, username or "", full_name or ""))
+        cur.execute("INSERT INTO user_wallets(user_id,balance_toman) VALUES(?,0) "
+                    "ON CONFLICT(user_id) DO NOTHING", (int(user_id),))
         conn.commit()
         row = cur.execute("SELECT * FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
         return dict(row) if row else {}
 
-def is_user_blocked(user_id: int) -> bool:
+def is_retired_user(user_id: int) -> bool:
+    from telegram_identity import retired
+
     with get_db() as conn:
-        cur = conn.cursor()
-        row = cur.execute("SELECT is_blocked FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
+        return retired(conn, user_id)
+
+
+def is_user_blocked(user_id: int) -> bool:
+    from telegram_identity import retired
+
+    with get_db() as conn:
+        if retired(conn, user_id):
+            return True
+        row = conn.execute("SELECT is_blocked FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
         return bool(row["is_blocked"]) if row else False
+
 
 def toggle_user_block(user_id: int) -> int:
     with get_db() as conn:
@@ -6053,39 +6279,6 @@ def unlink_account_owner(account_code_or_email: str, user_tg_id: int | None = No
             params.append(int(user_tg_id))
         cur.execute(sql, tuple(params))
         return cur.rowcount > 0
-def change_user_tg_id(old_tg_id: int, new_tg_id: int) -> bool:
-    old_tg_id, new_tg_id = int(old_tg_id), int(new_tg_id)
-    if old_tg_id <= 0 or new_tg_id <= 0:
-        raise ValueError("Telegram IDs must be positive")
-    if old_tg_id == new_tg_id:
-        return True
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        existing = cur.execute(
-            "SELECT 1 FROM bot_users WHERE telegram_id = ?", (new_tg_id,)
-        ).fetchone()
-        wallet_exists = cur.execute(
-            "SELECT 1 FROM user_wallets WHERE user_id = ?", (new_tg_id,)
-        ).fetchone()
-        settings_exists = cur.execute(
-            "SELECT 1 FROM user_settings WHERE user_id = ?", (new_tg_id,)
-        ).fetchone()
-        owned_exists = cur.execute(
-            "SELECT 1 FROM accounts WHERE owner_tg_id = ? LIMIT 1", (new_tg_id,)
-        ).fetchone()
-        if existing or wallet_exists or settings_exists or owned_exists:
-            raise ValueError("The new Telegram ID is already present in the system")
-        changed = cur.execute("SELECT 1 FROM bot_users WHERE telegram_id = ?", (old_tg_id,)).fetchone()
-        if not changed:
-            raise ValueError("Original Telegram user was not found")
-        cur.execute("UPDATE bot_users SET telegram_id = ? WHERE telegram_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE accounts SET owner_tg_id = ? WHERE owner_tg_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE user_wallets SET user_id = ? WHERE user_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE user_settings SET user_id = ? WHERE user_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE financial_ledger SET user_id = ? WHERE user_id = ?", (new_tg_id, old_tg_id))
-        cur.execute("UPDATE payment_receipts SET user_id = ? WHERE user_id = ?", (new_tg_id, old_tg_id))
-        return True
 def delete_bot_user(tg_id: int) -> bool:
     """Remove portal profile and links while retaining financial history and wallet records."""
     with get_db() as conn:
@@ -6179,19 +6372,16 @@ def set_rep_active_status(
 
 
 def delete_rep(rep_id: int) -> bool:
-    """Archive a representative instead of destroying financial/audit references."""
+    """Trusted legacy archive entry point; preserve all financial references."""
+    import rep_tree_service
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        cur.execute(
-            "UPDATE representatives SET is_active = 0 WHERE id = ?",
-            (rep_id,)
-        )
-        changed = cur.rowcount == 1
-        if changed:
-            # Kill-switch: an archived representative must not keep an active bot.
+        result = rep_tree_service.archive_record(conn,int(rep_id),int(ADMIN_TELEGRAM_ID or 0),int(time.time()))
+        if result is not None:
             _disable_rep_bots(cur, int(rep_id))
-        return changed
+        return result is not None
+
 def update_rep_full(rep_id: int, name: str, rep_code: str, telegram_id: int, group_id: int, topic_id: int, scope_filter: str):
     with get_db() as conn:
         cur = conn.cursor()

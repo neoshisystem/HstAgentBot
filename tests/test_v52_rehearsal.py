@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import sqlite3
+
+import pytest
 import sys
 from pathlib import Path
 
@@ -41,6 +44,7 @@ def test_rehearsal_never_mutates_source(tmp_path, monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "database", database)
     config = sys.modules["config"]
     monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", 9090, raising=False)
+    monkeypatch.setattr(config, "BACKUP_DIR", str(tmp_path / "configured-backups"), raising=False)
     now = 1794500000
 
     with helpers.make_db(
@@ -86,6 +90,12 @@ def test_rehearsal_never_mutates_source(tmp_path, monkeypatch, capsys):
                 "'delivery_unknown',2,0,NULL,NULL,'send_timeout_effect_unknown',NULL)"
             )
 
+        import backup
+
+        def unexpected_destination_lookup():
+            raise AssertionError("a rehearsal must not resolve an upload destination")
+
+        monkeypatch.setattr(backup, "resolve_backup_destination", unexpected_destination_lookup)
         source_sha_before = __import__("hashlib").sha256(
             Path(source_path).read_bytes()
         ).hexdigest()
@@ -106,6 +116,14 @@ def test_rehearsal_never_mutates_source(tmp_path, monkeypatch, capsys):
         assert report["pre_migration_snapshot"]["accounts"]["count"] == 1
         assert report["post_migration_snapshot"]["accounts"]["ownership_digest"]
         assert report["backup_encrypted"] is True
+        assert report["secret_migration"]["accounts"] == 1
+        from secret_migration import read_account_sub_id
+        restored, = output_dir.glob("restored/*/agent_bot.db")
+        assert read_account_sub_id(303, restored) == "W20_REHEARSAL_SECRET_MUST_NOT_PRINT"
+        with sqlite3.connect(restored) as conn:
+            assert conn.execute("SELECT sub_id FROM accounts WHERE id=303").fetchone()[0] is None
+        with sqlite3.connect(source_path) as conn:
+            assert conn.execute("SELECT sub_id FROM accounts WHERE id=303").fetchone()[0]
         assert report["copied_sqlite_integrity"] == "ok"
         assert report["restored_sqlite_integrity"] == "ok"
         assert report["copied_foreign_key_violations"] == 0
@@ -120,3 +138,37 @@ def test_rehearsal_never_mutates_source(tmp_path, monkeypatch, capsys):
         assert "W20_LOCK_OWNER_TOKEN" not in printed
         assert sentinel != database.DB_PATH
     assert network_attempts == []
+
+
+def test_legacy_rehearsal_restores_bindings_and_rejects_owner_or_lock_changes(tmp_path, monkeypatch):
+    import shutil
+    from contextlib import closing
+    root = Path(__file__).resolve().parents[1]
+    database, _ = _helpers().load_database_module(root, monkeypatch, tmp_path)
+    monkeypatch.setattr(sys.modules["config"], "BACKUP_DIR", str(tmp_path / "configured-backups"), raising=False)
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", base64.urlsafe_b64encode(bytes(range(32))).decode())
+    with _helpers().make_db(database, monkeypatch, tmp_path) as source:
+        with database.get_db() as conn:
+            conn.execute("INSERT INTO accounts(id,account_code,email,owner_tg_id) "
+                         "VALUES(1,'old','old@example.invalid',101)")
+            conn.execute("INSERT INTO reserved_packages(account_code,email,plan_code,plan_name,gb,days,"
+                         "charge_amount,actor_id) VALUES('old','old@example.invalid','legacy','Legacy',5,30,5,101)")
+            conn.execute("INSERT INTO operation_locks(lock_key,token,expires_at) VALUES('account:1','fixture',500)")
+        rehearsal = _load_rehearsal(root, monkeypatch)
+        output = tmp_path / "valid"
+        report = rehearsal.rehearse_migration_restore(source, output, root / "migrations")
+        panel = report["panel_binding"]["panel_id"]
+        restored_file, = output.glob("restored/*/agent_bot.db")
+        for path in (output / "working" / "database-copy.sqlite3", restored_file):
+            with closing(sqlite3.connect(path)) as conn:
+                assert conn.execute("SELECT id,owner_tg_id,panel_id FROM accounts").fetchone() == (1, 101, panel)
+                assert conn.execute("SELECT account_id,panel_id FROM reserved_packages").fetchone() == (1, panel)
+                assert conn.execute("SELECT lock_key FROM operation_locks").fetchone() == ("account:1",)
+        bad_bundle = tmp_path / "migrations"
+        shutil.copytree(root / "migrations", bad_bundle)
+        (bad_bundle / "019_fixture.sql").write_text(
+            "UPDATE accounts SET owner_tg_id=202 WHERE id=1; DELETE FROM operation_locks;"
+        )
+        with pytest.raises(RuntimeError, match=r"accounts.owner_identity_digest.*operation_locks.legacy_lock_digest"):
+            rehearsal.rehearse_migration_restore(source, tmp_path / "invalid", bad_bundle)
+        assert not (tmp_path / "invalid" / "archives").exists()

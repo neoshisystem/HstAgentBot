@@ -239,7 +239,10 @@ def _test_marker(spec_json: str) -> bool | None:
         return None
     if not isinstance(payload, dict):
         return None
-    marker = payload.get("is_test", payload.get("test"))
+    spec = payload.get("spec", payload)
+    if not isinstance(spec, dict):
+        return None
+    marker = spec.get("is_test", spec.get("test"))
     if isinstance(marker, bool):
         return marker
     if isinstance(marker, int) and marker in (0, 1):
@@ -247,7 +250,7 @@ def _test_marker(spec_json: str) -> bool | None:
     return None
 
 
-def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int) -> bool:
+def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int, *, exclude_order_id=None, exclude_legacy_ref=None) -> bool:
     """Return True only when no completed non-test order or legacy debit exists.
 
     All merchants are considered. Malformed or unclassifiable completed-order
@@ -257,26 +260,66 @@ def is_first_purchase(conn: sqlite3.Connection, actor_tg_id: int) -> bool:
     if not isinstance(conn, sqlite3.Connection):
         raise TypeError("conn must be a sqlite3.Connection")
     actor_tg_id = _positive_id(actor_tg_id, "actor_tg_id")
+    from telegram_identity import family, placeholders
+
+    users = family(conn, actor_tg_id)
+    marks = placeholders(users)
     try:
+        legacy_filter=""
+        legacy_params=[]
+        has_test_flag = "is_test" in {r[1] for r in conn.execute("PRAGMA table_info(accounts)")}
+        if has_test_flag:
+            legacy_filter += (" AND NOT EXISTS (SELECT 1 FROM accounts a WHERE "
+                              "a.account_code=financial_ledger.account_code AND a.email=financial_ledger.email AND a.is_test=1)")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='referral_legacy_debits'").fetchone():
+            legacy_filter += (" AND NOT EXISTS (SELECT 1 FROM referral_legacy_debits d "
+                              "JOIN user_action_intents i ON i.intent_id=d.intent_id "
+                              "WHERE d.ledger_id=financial_ledger.id AND i.status='refunded')")
+            if has_test_flag:
+                legacy_filter += (" AND NOT EXISTS (SELECT 1 FROM referral_legacy_debits d "
+                                  "JOIN user_action_intents i ON i.intent_id=d.intent_id "
+                                  "JOIN accounts a ON a.account_code=i.account_code AND a.email=i.account_email "
+                                  "WHERE d.ledger_id=financial_ledger.id AND a.is_test=1)")
+            if exclude_legacy_ref is not None:
+                legacy_filter += " AND id NOT IN (SELECT ledger_id FROM referral_legacy_debits WHERE intent_id=?)"
+                legacy_params=[str(exclude_legacy_ref)]
         legacy = conn.execute(
             "SELECT 1 FROM financial_ledger "
             "WHERE amount>0 AND transaction_type='debit' "
-            "AND (user_id=? OR actor_id=? OR rep_id IN "
-            "(SELECT id FROM representatives WHERE telegram_id=?)) LIMIT 1",
-            (actor_tg_id, actor_tg_id, actor_tg_id),
+            "AND ledger_scope='legacy' AND (COALESCE(account_code,'')<>'' OR COALESCE(plan_code,'')<>'') "
+            f"AND (user_id IN ({marks}) OR rep_id IN "
+            f"(SELECT id FROM representatives WHERE telegram_id IN ({marks})))"+legacy_filter+" LIMIT 1",
+            (*users, *users, *legacy_params),
         ).fetchone()
         if legacy is not None:
             return False
 
         orders = conn.execute(
-            "SELECT o.purpose,o.amount_toman,q.spec_json,q.account_id "
+            "SELECT o.purpose,o.amount_toman,q.spec_json,q.account_id,o.actor_tg_id,o.order_id,o.status "
             "FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
-            "WHERE o.actor_tg_id=? AND o.status='completed' AND o.amount_toman>0 "
+            "WHERE o.status IN ('completed','closed_refunded') AND o.amount_toman>0 "
+            "AND (? IS NULL OR o.order_id<>?) "
+            "AND (CASE WHEN json_valid(q.spec_json) THEN COALESCE("
+            "json_extract(q.spec_json,'$.spec.payer_tg_id'),json_extract(q.spec_json,'$.payer_tg_id'),o.actor_tg_id) "
+            f"ELSE o.actor_tg_id END) IN ({marks}) "
             "ORDER BY o.created_at,o.order_id",
-            (actor_tg_id,),
-        ).fetchall()
+            (exclude_order_id, exclude_order_id, *users),
+        )
         for order in orders:
             if str(order["purpose"]) not in _PURCHASE_PURPOSES:
+                continue
+            if order["status"] == "closed_refunded" and conn.execute(
+                    "SELECT 1 FROM panel_operations WHERE order_id=? AND state='definite_failure' LIMIT 1",
+                    (order["order_id"],)).fetchone():
+                continue
+            try:
+                payload = json.loads(order["spec_json"])
+                payer = payload.get("spec", {}).get("payer_tg_id", payload.get("payer_tg_id", order["actor_tg_id"]))
+            except (ValueError, TypeError, AttributeError):
+                if int(order["actor_tg_id"]) in users:
+                    return False
+                continue
+            if payer not in users:
                 continue
             marker = _test_marker(order["spec_json"])
             if marker is True:
@@ -390,7 +433,7 @@ def parse_int(value: Any, label: str, *, minimum: int = 0, maximum: int | None =
 
 def parse_percent_bps(value: Any, label: str) -> int:
     """Convert an operator-typed percentage (``2.5``) into basis points (``250``)."""
-    text = str(value if value is not None else "").strip()
+    text = str(value if value is not None else "").strip().replace("٫", ".").replace(",", ".")
     if not text:
         raise TierServiceError(f"{label} نمی‌تواند خالی باشد.")
     try:
@@ -667,6 +710,8 @@ def clear_tier_plan_price(
     """Remove one fixed tier price, returning the plan to the discount ladder."""
     actor, code = _require_tier(conn, actor_type, tier_code)
     plan = str(plan_code or "").strip()
+    if conn.execute("SELECT 1 FROM pricing_plans WHERE plan_code=?", (plan,)).fetchone() is None:
+        raise TierServiceError("تعرفهٔ موردنظر یافت نشد.")
     cursor = conn.execute(
         "DELETE FROM tier_plan_prices WHERE tier_key=? AND role_scope=? AND plan_code=?",
         (code, actor, plan),

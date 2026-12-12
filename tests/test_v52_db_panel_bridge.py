@@ -29,6 +29,7 @@ class _FakeAdapter:
 
 
 def test_database_no_panel_url_or_network_in_tx(tmp_path, monkeypatch):
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", __import__("base64").urlsafe_b64encode(b"s" * 32).decode())
     root = Path(__file__).resolve().parents[1]
     helpers = _load(Path(__file__).with_name("v52_helpers.py"), "_w18_db_helpers", monkeypatch)
     helpers.guard_network(monkeypatch)
@@ -92,6 +93,10 @@ def test_database_no_panel_url_or_network_in_tx(tmp_path, monkeypatch):
         monkeypatch.setattr(database, "_get_panel_adapter", lambda panel_id: adapters[int(panel_id)])
 
         result = database.sync_all_active_reps_detailed()
+        with database.get_db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM accounts WHERE sub_id IS NOT NULL").fetchone()[0] == 0
+        assert database.read_account_sub_id(301) == "panel-one-sub"
+        assert database.read_account_sub_id(302) == "panel-two-sub"
         assert result["status"] == "success"
         assert result["count"] == 2
         assert adapters[1].calls == adapters[2].calls == 1
@@ -103,7 +108,7 @@ def test_database_no_panel_url_or_network_in_tx(tmp_path, monkeypatch):
             ).fetchall()
             assert [(int(row["id"]), int(row["panel_id"])) for row in rows] == [(301, 1), (302, 2)]
             assert [float(row["total_gb"]) for row in rows] == [5.0, 20.0]
-            assert [row["sub_id"] for row in rows] == ["panel-one-sub", "panel-two-sub"]
+            assert all(row["sub_id"] is None for row in rows)
             assert conn.execute(
                 "SELECT rep_id FROM accounts WHERE id=301"
             ).fetchone()[0] == 202
@@ -121,10 +126,94 @@ def test_database_no_panel_url_or_network_in_tx(tmp_path, monkeypatch):
                 "WHERE email='shared@example.invalid' ORDER BY panel_id"
             ).fetchall()
             assert [(int(row["panel_id"]), float(row["total_gb"]), row["sub_id"]) for row in rows] == [
-                (1, 5.0, "panel-one-sub"), (2, 20.0, "panel-two-sub")
+                (1, 5.0, None), (2, 20.0, None)
             ]
+            conn.execute("UPDATE representatives SET scope_filter='unmatched-prefix' WHERE id=202")
+            conn.execute("UPDATE accounts SET seller_key='rep:202' WHERE id=301")
+
+        assert database.sync_all_active_reps_detailed()["count"] == 2
+        with real_get_db() as conn:
+            ownership = conn.execute(
+                "SELECT rep_id,seller_key,owner_tg_id FROM accounts WHERE id=301"
+            ).fetchone()
+            assert tuple(ownership) == (202, "rep:202", 7101)
 
         source = (root / "database.py").read_text(encoding="utf-8")
         assert "xui_manager.BASE_URL" not in source
         assert "xui_manager.get_session" not in source
         assert not Path(sentinel).exists()
+
+
+def test_panel_sync_waits_off_bot_event_loop(tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import closing
+    import sqlite3
+    from types import SimpleNamespace
+
+    import database
+    import pytest
+    import rep_bot
+
+    path = tmp_path / "inventory.sqlite3"
+    monkeypatch.setattr(database, "DB_PATH", path)
+    database.init_db()
+    with database.get_db() as conn:
+        apply_migrations(conn, Path(database.__file__).with_name("migrations"), now=1_800_000_000)
+        conn.execute("INSERT INTO panels(id,panel_code,name,panel_type) VALUES(1,'TEST','Test','3x-ui')")
+    monkeypatch.setattr(rep_bot, "_is_private_super_admin", lambda _: True)
+
+    real_get_db = database.get_db
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        adapter_started = asyncio.Event()
+        writer_waiting = asyncio.Event()
+        release_adapter = asyncio.Event()
+        replies = []
+
+        class Adapter:
+            async def list_clients(self):
+                loop.call_soon_threadsafe(adapter_started.set)
+                released = asyncio.run_coroutine_threadsafe(release_adapter.wait(), loop)
+                assert await asyncio.wait_for(asyncio.wrap_future(released), timeout=5)
+                return []
+
+        @contextmanager
+        def traced_get_db():
+            with real_get_db() as conn:
+                def trace(statement):
+                    if statement == "BEGIN IMMEDIATE":
+                        loop.call_soon_threadsafe(writer_waiting.set)
+                conn.set_trace_callback(trace)
+                yield conn
+
+        async def reply_text(text, **kwargs):
+            replies.append(text)
+
+        def reject_sync_entry():
+            raise AssertionError("synchronous entry reached database work on the event loop")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(database, "get_all_active_reps", reject_sync_entry)
+            with pytest.raises(RuntimeError, match="sync_all_active_reps_async"):
+                database.sync_all_active_reps_detailed()
+        monkeypatch.setattr(database, "_get_panel_adapter", lambda _: Adapter())
+        monkeypatch.setattr(database, "get_db", traced_get_db)
+
+        update = SimpleNamespace(effective_user=None, message=SimpleNamespace(reply_text=reply_text))
+        with closing(sqlite3.connect(path)) as locked:
+            locked.execute("BEGIN IMMEDIATE")
+            task = asyncio.create_task(rep_bot.sync_cmd(update, None))
+            try:
+                await asyncio.wait_for(adapter_started.wait(), timeout=5)
+                assert not task.done() and not replies
+                release_adapter.set()
+                await asyncio.wait_for(writer_waiting.wait(), timeout=5)
+                assert not task.done() and not replies
+            finally:
+                release_adapter.set()
+                locked.rollback()
+            await asyncio.wait_for(task, timeout=5)
+        assert len(replies) == 1 and "✅" in replies[0]
+
+    asyncio.run(exercise())

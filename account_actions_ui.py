@@ -210,10 +210,11 @@ def begin_traffic(
                 f"حساب: {aid}\nیکی از دو عملیات زیر را انتخاب کنید؛ هر گزینه در گام بعد پیش‌نمایش می‌شود.\n"
                 f"• {_action_label('reset_usage')} — {_action_description('reset_usage')}\n"
                 f"• {_action_label('set_quota_bytes')} — {_action_description('set_quota_bytes')}\n"
-                "حجم محدود با واحد GiB، MiB یا بایت دریافت می‌شود؛ نامحدود باید صریح انتخاب شود.",
+                "حجم محدود با واحد GiB، MiB، KiB یا بایت دریافت می‌شود؛ نامحدود باید صریح انتخاب شود.",
                 persona="admin", page_kind="form", parent_callback=parent_callback,
                 rows=[[button("بازنشانی مصرف", f"v52:traffic:{aid}:reset_usage")],
-                      [button("تنظیم سقف حجم", f"v52:traffic:{aid}:set_quota_bytes")]],
+                      [button("تنظیم سقف حجم", f"v52:traffic:{aid}:set_quota_bytes")],
+                      [button("حجم نامحدود", f"v52:traffic:{aid}:unlimited_quota")]],
             )
         if selected == "reset_usage":
             if value is not None or unlimited:
@@ -273,7 +274,8 @@ def begin_expiry(
                 "تاریخ و زمان محلی تهران به وقت جهانی تبدیل می‌شود؛ نامحدود گزینه‌ای صریح است.",
                 persona="admin", page_kind="form", parent_callback=parent_callback,
                 rows=[[button("تاریخ و زمان", f"v52:expiry:{aid}:set_expiry_utc")],
-                      [button("تعداد روز باقی‌مانده", f"v52:expiry:{aid}:set_remaining_days")]],
+                      [button("تعداد روز باقی‌مانده", f"v52:expiry:{aid}:set_remaining_days")],
+                      [button("زمان نامحدود", f"v52:expiry:{aid}:unlimited_time")]],
             )
         if selected == "set_remaining_days":
             if unlimited or isinstance(value, bool):

@@ -108,6 +108,20 @@ def _operation_result(conn: sqlite3.Connection, row: sqlite3.Row, *, replayed: b
         "replayed": replayed,
     }
 
+def account_operation_busy(conn, account_id, account_code, now):
+    """Check both lock formats under the caller's account-write transaction."""
+    key = f"account:{account_id}"
+    legacy = f"account-renewal:{str(account_code or '').strip().lower()}"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='operation_locks'").fetchone() and conn.execute(
+        "SELECT 1 FROM operation_locks WHERE lock_key IN (?,?) AND expires_at>?", (key, legacy, now),
+    ).fetchone():
+        return True
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone() is not None and conn.execute(
+        "SELECT 1 FROM panel_operations WHERE lock_key=? "
+        "AND state IN ('prepared','dispatching','needs_reconciliation')", (key,),
+    ).fetchone() is not None
+
+
 def prepare_operation(
     conn: sqlite3.Connection, *, confirmation_nonce: str, actor_tg_id: int,
     bot_id: int, order_id: str, account_id: int, kind: str,
@@ -186,11 +200,15 @@ def prepare_operation(
         snapshot["account_revision"] = int(account["revision"])
         snapshot_json = _canonical(snapshot)
         snapshot_hash = hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
-        if str(snapshot.get("time_mode", "dated")) == "on_hold":
+        addon = request_value.get("addon")
+        on_hold_volume = (kind == "vpn_addon" and isinstance(addon, Mapping)
+                          and type(addon.get("add_bytes")) is int and addon["add_bytes"] > 0
+                          and addon.get("add_days") == 0)
+        if str(snapshot.get("time_mode", "dated")) == "on_hold" and not on_hold_volume:
             raise OperationUnauthorized("on-hold account cannot be prepared for renewal")
 
         actor_row = conn.execute(
-            "SELECT role,rep_id,is_blocked FROM bot_users WHERE telegram_id=?", (actor_tg_id,)
+            "SELECT role,rep_id,tier,is_blocked FROM bot_users WHERE telegram_id=?", (actor_tg_id,)
         ).fetchone()
         if actor_row is None:
             raise OperationUnauthorized("active Telegram actor is not registered")
@@ -236,7 +254,7 @@ def prepare_operation(
         if not can_renew_existing(
             conn, panel_id=panel_id, actor_type=actor_type,
             rep_id=int(actor_row["rep_id"]) if actor_row["rep_id"] is not None else None,
-            is_root=bool(actor["root"]), on_hold=False,
+            actor_tier=actor_row["tier"], is_root=bool(actor["root"]), on_hold=False,
         ):
             raise OperationUnauthorized("panel lifecycle, audience or capability does not allow renewal")
 
@@ -265,12 +283,7 @@ def prepare_operation(
             return _operation_result(conn, linked_row, replayed=True)
 
         lock_key = f"account:{account_id}"
-        locked = conn.execute(
-            "SELECT operation_id,idempotency_key,state FROM panel_operations "
-            "WHERE lock_key=? AND state IN ('prepared','dispatching','needs_reconciliation') "
-            "ORDER BY created_at DESC LIMIT 1", (lock_key,)
-        ).fetchone()
-        if locked is not None:
+        if account_operation_busy(conn, account_id, account["account_code"], now):
             raise OperationBusy("account has an unresolved operation; reconciliation is required")
 
         operation_id, candidate_id = str(uuid.uuid4()), str(uuid.uuid4())
@@ -466,18 +479,24 @@ def finalize_success(
                     raise OperationConflict("account mapping target is missing or moved to another panel")
 
         order_id = str(row["order_id"] or "")
+        purchase = False
         if order_id:
             order = conn.execute(
-                "SELECT status FROM payment_orders WHERE order_id=?", (order_id,)
+                "SELECT status,purpose,payment_rail FROM payment_orders WHERE order_id=?", (order_id,)
             ).fetchone()
             if order is None:
                 raise OperationConflict("operation payment order is missing")
             order_state = str(order[0])
+            purchase = order["purpose"] == "vpn_buy"
             if order_state == "accepted":
                 hold_count = int(conn.execute(
                     "SELECT COUNT(*) FROM financial_holds WHERE order_id=? "
                     "AND state IN ('active','captured')", (order_id,)
                 ).fetchone()[0])
+                if order["payment_rail"] == "wallet" and not hold_count:
+                    raise OperationConflict("wallet success requires its financial reservations")
+                if order["payment_rail"] == "card_to_card" and hold_count:
+                    raise OperationConflict("card success conflicts with wallet reservations")
                 if hold_count:
                     from financial_service import capture_holds
                     capture_holds(conn, order_id=order_id, actor_id=int(row["actor_tg_id"]), now=now)
@@ -488,6 +507,8 @@ def finalize_success(
                     )
             elif order_state != "completed":
                 raise OperationConflict("payment order is not capturable")
+            from checkout_promotions import complete_promotions
+            complete_promotions(conn, order_id, now=now)
         _insert_operation_notice(
             conn, operation_id=operation_id, bot_id=int(row["bot_id"]),
             recipient_tg_id=int(row["actor_tg_id"]), outcome="succeeded",
@@ -501,9 +522,25 @@ def finalize_success(
         )
         if changed.rowcount != 1:
             raise OperationConflict("operation generation or lock ownership changed")
+        if purchase:
+            _allocate_purchase_capacity(conn, order_id, int(row["panel_id"]), int(row["account_id"]))
         replay_state = {"operation_id": operation_id, "state": "succeeded",
                         "replayed": False, "evidence": safe_evidence}
     return replay_state
+
+
+def _allocate_purchase_capacity(conn, order_id, panel_id, account_id):
+    from capacity_service import release_capacity
+
+    reservation = conn.execute(
+        "SELECT reservation_id,state,account_id FROM capacity_reservations WHERE order_id=? AND panel_id=?",
+        (order_id, panel_id),
+    ).fetchone()
+    if reservation is not None and reservation["state"] == "allocated" and reservation["account_id"] == account_id:
+        return
+    if (reservation is None or reservation["account_id"] not in (None, account_id)
+            or not release_capacity(conn, reservation["reservation_id"], outcome="allocated", account_id=account_id)):
+        raise OperationConflict("purchase capacity could not be allocated to the verified account")
 
 
 def finalize_failure(
@@ -521,7 +558,7 @@ def finalize_failure(
     result: dict[str, Any]
     with _atomic(conn):
         row = conn.execute(
-            "SELECT order_id,actor_tg_id,bot_id,state,generation,lock_token "
+            "SELECT order_id,actor_tg_id,bot_id,state,generation,lock_token,lease_until "
             "FROM panel_operations WHERE operation_id=?", (operation_id,)
         ).fetchone()
         if row is None:
@@ -535,21 +572,54 @@ def finalize_failure(
             raise OperationConflict("operation state or generation is not finalizable")
         if not str(row["lock_token"] or ""):
             raise OperationConflict("operation lock ownership token is missing")
+        # Record the proven outcome in this same transaction before reversal.
+        # reverse_order independently rejects every still-unresolved operation.
+        evidence_json = _canonical(safe_evidence)
+        changed = conn.execute(
+            "UPDATE panel_operations SET state='definite_failure',evidence_json=?,lease_until=NULL,"
+            "updated_at=? WHERE operation_id=? AND generation=? AND lock_token=? "
+            "AND state IN ('dispatching','needs_reconciliation')",
+            (evidence_json, now, operation_id, generation, str(row["lock_token"])),
+        )
+        if changed.rowcount != 1:
+            raise OperationConflict("operation generation or lock ownership changed")
         order_id = str(row["order_id"] or "")
+        release_resources = False
         if order_id:
             order = conn.execute(
-                "SELECT status FROM payment_orders WHERE order_id=?", (order_id,)
+                "SELECT * FROM payment_orders WHERE order_id=?", (order_id,)
             ).fetchone()
             if order is None:
                 raise OperationConflict("operation payment order is missing")
-            order_state = str(order[0])
+            order_state = str(order["status"])
             if order_state == "accepted":
-                from financial_service import release_holds
-                release_holds(conn, order_id=order_id)
-                conn.execute(
-                    "UPDATE payment_orders SET status='cancelled',revision=revision+1 "
-                    "WHERE order_id=? AND status='accepted'", (order_id,)
-                )
+                rail = order["payment_rail"]
+                if rail in {"wallet", "card_to_card"} and state == "dispatching":
+                    attempt = conn.execute(
+                        "SELECT evidence_json FROM operation_attempts WHERE operation_id=? AND attempt_no=? "
+                        "AND outcome='definite_failure' AND finished_at IS NOT NULL", (operation_id, generation),
+                    ).fetchone()
+                    if (row["lease_until"] is not None or attempt is None
+                            or _finalization_evidence(json.loads(attempt[0])) != safe_evidence):
+                        raise OperationConflict("payment compensation requires the bound failure result")
+                if rail == "card_to_card":
+                    from payment_service import compensate_card_order
+                    compensate_card_order(
+                        conn, order=order, operation_id=operation_id,
+                        actor_id=int(row["actor_tg_id"]), bot_id=int(row["bot_id"]),
+                    )
+                elif rail in {"wallet", "exempt"}:
+                    if rail == "wallet" and conn.execute(
+                        "SELECT 1 FROM financial_holds WHERE order_id=? AND state='captured'", (order_id,),
+                    ).fetchone():
+                        raise OperationConflict("captured wallet orders require a ledger reversal")
+                    conn.execute(
+                        "UPDATE payment_orders SET status='cancelled',revision=revision+1 "
+                        "WHERE order_id=? AND status='accepted'", (order_id,),
+                    )
+                else:
+                    raise OperationConflict("payment rail requires an explicit compensation decision")
+                release_resources = True
             elif order_state == "completed":
                 from financial_service import reverse_order
                 reversed_result = reverse_order(
@@ -563,15 +633,9 @@ def finalize_failure(
             conn, operation_id=operation_id, bot_id=int(row["bot_id"]),
             recipient_tg_id=int(row["actor_tg_id"]), outcome="failed",
         )
-        evidence_json = _canonical(safe_evidence)
-        changed = conn.execute(
-            "UPDATE panel_operations SET state='definite_failure',evidence_json=?,lease_until=NULL,"
-            "updated_at=? WHERE operation_id=? AND generation=? AND lock_token=? "
-            "AND state IN ('dispatching','needs_reconciliation')",
-            (evidence_json, now, operation_id, generation, str(row["lock_token"])),
-        )
-        if changed.rowcount != 1:
-            raise OperationConflict("operation generation or lock ownership changed")
+        if release_resources:
+            from order_service import release_order_resources
+            release_order_resources(conn, order_id=order_id, now=now)
         result = {"operation_id": operation_id, "state": "definite_failure", "replayed": False}
     return result
 

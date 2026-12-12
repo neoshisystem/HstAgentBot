@@ -1,0 +1,306 @@
+"""Review receipts through callback, amount evidence and durable card copies."""
+import asyncio
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+import database
+import payment_service
+import receipt_review
+import receipt_cards
+import receipt_notifications
+import rep_bot
+from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT, _select, db
+from test_paid_renewal_worker import panel
+from test_v52_receipts import _new_attempt
+from test_user_callback_routing import make_update, patch_role
+
+
+def _receipt(*, actor=OWNER, amount=200, photo="fixture-receipt"):
+    now = int(time.time())
+    order, attempt = _new_attempt(database, actor=actor, bot=BOT, merchant="root", card_id=1, now=now)
+    with database.get_db() as conn:
+        receipt = payment_service.submit_receipt(conn, attempt_id=attempt["attempt_id"], actor_tg_id=actor,
+            bot_id=BOT, amount_toman=amount, receipt_photo_id=photo, now=now)
+    return receipt["receipt_id"], order, attempt
+
+
+def _nonce(receipt_id, action="approve", **options):
+    return receipt_review.preview(receipt_id, ROOT, BOT, action, **options)["nonce"]
+
+
+def _confirm(receipt_id, **options):
+    return receipt_review.confirm(_nonce(receipt_id, **options), ROOT, BOT)
+
+
+def test_callback_issues_one_use_decision_and_uses_the_order_service(panel, monkeypatch):
+    receipt_id, order, _ = _receipt()
+    patch_role(monkeypatch, "super_admin")
+    update, query, _ = make_update(f"admin_approve_rcp_{receipt_id}", role="super_admin", user_id=ROOT)
+    ctx = SimpleNamespace(bot=SimpleNamespace(id=BOT), bot_data={}, user_data={})
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    assert _select("SELECT status FROM payment_receipts")[0] == "pending"
+    markup = query.edits[-1][1]["reply_markup"]
+    confirm = markup.inline_keyboard[0][0].callback_data
+    assert confirm.startswith("rreview:") and len(confirm.encode()) <= 64
+    query.data = confirm
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    assert _select("SELECT status FROM payment_orders WHERE order_id=?", (order["order_id"],))[0] == "accepted"
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+
+
+def test_confirm_is_bound_to_reviewer_and_bot(panel):
+    receipt_id, _, _ = _receipt()
+    nonce = _nonce(receipt_id)
+    with pytest.raises(PermissionError):
+        receipt_review.confirm(nonce, ROOT, OTHER_BOT)
+    with pytest.raises(PermissionError):
+        receipt_review.confirm(nonce, 102, BOT)
+    assert _select("SELECT consumed_at FROM action_confirmations WHERE nonce=?", (nonce,))[0] is None
+
+
+def test_audit_failure_rolls_back_money_status_and_nonce(panel):
+    receipt_id, order, _ = _receipt()
+    nonce = _nonce(receipt_id)
+    with database.get_db() as conn:
+        conn.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs "
+                     "BEGIN SELECT RAISE(ABORT,'fixture audit'); END")
+    with pytest.raises(Exception, match="audit event"):
+        receipt_review.confirm(nonce, ROOT, BOT)
+    assert _select("SELECT status FROM payment_receipts")[0] == "pending"
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+    assert _select("SELECT consumed_at FROM action_confirmations WHERE nonce=?", (nonce,))[0] is None
+    with database.get_db() as conn:
+        conn.execute("DROP TRIGGER fail_audit")
+    receipt_review.confirm(nonce, ROOT, BOT)
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+
+
+def test_reject_after_expiry_uses_order_service(panel, monkeypatch):
+    receipt_id, order, attempt = _receipt()
+    now = order["expires_at"] + 1
+    monkeypatch.setattr(receipt_review, "time", SimpleNamespace(time=lambda: now))
+    receipt, result = _confirm(receipt_id, action="reject")
+    assert receipt["status"] == "rejected"
+    assert _select("SELECT status FROM payment_orders WHERE order_id=?", (order["order_id"],))[0] == "expired"
+    assert _select("SELECT state FROM payment_attempts WHERE attempt_id=?", (attempt["attempt_id"],))[0] == "failed"
+
+
+def test_concurrent_attempts_are_checked_again_at_submission(panel):
+    with database.get_db() as conn:
+        conn.execute("UPDATE bank_cards SET daily_limit_toman=300 WHERE id=1")
+    first, a = _new_attempt(database, actor=OWNER, bot=BOT, merchant="root", card_id=1, now=int(time.time()))
+    second, b = _new_attempt(database, actor=102, bot=BOT, merchant="root", card_id=1, now=int(time.time()))
+    for actor, attempt in ((OWNER, a), (102, b)):
+        with database.get_db() as conn:
+            payment_service.submit_receipt(conn, attempt_id=attempt["attempt_id"], actor_tg_id=actor,
+                bot_id=BOT, amount_toman=200, receipt_photo_id=f"photo-{actor}", now=int(time.time()))
+    assert _select("SELECT COUNT(*) FROM payment_receipts")[0] == 2
+    assert _select("SELECT status FROM payment_orders WHERE order_id=?", (second["order_id"],))[0] == "exception"
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+
+
+@pytest.mark.parametrize("verified", [150, 200, 250])
+def test_amount_exception_has_a_bounded_bank_evidence_resolution(panel, verified):
+    receipt_id, order, _ = _receipt(amount=150)
+    _, result = _confirm(receipt_id)
+    assert result["status"] == "exception"
+    receipt, result = _confirm(receipt_id, verified_amount=verified, bank_evidence="BANK-FIXTURE-REFERENCE")
+    assert receipt["status"] == "approved"
+    assert _select("SELECT balance_toman FROM user_wallets WHERE user_id=?", (OWNER,))[0] == verified
+    expected = "accepted" if verified == 200 else "closed_refunded"
+    assert _select("SELECT status FROM payment_orders WHERE order_id=?", (order["order_id"],))[0] == expected
+    assert _select("SELECT state FROM scheduled_jobs WHERE kind='payment_amount_exception'")[0] == "complete"
+
+
+def test_bank_reference_is_unique_independently_of_the_receipt_image(panel):
+    first, _, _ = _receipt(amount=150)
+    _confirm(first)
+    _confirm(first, verified_amount=200, bank_evidence="BANK-SAME-REFERENCE")
+    second, _, _ = _receipt(actor=102, photo="fixture-receipt")
+    with pytest.raises(Exception):
+        _confirm(second, verified_amount=200, bank_evidence="BANK-SAME-REFERENCE")
+    assert _select("SELECT status FROM payment_receipts WHERE id=?", (second,))[0] == "pending"
+    _confirm(second, verified_amount=200, bank_evidence="BANK-INDEPENDENT-REFERENCE")
+    assert _select("SELECT status FROM payment_receipts WHERE id=?", (second,))[0] == "approved"
+
+
+def test_all_recorded_card_copies_are_refreshed_and_failed_edit_is_retried(panel):
+    receipt_id, _, _ = _receipt()
+    bot = SimpleNamespace(id=BOT, edit_message_caption=AsyncMock(), edit_message_text=AsyncMock())
+    for chat, message, photo in ((ROOT, 31, True), (-1009000, 32, False)):
+        receipt_cards.track(bot, receipt_id, SimpleNamespace(message_id=message, chat_id=chat), is_photo=photo)
+    _confirm(receipt_id)
+    bot.edit_message_text.side_effect = RuntimeError("fixture no permission")
+    asyncio.run(receipt_cards.refresh(bot))
+    assert _select("SELECT COUNT(*) FROM receipt_message_copies WHERE displayed_status='approved'")[0] == 1
+    bot.edit_message_text.side_effect = None
+    asyncio.run(receipt_cards.refresh(bot))
+    assert bot.edit_message_caption.await_count == 1
+    assert bot.edit_message_text.await_count == 2
+    assert _select("SELECT COUNT(*) FROM receipt_message_copies WHERE displayed_status='approved'")[0] == 2
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+
+
+def test_delivery_records_the_photo_copy_with_its_issuing_bot(panel):
+    receipt_id, _, _ = _receipt()
+    bot = SimpleNamespace(id=BOT, send_photo=AsyncMock(return_value=SimpleNamespace(message_id=45, chat_id=-1009000)))
+    receipt = database.get_payment_receipt(receipt_id)
+    item = dict(receipt, receipt_id=receipt_id)
+    asyncio.run(receipt_notifications._send_card(bot, item, (-1009000, 77)))
+    assert tuple(_select("SELECT receipt_id,bot_id,chat_id,message_id FROM receipt_message_copies")) == (
+        receipt_id, BOT, -1009000, 45,
+    )
+
+
+def test_failed_card_edits_do_not_starve_later_copies(panel):
+    receipt_id, _, _ = _receipt()
+    bot = SimpleNamespace(id=BOT, edit_message_text=AsyncMock(side_effect=RuntimeError("fixture no permission")))
+    for message_id in range(1, 4):
+        receipt_cards.track(bot, receipt_id, SimpleNamespace(message_id=message_id, chat_id=ROOT), is_photo=False)
+    _confirm(receipt_id)
+    for _ in range(3):
+        asyncio.run(receipt_cards.refresh(bot, limit=1))
+    assert [call.kwargs["message_id"] for call in bot.edit_message_text.await_args_list] == [1, 2, 3]
+
+
+def test_amount_resolution_form_works_from_the_admin_text_entry(panel, monkeypatch):
+    import admin_panel
+    receipt_id, _, _ = _receipt(amount=150)
+    _confirm(receipt_id)
+    patch_role(monkeypatch, "super_admin")
+    update, query, message = make_update(f"admin_resolve_rcp_{receipt_id}", role="super_admin", user_id=ROOT)
+    ctx = SimpleNamespace(bot=SimpleNamespace(id=BOT), bot_data={}, user_data={})
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    assert ctx.user_data["admin_state"]["ts"] > 0
+    message.text = "200 BANK-TEXT-REFERENCE"
+    assert asyncio.run(admin_panel.process_admin_text_input(update, ctx))
+    nonce = message.replies[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data.split(":")[1]
+    receipt_review.confirm(nonce, ROOT, BOT)
+    assert _select("SELECT status FROM payment_receipts")[0] == "approved"
+
+
+def test_reject_expired_purchase_releases_its_capacity(panel, monkeypatch):
+    from test_v52_review import _create_attempt
+    now = int(time.time())
+    order = _create_attempt(database, actor=OWNER, bot=BOT, merchant="root", purpose="vpn_buy",
+                            amount=200, now=now, panel={"panel_id":9,"active_count":0,"snapshot_at":now})
+    with database.get_db() as conn:
+        attempt = payment_service.create_card_attempt(conn, order_id=order["order_id"],
+                                                       actor_tg_id=OWNER, bot_id=BOT, now=now)
+        receipt = payment_service.submit_receipt(conn, attempt_id=attempt["attempt_id"], actor_tg_id=OWNER,
+                                                 bot_id=BOT, amount_toman=200, receipt_photo_id="purchase-photo", now=now)
+    monkeypatch.setattr(receipt_review, "time", SimpleNamespace(time=lambda: order["expires_at"]+1))
+    _confirm(receipt["receipt_id"], action="reject")
+    assert _select("SELECT state FROM capacity_reservations")[0] == "released"
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_reject_amount_exception_finishes_review_and_order(panel, monkeypatch, late):
+    receipt_id, order, _ = _receipt(amount=150)
+    _confirm(receipt_id)
+    if late:
+        monkeypatch.setattr(receipt_review, "time", SimpleNamespace(time=lambda: order["expires_at"]+1))
+    receipt, _ = _confirm(receipt_id, action="reject")
+    assert receipt["status"] == "rejected"
+    assert _select("SELECT status FROM payment_orders")[0] == ("expired" if late else "awaiting_payment")
+    assert _select("SELECT state FROM scheduled_jobs WHERE kind='payment_amount_exception'")[0] == "complete"
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+
+
+def test_bank_resolution_audit_failure_rolls_back_evidence_and_money(panel):
+    receipt_id, _, _ = _receipt(amount=150)
+    _confirm(receipt_id)
+    nonce = _nonce(receipt_id, verified_amount=175, bank_evidence="BANK-ROLLBACK-REFERENCE")
+    with database.get_db() as conn:
+        conn.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs "
+                     "BEGIN SELECT RAISE(ABORT,'fixture audit'); END")
+    with pytest.raises(Exception, match="audit event"):
+        receipt_review.confirm(nonce, ROOT, BOT)
+    assert _select("SELECT COUNT(*) FROM receipt_bank_evidence")[0] == 0
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+    assert _select("SELECT amount_toman FROM payment_receipts")[0] == 150
+    assert _select("SELECT consumed_at FROM action_confirmations WHERE nonce=?", (nonce,))[0] is None
+    with database.get_db() as conn:
+        conn.execute("DROP TRIGGER fail_audit")
+    receipt_review.confirm(nonce, ROOT, BOT)
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+
+
+def test_expired_purchase_bank_resolution_credits_actual_amount_and_releases_capacity(panel, monkeypatch):
+    from test_v52_review import _create_attempt
+    now = int(time.time())
+    order = _create_attempt(database, actor=OWNER, bot=BOT, merchant="root", purpose="vpn_buy",
+                            amount=200, now=now, panel={"panel_id":9,"active_count":0,"snapshot_at":now})
+    with database.get_db() as conn:
+        attempt = payment_service.create_card_attempt(conn, order_id=order["order_id"],
+                                                       actor_tg_id=OWNER, bot_id=BOT, now=now)
+        receipt = payment_service.submit_receipt(conn, attempt_id=attempt["attempt_id"], actor_tg_id=OWNER,
+                                                 bot_id=BOT, amount_toman=150, receipt_photo_id="late-proof", now=now)
+    _confirm(receipt["receipt_id"])
+    monkeypatch.setattr(receipt_review, "time", SimpleNamespace(time=lambda: order["expires_at"]+1))
+    _, result = _confirm(receipt["receipt_id"], verified_amount=200, bank_evidence="BANK-LATE-PURCHASE")
+    assert result == {"status":"closed_refunded", "wallet_credit":200}
+    assert _select("SELECT state FROM capacity_reservations")[0] == "released"
+    assert _select("SELECT balance_toman FROM user_wallets WHERE user_id=?", (OWNER,))[0] == 200
+    assert _select("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='order_fulfillment'")[0] == 0
+
+
+def test_reject_button_uses_the_confirmation_callback(panel, monkeypatch):
+    receipt_id, _, _ = _receipt()
+    patch_role(monkeypatch, "super_admin")
+    update, query, _ = make_update(f"admin_reject_rcp_{receipt_id}", role="super_admin", user_id=ROOT)
+    ctx = SimpleNamespace(bot=SimpleNamespace(id=BOT), bot_data={}, user_data={})
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    query.data = query.edits[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    assert _select("SELECT status FROM payment_receipts")[0] == "rejected"
+    assert _select("SELECT status FROM payment_orders")[0] == "awaiting_payment"
+
+
+def test_card_edit_failure_does_not_report_the_committed_decision_as_failed(panel, monkeypatch):
+    import message_edit
+    receipt_id, _, _ = _receipt()
+    query = SimpleNamespace(data="rreview:"+_nonce(receipt_id), answer=AsyncMock())
+    monkeypatch.setattr(message_edit, "update_body", AsyncMock(side_effect=RuntimeError("fixture edit failure")))
+    asyncio.run(receipt_review.handle_callback(query, SimpleNamespace(id=ROOT),
+                SimpleNamespace(id=BOT), SimpleNamespace(user_data={})))
+    assert _select("SELECT status FROM payment_receipts")[0] == "approved"
+    query.answer.assert_awaited_once_with("تصمیم ثبت شد.")
+
+
+@pytest.mark.parametrize("seller", ["root", "rep:202"])
+def test_late_purchase_credits_only_its_seller_wallet_once(panel, monkeypatch, seller):
+    from test_v52_review import _create_attempt
+    from order_service import expire_unpaid_orders
+    bot = BOT if seller == "root" else OTHER_BOT
+    now = int(time.time())
+    if seller != "root":
+        with database.get_db() as conn:
+            conn.execute("UPDATE bot_registry SET rep_id=202 WHERE bot_id=?", (bot,))
+            conn.execute("UPDATE bank_cards SET merchant_key=? WHERE id=1", (seller,))
+    order = _create_attempt(database, actor=OWNER, bot=bot, merchant=seller, purpose="vpn_buy",
+                            amount=200, now=now, panel={"panel_id":9,"active_count":0,"snapshot_at":now})
+    with database.get_db() as conn:
+        # An attempt created near invoice expiry is still live when the invoice expires.
+        attempt = payment_service.create_card_attempt(conn, order_id=order["order_id"], actor_tg_id=OWNER, bot_id=bot, now=now+1500)
+        expire_unpaid_orders(conn, now=order["expires_at"]+1)
+        receipt = payment_service.submit_receipt(conn, attempt_id=attempt["attempt_id"], actor_tg_id=OWNER,
+                        bot_id=bot, amount_toman=200, receipt_photo_id="late-purchase-proof", now=order["expires_at"]+2)
+    monkeypatch.setattr(receipt_review, "time", SimpleNamespace(time=lambda: order["expires_at"]+3))
+    nonce = receipt_review.preview(receipt["receipt_id"], ROOT, bot, "approve")["nonce"]
+    _, result = receipt_review.confirm(nonce, ROOT, bot)
+    assert result["status"] == "closed_refunded" and result["wallet_credit"] == 200
+    assert _select("SELECT status FROM payment_orders")[0] == "closed_refunded"
+    assert _select("SELECT state FROM capacity_reservations")[0] == "released"
+    assert _select("SELECT COUNT(*) FROM scheduled_jobs WHERE job_key LIKE 'fulfill:%'")[0] == 0
+    assert tuple(_select("SELECT merchant_key,user_id,amount FROM financial_ledger")) == (seller, OWNER, 200)
+    assert _select("SELECT balance_toman FROM user_wallets WHERE user_id=?", (OWNER,))[0] == (200 if seller == "root" else 0)
+    if seller != "root":
+        assert _select("SELECT balance_toman FROM merchant_wallets WHERE merchant_key=? AND user_tg_id=?", (seller, OWNER))[0] == 200
+    with pytest.raises(payment_service.ReviewConflict):
+        receipt_review.confirm(nonce, ROOT, bot)
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1

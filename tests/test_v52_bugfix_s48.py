@@ -186,8 +186,8 @@ def test_ensure_portal_customer_rows_never_demotes_an_existing_role(monkeypatch)
     )
 
     assert recorded["role"] == "end_user"
-    assert any("user_wallets" in sql for sql in recorded["sql"])
-    assert recorded["committed"] is True
+    assert "sql" not in recorded  # The atomic writer owns wallet creation too.
+    assert "committed" not in recorded
 
 
 def test_ensure_portal_customer_rows_survives_a_failing_database(monkeypatch):

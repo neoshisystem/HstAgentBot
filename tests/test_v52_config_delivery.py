@@ -116,3 +116,16 @@ def test_two_configs_qr_and_long_payload(monkeypatch):
         ))
     assert adapter.calls == []
     assert attempts == []
+
+
+def test_subscription_fallback_reads_encrypted_account_secret(monkeypatch):
+    import base64
+    import crypto_store
+    import internal_panel_compat
+
+    monkeypatch.setenv("BACKUP_ENCRYPTION_KEY", base64.urlsafe_b64encode(b"s" * 32).decode())
+    monkeypatch.setattr(internal_panel_compat, "get_sub_url",
+                        lambda sub_id, account_ref: f"https://panel.invalid/sub/{sub_id}")
+    cipher = crypto_store.encrypt_secret("fixture-subscription", "hstagent/columns/v1")
+    result = config_delivery_ui._subscription_fallback({"id": 17, "sub_id_cipher": cipher})
+    assert result["uri"] == "https://panel.invalid/sub/fixture-subscription"

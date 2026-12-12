@@ -89,3 +89,15 @@ def test_runner_atomic_repeat_and_checksum(tmp_path):
         apply_migrations(conn, migrations, now=10000)
 
     conn.close()
+
+
+def test_runner_rejects_incomplete_registry_before_new_writes(tmp_path):
+    applied = tmp_path / "1_applied.sql"
+    applied.write_text("CREATE TABLE original (id INTEGER);")
+    with sqlite3.connect(":memory:") as conn:
+        assert apply_migrations(conn, tmp_path, now=1) == ["1_applied"]
+        applied.unlink()
+        (tmp_path / "2_extra.sql").write_text("CREATE TABLE unexpected (id INTEGER);")
+        with pytest.raises(MigrationError, match="missing applied versions: 1_applied"):
+            apply_migrations(conn, tmp_path, now=2)
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='unexpected'").fetchone() is None

@@ -37,6 +37,7 @@ class _Updater:
 class _Application:
     def __init__(self, token):
         self.token = token
+        self.bot = SimpleNamespace(id=9001 if token == "W18_PRIMARY_TOKEN" else 9002)
         self.bot_data = {}
         self.user_data = {}
         self.handlers = []
@@ -136,20 +137,59 @@ def test_onboarding_and_single_scheduler(tmp_path, monkeypatch):
 
         with database.get_db() as conn:
             scheduler = object()
-            runtime = asyncio.run(multi_bot_runtime.run_registered_bots(
-                conn, database=database, scheduler=scheduler,
-                handler_factory=lambda _app, bot_id: [("handler", bot_id)],
-                application_factory=_Application,
-            ))
-            assert runtime["started_bot_ids"] == [9001, 9002]
-            apps = runtime["applications"]
-            assert apps[9001].bot_data["scheduler"] is scheduler
-            assert apps[9002].bot_data["scheduler"] is scheduler
-            assert apps[9001].updater.drop_pending_updates is False
-            asyncio.run(multi_bot_runtime.stop_registered_bots(runtime))
+            async def lifecycle():
+                runtime = await multi_bot_runtime.run_registered_bots(
+                    conn, database=database, scheduler=scheduler,
+                    handler_factory=lambda _app, bot_id: [("handler", bot_id)],
+                    application_factory=_Application,
+                )
+                assert runtime["started_bot_ids"] == [9001, 9002]
+                apps = runtime["applications"]
+                assert apps[9001].bot_data["scheduler"] is scheduler
+                assert apps[9002].bot_data["scheduler"] is scheduler
+                assert apps[9001].updater.drop_pending_updates is False
+                await multi_bot_runtime.stop_registered_bots(runtime)
+            asyncio.run(lifecycle())
 
         assert "run_registered_bots" in __import__("inspect").getsource(rep_bot._run_multi_bot_runtime)
-        assert __import__("inspect").getsource(rep_bot._run_multi_bot_runtime).count(
-            "watchdog_worker(primary_app)"
-        ) == 1
+        assert "_start_application_workers(app, central=bot_id == primary_id)" in __import__("inspect").getsource(rep_bot._run_multi_bot_runtime)
         assert not Path(sentinel).exists()
+
+
+def test_unadmitted_runtime_stops_before_sync_or_polling(tmp_path, monkeypatch):
+    import pytest
+    from bootstrap_v52 import BootstrapError
+    root = Path(__file__).resolve().parents[1]
+    helper = _load(Path(__file__).with_name("v52_helpers.py"), "_cutoff_runtime_helpers", monkeypatch)
+    db, _ = helper.load_database_module(root, monkeypatch, tmp_path)
+    with helper.make_db(db, monkeypatch, tmp_path):
+        monkeypatch.setattr(rep_bot, "database", db)
+        monkeypatch.setattr(rep_bot.config, "read_v52_settings",
+                            lambda: SimpleNamespace(migrations_enabled=False))
+        monkeypatch.setattr(rep_bot, "_runtime_flag", lambda key: key == "v52_multi_bot_enabled")
+        with pytest.raises(BootstrapError, match="missing financial cutoff"):
+            rep_bot.main()
+
+
+def test_stale_v52_button_in_legacy_runtime_is_refused(monkeypatch):
+    from unittest.mock import AsyncMock
+    answer = AsyncMock()
+    update = SimpleNamespace(callback_query=SimpleNamespace(data="v52:user:checkout", answer=answer))
+    ctx = SimpleNamespace(bot_data={"legacy_only": True})
+    monkeypatch.setattr(rep_bot, "_runtime_flag", lambda key: False)
+    assert asyncio.run(rep_bot._dispatch_v52_callback(update, ctx))
+    answer.assert_awaited_once()
+    assert answer.await_args.kwargs["show_alert"]
+
+
+def test_registered_callback_blocks_only_its_unready_capability(monkeypatch):
+    from unittest.mock import AsyncMock
+    answer = AsyncMock()
+    context = SimpleNamespace(bot_data={"enforce_v52_readiness": True})
+    monkeypatch.setattr(rep_bot.database, "v52_feature_available", lambda feature: feature == "support")
+    update = SimpleNamespace(callback_query=SimpleNamespace(data="v52:shop", answer=answer))
+    assert asyncio.run(rep_bot._dispatch_v52_callback(update, context))
+    answer.assert_awaited_once()
+    assert answer.await_args.kwargs["show_alert"]
+    assert not rep_bot._v52_route_is_blocked(context, "v52:tickets")
+    assert not rep_bot._v52_route_is_blocked(context, "v52:reconcile:1")

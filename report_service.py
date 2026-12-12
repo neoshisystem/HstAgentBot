@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 import json
 import sqlite3
 from typing import Any
@@ -21,12 +23,30 @@ def _mapping_rows(conn: sqlite3.Connection, sql: str, params=()) -> list[dict[st
     return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
 
+@contextmanager
+def read_snapshot(conn):
+    """Pin all report components to one snapshot without owning a caller's transaction."""
+    owns = not conn.in_transaction
+    if owns:
+        conn.execute("BEGIN")
+    try:
+        yield conn
+        if owns:
+            conn.commit()
+    except Exception:
+        if owns and conn.in_transaction:
+            conn.rollback()
+        raise
+
+
 def _run_with_connection(conn, callback):
     if conn is not None:
-        return callback(conn)
+        with read_snapshot(conn):
+            return callback(conn)
     import database
     with database.get_db() as managed:
-        return callback(managed)
+        with read_snapshot(managed):
+            return callback(managed)
 
 
 def _nightly_metrics(conn: sqlite3.Connection, start_utc: int, end_utc: int) -> dict[str, Any]:
@@ -69,12 +89,17 @@ def _nightly_metrics(conn: sqlite3.Connection, start_utc: int, end_utc: int) -> 
     refunds_total = sum(item["refund_toman"] for item in refunds_by_merchant.values())
 
     # Cost edges are disclosed in their own projection; they never inflate sales.
+    cost_predicate = (
+        "fl.edge_id IS NOT NULL AND ((fl.ledger_scope='edge' AND fl.transaction_type='debit' "
+        "AND fl.business_key='order:'||po.order_id||':capture:edge:'||fl.edge_id) "
+        "OR (fl.ledger_scope='rep_edge' AND fl.transaction_type='edge_cost'))"
+    )
     edge_rows = _mapping_rows(
         conn,
         "SELECT fl.merchant_key,fl.edge_id,COUNT(*) AS posting_count,"
         "SUM(fl.amount) AS edge_cost_toman "
         "FROM financial_ledger fl JOIN payment_orders po ON po.order_id=fl.order_id "
-        "WHERE fl.edge_id IS NOT NULL AND po.status='completed' "
+        f"WHERE {cost_predicate} AND po.status='completed' "
         "AND po.purpose IN ('vpn_buy','vpn_renew','vpn_addon','digital_product_buy') "
         "AND po.created_at>=? AND po.created_at<? "
         "GROUP BY fl.merchant_key,fl.edge_id ORDER BY fl.merchant_key,fl.edge_id",
@@ -97,14 +122,13 @@ def _nightly_metrics(conn: sqlite3.Connection, start_utc: int, end_utc: int) -> 
 
     rep_rows = _mapping_rows(
         conn,
-        "SELECT e.parent_key AS representative_key,COUNT(*) AS edge_postings,"
+        "SELECT fl.merchant_key AS representative_key,COUNT(*) AS edge_postings,"
         "SUM(fl.amount) AS edge_cost_toman "
         "FROM financial_ledger fl JOIN payment_orders po ON po.order_id=fl.order_id "
-        "JOIN rep_edges e ON e.id=fl.edge_id "
-        "WHERE po.status='completed' "
+        f"WHERE {cost_predicate} AND po.status='completed' "
         "AND po.purpose IN ('vpn_buy','vpn_renew','vpn_addon','digital_product_buy') "
         "AND po.created_at>=? AND po.created_at<? "
-        "GROUP BY e.parent_key ORDER BY SUM(fl.amount) DESC,e.parent_key LIMIT 3",
+        "GROUP BY fl.merchant_key ORDER BY SUM(fl.amount) DESC,fl.merchant_key LIMIT 3",
         (start_utc, end_utc),
     )
 
@@ -131,87 +155,138 @@ def nightly_metrics(start_utc: int, end_utc: int, *, conn: sqlite3.Connection | 
     return _run_with_connection(conn, lambda db: _nightly_metrics(db, start, end))
 
 
-def _reconcile_balances(conn: sqlite3.Connection) -> dict[str, Any]:
-    representatives = _mapping_rows(
-        conn, "SELECT id,balance_toman FROM representatives ORDER BY id"
+@dataclass
+class _LedgerTotal:
+    balance: int = 0
+    anchor_id: int | None = None
+    unknown: set[str] = field(default_factory=set)
+
+
+def _ledger_totals(conn):
+    from telegram_identity import current, has_lineage
+
+    lineage_exists = has_lineage(conn)
+    wallet_ids = {}
+    totals = defaultdict(_LedgerTotal)
+    rows = conn.execute(
+        "SELECT id,rep_id,user_id,edge_id,merchant_key,ledger_scope,transaction_type,amount,"
+        "balance_after FROM financial_ledger ORDER BY id"
     )
-    alerts: list[dict[str, Any]] = []
-    projections: list[dict[str, Any]] = []
-    for rep in representatives:
-        rep_id = int(rep["id"])
-        rows = _mapping_rows(
-            conn,
-            "SELECT id,transaction_type,amount,balance_after,ledger_scope "
-            "FROM financial_ledger WHERE rep_id=? ORDER BY id",
-            (rep_id,),
-        )
-        anchors = [
-            row for row in rows
-            if str(row.get("ledger_scope") or "") in {"opening_anchor", "legacy_anchor"}
-            or str(row.get("transaction_type") or "") == "opening_anchor"
-        ]
-        cached = int(rep["balance_toman"] or 0)
-        if not anchors:
-            alert = {
-                "rep_id": rep_id, "state": "anchor_missing",
-                "cached_balance_toman": cached, "projected_balance_toman": None,
-            }
-            alerts.append(alert)
-            projections.append(alert)
-            continue
-
-        anchor = anchors[-1]
-        anchor_id = int(anchor["id"])
-        projected = int(anchor["balance_after"])
-        unknown: list[str] = []
-        for row in rows:
-            if int(row["id"]) <= anchor_id:
-                continue
-            tx_type = str(row["transaction_type"] or "").lower()
-            amount = int(row["amount"] or 0)
-            if tx_type == "debit":
-                projected += amount
-            elif tx_type == "credit":
-                projected -= amount
-            elif tx_type == "adjust":
-                projected += amount
-            else:
-                unknown.append(tx_type or "unknown")
-        if unknown:
-            alert = {
-                "rep_id": rep_id, "state": "unknown_ledger_operation",
-                "unknown_types": sorted(set(unknown)),
-                "cached_balance_toman": cached, "projected_balance_toman": None,
-                "anchor_id": anchor_id,
-            }
-        elif projected != cached:
-            alert = {
-                "rep_id": rep_id, "state": "discrepancy",
-                "cached_balance_toman": cached, "projected_balance_toman": projected,
-                "difference_toman": cached - projected, "anchor_id": anchor_id,
-            }
+    for entry_id, rep, user, edge, merchant, scope, kind, amount, after in rows:
+        if edge is not None and scope in ("edge", "legacy"):
+            key = f"edge:{edge}"
+            increase = "debit"
+        elif edge is None and user is not None and scope in ("wallet", "legacy"):
+            if lineage_exists and user not in wallet_ids:
+                wallet_ids[user] = current(conn, user)
+            key = f"wallet:{merchant}:{wallet_ids.get(user, user)}"
+            increase = "credit"
+        elif edge is None and user is None and rep is not None and scope in (
+            "opening_anchor", "legacy_anchor", "rep_edge", "legacy"
+        ):
+            key = f"representative:{rep}"
+            increase = "debit"
         else:
-            alert = {
-                "rep_id": rep_id, "state": "matched",
-                "cached_balance_toman": cached, "projected_balance_toman": projected,
-                "anchor_id": anchor_id,
-            }
-        projections.append(alert)
-        if alert["state"] != "matched":
-            alerts.append(alert)
+            continue
+        total = totals[key]
+        legacy_rep = key.startswith("representative:")
+        if legacy_rep:
+            kind = str(kind or "").lower()
+        if scope == "legacy" and total.anchor_id is not None and not legacy_rep:
+            continue
+        if ((kind == "opening_anchor" and (scope != "legacy" or legacy_rep))
+                or scope in ("opening_anchor", "legacy_anchor")):
+            total.anchor_id = entry_id
+            total.balance = int(after)
+            total.unknown.clear()
+        elif kind in ("debit", "credit"):
+            total.balance += amount if kind == increase else -amount
+        elif legacy_rep and kind == "adjust":
+            total.balance += amount
+        else:
+            total.unknown.add(kind or "unknown")
+    return totals
 
+
+def _compare_cache(key, total, cache, balance, **identity):
+    result = dict(identity, source_key=key, cache=cache, anchor_id=total.anchor_id,
+                  projected_balance_toman=total.balance, cached_balance_toman=balance)
+    if key.startswith("representative:") and total.anchor_id is None:
+        result.update(state="anchor_missing", projected_balance_toman=None)
+    elif total.unknown:
+        result.update(state="unknown_ledger_operation", unknown_types=sorted(total.unknown),
+                      projected_balance_toman=None)
+    elif balance is None:
+        result.update(state="cache_missing")
+    elif balance != total.balance:
+        result.update(state="discrepancy", difference_toman=balance - total.balance)
+    else:
+        result.update(state="matched")
+    return result
+
+
+def _reconcile_balances(conn: sqlite3.Connection) -> dict[str, Any]:
+    totals = _ledger_totals(conn)
+    sources = {}
+    latest_edge = {}
+    for edge, rep, parent, cached in conn.execute(
+        "SELECT id,child_rep_id,parent_key,debt_toman FROM rep_edges ORDER BY active,id"
+    ):
+        key = f"edge:{edge}"
+        sources[key] = _compare_cache(key, totals[key], "rep_edges", cached, rep_id=rep)
+        latest_edge[rep] = (key, parent)
+    for merchant, user, cached in conn.execute(
+        "SELECT 'root',user_id,balance_toman FROM user_wallets UNION ALL "
+        "SELECT merchant_key,user_tg_id,balance_toman FROM merchant_wallets"
+    ):
+        key = f"wallet:{merchant}:{user}"
+        cache = "user_wallets" if merchant == "root" else "merchant_wallets"
+        sources[key] = _compare_cache(key, totals[key], cache, cached)
+    for key, total in totals.items():
+        if key not in sources and not key.startswith("representative:"):
+            if key.startswith("edge:"):
+                cache = "rep_edges"
+            else:
+                cache = "user_wallets" if key.startswith("wallet:root:") else "merchant_wallets"
+            sources[key] = _compare_cache(key, total, cache, None)
+
+    alerts = [row for row in sources.values() if row["state"] != "matched"]
+    projections = []
+    for rep in _mapping_rows(conn, "SELECT * FROM representatives ORDER BY id"):
+        if rep.get("rep_code") == "root_admin_rep":
+            continue
+        rep_id = rep["id"]
+        legacy_key = f"representative:{rep_id}"
+        key, parent = latest_edge.get(rep_id, (legacy_key, None))
+        if parent != "root" and legacy_key in totals and totals[legacy_key].anchor_id is not None:
+            key = legacy_key
+        if key in sources and parent != "root":
+            # Nested edges have no mirror in representatives.balance_toman.
+            projections.append(sources[key])
+            continue
+        row = _compare_cache(key, totals[key], "representatives", rep["balance_toman"], rep_id=rep_id)
+        projections.append(row)
+        if row["state"] != "matched":
+            alerts.append(row)
     return {
         "state": "alert" if alerts else "matched",
-        "checked_representatives": len(representatives),
-        "alerts": alerts,
-        "projections": projections,
+        "checked_representatives": len(projections),
+        "alerts": alerts, "projections": projections, "source_projections": list(sources.values()),
         "mutated": False,
     }
 
 
 def reconcile_balances(*, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     """Compare cache to append-only ledger suffix after opening anchor; never auto-fix."""
-    return _run_with_connection(conn, _reconcile_balances)
+    def snapshot(db):
+        # Keep cache and ledger on the same SQLite snapshot, including inside a caller transaction.
+        db.execute("SAVEPOINT reconcile_read")
+        try:
+            return _reconcile_balances(db)
+        finally:
+            db.execute("RELEASE reconcile_read")
+
+    return _run_with_connection(conn, snapshot)
 
 
 __all__ = ["ReportServiceError", "nightly_metrics", "reconcile_balances"]

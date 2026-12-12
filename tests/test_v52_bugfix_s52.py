@@ -572,6 +572,31 @@ def test_topic_destination_is_unconfigured_without_a_binding(env):
     assert forum_manager.resolve_topic_destination("not-a-topic") == (None, None)
 
 
+def test_finance_destination_does_not_combine_a_stale_group_or_generation(env):
+    with database.get_db() as conn:
+        _bind_finance_topic(conn, 7)
+        conn.execute("UPDATE system_settings SET value='-1009999' WHERE key='main_group_id'")
+        conn.execute("INSERT INTO system_settings(key,value) VALUES('pending_receipts_topic_id','7') "
+                     "ON CONFLICT(key) DO UPDATE SET value='7'")
+    assert forum_manager.resolve_topic_destination("pendingreceipts") == (None, None)
+    with database.get_db() as conn:
+        conn.execute("UPDATE forum_topics SET group_chat_id=-1009999")
+    assert forum_manager.resolve_topic_destination("pendingreceipts") == (-1009999, 7)
+    with database.get_db() as conn:
+        conn.execute(
+            "INSERT INTO forum_topics(owner_key,bot_id,group_chat_id,generation,topic_key,"
+            "title_fa,thread_id,state,updated_at) VALUES('root',?,-1009999,2,"
+            "'pendingreceipts','Synthetic',NULL,'unknown',?)", (BOT_ID, NOW+1))
+    assert forum_manager.resolve_topic_destination("pendingreceipts") == (None, None)
+
+
+def test_finance_destination_requires_the_registered_owner_bot(env):
+    with database.get_db() as conn:
+        _bind_finance_topic(conn, 7)
+        conn.execute("UPDATE bot_registry SET status='disabled' WHERE bot_id=?", (BOT_ID,))
+    assert forum_manager.resolve_topic_destination("pendingreceipts") == (None, None)
+
+
 def test_receipt_mirror_sends_to_the_group_topic(env):
     with database.get_db() as conn:
         _bind_finance_topic(conn, 7)

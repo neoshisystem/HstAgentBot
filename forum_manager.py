@@ -274,6 +274,23 @@ def sync_report_topics(
         conn.commit()
         outcomes.append({"topic_key": key, "state": "active",
                          "thread_id": created_thread_id, "action": "created"})
+    # A competing sync may have resolved a creating intent while the API call
+    # was in progress. Publish only the state that survived the database update.
+    for outcome in outcomes:
+        stored = conn.execute(
+            "SELECT state,thread_id FROM forum_topics WHERE owner_key=? AND bot_id=? "
+            "AND group_chat_id=? AND generation=? AND topic_key=?",
+            (owner_key, selected_bot, chat_id, int(generation), outcome["topic_key"]),
+        ).fetchone()
+        if stored is None:
+            raise ForumError("forum topic intent disappeared")
+        if stored["state"] != outcome["state"] or (
+            outcome.get("thread_id") is not None and stored["thread_id"] != outcome["thread_id"]
+        ):
+            outcome.update(state=stored["state"], action="manual_repair_required")
+            outcome.pop("thread_id", None)
+            if stored["state"] == "active" and stored["thread_id"] is not None:
+                outcome.update(thread_id=int(stored["thread_id"]), action="unchanged")
     return outcomes
 
 
@@ -317,12 +334,7 @@ def resolve_topic_destination(
 ) -> tuple[int, int] | tuple[None, None]:
     """Resolve ``(group_chat_id, thread_id)`` for a topic AT SEND TIME.
 
-    Reads the live values instead of the ``config`` constants captured at import:
-    ``main_group_id`` comes from ``system_settings`` (normalised to its negative
-    supergroup form) and the thread id from ``forum_topics`` first, then from the
-    ``system_settings`` key ``provision_standard_topics`` wrote. Returns
-    ``(None, None)`` when either half is missing, so the caller falls back instead
-    of sending a topic-less message into a group.
+    Require an active topic binding for the configured group and registered bot.
     """
     key = str(topic_key or "").strip()
     setting_key = dict((k, sk) for k, _t, sk in STANDARD_TOPICS).get(key)
@@ -340,25 +352,18 @@ def resolve_topic_destination(
         group_id = normalize_group_chat_id(group_id)
         if not group_id:
             return None, None
-        thread_id = None
-        try:
-            row = conn.execute(
-                "SELECT thread_id,state FROM forum_topics WHERE owner_key=? AND topic_key=? "
-                "AND thread_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
-                (str(owner_key), key),
-            ).fetchone()
-            if row is not None and str(row["state"]) == "active":
-                thread_id = int(row["thread_id"])
-        except sqlite3.OperationalError:
-            thread_id = None
-        if thread_id is None:
-            raw = conn.execute(
-                "SELECT value FROM system_settings WHERE key=?", (setting_key,)).fetchone()
-            if raw is not None:
-                value = raw["value"] if not isinstance(raw, tuple) else raw[0]
-                if str(value or "").strip().isdigit() and int(str(value).strip()) > 0:
-                    thread_id = int(str(value).strip())
-        if thread_id is None:
+        rows = conn.execute(
+            "SELECT f.thread_id,f.state FROM forum_topics f JOIN bot_registry b ON b.bot_id=f.bot_id "
+            "WHERE f.owner_key=? AND f.topic_key=? AND f.group_chat_id=? AND b.status='active' "
+            "AND ((?='root' AND b.is_primary=1 AND b.rep_id IS NULL) "
+            "OR (?='rep:'||b.rep_id AND b.is_primary=0)) "
+            "ORDER BY f.generation DESC,f.updated_at DESC LIMIT 1",
+            (str(owner_key), key, group_id, str(owner_key), str(owner_key)),
+        ).fetchall()
+        if not rows or rows[0]["state"] != "active" or rows[0]["thread_id"] is None:
+            return None, None
+        thread_id = int(rows[0]["thread_id"])
+        if thread_id <= 0:
             return None, None
         return int(group_id), int(thread_id)
     except Exception:

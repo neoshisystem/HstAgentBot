@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import math
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -28,7 +29,7 @@ def _setting(conn: sqlite3.Connection, key: str) -> float | None:
         value = float(row["value"])
     except (TypeError, ValueError, KeyError, IndexError):
         return None
-    return value if value >= 0 else None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def _recipients(conn: sqlite3.Connection, account_id: int, owner_tg_id: int | None) -> list[int]:
@@ -62,6 +63,8 @@ def plan_expiry_notifications(
     snapshots: Iterable[Mapping[str, Any]],
     *,
     now: int,
+    include_expiry: bool = True,
+    allow_transaction: bool = False,
 ) -> list[dict[str, Any]]:
     """Queue one idempotent alert per account/version/threshold/recipient.
 
@@ -70,20 +73,13 @@ def plan_expiry_notifications(
     account reference in the existing delivery outbox.
     """
     current = _integer(now, "now")
-    if conn.in_transaction:
+    if conn.in_transaction and not allow_transaction:
         raise NotificationError("notification planning requires an idle connection")
     expiry_days = _setting(conn, "critical_audit_days")
     usage_gb = _setting(conn, "critical_audit_gb")
     if expiry_days is None or usage_gb is None:
         return []
 
-    primary = conn.execute(
-        "SELECT bot_id FROM bot_registry WHERE is_primary=1 AND status='active' "
-        "ORDER BY bot_id LIMIT 1"
-    ).fetchone()
-    if primary is None:
-        return []
-    bot_id = int(primary["bot_id"])
     outcomes: list[dict[str, Any]] = []
 
     for snapshot in snapshots:
@@ -96,19 +92,28 @@ def plan_expiry_notifications(
         if account_id <= 0:
             continue
         account = conn.execute(
-            "SELECT id,owner_tg_id,revision,expiry_time,deleted_at "
+            "SELECT * "
             "FROM accounts WHERE id=?",
             (account_id,),
         ).fetchone()
         if account is None or account["deleted_at"] is not None:
             continue
+        merchant = account["seller_key"] if "seller_key" in account.keys() else "root"
+        bot = conn.execute(
+            "SELECT bot_id FROM bot_registry WHERE status='active' AND "
+            "((?='root' AND is_primary=1 AND rep_id IS NULL) OR (?='rep:'||rep_id AND is_primary=0))",
+            (merchant, merchant),
+        ).fetchone()
+        if bot is None:
+            continue
+        bot_id = int(bot["bot_id"])
 
         expiry_at = snapshot.get("expires_at")
         expiry_at = expiry_at if isinstance(expiry_at, int) and not isinstance(expiry_at, bool) and expiry_at >= 0 else None
         expiry_version = str(snapshot.get("expiry_version") or
                              f"{int(account['revision'] or 1)}:{int(account['expiry_time'] or 0)}")
         notices: list[tuple[str, str, str]] = []
-        if expiry_at is not None and expiry_at <= current + int(expiry_days * 86400):
+        if include_expiry and expiry_at is not None and expiry_at <= current + int(expiry_days * 86400):
             days_label = format(expiry_days, ".8g")
             notices.append((
                 "expiry_notice",
