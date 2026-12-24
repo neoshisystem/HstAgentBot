@@ -1802,7 +1802,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         return await _switch_v52_persona(update, context, navigation.group(1))
     # A user's shop shortcut opens the service catalogue. The same callback
     # still opens the digital shop for administrators and representatives.
-    gate_route = "v52:buy" if data == "v52:shop" and role not in {"rep", "super_admin"} else data
+    gate_route = "corefinance" if data == "v52:shop" and role not in {"rep", "super_admin"} else data
     if _v52_route_is_blocked(context, gate_route) or (
         _v52_route_feature(gate_route) is not None and _legacy_only_runtime(context)
     ):
