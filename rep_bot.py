@@ -402,6 +402,25 @@ async def _run_multi_bot_runtime():
             await asyncio.sleep(multi_bot_runtime.RECONCILE_SECONDS)
 
 
+def _ensure_root_desk_identity(actor_id: int) -> None:
+    """Initialize only the identity rows needed by the configured Root's desks."""
+    import identity_service
+    from telegram_identity import retired
+
+    with database.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # Installations without the persona migration still use the legacy desks.
+        if not any(row["name"] == "active_persona" for row in conn.execute("PRAGMA table_info(user_settings)")):
+            return
+        actor = conn.execute("SELECT is_blocked FROM bot_users WHERE telegram_id=?", (actor_id,)).fetchone()
+        if (actor is not None and actor["is_blocked"]) or retired(conn, actor_id):
+            raise PermissionError("blocked or retired actor")
+        setting = conn.execute("SELECT 1 FROM user_settings WHERE user_id=?", (actor_id,)).fetchone()
+        identity_service.ensure_personal_identity(conn, actor_id)
+        if setting is None:
+            conn.execute("UPDATE user_settings SET active_persona='admin' WHERE user_id=?", (actor_id,))
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     chat = update.effective_chat
@@ -430,6 +449,14 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
     else:
+        if (chat.type == "private" and chat.id == user.id == ADMIN_TELEGRAM_ID
+                and _runtime_flag("v52_persona_switcher_enabled") and not database.is_user_blocked(user.id)):
+            try:
+                _ensure_root_desk_identity(user.id)
+            except Exception:
+                logger.exception("Root desk identity initialization failed")
+                await update.message.reply_text("⛔️ راه‌اندازی هویت مدیریت انجام نشد.")
+                return
         role, rep = database.get_user_role(user.id, chat.id, thread_id)
 
     # The PERMANENT role, captured before the persona switcher can downgrade it.

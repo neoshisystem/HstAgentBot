@@ -389,3 +389,76 @@ def test_user_service_and_digital_catalogues_have_independent_gates(lab, monkeyp
         assert update.callback_query.answer.call_args.kwargs["show_alert"]
     assert rep_bot._v52_route_is_blocked(context, "v52:shop:catalog") is not digital
     assert not rep_bot._v52_route_is_blocked(context, "v52:orders")
+
+
+def _fresh_root_database(tmp_path, monkeypatch):
+    from pathlib import Path
+    from migrations_runner import apply_migrations
+
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "fresh.sqlite3")
+    for module in (config, database, rep_bot):
+        monkeypatch.setattr(module, "ADMIN_TELEGRAM_ID", ROOT)
+    database.init_db()
+    with database.get_db() as conn:
+        apply_migrations(conn, Path(database.__file__).with_name("migrations"), now=1_800_000_000)
+        for key, value in (
+            ("v52_persona_switcher_enabled", "1"),
+            ("v52_multi_bot_enabled", "0"),
+            ("v52_ui_enabled", "0"),
+        ):
+            conn.execute("UPDATE system_settings SET value=? WHERE key=?", (value, key))
+
+
+def _fresh_start(*, actor=ROOT, chat_type="private", chat_id=None):
+    update, context = _event("start", actor=actor, chat_type=chat_type, chat_id=chat_id,
+                             bot_data={"enforce_v52_readiness": True})
+    update.message = update.effective_message
+    update.message.reply_text = AsyncMock()
+    asyncio.run(rep_bot.start_cmd(update, context))
+    return update
+
+
+@pytest.mark.parametrize("existing_balance", [None, 137])
+def test_fresh_root_opens_all_desks_with_finance_and_multibot_off(tmp_path, monkeypatch, existing_balance):
+    _fresh_root_database(tmp_path, monkeypatch)
+    if existing_balance is not None:
+        with database.get_db() as conn:
+            conn.execute("INSERT INTO user_wallets(user_id,balance_toman) VALUES(?,?)", (ROOT, existing_balance))
+    initial = _fresh_start()
+    assert _persona() == "admin"
+    initial.message.reply_text.assert_awaited()
+    assert not database.v52_feature_available("corefinance")
+    assert not database.v52_feature_available("multibot")
+    for target, expected in (("user", "end_user"), ("rep", "rep"), ("admin", "admin")):
+        update, context = _event("v52:persona:" + target, bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        assert _persona() == expected
+        update.callback_query.edit_message_text.assert_awaited()
+        _fresh_start()
+        assert _persona() == expected
+    with database.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM representatives WHERE rep_code='root_admin_rep'").fetchone()[0] == 1
+        assert conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=?", (ROOT,)).fetchone()[0] == (existing_balance or 0)
+        for table in ("bot_customers", "payment_orders", "financial_ledger", "accounts"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("case", ["foreign_actor", "wrong_private_chat", "blocked", "retired"])
+def test_root_desk_bootstrap_excludes_untrusted_context(tmp_path, monkeypatch, case):
+    _fresh_root_database(tmp_path, monkeypatch)
+    actor = OWNER if case == "foreign_actor" else ROOT
+    chat_id = OWNER if case == "wrong_private_chat" else actor
+    with database.get_db() as conn:
+        if case == "blocked":
+            conn.execute("INSERT INTO bot_users(telegram_id,role,is_blocked) VALUES(?,'end_user',1)", (ROOT,))
+        if case == "retired":
+            from telegram_identity import ensure_schema
+
+            ensure_schema(conn)
+            conn.execute("INSERT INTO telegram_identity_transfers VALUES(?,?,?,?,?)",
+                         (ROOT, ROOT + 10, ROOT, 0, "fixture-retired"))
+    _fresh_start(actor=actor, chat_id=chat_id)
+    with database.get_db() as conn:
+        assert not conn.execute("SELECT 1 FROM representatives WHERE rep_code='root_admin_rep'").fetchone()
+        assert not conn.execute("SELECT 1 FROM user_settings WHERE user_id=?", (ROOT,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM user_wallets WHERE user_id=?", (ROOT,)).fetchone()

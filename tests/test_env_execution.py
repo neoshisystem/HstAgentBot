@@ -131,20 +131,36 @@ def test_listener_settings_and_legacy_compatibility(monkeypatch):
 
 
 def test_app_idle_maintenance_and_shutdown(monkeypatch):
-    from aiohttp.test_utils import TestClient,TestServer
-    async def exercise():
-        monkeypatch.setattr(config,"SUB_GATEWAY_MAINTENANCE_INTERVAL_SECONDS",.01)
-        app=sub_gateway.create_app(adapter_factory=object(),canonical_host="canonical.example")
-        client=TestClient(TestServer(app))
-        await client.start_server()
-        app["config_cache"]["expired"]=(0,())
-        app["rate_limiter"].allow("ip","hash",0)
-        await asyncio.sleep(.04)
-        assert not app["config_cache"] and not app["rate_limiter"].events
-        await client.close()
-        assert not app["config_cache"]
-    asyncio.run(exercise())
+    from aiohttp.test_utils import TestClient, TestServer
 
+    async def exercise():
+        monkeypatch.setattr(config, "SUB_GATEWAY_MAINTENANCE_INTERVAL_SECONDS", .01)
+        app = sub_gateway.create_app(adapter_factory=object(), canonical_host="canonical.example")
+        limiter = app["rate_limiter"]
+        swept = asyncio.Event()
+
+        async with TestClient(TestServer(app)):
+            now = sub_gateway.time.monotonic()
+            app["config_cache"]["expired"] = (now - 1, ())
+            app["config_cache"]["fresh"] = (now + limiter.window, ())
+            assert limiter.allow("fresh-ip", "fresh-hash", now)
+            assert limiter.allow("old-ip", "old-hash", now - limiter.window - 1)
+            prune = limiter.prune
+
+            def record_sweep():
+                prune()
+                swept.set()
+
+            monkeypatch.setattr(limiter, "prune", record_sweep)
+            await asyncio.wait_for(swept.wait(), timeout=2)
+            assert set(app["config_cache"]) == {"fresh"}
+            assert set(limiter.events) == {
+                ("pair", "fresh-ip", "fresh-hash"), ("ip", "fresh-ip"), ("profile", "fresh-hash"),
+            }
+
+        assert not app["config_cache"] and not limiter.events
+
+    asyncio.run(exercise())
 
 def test_http_deadline_and_factory_timeout(monkeypatch):
     from panel_adapters.read_deadline import deadline,remaining_timeout
