@@ -60,7 +60,7 @@ HIDDEN_SETTINGS = frozenset({"ticket_code_seq"})
 #: JSON markers here (``v52.bootstrap.financial_cutoff``); they are not operator
 #: settings. They used to leak into «سایر پارامترها», where the ``_`` in every JSON
 #: key was read as Markdown italic and Telegram rejected the whole page.
-HIDDEN_SETTING_PREFIXES = ("v52.bootstrap.",)
+HIDDEN_SETTING_PREFIXES = ("v52.bootstrap.", "v52.seed.")
 
 
 def is_hidden_setting(key) -> bool:
@@ -178,9 +178,15 @@ def build_settings_category_page(cat_key: str):
             f"• **{escape_markdown(label)}**\n"
             f"   مقدار فعلی: {setting_value_display(key, setting['value'])}\n"
             f"   {escape_markdown(setting_description(setting))}")
+        callback = f"admin:prompt_setting:{key}:{cat_key}"
+        if len(callback.encode("utf-8")) > 64 and settings_category_of(key) == cat_key:
+            callback = f"admin:prompt_setting:{key}"
+        if len(callback.encode("utf-8")) > 64:
+            lines.append("ویرایش این گزینه به دلیل طول شناسه در دسترس نیست.")
+            continue
         rows.append([InlineKeyboardButton(
             f"⚙️ {label}",
-            callback_data=f"admin:prompt_setting:{key}:{cat_key}",
+            callback_data=callback,
         )])
     if cat_key == "group":
         rows.append([InlineKeyboardButton(
@@ -1454,7 +1460,8 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         )
         keyboard = build_back_to_admin_keyboard()
         await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        await query.answer("همگام‌سازی تکمیل شد.")
+        await query.answer("همگام‌سازی تکمیل شد." if result.get("status") == "success"
+                           else "همگام‌سازی ناموفق بود.")
 
     # 8. Critical Accounts Audit — read-only through the selected root-scoped adapter.
     elif action == "audit":
@@ -1462,14 +1469,15 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             adapter = _get_admin_panel_adapter(context=context)
             clients = await adapter.list_clients(scope_filter="all")
             audit_res = [
-                {"action": str(getattr(client, "email", "") or "panel_client"),
-                 "result_status": "enabled" if getattr(client, "enable", False) else "disabled"}
+                {"action": str(getattr(client, "email", "") or "حساب بدون نام"),
+                 "result_status": "فعال" if getattr(client, "enable", False) else "غیرفعال"}
                 for client in clients
             ]
         except Exception:
             logger.exception("Scoped panel adapter read failed in admin audit view")
-            audit_res = []
-        report_text = xui_manager.format_audit_report(audit_res)
+            report_text = "دریافت اطلاعات پنل ناموفق بود. وضعیت حساب‌ها نامشخص است."
+        else:
+            report_text = xui_manager.format_audit_report(audit_res)
         keyboard = build_back_to_admin_keyboard()
         await query.edit_message_text(
             f"⚠️ <b>گزارش اکانت‌های بحرانی و روبه‌اتمام:</b>\n\n{report_text}",
@@ -2037,6 +2045,9 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         # the wizard over the same message: a visible double edit on every launch.
         # A flow that can open now owns the message and returns from here.
         if action == "prompt_setting":
+            if is_hidden_setting(sub_action):
+                await query.answer("این پارامتر داخلی قابل ویرایش نیست.", show_alert=True)
+                return
             _setting_cat = parts[3] if len(parts) > 3 else settings_category_of(sub_action)
             prompt_parent_cb = f"admin:settings_cat:{_setting_cat}"
             _setting_rows = {s["key"]: s for s in database.get_all_settings()}
@@ -3911,7 +3922,12 @@ def _register_setting_wizard(key: str, label: str, current_value=None) -> str:
     else:
         step = ui_v52.WizardStep(
             "value", label,
-            hint="مقدار جدید را وارد کنید. برای شناسهٔ گروه، عدد را همان‌طور که هست بفرستید.",
+            hint=("شناسهٔ گروه را همراه علامت منفی آن وارد کنید." if key in database.GROUP_ID_SETTING_KEYS
+                  else "حجم را به گیگابایت وارد کنید." if key.endswith("_gb")
+                  else "مدت را به روز وارد کنید." if key.endswith("_days")
+                  else "زمان را به ثانیه وارد کنید." if key.endswith("_sec")
+                  else "درصد را به صورت عدد وارد کنید." if key.endswith("_percent")
+                  else f"مقدار جدید «{label}» را وارد کنید."),
             parse=lambda raw: _wz_text(raw, label, maximum=200))
 
     # The wizard renders HTML and escapes its own text, so the value is taken bare.

@@ -2321,7 +2321,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     payload={"kind": "ticket", "account_id": 0, "ticket_type": "general"},
                     parent_callback="v52:tickets", now=int(time.time()),
                 )
-                page = support_ui.begin_ticket(ctx, 0, submit=False, parent_callback="v52:tickets")
+                page = support_ui.begin_ticket(ctx, 0, ticket_type="general", submit=False, parent_callback="v52:tickets")
             elif name == "list_abuse":
                 import support_workflows
                 page = support_workflows.abuse_queue(ctx, page=int(params.get("page") or 1))
@@ -2399,7 +2399,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     ctx, "support_ticket_body", payload={"kind": "abuse"},
                     parent_callback=data, now=int(time.time()),
                 )
-                page = support_ui.begin_abuse(ctx, chat_type=ctx.get("chat_type"), parent_callback="v52:tickets")
+                page = support_ui.begin_abuse(ctx, chat_type=ctx.get("chat_type"), parent_callback=f"{persona}:main")
             elif name == "reply_or_escalate":
                 import support_service
                 from ui_v52 import render_page, button
@@ -2729,14 +2729,24 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     text, rows = goods_ui.admin_shop_page(ctx)
                     page = render_page("🛍 مدیریت فروشگاه", text, persona="admin",
                                        rows=rows, parent_callback="v52:home:admin")
+                elif persona == "user":
+                    import purchase_checkout
+                    vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx)
+                    body = "\n".join(vpn_lines) if vpn_rows else "برای این حساب در حال حاضر سرویس قابل خریدی وجود ندارد."
+                    page = render_page("خرید سرویس جدید", body, persona=persona, rows=vpn_rows,
+                                       parent_callback="v52:home:user", page_kind="catalog")
                 else:
                     page = goods_ui.show_catalog(
                         ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts())
                     import purchase_checkout
                     vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx)
-                    page = render_page("فروشگاه", page.text + "\n" + "\n".join(vpn_lines),
-                                       persona=persona, rows=[*vpn_rows, *page.reply_markup.inline_keyboard],
-                                       parent_callback="v52:home:" + persona)
+                    from html import escape
+                    from ui_v52 import RenderedPage
+                    body = page.text
+                    if vpn_lines:
+                        body += "\n\n" + escape("\n".join(vpn_lines))
+                    page = RenderedPage(body, InlineKeyboardMarkup(
+                        [*vpn_rows, *page.reply_markup.inline_keyboard]), kind="catalog")
             elif name == "view_catalog":
                 import goods_ui
                 page = goods_ui.show_catalog(
@@ -2755,13 +2765,19 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "admin_product_detail":
                 import goods_ui
                 from ui_v52 import render_page
-                text, rows = goods_ui.admin_product_detail(ctx, int(params["product_id"]))
+                origin = context.user_data.get("goods_catalog_origin", {}).get(data)
+                parent = f"v52:shop:catalog:{origin}" if origin else "v52:shop"
+                text, rows = goods_ui.admin_product_detail(ctx, int(params["product_id"]), parent_callback=parent)
                 page = render_page("📦 جزئیات محصول", text, persona="admin", rows=rows)
             elif name == "admin_catalog_page":
                 import goods_ui
                 from ui_v52 import render_page
-                text, rows = goods_ui.show_admin_product_catalog_page(
-                    ctx, int(params["page"]))
+                catalog_page = int(params["page"])
+                text, rows = goods_ui.show_admin_product_catalog_page(ctx, catalog_page)
+                context.user_data["goods_catalog_origin"] = {
+                    b.callback_data: catalog_page for row in rows for b in row
+                    if b.callback_data.startswith("v52:shop:product:")
+                }
                 page = render_page("📋 کاتالوگ مدیریت کالا", text, persona="admin", rows=rows)
             elif name == "shop_categories":
                 import goods_ui
@@ -4615,7 +4631,7 @@ CONVERSATION_STATE_KEYS = (
 _NAVIGATION_CALLBACKS = frozenset({
     "user:main", "user:services", "user:wallet", "user:pricing", "user:receipts",
     "user:pending", "user:prompt_link", "admin:main", "admin:settings",
-    "rep:main", "rep:menu", "v52:shop",
+    "rep:main", "rep:menu", "v52:shop", "v52:shop:catalog", "user:digital_goods:1",
 })
 _NAVIGATION_CALLBACK_PREFIXES = (
     "v52:home:", "v52:back:", "v52:persona:", "v52:tickets",

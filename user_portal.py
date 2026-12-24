@@ -167,7 +167,7 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
     if _v52_ui_enabled():
         rows = [
             [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
-             InlineKeyboardButton("🛍 فروشگاه سرویس و محصولات", callback_data="v52:shop")],
+             InlineKeyboardButton("🛍 فروشگاه کالای دیجیتال", callback_data="v52:shop:catalog")],
             [InlineKeyboardButton("👤 پروفایل‌های اشتراک", callback_data="v52:profiles"),
              InlineKeyboardButton("💳 کیف پول", callback_data="user:wallet")],
             [InlineKeyboardButton("🎫 تیکت‌های من", callback_data="v52:tickets"),
@@ -1151,20 +1151,23 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
     # 6.1 Digital Purchases History
     elif action == "digital_goods":
-        page = max(1, int(parts[3])) if len(parts) > 3 else 1
+        if len(parts) != 3 or not parts[2].isascii() or not parts[2].isdigit() or len(parts[2]) > 9:
+            await query.answer("شماره صفحه معتبر نیست.", show_alert=True)
+            return
+        page = max(1, int(parts[2]))
         per_page = 10
-        offset_val = (page - 1) * per_page
         with database.get_db() as conn:
             total = conn.execute(
                 "SELECT COUNT(*) FROM digital_inventory WHERE sold_to_tg_id=? AND status='sold'",
                 (user.id,)).fetchone()[0]
+            page = min(page, max(1, (total + per_page - 1) // per_page))
+            offset_val = (page - 1) * per_page
             items = conn.execute(
-                "SELECT di.id,di.product_id,di.secret_cipher,di.sold_at,"
-                "dp.title,dp.usage_guide "
+                "SELECT di.id,di.sold_at,dp.title "
                 "FROM digital_inventory di "
                 "JOIN digital_products dp ON dp.id=di.product_id "
                 "WHERE di.sold_to_tg_id=? AND di.status='sold' "
-                "ORDER BY di.sold_at DESC LIMIT ? OFFSET ?",
+                "ORDER BY di.sold_at DESC, di.id DESC LIMIT ? OFFSET ?",
                 (user.id, per_page, offset_val)).fetchall()
         total_pages = max(1, (total + per_page - 1) // per_page)
         lines = ["📦 **محصولات خریداری‌شده من:**\n"]
@@ -1177,10 +1180,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 pid = int(item["id"])
                 title = str(item["title"] or "بدون نام")
                 sold_at = time.strftime("%Y-%m-%d", time.localtime(
-                    int(item["sold_at"]))) if item.get("sold_at") else "?"
-                lines.append(f"• `#{pid}` {title} ({sold_at})")
+                    int(item["sold_at"]))) if item["sold_at"] else "?"
+                from telegram.helpers import escape_markdown
+                lines.append(f"• `#{pid}` {escape_markdown(title, version=1)} ({sold_at})")
                 extra_btns.append([InlineKeyboardButton(
-                    f"🔐 {title[:30]}", callback_data=f"user:digital_goods_detail:{pid}")])
+                    f"🔐 {title[:30]}", callback_data=f"user:digital_goods_detail:{pid}:{page}")])
             # Pagination
             nav = []
             if page > 1:
@@ -1189,13 +1193,18 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 nav.append(InlineKeyboardButton("بعد ▶️", callback_data=f"user:digital_goods:{page+1}"))
             if nav:
                 extra_btns.append(nav)
-        extra_btns.append([InlineKeyboardButton("🏠 منوی اصلی کاربری", callback_data="user:main")])
         keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:main")
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer()
 
     elif action == "digital_goods_detail":
-        inv_id = int(parts[3]) if len(parts) > 3 else 0
+        if (len(parts) not in (3, 4) or any(not part.isascii() or not part.isdigit()
+                                           for part in parts[2:]) or len(parts[2]) > 19
+                or int(parts[2]) > 2**63 - 1 or (len(parts) == 4 and len(parts[3]) > 9)):
+            await query.answer("شناسه یا صفحه معتبر نیست.", show_alert=True)
+            return
+        inv_id = int(parts[2])
+        origin = max(1, int(parts[3])) if len(parts) == 4 else 1
         from crypto_store import decrypt_secret
         with database.get_db() as conn:
             row = conn.execute(
@@ -1222,13 +1231,9 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             block = str(data)
         html_text = compose_delivery_text(
             str(row["title"] or "محصول"), block,
-            usage_guide=str(row.get("usage_guide") or ""),
+            usage_guide=str(row["usage_guide"] or ""),
         )
-        extra_btns = [
-            [InlineKeyboardButton("🏠 منوی اصلی کاربری", callback_data="user:main"),
-             InlineKeyboardButton("↩️ بازگشت به لیست", callback_data="user:digital_goods:1")]
-        ]
-        keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:digital_goods:1")
+        keyboard = build_back_to_user_keyboard(back_callback=f"user:digital_goods:{origin}")
         await query.edit_message_text(
             html_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         await query.answer()

@@ -18,3 +18,65 @@ def test_primary_rep_service_readonly(monkeypatch):
     asyncio.run(user_portal.handle_user_callbacks(update, SimpleNamespace(user_data={})))
     assert q.answers and q.answers[-1][1] is True
     assert calls == []
+
+
+from test_lab_activation import lab, db, OWNER, ROOT, _event
+
+
+def _purchase_page(data, actor=OWNER):
+    import rep_bot
+
+    update, context = _event(data, actor=actor)
+    asyncio.run(rep_bot.handle_callback(update, context))
+    query = update.callback_query
+    if not query.edit_message_text.called:
+        assert query.answer.called
+        return "", []
+    result = query.edit_message_text.call_args
+    buttons = result.kwargs["reply_markup"].inline_keyboard
+    return str(result), [b.callback_data for row in buttons for b in row]
+
+
+def test_owned_goods_preserve_page_and_recheck_owner(lab, monkeypatch):
+    import database
+    import goods_service
+    from crypto_store import encrypt_secret
+
+    monkeypatch.setattr(database, "v52_feature_available", lambda *args: True)
+    with database.get_db() as conn:
+        database.ensure_product_usage_guide_column(conn)
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")
+    goods_service.save_product(product_code="sample", title="Test_item", category_id=7,
+                               delivery_type="auto_inventory", user_price=20, rep_price=10)
+    with database.get_db() as conn:
+        pid = conn.execute("SELECT id FROM digital_products WHERE product_code='sample'").fetchone()[0]
+        for i in range(11):
+            conn.execute("INSERT INTO digital_inventory(product_id,secret_cipher,status,sold_to_tg_id,sold_at,created_at) "
+                         "VALUES(?,?,'sold',?,?,1)", (pid, encrypt_secret("sample-item", "hstagent/columns/v1"), OWNER, i+1))
+    _, first = _purchase_page("user:digital_goods:1")
+    assert first.count("user:main") == 1 and "user:digital_goods:2" in first
+    _, second = _purchase_page("user:digital_goods:2")
+    def ids(rows):
+        return {item.split(":")[2] for item in rows if item.startswith("user:digital_goods_detail:")}
+    assert len(ids(first)) == 10 and len(ids(second)) == 1 and not ids(first) & ids(second)
+    detail = next(item for item in second if item.startswith("user:digital_goods_detail:"))
+    text, buttons = _purchase_page(detail)
+    assert "sample-item" in text and "user:digital_goods:2" in buttons
+    assert "sample-item" in _purchase_page(detail.rsplit(":", 1)[0])[0]
+    assert "sample-item" not in _purchase_page(detail, ROOT)[0]
+    assert not _purchase_page("user:digital_goods_detail:bad")[1]
+
+
+def test_scoped_service_catalog_has_no_wallet_intent(lab, monkeypatch):
+    import purchase_checkout
+    import database
+
+    monkeypatch.setattr(database, "v52_feature_available", lambda *args: True)
+    monkeypatch.setattr(database, "create_user_action_intent", lambda **kw: (_ for _ in ()).throw(AssertionError()))
+    monkeypatch.setattr(purchase_checkout, "catalogue", lambda ctx: ([], []))
+    keyboard = user_portal.build_user_portal_keyboard()
+    routes = {button.text: button.callback_data for row in keyboard.inline_keyboard for button in row}
+    assert routes["🛒 خرید سرویس جدید"] == "v52:shop"
+    assert routes["🛍 فروشگاه کالای دیجیتال"] == "v52:shop:catalog"
+    text, buttons = _purchase_page("v52:shop")
+    assert "قابل خریدی وجود ندارد" in text and "v52:home:user" in buttons

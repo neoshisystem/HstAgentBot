@@ -106,3 +106,28 @@ def test_three_delivery_flows(tmp_path, monkeypatch):
     assert unauthorized.kind == "error"
     assert len(claims) == 1
     assert attempts == []
+
+
+from test_lab_activation import lab, db, ROOT, BOT
+
+
+def test_product_draft_backward_steps_do_not_write(lab):
+    import time
+    import database
+    import v52_router
+    ctx = dict(actor_tg_id=ROOT, chat_id=ROOT, bot_id=BOT, persona="admin", chat_type="private")
+    for delivery in ("auto_inventory", "file_document"):
+        answers = dict(title="Sample", category_title="Category", delivery_type=delivery)
+        for current, target in [("category", "title"), ("delivery", "category"), ("file", "delivery"),
+                                ("price", "file" if delivery == "file_document" else "delivery"),
+                                ("description", "price"), ("audience", "description")]:
+            _, rows = goods_ui._render_wizard_step(ctx, current, answers, "v52:shop")
+            assert any("لغو" in b.text for row in rows for b in row)
+            data = next(b.callback_data for row in rows for b in row if "گام قبل" in b.text)
+            goods_ui.handle_product_wizard_choice(ctx, *data.split(":")[-2:])
+            state = v52_router.DEFAULT_FSM.peek(ctx, now=int(time.time()))
+            assert state.payload["step"] == target
+    text, rows = goods_ui.build_product_wizard_step(ctx, {"step": "price"}, value="invalid")
+    assert "base_price" not in text and "تومان" in text and len(rows) >= 2
+    with database.get_db() as conn:
+        assert not conn.execute("SELECT COUNT(*) FROM digital_products WHERE title='Sample'").fetchone()[0]

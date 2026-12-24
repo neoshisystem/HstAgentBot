@@ -34,3 +34,24 @@ def test_receipt_route_and_nlp_exit(monkeypatch):
     assert asyncio.run(rep_bot._route_v52_fsm_text(update, SimpleNamespace(
         user_data={}, bot=SimpleNamespace(id=123)
     ))) is False
+
+
+from test_lab_activation import lab, db, ROOT, BOT, _event
+
+
+def test_exit_shop_discards_draft(lab, monkeypatch):
+    import asyncio
+    import time
+    import database
+    import goods_ui
+    import rep_bot
+    import v52_router
+
+    monkeypatch.setattr(database, "v52_feature_available", lambda *args: True)
+    update, context = _event("v52:shop")
+    ctx = rep_bot._v52_actor_context(update, context, "admin")
+    goods_ui.begin_product_wizard(ctx)
+    assert v52_router.DEFAULT_FSM.peek(ctx, now=int(time.time()))
+    asyncio.run(rep_bot.handle_callback(update, context))
+    assert v52_router.DEFAULT_FSM.peek(ctx, now=int(time.time())) is None
+    assert update.callback_query.edit_message_text.called
