@@ -550,6 +550,7 @@ def build_admin_main_keyboard() -> InlineKeyboardMarkup:
          InlineKeyboardButton("🏊 استخر آزاد", callback_data="admin:pool")],
         [InlineKeyboardButton("📦 بسته‌های رزرو در انتظار", callback_data="admin:reserves"),
          InlineKeyboardButton("🛠 تنظیمات پیشرفته سامانه", callback_data="admin:settings")],
+        [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
         [InlineKeyboardButton("💾 پشتیبان‌گیری سریع دیتابیس", callback_data="admin:backup")],
     ]
     # The persona switcher is a navigation guarantee, not a v5.2-only feature: the
@@ -1186,6 +1187,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             [InlineKeyboardButton("💳 تنظیمات شماره کارت و حساب", callback_data="admin:prompt_card_settings")],
             [InlineKeyboardButton("🎁 کدهای تخفیف و کوپن‌ها", callback_data="v52:coupons")],
             [InlineKeyboardButton("↩️ لغو و عودت وجه سفارش", callback_data="v52:refunds")],
+            [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
             [InlineKeyboardButton("📑 تاریخچه کل فیش‌ها و تراکنش‌ها", callback_data="admin:recent_tx:all")]
         ]
         keyboard = build_back_to_admin_keyboard(extra_btns)

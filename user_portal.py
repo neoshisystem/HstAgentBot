@@ -187,6 +187,7 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
         [InlineKeyboardButton("💳 کیف پول و شارژ حساب", callback_data="user:wallet"),
          InlineKeyboardButton("🔗 اتصال اکانت به تلگرام", callback_data="user:prompt_link")],
         [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
+        [InlineKeyboardButton("📦 محصولات خریداری‌شده من", callback_data="user:digital_goods:1")],
         [InlineKeyboardButton("🎁 دعوت از دوستان (کد معرف)", callback_data="user:referral")],
     ]
     rows.extend(persona_switch_rows(base_role))
