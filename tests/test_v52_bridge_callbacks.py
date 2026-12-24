@@ -48,3 +48,127 @@ def test_actor_store_renders_html_once(lab, monkeypatch):
         keys = [b.callback_data for row in result.kwargs["reply_markup"].inline_keyboard for b in row]
         assert "A &lt; B" in str(result) and "&lt;b&gt;" not in str(result)
         assert [k for k in keys if k.startswith("v52:home:")] == ["v52:home:" + persona]
+
+
+def test_private_smoke_admission(lab, monkeypatch):
+    import database
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+    from telegram.ext import ApplicationHandlerStop
+    from test_lab_activation import ROOT, OWNER
+
+    clock = [1000]
+    monkeypatch.setattr(rep_bot, "time", SimpleNamespace(time=lambda: clock[0]))
+    challenge = "syntheticOnly" * 2
+    gate = rep_bot._SmokeAdmission(challenge)
+    clock[0] = 1010
+
+    def dispatch(actor, stamp, callback=False, text="/start"):
+        u, c = _event("v52:persona:user", actor=actor)
+        q, m = u.callback_query, u.effective_message
+        m.date = datetime.fromtimestamp(stamp, timezone.utc)
+        m.reply_text = AsyncMock()
+        m.text = text
+        u.message = None if callback else m
+        if not callback:
+            u.callback_query = None
+        try:
+            asyncio.run(gate.check(u, c))
+        except ApplicationHandlerStop:
+            assert not (q.answer.called or q.edit_message_text.called or m.reply_text.called)
+            return False
+        if callback:
+            asyncio.run(rep_bot.handle_callback(u, c))
+            assert q.edit_message_text.called
+        return True
+
+    with database.get_db() as conn:
+        before = tuple(conn.iterdump())
+    start = "/start " + challenge
+    assert not dispatch(ROOT, 900, True)
+    assert not dispatch(OWNER, 900)
+    assert not dispatch(OWNER, 1005, text=start)
+    assert not dispatch(ROOT, 1005, True)
+    assert not dispatch(ROOT, 1005)
+    assert not dispatch(ROOT, 900, text=start)
+    assert dispatch(ROOT, 1006, text=start)
+    assert not dispatch(ROOT, 1007, text=start)
+    assert not dispatch(ROOT, 900, True)
+    assert not dispatch(OWNER, 1008)
+    with database.get_db() as conn:
+        assert before == tuple(conn.iterdump())
+    assert dispatch(ROOT, 1009, True)
+
+
+def test_private_smoke_entry(monkeypatch):
+    from unittest.mock import MagicMock
+    import pytest
+    builder = MagicMock()
+    app = builder.token.return_value.build.return_value
+    monkeypatch.setattr(rep_bot, "Application", SimpleNamespace(builder=lambda: builder))
+    monkeypatch.setenv("HST_PRIVATE_SMOKE_CHALLENGE", "")
+    with pytest.raises(ValueError):
+        rep_bot.main()
+    monkeypatch.setenv("HST_PRIVATE_SMOKE_CHALLENGE", "syntheticOnly" * 2)
+    rep_bot.main()
+    first = app.add_handler.call_args_list[0]
+    assert first.kwargs["group"] == -100
+    assert isinstance(first.args[0].callback.__self__, rep_bot._SmokeAdmission)
+    app.run_polling.assert_called_once_with(drop_pending_updates=False)
+
+
+
+def test_private_smoke_dispatcher(lab, monkeypatch):
+    from telegram import Update
+    from telegram.ext import Application, ExtBot, TypeHandler
+    from unittest.mock import AsyncMock
+    from test_lab_activation import ROOT, OWNER
+    import database
+
+    async def scenario():
+        bot = ExtBot("123:synthetic")
+        monkeypatch.setattr(ExtBot, "initialize", AsyncMock())
+        monkeypatch.setattr(ExtBot, "shutdown", AsyncMock())
+        monkeypatch.setattr(ExtBot, "username", "fixture_bot")
+        app = Application.builder().bot(bot).build()
+        challenge = "SyntheticOnly" * 2
+        gate = rep_bot._SmokeAdmission(challenge)
+        gate.boundary -= 10
+        app.add_handler(TypeHandler(Update, gate.check), group=-100)
+        start, callback = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(rep_bot, "start_cmd", start)
+        monkeypatch.setattr(rep_bot, "handle_callback", callback)
+        rep_bot._register_application_handlers(app)
+        now = gate.boundary + 10
+
+        async def send(i, actor, when, button=False):
+            user = dict(id=actor, first_name="Test", is_bot=False)
+            m = {"message_id": i, "chat": {"id": actor, "type": "private"},
+                 "date": when, "from": user, "text": "/start " + challenge,
+                 "entities": [{"type": "bot_command", "offset": 0, "length": 6}]}
+            data = {"update_id": i}
+            if button:
+                data["callback_query"] = {"id": str(i), "from": user, "message": m,
+                                          "chat_instance": "fixture", "data": "v52:persona:user"}
+            else:
+                data["message"] = m
+            await app.process_update(Update.de_json(data, bot))
+
+        async with app:
+            with database.get_db() as conn:
+                before = tuple(conn.iterdump())
+            await send(1, ROOT, now - 3600, True)
+            await send(2, OWNER, now - 3600)
+            start.assert_not_awaited()
+            callback.assert_not_awaited()
+            with database.get_db() as conn:
+                assert before == tuple(conn.iterdump())
+            await send(3, ROOT, now - 2)
+            start.assert_awaited_once()
+            await send(4, ROOT, now - 3600, True)
+            callback.assert_not_awaited()
+            await send(5, ROOT, now, True)
+            callback.assert_awaited_once()
+
+    asyncio.run(scenario())
+

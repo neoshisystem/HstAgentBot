@@ -7983,7 +7983,59 @@ async def _post_init_single_bot(application: Application):
     _start_application_workers(application)
 
 
+class _SmokeAdmission:
+    """Single-poller, private owner QA only. Never infer callback age from update_id."""
+
+    def __init__(self, challenge):
+        if not (challenge.isascii() and challenge.isalnum() and 24 <= len(challenge) <= 64):
+            raise ValueError("Supply a fresh 24-64 character alphanumeric QA challenge per launch")
+        self.expected = "/start " + challenge
+        self.boundary = int(time.time())
+        self.opened = False
+
+    def accepts(self, update):
+        if not _is_private_super_admin(update) or update.effective_chat.id != ADMIN_TELEGRAM_ID:
+            return False
+        query = update.callback_query
+        message = query.message if query else update.message
+        date = getattr(message, "date", None)
+        if not isinstance(date, datetime) or date.tzinfo is None:
+            return False
+        stamp = int(date.timestamp())
+        now = int(time.time())
+        if stamp <= self.boundary or stamp > now:
+            return False
+        if self.opened:
+            return bool(query or message.text != self.expected)
+        if query or message.text != self.expected or now - stamp > 60:
+            return False
+        self.opened = True
+        self.boundary = stamp
+        return True
+
+    async def check(self, update, context):
+        from telegram.ext import ApplicationHandlerStop
+        try:
+            if self.accepts(update):
+                return
+        except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+            pass
+        raise ApplicationHandlerStop
+
+
+def _run_private_smoke(challenge):
+    # No startup sync, bootstrap, multi-bot dispatch or background workers.
+    from telegram.ext import TypeHandler
+    admission = _SmokeAdmission(challenge)
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(TypeHandler(Update, admission.check), group=-100)
+    _register_application_handlers(app)
+    app.run_polling(drop_pending_updates=False)
+
+
 def main():
+    if "HST_PRIVATE_SMOKE_CHALLENGE" in os.environ:
+        return _run_private_smoke(os.environ["HST_PRIVATE_SMOKE_CHALLENGE"])
     database.init_db()
     multi_bot = _runtime_flag("v52_multi_bot_enabled")
     if multi_bot:
