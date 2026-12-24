@@ -6118,6 +6118,37 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # started conversation state, and it keeps the chat on a single screen.
     from ui_v52 import wizard_handle_text, wizard_state
     active_wizard = wizard_state(context.user_data)
+    if active_wizard and active_wizard["flow"] == "admin_setting_referral_purchase_reward_percent":
+        # This legacy form accepts arbitrary text. Validate before the generic
+        # finance readiness notice, without allowing preview or commit past it.
+        if not _is_private_super_admin(update) or active_wizard.get("prompt_chat_id") != chat.id:
+            return
+        if role != "super_admin":
+            ui_v52.clear_wizard(context.user_data)
+            await update.message.reply_text(
+                "نقش فعال تغییر کرده است. برای ویرایش، فرم را از مدیریت باز کنید.",
+                reply_markup=build_actor_navigation_keyboard(role),
+            )
+            return
+        value = msg_text.strip()
+        if value.lower() in ("cancel", "انصراف", "لغو"):
+            await ui_v52.wizard_cancel(update, context)
+            return
+        if active_wizard["step"] != 0:
+            await ui_v52.wizard_render(update, context, active_wizard,
+                                       error="برای اصلاح درصد از دکمهٔ بازگشت استفاده کنید.")
+            return
+        if not (value.isdecimal() and len(value) <= 3 and int(value) <= 100):
+            await ui_v52.wizard_render(update, context, active_wizard,
+                                       error="درصد باید عدد صحیح بین ۰ و ۱۰۰ باشد. نمونه ۲۵")
+            return
+        if _v52_route_is_blocked(context, active_wizard["return_callback"]):
+            await ui_v52.wizard_render(update, context, active_wizard,
+                                       error="امور مالی هنوز آماده نیست. تغییری ذخیره نشد.")
+            return
+        _, error = ui_v52.wizard_apply_text(active_wizard, str(int(value)))
+        await ui_v52.wizard_render(update, context, active_wizard, error=error)
+        return
     if active_wizard and _v52_route_is_blocked(context, active_wizard["return_callback"]):
         await update.message.reply_text(
             "این قابلیت در حال حاضر آمادهٔ استفاده نیست.",

@@ -55,3 +55,67 @@ def test_exit_shop_discards_draft(lab, monkeypatch):
     asyncio.run(rep_bot.handle_callback(update, context))
     assert v52_router.DEFAULT_FSM.peek(ctx, now=int(time.time())) is None
     assert update.callback_query.edit_message_text.called
+
+import pytest
+
+@pytest.mark.parametrize("smoke", [False, True])
+@pytest.mark.parametrize("ready", [False, True])
+def test_registration_percent_invalid_stays_in_admin_form(lab, monkeypatch, smoke, ready):
+    import database, ui_v52
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: ready)
+    key = "referral_purchase_reward_percent"
+    u, c = _event("admin:prompt_setting:" + key, bot_data={"enforce_v52_readiness": True})
+    q = u.callback_query
+    m = u.effective_message
+    m.date = datetime.now(timezone.utc)
+    c.bot.edit_message_text = AsyncMock()
+    m.reply_text = AsyncMock()
+    m.delete = AsyncMock()
+    u.message = None
+    gate = rep_bot._SmokeAdmission("SyntheticOnly" * 2) if smoke else None
+    if gate:
+        gate.boundary -= 10
+        u.callback_query, u.message = None, m
+        m.text = gate.expected
+        m.date = datetime.fromtimestamp(gate.boundary + 1, timezone.utc)
+        asyncio.run(gate.check(u, c))
+        u.callback_query, u.message = q, None
+        m.date = datetime.now(timezone.utc)
+        asyncio.run(gate.check(u, c))
+    prompt = q.data
+    q.data = "v52:persona:admin"
+    asyncio.run(rep_bot.handle_callback(u, c))
+    q.data = prompt
+    asyncio.run(rep_bot.handle_callback(u, c))
+    assert rep_bot._persona_aware_role(u.effective_user,u.effective_chat,None)[0] == "super_admin"
+    state = ui_v52.wizard_state(c.user_data)
+    assert state and state["return_callback"] == "admin:settings_cat:registration"
+    before = database.get_setting(key)
+    u.callback_query, u.message = None, m
+    for value in ("not-a-number", "-1", "101", "1.2"):
+        c.bot.edit_message_text.reset_mock()
+        m.text = value
+        if gate:
+            asyncio.run(gate.check(u, c))
+        asyncio.run(rep_bot.handle_message(u, c))
+        assert not m.reply_text.called
+        assert "عدد صحیح" in c.bot.edit_message_text.call_args.kwargs["text"]
+        assert state["step"] == 0 and "value" not in state["values"]
+    m.text = "۲۵"
+    asyncio.run(rep_bot.handle_message(u, c))
+    assert state["step"] == int(ready)
+    if ready:
+        assert state["values"]["value"] == "25"
+    else:
+        assert "آماده" in c.bot.edit_message_text.call_args.kwargs["text"]
+    assert database.get_setting(key) == before
+    u.callback_query, u.message = q, None
+    q.data = "v52:wz:cancel"
+    q.edit_message_text.reset_mock()
+    asyncio.run(rep_bot.handle_callback(u, c))
+    assert not ui_v52.wizard_state(c.user_data)
+    assert "admin:prompt_setting:" + key in str(q.edit_message_text.call_args)
+    assert database.get_setting(key) == before
+
