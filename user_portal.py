@@ -180,7 +180,7 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
             [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
         ]
         rows.extend(persona_switch_rows(base_role))
-        return InlineKeyboardMarkup(available_menu_rows(rows))
+        return InlineKeyboardMarkup(available_menu_rows(rows, persona="user"))
     rows = [
         [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
          InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="user:buy_service")],

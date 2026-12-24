@@ -3,7 +3,9 @@
 Menu visibility is an affordance; callback and service authorization remain
 mandatory. Exact workspace navigation is authorized separately by the router.
 """
-def route_feature(route):
+def route_feature(route, *, persona=None):
+    if route == "v52:shop" and persona == "user":
+        return "corefinance"
     key = route.removeprefix("v52:").split(":", 1)[0]
     if key in {"ops", "reconcile", "refund", "refunds", "refundstart", "refund_destination",
                "refundorder", "orders", "order", "fulfill", "goods_manual_secret", "no", "ok", "receipt"}:
@@ -31,7 +33,7 @@ def route_feature(route):
 
 
 
-def available_menu_rows(rows):
+def available_menu_rows(rows, *, persona=None):
     import database
 
     available = {}
@@ -45,7 +47,7 @@ def available_menu_rows(rows):
             }:
                 selected.append(button)
                 continue
-            feature = route_feature(route)
+            feature = route_feature(route, persona=persona)
             if feature is None:
                 selected.append(button)
                 continue

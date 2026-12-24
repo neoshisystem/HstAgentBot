@@ -28,7 +28,7 @@ class FakeForum:
         member = {
             "status": "administrator",
             "can_manage_topics": True,
-            "can_pin_messages": True,
+            "can_pin_messages": False,
         }
         if self.can_post is not None:
             member["can_post_messages"] = self.can_post
@@ -144,3 +144,19 @@ def test_late_create_response_uses_the_state_written_by_the_other_sync(tmp_path,
         settings = provision_standard_topics(first, api, bot_id=700, group_chat_id=-10001, now=102)
         assert "pending_receipts_topic_id" not in settings["settings"]
         assert api.creates == len(STANDARD_TOPIC_KEYS) and contender.creates == 0
+
+
+
+def test_forum_requires_manage_topics_and_forum_chat():
+    conn = _db()
+    try:
+        api = FakeForum(conn)
+        api.get_chat_member = lambda **kwargs: {
+            "status": "administrator", "can_manage_topics": False, "can_pin_messages": True,
+        }
+        assert check_forum_permissions(api, -10001, bot_id=700)["reason"] == "can_manage_topics_required"
+        api.get_chat = lambda **kwargs: {"type": "supergroup", "is_forum": False}
+        assert check_forum_permissions(api, -10001, bot_id=700)["reason"] == "chat_is_not_a_forum"
+        assert api.creates == api.edits == 0
+    finally:
+        conn.close()

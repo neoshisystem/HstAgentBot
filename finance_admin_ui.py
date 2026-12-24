@@ -384,6 +384,9 @@ def tariff_hub(ctx, *, parent_callback: str | None = None):
                 "SELECT COUNT(*) FROM panels WHERE lifecycle='active'").fetchone()[0])
             tier_count = int(conn.execute(
                 "SELECT COUNT(*) FROM tier_policies").fetchone()[0])
+        import database
+
+        read_only = parent_callback == "admin:main" and not database.v52_feature_available("corefinance")
         active = [plan for plan in plans if int(plan.get("is_active", 1) or 0)]
         lines = [
             f"• تعداد تعرفه‌ها: {len(plans)} (فعال: {len(active)})",
@@ -399,6 +402,9 @@ def tariff_hub(ctx, *, parent_callback: str | None = None):
         ]
         rows = [[button("📂 مدیریت دسته‌بندی‌های تعرفه", "v52:plancats"),
                  button("🎖 سطوح و قیمت اختصاصی", "v52:tiers")]]
+        if read_only:
+            lines = lines[:4] + ["", "ویرایش تعرفه‌ها تا آماده‌شدن خرید و امور مالی در دسترس نیست.", ""]
+            rows = []
         for plan in plans:
             dot = "🟢" if int(plan.get("is_active", 1) or 0) else "🔴"
             emoji = str(plan.get("category_emoji") or "")
@@ -407,8 +413,12 @@ def tariff_hub(ctx, *, parent_callback: str | None = None):
                 f"{float(plan['gb']):g} گیگ/{int(plan['days'])} روز · "
                 f"کاربر {_money(plan['user_price'])} ت"
             )
-            rows.append([button(label[:60], f"v52:plan:{plan['plan_code']}")])
-        rows.append([button("➕ تعریف تعرفهٔ جدید", "admin:prompt_add_plan")])
+            if read_only:
+                lines.append(label)
+            else:
+                rows.append([button(label[:60], f"v52:plan:{plan['plan_code']}")])
+        if not read_only:
+            rows.append([button("➕ تعریف تعرفهٔ جدید", "admin:prompt_add_plan")])
         return render_page(
             "🏷 مدیریت تعرفه‌ها، دسته‌بندی‌ها و پنل‌ها", "\n".join(lines),
             persona="admin", rows=rows, parent_callback=parent_callback)

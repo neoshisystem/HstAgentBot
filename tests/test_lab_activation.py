@@ -165,13 +165,16 @@ def test_c01_caller_supplied_representative_never_authorizes_navigation(lab, cas
 @pytest.mark.parametrize("ready", ["corefinance", "multipanel", "multibot", "subgateway", "digital", "support", "forums", "uuid_disconnect"])
 def test_c02_three_menus_only_offer_ready_feature_callbacks(lab, monkeypatch, ready):
     monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, ready})
-    for keyboard in (admin_panel.build_admin_main_keyboard(), rep_panel.build_rep_main_keyboard(),
-                     user_portal.build_user_portal_keyboard()):
+    for persona, keyboard in (
+        ("admin", admin_panel.build_admin_main_keyboard()),
+        ("rep", rep_panel.build_rep_main_keyboard()),
+        ("user", user_portal.build_user_portal_keyboard()),
+    ):
         for row in keyboard.inline_keyboard:
             for button in row:
                 route = button.callback_data or ""
                 if route.startswith("v52:") and not route.startswith("v52:persona:"):
-                    gate = rep_bot._v52_route_feature(route)
+                    gate = rep_bot._v52_route_feature(route, persona=persona)
                     assert gate in {None, "preview", ready}, route
     root = {b.callback_data for row in admin_panel.build_admin_main_keyboard().inline_keyboard for b in row}
     if ready == "support":
@@ -359,3 +362,30 @@ def test_c09_failed_cleanup_retains_application_before_retry(lab):
             await runtime.stop_registered_bots(repeat)
     asyncio.run(exercise())
     assert not runtime._ACTIVE
+
+
+
+@pytest.mark.parametrize("finance,digital", [(False, False), (True, False), (False, True), (True, True)])
+def test_user_service_and_digital_catalogues_have_independent_gates(lab, monkeypatch, finance, digital):
+    import purchase_checkout
+
+    availability = {None: finance or digital, "corefinance": finance, "digital": digital}
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: availability.get(feature, False))
+    buttons = {b.callback_data for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
+    assert ("v52:shop" in buttons) is finance
+    assert ("v52:shop:catalog" in buttons) is digital
+    catalogue_calls = []
+
+    def catalogue(ctx):
+        catalogue_calls.append(ctx)
+        return [], []
+
+    monkeypatch.setattr(purchase_checkout, "catalogue", catalogue)
+    update, context = _event("v52:shop", actor=OWNER, bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    assert bool(catalogue_calls) is finance
+    assert update.callback_query.edit_message_text.called is finance
+    if not finance:
+        assert update.callback_query.answer.call_args.kwargs["show_alert"]
+    assert rep_bot._v52_route_is_blocked(context, "v52:shop:catalog", persona="user") is not digital
+    assert not rep_bot._v52_route_is_blocked(context, "v52:orders", persona="user")

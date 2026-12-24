@@ -1738,12 +1738,12 @@ def _legacy_only_runtime(context):
     return data["legacy_only"]
 
 
-def _v52_route_feature(route):
+def _v52_route_feature(route, *, persona=None):
     from v52_ui_policy import route_feature
-    return route_feature(route)
+    return route_feature(route, persona=persona)
 
 
-def _v52_route_is_blocked(context, route):
+def _v52_route_is_blocked(context, route, *, persona=None):
     if not getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
         return False
     if route.startswith("v52:wz:"):
@@ -1754,7 +1754,7 @@ def _v52_route_is_blocked(context, route):
         state = wizard_state(getattr(context, "user_data", {}))
         if state:
             route = state["return_callback"]
-    return _v52_feature_is_blocked(context, _v52_route_feature(route))
+    return _v52_feature_is_blocked(context, _v52_route_feature(route, persona=persona))
 
 
 def _v52_feature_is_blocked(context, feature):
@@ -1765,14 +1765,14 @@ def _v52_feature_is_blocked(context, feature):
     )
 
 
-def _v52_blocked_notice(context, route):
+def _v52_blocked_notice(context, route, *, persona=None):
     """Explain a closed capability without exposing manifest paths or secrets."""
     if route.startswith("v52:wz:"):
         from ui_v52 import wizard_state
         state = wizard_state(getattr(context, "user_data", {}))
         if state:
             route = state["return_callback"]
-    feature = _v52_route_feature(route)
+    feature = _v52_route_feature(route, persona=persona)
     label = {
         "multipanel": "مدیریت پنل‌ها", "corefinance": "خرید و امور مالی",
         "multibot": "مدیریت بات‌ها", "subgateway": "دامنه و درگاه اشتراک",
@@ -1800,10 +1800,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     navigation = re.fullmatch(r"^v52:(?:persona|home):(admin|rep|user)$", data)
     if navigation:
         return await _switch_v52_persona(update, context, navigation.group(1))
-    if _v52_route_is_blocked(context, data) or (
-        _v52_route_feature(data) is not None and _legacy_only_runtime(context)
+    purchase_persona = "user" if role not in {"rep", "super_admin"} else None
+    if _v52_route_is_blocked(context, data, persona=purchase_persona) or (
+        _v52_route_feature(data, persona=purchase_persona) is not None and _legacy_only_runtime(context)
     ):
-        await query.answer(_v52_blocked_notice(context, data), show_alert=True)
+        await query.answer(_v52_blocked_notice(context, data, persona=purchase_persona), show_alert=True)
         return True
     user = update.effective_user
     if data.startswith(("v52:goodsresend:","v52:goodsresendok:")):
@@ -2739,7 +2740,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     page = goods_ui.show_catalog(
                         ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts())
                     import purchase_checkout
-                    vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx)
+                    vpn_lines, vpn_rows = ([], []) if _v52_feature_is_blocked(
+                        context, "corefinance") else purchase_checkout.catalogue(ctx)
                     from html import escape
                     from ui_v52 import RenderedPage
                     body = page.text

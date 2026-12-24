@@ -607,7 +607,10 @@ def test_startup_sample_data_requires_explicit_staging_opt_in(install_db, monkey
         assert conn.execute("SELECT COUNT(*) FROM coupons").fetchone()[0] == 1
 
 
-def test_runtime_uses_evidence_for_selected_feature_and_preserves_admin_disable(install_db, monkeypatch, tmp_path):
+@pytest.mark.parametrize("installed_metadata", [False, True])
+def test_runtime_uses_evidence_for_selected_feature_and_preserves_admin_disable(
+    install_db, monkeypatch, tmp_path, installed_metadata
+):
     import hashlib
     import json
 
@@ -626,6 +629,11 @@ def test_runtime_uses_evidence_for_selected_feature_and_preserves_admin_disable(
     monkeypatch.setenv("BUILD_COMMIT", commit)
     monkeypatch.setenv("V52_UI_ENABLED", "1")
     db = install_db
+    monkeypatch.setattr(db, "__file__", str(tmp_path / "database.py"))
+    build_file = tmp_path / ".build_info"
+    if installed_metadata:
+        build_file.write_text(commit, encoding="ascii")
+        monkeypatch.setenv("BUILD_COMMIT", "b" * 40)
     _install(db)
     assert db.get_setting("v52_ui_enabled") == "0"
     assert not db.v52_feature_available("support")
@@ -636,6 +644,10 @@ def test_runtime_uses_evidence_for_selected_feature_and_preserves_admin_disable(
     db.set_setting("v52_ui_enabled", "0")
     _install(db)
     assert not db.v52_feature_available("support")
-    monkeypatch.setenv("BUILD_COMMIT", "b" * 40)
+    if installed_metadata:
+        build_file.write_text("b" * 40, encoding="ascii")
+        monkeypatch.setenv("BUILD_COMMIT", commit)
+    else:
+        monkeypatch.setenv("BUILD_COMMIT", "b" * 40)
     with pytest.raises(ValueError, match="readiness blocked"):
         db.set_setting("v52_ui_enabled", "1")
