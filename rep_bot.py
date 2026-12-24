@@ -455,7 +455,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 _ensure_root_desk_identity(user.id)
             except Exception:
                 logger.exception("Root desk identity initialization failed")
-                await update.message.reply_text("⛔️ راه‌اندازی هویت مدیریت انجام نشد.")
+                await update.message.reply_text(
+                    "⛔️ راه‌اندازی هویت مدیریت انجام نشد. برای تلاش دوباره /start را بفرستید.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🏠 بازگشت به مدیریت کل", callback_data="v52:persona:admin")],
+                    ]),
+                )
                 return
         role, rep = database.get_user_role(user.id, chat.id, thread_id)
 
