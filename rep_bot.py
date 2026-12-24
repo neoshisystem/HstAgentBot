@@ -1743,7 +1743,7 @@ def _v52_route_feature(route, *, persona=None):
     return route_feature(route, persona=persona)
 
 
-def _v52_route_is_blocked(context, route, *, persona=None):
+def _v52_route_is_blocked(context, route):
     if not getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
         return False
     if route.startswith("v52:wz:"):
@@ -1754,7 +1754,7 @@ def _v52_route_is_blocked(context, route, *, persona=None):
         state = wizard_state(getattr(context, "user_data", {}))
         if state:
             route = state["return_callback"]
-    return _v52_feature_is_blocked(context, _v52_route_feature(route, persona=persona))
+    return _v52_feature_is_blocked(context, _v52_route_feature(route))
 
 
 def _v52_feature_is_blocked(context, feature):
@@ -1765,14 +1765,14 @@ def _v52_feature_is_blocked(context, feature):
     )
 
 
-def _v52_blocked_notice(context, route, *, persona=None):
+def _v52_blocked_notice(context, route):
     """Explain a closed capability without exposing manifest paths or secrets."""
     if route.startswith("v52:wz:"):
         from ui_v52 import wizard_state
         state = wizard_state(getattr(context, "user_data", {}))
         if state:
             route = state["return_callback"]
-    feature = _v52_route_feature(route, persona=persona)
+    feature = _v52_route_feature(route)
     label = {
         "multipanel": "مدیریت پنل‌ها", "corefinance": "خرید و امور مالی",
         "multibot": "مدیریت بات‌ها", "subgateway": "دامنه و درگاه اشتراک",
@@ -1800,11 +1800,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     navigation = re.fullmatch(r"^v52:(?:persona|home):(admin|rep|user)$", data)
     if navigation:
         return await _switch_v52_persona(update, context, navigation.group(1))
-    purchase_persona = "user" if role not in {"rep", "super_admin"} else None
-    if _v52_route_is_blocked(context, data, persona=purchase_persona) or (
-        _v52_route_feature(data, persona=purchase_persona) is not None and _legacy_only_runtime(context)
+    # A user's shop shortcut opens the service catalogue. The same callback
+    # still opens the digital shop for administrators and representatives.
+    gate_route = "v52:buy" if data == "v52:shop" and role not in {"rep", "super_admin"} else data
+    if _v52_route_is_blocked(context, gate_route) or (
+        _v52_route_feature(gate_route) is not None and _legacy_only_runtime(context)
     ):
-        await query.answer(_v52_blocked_notice(context, data, persona=purchase_persona), show_alert=True)
+        await query.answer(_v52_blocked_notice(context, gate_route), show_alert=True)
         return True
     user = update.effective_user
     if data.startswith(("v52:goodsresend:","v52:goodsresendok:")):

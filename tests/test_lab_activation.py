@@ -387,5 +387,5 @@ def test_user_service_and_digital_catalogues_have_independent_gates(lab, monkeyp
     assert update.callback_query.edit_message_text.called is finance
     if not finance:
         assert update.callback_query.answer.call_args.kwargs["show_alert"]
-    assert rep_bot._v52_route_is_blocked(context, "v52:shop:catalog", persona="user") is not digital
-    assert not rep_bot._v52_route_is_blocked(context, "v52:orders", persona="user")
+    assert rep_bot._v52_route_is_blocked(context, "v52:shop:catalog") is not digital
+    assert not rep_bot._v52_route_is_blocked(context, "v52:orders")
