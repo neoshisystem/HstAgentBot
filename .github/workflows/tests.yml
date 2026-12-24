@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: ["main", "beta", "recovery/**"]
+    branches: ["main", "beta", "recovery/**", "hstagentbot-ui11-wizard-navigation"]
   pull_request:
     branches: ["main", "beta"]
 
