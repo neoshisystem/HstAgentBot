@@ -60,6 +60,7 @@ def tickets_page(
         selected = str(group or "open").strip().lower()
         if selected not in {key for key, _ in _TICKET_GROUPS}:
             selected = "open"
+        import support_service
         import support_workflows
         if service is None:
             tickets, total, page, pages = support_workflows.queue_page(ctx, group=selected, page=page)
@@ -69,8 +70,8 @@ def tickets_page(
             pages = max(1, (total+11)//12)
             page = max(1, min(int(page), pages))
             tickets = all_tickets[(page-1)*12:page*12]
-        rows = [[button(f"{str(item['ticket_id'])[:8]} · {dict(_TICKET_GROUPS).get(item['status'], item['status'])}",
-                        "v52:ticket:" + str(item["ticket_id"]))]
+        rows = [[button(f"{str(item['ticket_id'])[:8]} · {support_service.ticket_status_label(item['status'])}",
+                        f"v52:ticket:{item['ticket_id']}:{selected}:{page}")]
                 for item in tickets]
         rows += support_workflows.navigation(f"v52:tickets:{selected}", page, pages)
         rows.append([button("➕ ارسال تیکت جدید", "v52:newticket")])

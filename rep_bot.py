@@ -2447,8 +2447,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         ctx, ticket_id, action="escalate", confirm=True, parent_callback="v52:tickets",
                     )
                 else:
+                    group = params.get("queue_group")
+                    queue_parent = f"v52:tickets:{group}:{params['queue_page']}" if group else None
                     page = _v52_ticket_page(ctx, persona, str(params["ticket_id"]),
-                                            fsm_parent=data)
+                                            fsm_parent=data, page_parent=queue_parent)
             elif name == "p360_ticket":
                 # A ticket opened from a 360-degree profile: the card carries an
                 # explicit Back button to the profile it was opened from, and the
@@ -2904,7 +2906,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     count = conn.execute("SELECT COUNT(*) FROM digital_inventory WHERE product_id=? AND status='available'",
                                          (pid,)).fetchone()[0]
                     quote = digital_checkout.make_quote(conn, ctx, product)
-                page = goods_ui.preview_product(ctx, product, quote=quote, stock_count=count)
+                page = goods_ui.preview_product(
+                    ctx, product, quote=quote, stock_count=count,
+                    parent_callback="v52:shop:catalog" if persona == "user" else "v52:shop",
+                )
             elif name == "add_member":
                 import subscription_ui
                 page = subscription_ui.add_member(ctx, int(params["profile_id"]), int(params["account_id"]))
@@ -4848,8 +4853,9 @@ def _v52_ticket_page(ctx, persona: str, ticket_id: str, *,
     import support_workflows
     rows += support_workflows.attachment_rows(messages)
     if page_parent:
-        rows = _v52_retarget_back_row(rows, "v52:tickets", page_parent,
-                                      "🔙 بازگشت به پروفایل ۳۶۰ درجه")
+        label = ("🔙 بازگشت به تیکت‌ها" if page_parent.startswith("v52:tickets:")
+                 else "🔙 بازگشت به پروفایل ۳۶۰ درجه")
+        rows = _v52_retarget_back_row(rows, "v52:tickets", page_parent, label)
     if is_closed and not is_operator:
         # Closed ticket for an end-user: the reply FSM would dead-end, so show a
         # new-ticket door instead. The reopen button is already in lifecycle_rows.

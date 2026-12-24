@@ -322,3 +322,39 @@ def test_pending_receipt_keeps_stock_until_authorized_rejection(product):
                              bot_id=BOT, nonce=nonce["nonce"], now=expires + 2)
     assert _select("SELECT status FROM payment_orders")[0] == "expired"
     assert tuple(_select("SELECT status,order_id FROM digital_inventory")) == ("available", None)
+
+
+
+def test_user_digital_catalogue_preview_back_does_not_order(panel, monkeypatch):
+    import user_portal
+    from test_root_admin_return import _event
+
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, "digital"})
+
+    def navigate(route):
+        update, context = _event(route, actor=OWNER, bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        call = update.callback_query.edit_message_text.call_args
+        buttons = {b.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for b in row if b.callback_data}
+        return str(call.args), buttons
+
+    def snapshot():
+        with database.get_db() as conn:
+            return {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+                    for table in ("digital_inventory", "user_wallets", "payment_orders",
+                                  "financial_ledger", "delivery_outbox")}
+
+    menu = {b.callback_data for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
+    entry = next(route for route in menu if route == "v52:shop:catalog")
+    assert not any(route.startswith("v52:goods:") for route in navigate(entry)[1])
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")
+    item = _product("auto_inventory")
+    before = snapshot()
+    _, populated = navigate(entry)
+    text, preview = navigate(next(route for route in populated if route == f"v52:goods:{item['id']}"))
+    assert "23,000" in text and ITEM not in text
+    assert "v52:shop" not in preview
+    assert f"v52:goods:{item['id']}" in navigate(next(route for route in preview if route == entry))[1]
+    assert before == snapshot()
+    assert _select("SELECT COUNT(*) FROM quotes")[0] == 1

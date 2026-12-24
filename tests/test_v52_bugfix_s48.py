@@ -409,7 +409,9 @@ def test_ticket_queue_page_exposes_a_new_ticket_entry_and_status_filters():
     assert calls == ["open"]
     callbacks = _callbacks(page.reply_markup)
     assert "v52:newticket" in callbacks
-    assert "v52:ticket:abcdefghijklmnop" in callbacks
+    assert "v52:ticket:abcdefghijklmnop:open:1" in callbacks
+    longest = "v52:ticket:" + "a" * 32 + ":answered:999999"
+    assert len(longest.encode("utf-8")) <= 64 and _resolves(longest)
     for group in ("open", "answered", "closed", "all"):
         assert f"v52:tickets:{group}" in callbacks
         assert _resolves(f"v52:tickets:{group}")
