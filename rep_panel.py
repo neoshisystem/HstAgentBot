@@ -234,6 +234,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
     chat = update.effective_chat
     thread_id = update.effective_message.message_thread_id if update.effective_message else None
 
+    from rep_bot import _v52_guard_rep_issue_callback
+    if await _v52_guard_rep_issue_callback(update, context):
+        return
     data = query.data or ""
     if data.startswith("v52:"):
         if data == "v52:subreps:1":
@@ -1017,6 +1020,11 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
         return True
 
     if action == "awaiting_new_acc_name":
+        from rep_bot import _v52_corefinance_unavailable, _REP_ISSUE_UNAVAILABLE
+        if _v52_corefinance_unavailable(context):
+            await update.message.reply_text(_REP_ISSUE_UNAVAILABLE,
+                                            reply_markup=build_back_to_rep_keyboard(back_callback=parent))
+            return True
         if not msg_text:
             return await _reply_fsm_validation_error(update, context, rep_state, "نام مشتری نمی‌تواند خالی باشد.")
         intent_id = str(rep_state.get("intent_id") or "")

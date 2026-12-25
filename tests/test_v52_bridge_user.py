@@ -261,3 +261,43 @@ def test_non_enforced_legacy_buy_keeps_compatibility(lab, monkeypatch):
     update, context = _event("user:do_buy:stale", actor=OWNER, bot_data={"enforce_v52_readiness": False})
     asyncio.run(user_portal.handle_user_callbacks(update, context))
     assert calls == [("stale", OWNER, "buy")]
+
+
+@pytest.mark.parametrize("route", ["user:renew_plans:SYN", "user:do_renew:stale"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_user_renew_closed_before_intent_ownership_or_draft(lab,monkeypatch,route,direct):
+    import time
+    import database
+    import rep_bot
+    import v52_router
+    monkeypatch.setattr(database,"v52_feature_available",lambda *_:False)
+    def unexpected(*a,**k): raise AssertionError("closed renewal must not access intent or account")
+    for name in ("create_user_action_intent","get_user_action_intent","get_user_owned_account","begin_user_action_intent","get_pricing_plans"):
+        monkeypatch.setattr(database,name,unexpected)
+    update,context=_event(route,actor=OWNER,bot_data={"enforce_v52_readiness":True})
+    context.user_data.update(referral_pending="keep",user_state={"step":"keep"})
+    state=dict(context.user_data)
+    ident={"bot_id":context.bot.id,"actor_tg_id":OWNER,"chat_id":OWNER}
+    draft=v52_router.DEFAULT_FSM.set(ident,"support_ticket_body",payload={"synthetic":"keep"},now=int(time.time()))
+    try:
+        handler=user_portal.handle_user_callbacks if direct else rep_bot.handle_callback
+        asyncio.run(handler(update,context))
+        assert "تمدید سرویس فعلاً غیرفعال" in str(update.callback_query.answer.call_args)
+        assert context.user_data==state
+        assert v52_router.DEFAULT_FSM.peek(ident,now=int(time.time()))==draft
+    finally:
+        v52_router.DEFAULT_FSM.clear(ident)
+
+
+@pytest.mark.parametrize("enforce",[False,True])
+def test_user_renew_ready_or_non_enforced_preserves_canonical_intent(lab,monkeypatch,enforce):
+    import database
+    import rep_bot
+    monkeypatch.setattr(database,"v52_feature_available",lambda *_:enforce)
+    update,context=_event("user:do_renew:stale",actor=OWNER,bot_data={"enforce_v52_readiness":enforce})
+    seen=[]
+    monkeypatch.setattr(database,"get_user_action_intent",lambda *a:{"action_type":"renew","account_code":"SYN","account_email":"synthetic@test.invalid","plan_code":"fixture"})
+    monkeypatch.setattr(database,"get_user_owned_account",lambda *a:{"account_code":"SYN","email":"synthetic@test.invalid"})
+    monkeypatch.setattr(database,"begin_user_action_intent",lambda *a:seen.append(a) or {"status":"not_found"})
+    asyncio.run(rep_bot.handle_callback(update,context))
+    assert seen==[("stale",OWNER,"renew")]

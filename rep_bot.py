@@ -1924,6 +1924,42 @@ async def _v52_guard_legacy_service_purchase(update, context):
     return await _v52_show_feature_help(update, context, "service", legacy_purchase=True)
 
 
+def _v52_corefinance_unavailable(context):
+    if not getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
+        return False
+    try:
+        return not database.v52_feature_available("corefinance")
+    except (OSError, ValueError, sqlite3.Error):
+        return True
+
+
+_REP_ISSUE_UNAVAILABLE = ("صدور سرویس فعلاً غیرفعال است؛ آمادگی امور مالی تأیید نشده. "
+                          "برای فعال‌سازی با مدیر سامانه تماس بگیرید. هیچ صدور یا برداشت جدیدی انجام نشد.")
+
+
+async def _v52_guard_rep_issue_callback(update, context):
+    query = getattr(update, "callback_query", None)
+    parts = str(getattr(query, "data", "") or "").split(":")
+    if len(parts) < 2 or parts[0] != "rep" or parts[1] not in {
+        "new_acc_plans", "new_plan_chosen", "issue_acc_direct",
+    } or not _v52_corefinance_unavailable(context):
+        return False
+    await query.answer(_REP_ISSUE_UNAVAILABLE, show_alert=True)
+    return True
+
+
+async def _v52_guard_legacy_user_renewal(update, context):
+    query = getattr(update, "callback_query", None)
+    parts = str(getattr(query, "data", "") or "").split(":")
+    if len(parts) < 2 or parts[0] != "user" or parts[1] not in {
+        "renew_plans", "do_renew",
+    } or not _v52_corefinance_unavailable(context):
+        return False
+    await query.answer("تمدید سرویس فعلاً غیرفعال است؛ آمادگی امور مالی تأیید نشده. "
+                       "با مدیر سامانه تماس بگیرید. هیچ برداشت جدیدی انجام نشد.", show_alert=True)
+    return True
+
+
 async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     query = getattr(update, "callback_query", None)
     if query is None:
@@ -6413,6 +6449,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+    if intent == "new_account" and role == "rep" and _v52_corefinance_unavailable(context):
+        await update.message.reply_text(_REP_ISSUE_UNAVAILABLE,
+                                        reply_markup=build_actor_navigation_keyboard(role))
+        return
+
     # 1. Action: New Account Allocation (Admin / Rep only)
     if intent == "new_account" and role in ("super_admin", "rep"):
         gb = float(params.get("gb", 20.0))
@@ -6963,6 +7004,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     if await _v52_guard_legacy_service_purchase(update, context):
+        return
+    if await _v52_guard_rep_issue_callback(update, context):
+        return
+    if await _v52_guard_legacy_user_renewal(update, context):
         return
     # Leaving a workflow (menu/home/back/persona) or entering a new one must drop
     # every pending draft in both state stores, or the previous module steals the

@@ -291,8 +291,10 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
     # Direct portal calls must enforce the same guard before touching any draft.
     if getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
-        from rep_bot import _v52_guard_legacy_service_purchase
+        from rep_bot import _v52_guard_legacy_service_purchase, _v52_guard_legacy_user_renewal
         if await _v52_guard_legacy_service_purchase(update, context):
+            return
+        if await _v52_guard_legacy_user_renewal(update, context):
             return
 
     # Any navigation leaves the private referral input step, including Cancel.
