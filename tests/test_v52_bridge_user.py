@@ -97,12 +97,87 @@ def test_scoped_service_catalog_has_no_wallet_intent(lab, monkeypatch):
         return {button.callback_data: button.text
                 for row in user_portal.build_user_portal_keyboard().inline_keyboard for button in row}
 
-    assert menu()["v52:shop"] == "🛒 خرید سرویس جدید (غیرفعال)"
+    assert menu()["v52:featurehelp:service"] == "🛒 خرید سرویس جدید (غیرفعال)"
+    assert "v52:shop" not in menu()
     assert menu()["v52:shop:catalog"] == "🛍 فروشگاه کالای دیجیتال"
+    text, buttons = _purchase_page("v52:featurehelp:service")
+    assert "با مدیر سامانه تماس بگیرید" in text and "v52:home:user" in buttons
+    # Stale original callback explains missing configuration rather than
+    # incorrectly claiming that this account has no offer.
     text, buttons = _purchase_page("v52:shop")
-    assert "قابل خریدی وجود ندارد" in text and "v52:home:user" in buttons
+    assert "فعلاً غیرفعال" in text and "با مدیر سامانه تماس بگیرید" in text
+    assert "v52:home:user" in buttons
     with database.get_db() as conn:
         conn.execute("UPDATE panels SET auth_cipher='synthetic-only',for_end_users=1 WHERE id=801")
     assert menu()["v52:shop"] == "🛒 خرید سرویس جدید"
     text, buttons = _purchase_page("v52:shop")
     assert "قابل خریدی وجود ندارد" in text and "v52:home:user" in buttons
+
+
+def test_service_four_states_preserve_draft_until_eligible(lab, monkeypatch):
+    import time
+    import database
+    import purchase_checkout
+    import rep_bot
+    import v52_router
+    from ui_v52 import button
+
+    ready = {"finance": True}
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: ready["finance"] if feature == "corefinance" else True)
+    calls = []
+    offers = {"available": False}
+    def catalogue(ctx):
+        calls.append(ctx["actor_tg_id"])
+        return (["Synthetic offer"], [[button("Synthetic offer", "v52:buy:fixture:801")]]) if offers["available"] else ([], [])
+    monkeypatch.setattr(purchase_checkout, "catalogue", catalogue)
+    def unexpected(*args, **kwargs):
+        raise AssertionError("menu information must not create quote/order/wallet intent")
+    monkeypatch.setattr(purchase_checkout, "quote", unexpected)
+    monkeypatch.setattr(purchase_checkout, "create_order", unexpected)
+    monkeypatch.setattr(database, "create_user_action_intent", unexpected)
+    update, context = _event("v52:featurehelp:service", actor=OWNER, bot_data={"enforce_v52_readiness": True})
+    ident = {"bot_id": context.bot.id, "actor_tg_id": OWNER, "chat_id": OWNER}
+    now = int(time.time())
+    draft = v52_router.DEFAULT_FSM.set(ident, "support_ticket_body", payload={"synthetic": "preserve"}, now=now)
+    context.user_data["fsm_state"] = "synthetic_existing"
+    def click(route):
+        update.callback_query.data = route
+        update.callback_query.answer.reset_mock()
+        update.callback_query.edit_message_text.reset_mock()
+        asyncio.run(rep_bot.handle_callback(update, context))
+        return str(update.callback_query.edit_message_text.call_args)
+    def intact():
+        assert context.user_data["fsm_state"] == "synthetic_existing"
+        assert v52_router.DEFAULT_FSM.peek(ident, now=int(time.time())) == draft
+    try:
+        # Forbidden scope stays hidden and a forged help key is denied.
+        assert "v52:featurehelp:panels" not in {b.callback_data for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
+        assert click("v52:featurehelp:panels") == "None"
+        intact()
+        # Missing setup: both current help and stale old action explain activation.
+        assert "غیرفعال" in click("v52:featurehelp:service")
+        intact()
+        assert "غیرفعال" in click("v52:shop")
+        intact()
+        assert calls == []
+        # Revoked financial readiness: stale action denied without losing draft.
+        ready["finance"] = False
+        assert click("v52:shop") == "None"
+        intact()
+        ready["finance"] = True
+        with database.get_db() as conn:
+            conn.execute("UPDATE panels SET auth_cipher='synthetic-only',for_end_users=1 WHERE id=801")
+        # Configured but no eligible offer: no activation message or write.
+        text = click("v52:shop")
+        assert "برای این حساب" in text and "قابل خریدی وجود ندارد" in text and "غیرفعال" not in text
+        intact()
+        assert calls == [OWNER]
+        # Eligible catalogue is normal navigation; now the old draft is retired.
+        offers["available"] = True
+        text = click("v52:shop")
+        assert "Synthetic offer" in text and "v52:buy:fixture:801" in text
+        assert "fsm_state" not in context.user_data
+        assert v52_router.DEFAULT_FSM.peek(ident, now=int(time.time())) is None
+        assert calls == [OWNER, OWNER]
+    finally:
+        v52_router.DEFAULT_FSM.clear(ident)

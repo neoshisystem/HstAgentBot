@@ -731,15 +731,20 @@ def test_panel_setup_and_service_visibility_without_default(install_db, monkeypa
     db.ensure_bot_user(101, "fixture", "Fixture", role="end_user")
     assert purchase_checkout.catalogue({"actor_tg_id": 101, "bot_id": 77}) == ([], [])
     menu = buttons(user_portal.build_user_portal_keyboard())
-    assert "غیرفعال" in menu["v52:shop"]
+    assert "v52:shop" not in menu
+    assert "غیرفعال" in menu["v52:featurehelp:service"]
     assert "v52:shop:catalog" in menu
     with db.get_db() as conn:
         conn.execute("INSERT INTO panels(panel_code,name,panel_type,lifecycle,is_default,raw_url,auth_cipher,host,created_at) "
                      "VALUES('fixture','Fixture','3x-ui','active',0,'https://panel.example.invalid','synthetic','panel.example.invalid',1)")
     assert "غیرفعال" not in buttons(user_portal.build_user_portal_keyboard())["v52:shop"]
     contracts["finance_acceptance"] = False
-    assert "غیرفعال" in buttons(user_portal.build_user_portal_keyboard())["v52:shop"]
+    menu = buttons(user_portal.build_user_portal_keyboard())
+    assert "v52:shop" not in menu
+    assert "غیرفعال" in menu["v52:featurehelp:service"]
     assert rep_bot._v52_route_is_blocked(state, "corefinance")
     contracts["multipanel_contract"] = False
     assert rep_bot._v52_route_is_blocked(state, "v52:panelnew")
-    assert "v52:panels" not in buttons(admin_panel.build_admin_main_keyboard())
+    menu = buttons(admin_panel.build_admin_main_keyboard())
+    assert "v52:panels" not in menu
+    assert "غیرفعال" in menu["v52:featurehelp:panels"]

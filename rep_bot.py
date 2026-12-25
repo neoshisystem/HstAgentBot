@@ -1822,11 +1822,64 @@ def _v52_blocked_notice(context, route):
     return f"{label}: شواهد آمادگی همین قابلیت کامل یا معتبر نیست."
 
 
+async def _v52_show_feature_help(update, context, key):
+    """Explain a closed affordance; resolve live identity, never run its action."""
+    import identity_service
+    from telegram_identity import retired
+    from ui_v52 import render_page, button
+    from v52_ui_policy import feature_help
+
+    query = update.callback_query
+    user, chat = update.effective_user, update.effective_chat
+    denied = "این راهنما برای هویت یا میزکار فعلی شما مجاز نیست."
+    if (user is None or chat is None or chat.type != "private" or chat.id != user.id
+            or not _bot_id_of(context)):
+        await query.answer(denied, show_alert=True)
+        return True
+    try:
+        # Never trust a role supplied to the dispatch bridge or callback payload.
+        role, _ = _persona_aware_role(user, chat, None)
+        with database.get_db() as conn:
+            actor = identity_service.resolve_actor(conn, user.id)
+            if actor.is_blocked or retired(conn, actor.actor_tg_id):
+                raise PermissionError
+            if role == "super_admin":
+                if not actor.is_root:
+                    raise PermissionError
+                persona = "admin"
+            elif role == "rep":
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM representatives WHERE telegram_id=? "
+                    "AND is_active=1 AND deleted_at IS NULL", (actor.actor_tg_id,)
+                ).fetchone()[0]
+                if count != 1:
+                    raise PermissionError
+                persona = "rep"
+            elif role == "end_user":
+                persona = "user"
+            else:
+                raise PermissionError
+        guide = feature_help(key, persona)
+        if guide is None:
+            raise PermissionError
+    except (identity_service.UnknownActorError, PermissionError, OSError, ValueError, sqlite3.Error):
+        await query.answer(denied, show_alert=True)
+        return True
+    title, body = guide
+    home = "v52:home:" + persona
+    page = render_page(title, body, persona=persona, parent_callback=home,
+                       rows=[[button("↩ بازگشت به منوی اصلی", home)]])
+    await _send_v52_page(query, page)
+    return True
+
+
 async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     query = getattr(update, "callback_query", None)
     if query is None:
         return False
     data = str(query.data or "")
+    if data.startswith("v52:featurehelp:"):
+        return await _v52_show_feature_help(update, context, data.removeprefix("v52:featurehelp:"))
     if data == "v52:persona:admin":
         return await _return_to_root_admin(update, context)
     navigation = re.fullmatch(r"^v52:(?:persona|home):(admin|rep|user)$", data)
@@ -1840,6 +1893,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     ):
         await query.answer(_v52_blocked_notice(context, gate_route), show_alert=True)
         return True
+    # A stale service-menu action must not pretend configuration exists. The
+    # read-only help route rechecks the caller and never creates orders.
+    if (data == "v52:shop" and role == "end_user"
+            and getattr(context, "bot_data", {}).get("enforce_v52_readiness")):
+        from v52_ui_policy import service_panel_configured
+        if not service_panel_configured():
+            return await _v52_show_feature_help(update, context, "service")
     user = update.effective_user
     if data.startswith(("v52:goodsresend:","v52:goodsresendok:")):
         from goods_fulfillment import resend_delivery
@@ -2769,6 +2829,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 elif persona == "user":
                     import purchase_checkout
                     vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx)
+                    # Only an eligible catalogue is a genuine departure into
+                    # a new workflow. An empty informational result leaves
+                    # the actor's still-valid draft alone.
+                    if vpn_rows and getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
+                        _reset_all_conversation_states(user.id, _bot_id_of(context), context)
                     body = "\n".join(vpn_lines) if vpn_rows else "برای این حساب در حال حاضر سرویس قابل خریدی وجود ندارد."
                     page = render_page("خرید سرویس جدید", body, persona=persona, rows=vpn_rows,
                                        parent_callback="v52:home:user", page_kind="catalog")
@@ -6849,7 +6914,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Leaving a workflow (menu/home/back/persona) or entering a new one must drop
     # every pending draft in both state stores, or the previous module steals the
     # next text message the customer sends.
-    if _is_navigation_callback(data) or _is_workflow_start_callback(data):
+    # For service browsing, defer draft cleanup until the eligible catalogue
+    # has been established. A blocked or empty stale button is information only.
+    service_browse = (data == "v52:shop" and role == "end_user"
+                      and getattr(context, "bot_data", {}).get("enforce_v52_readiness"))
+    if not service_browse and (_is_navigation_callback(data) or _is_workflow_start_callback(data)):
         _reset_all_conversation_states(user.id, _bot_id_of(context), context)
     if data.startswith("v52:"):
         await _dispatch_v52_callback(update, context, role=role, rep=rep)

@@ -162,31 +162,99 @@ def test_c01_caller_supplied_representative_never_authorizes_navigation(lab, cas
     update.callback_query.edit_message_text.assert_not_called()
 
 
-@pytest.mark.parametrize("ready", ["corefinance", "multipanel", "multibot", "subgateway", "digital", "support", "forums", "uuid_disconnect"])
-def test_c02_three_menus_only_offer_ready_feature_callbacks(lab, monkeypatch, ready):
-    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, ready})
+_PRIMARY_AFFORDANCES = {
+    "admin": {"panels": "v52:panels", "bots": "v52:bots", "domains": "v52:domains",
+              "cards": "v52:cards", "plans": "v52:plans", "shop": "v52:shop",
+              "tickets": "v52:tickets", "ticketsettings": "v52:ticketsettings",
+              "abuse_admin": "v52:abuse:list", "tiers": "v52:tiers",
+              "forums": "v52:forums:root", "coupons": "v52:coupons"},
+    "rep": {"profiles": "v52:profiles", "shop": "v52:shop",
+            "tickets": "v52:tickets", "domains": "v52:domains"},
+    "user": {"catalog": "v52:shop:catalog", "profiles": "v52:profiles",
+             "tickets": "v52:tickets", "abuse_user": "v52:abuse",
+             "service": "v52:shop"},
+}
+
+
+@pytest.mark.parametrize("ready", ["corefinance", "multipanel", "multibot", "subgateway", "digital", "support", "forums", "uuid_disconnect", "four", "all"])
+def test_c02_three_menus_offer_ready_actions_or_readonly_guidance(lab, monkeypatch, ready):
+    from readiness_service import FEATURES
+    gates = (set(FEATURES) if ready == "all" else
+             {"digital", "support", "forums", "multibot"} if ready == "four" else {ready})
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature is None or feature in gates)
     for persona, keyboard in (
         ("admin", admin_panel.build_admin_main_keyboard()),
         ("rep", rep_panel.build_rep_main_keyboard()),
         ("user", user_portal.build_user_portal_keyboard()),
     ):
-        for row in keyboard.inline_keyboard:
-            for button in row:
-                route = button.callback_data or ""
-                if route.startswith("v52:") and not route.startswith("v52:persona:"):
-                    gate = rep_bot._v52_route_feature(route, persona=persona)
-                    if persona == "user" and route == "v52:shop":
-                        # Only this visible affordance may represent an unavailable gate;
-                        # the fixture has no configured auth and cannot sell services.
-                        assert gate == "corefinance"
-                        assert "غیرفعال" in button.text
-                    else:
-                        assert gate in {None, "preview", ready}, route
-    root = {b.callback_data for row in admin_panel.build_admin_main_keyboard().inline_keyboard for b in row}
-    if ready == "support":
-        assert "v52:tickets" in root and "v52:panels" not in root
-    if ready == "multipanel":
-        assert "v52:panels" in root and "v52:tickets" not in root
+        buttons = {b.callback_data: b.text for row in keyboard.inline_keyboard for b in row}
+        assert all(len(route.encode()) <= 64 for route in buttons)
+        expected = set()
+        for key, route in _PRIMARY_AFFORDANCES[persona].items():
+            gate = rep_bot._v52_route_feature(route, persona=persona)
+            ready_action = (gate in {None, "preview"} or gate in gates) and key != "service"
+            help_route = "v52:featurehelp:" + key
+            assert (route in buttons) is ready_action
+            assert (help_route in buttons) is not ready_action
+            chosen = route if ready_action else help_route
+            assert ("غیرفعال" in buttons[chosen]) is not ready_action
+            expected.add(chosen)
+        assert {k for k in buttons if k.startswith("v52:") and not k.startswith("v52:persona:")} == expected
+
+
+@pytest.mark.parametrize("persona,key,expected", [
+    ("admin","panels","مهاجرت"), ("admin","forums","مدیریت تاپیک"),
+    ("rep","domains","با مدیر"), ("user","service","با مدیر"),
+    ("user","catalog","با مدیر"), ("user","tickets","با مدیر"),
+])
+def test_feature_help_is_role_specific_and_readonly(lab, monkeypatch, persona, key, expected):
+    actor = ROOT if persona == "admin" else OWNER
+    with database.get_db() as conn:
+        if persona == "rep":
+            conn.execute("UPDATE representatives SET telegram_id=? WHERE id=202", (OWNER,))
+        conn.execute("INSERT INTO user_settings(user_id,first_connect_mode,active_persona) VALUES(?,0,?) "
+                     "ON CONFLICT(user_id) DO UPDATE SET active_persona=excluded.active_persona",
+                     (actor, "end_user" if persona == "user" else persona))
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature is None)
+    def dump():
+        with database.get_db() as conn:
+            return tuple(conn.iterdump())
+    before = dump()
+    update, context = _event("v52:featurehelp:" + key, actor=actor,
+                            bot_data={"enforce_v52_readiness": True})
+    # Direct bridge role parameter is deliberately wrong; real identity must win.
+    asyncio.run(rep_bot._dispatch_v52_callback(update, context, role="super_admin" if persona != "admin" else "end_user"))
+    text = output(update.callback_query)
+    assert expected in text and "غیرفعال" in text
+    assert "synthetic-private.invalid" not in text and "SYNTHETIC_PRIVATE_PANEL" not in text
+    markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    assert {b.callback_data for row in markup.inline_keyboard for b in row} == {"v52:home:" + persona}
+    assert any("بازگشت" in b.text for row in markup.inline_keyboard for b in row)
+    assert dump() == before
+
+
+@pytest.mark.parametrize("case", ["ordinary", "forged_role", "blocked", "group", "wrong_chat", "unknown_key", "unknown_actor", "retired"])
+def test_feature_help_denies_bad_identity_or_unknown_route(lab, monkeypatch, case):
+    actor = ROOT if case in {"blocked","group","wrong_chat","unknown_key","retired"} else OWNER
+    if case == "unknown_actor":
+        actor = 99999
+    with database.get_db() as conn:
+        conn.execute("UPDATE user_settings SET active_persona='admin' WHERE user_id=?", (ROOT,))
+        if case == "forged_role":
+            conn.execute("UPDATE bot_users SET role='super_admin' WHERE telegram_id=?", (OWNER,))
+        if case == "blocked":
+            conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?", (ROOT,))
+    if case == "retired":
+        import telegram_identity
+        monkeypatch.setattr(telegram_identity,"retired",lambda conn, actor_id: True)
+    update, context = _event("v52:featurehelp:" + ("madeup" if case == "unknown_key" else "panels"),
+                            actor=actor, chat_type="group" if case == "group" else "private",
+                            chat_id=OWNER if case == "wrong_chat" else None,
+                            bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot._dispatch_v52_callback(update, context, role="super_admin"))
+    assert not update.callback_query.edit_message_text.called
+    assert update.callback_query.answer.call_args.kwargs["show_alert"]
+    assert "مدیریت پنل" not in output(update.callback_query)
 
 
 @pytest.mark.parametrize("ui,expected", [(0, "خاموش"), (1, "شواهد")])
@@ -382,16 +450,19 @@ def test_user_service_and_digital_catalogues_have_independent_gates(lab, monkeyp
 
     buttons = menu()
     if finance or digital:
-        assert "v52:shop" in buttons
-        assert "غیرفعال" in buttons["v52:shop"]  # missing panel credential, no sale
+        assert "v52:shop" not in buttons
+        assert "غیرفعال" in buttons["v52:featurehelp:service"]  # missing panel credential, no sale
     else:
         # Legacy presentation is separately selected when all v5.2 gates are off.
         assert "user:buy_service" in buttons and "v52:shop" not in buttons
     assert ("v52:shop:catalog" in buttons) is digital
+    assert ("v52:featurehelp:catalog" in buttons) is (finance and not digital)
     with database.get_db() as conn:
         conn.execute("UPDATE panels SET auth_cipher='synthetic-only',for_end_users=1 WHERE id=801")
     if finance or digital:
-        assert ("غیرفعال" not in menu()["v52:shop"]) is finance
+        after = menu()
+        assert ("v52:shop" in after) is finance
+        assert ("v52:featurehelp:service" in after) is not finance
     catalogue_calls = []
 
     def catalogue(ctx):
