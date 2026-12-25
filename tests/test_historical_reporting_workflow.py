@@ -325,3 +325,40 @@ def test_legacy_goods_report_escapes_markup_and_handles_unknown_date(product):
         conn.execute("UPDATE digital_inventory SET status='sold',sold_to_tg_id=?,sold_at='bad-date' WHERE product_id=?",(OWNER,product["id"]))
     text,rows = goods_ui.show_sales_report({"actor_tg_id":ROOT},product["id"])
     assert "&lt;b&gt;literal &amp; title&lt;/b&gt;" in text and "نامشخص" in text
+
+
+def test_root_queue_shows_sanitized_node_proof_and_returns(panel):
+    from operation_reports import operation_page
+    with database.get_db() as conn:
+        for name, evidence in (
+            ("node-pending", '{"node_apply_unverified":true,"secret":"PRIVATE_NODE_MARKER"}'),
+            ("not-verified-string", '{"node_apply_unverified":"true"}'),
+            ("legacy", '{"reason":"legacy"}'),
+            ("malformed", 'not-json'),
+        ):
+            _operation(conn, name)
+            conn.execute("UPDATE panel_operations SET evidence_json=? WHERE operation_id=?", (evidence, name))
+        _operation(conn, "historical-terminal", state="definite_failure")
+        conn.execute("UPDATE panel_operations SET evidence_json=? WHERE operation_id='historical-terminal'",
+                     ('{"node_apply_unverified":true}',))
+        before = [tuple(r) for r in conn.execute("SELECT * FROM panel_operations ORDER BY operation_id")]
+    ctx = {"actor_tg_id":ROOT,"bot_id":BOT}
+    result = operation_page(ctx)["operations"]
+    assert {r["operation_id"]: r["node_apply_unverified"] for r in result} == {
+        "node-pending": True, "not-verified-string": False, "legacy": False, "malformed": False,
+    }
+    assert all("evidence_json" not in r and "PRIVATE" not in str(r) for r in result)
+    page = _press("v52:ops", actor=ROOT, role="super_admin")
+    assert "تأیید نودها ناقص" in page.text and "PRIVATE_NODE_MARKER" not in page.text
+    detail = _press("v52:reconcile:node-pending", actor=ROOT, role="super_admin")
+    assert "تأیید نودها ناقص" in detail.text and "مستر" in detail.text
+    assert "PRIVATE_NODE_MARKER" not in detail.text
+    assert _button(detail,"v52:ops") == "v52:ops"
+    assert not any(b.callback_data == "v52:reconcile:node-pending" for row in detail.markup.inline_keyboard for b in row)
+    legacy = _press("v52:reconcile:legacy", actor=ROOT, role="super_admin")
+    assert "تأیید نودها ناقص" not in legacy.text
+    terminal = _press("v52:reconcile:historical-terminal", actor=ROOT, role="super_admin")
+    assert "historical-terminal" in terminal.text
+    assert "تأیید نودها ناقص" not in terminal.text
+    with database.get_db() as conn:
+        assert [tuple(r) for r in conn.execute("SELECT * FROM panel_operations ORDER BY operation_id")] == before

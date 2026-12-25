@@ -3236,7 +3236,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 from operation_reports import operation_page
                 report = operation_page(ctx, params.get("operation_id"), page=params.get("page",1))
                 page = operations_ui.show_operations(
-                    ctx, report["operations"], page=report["page"], total_pages=report["total_pages"])
+                    ctx, report["operations"], page=report["page"], total_pages=report["total_pages"],
+                    detail=bool(params.get("operation_id")),
+                    parent_callback="v52:ops" if params.get("operation_id") else None)
             elif name == "preview_refund":
                 import operations_ui
                 from ui_v52 import render_error
