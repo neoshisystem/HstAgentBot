@@ -181,3 +181,83 @@ def test_service_four_states_preserve_draft_until_eligible(lab, monkeypatch):
         assert calls == [OWNER, OWNER]
     finally:
         v52_router.DEFAULT_FSM.clear(ident)
+
+
+import pytest
+
+
+@pytest.mark.parametrize("route", ["user:buy_service", "user:buy_service:all",
+                                   "user:confirm_buy:stale", "user:do_buy:stale"])
+@pytest.mark.parametrize("ready", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
+def test_enforced_legacy_buy_never_admits_or_consumes_draft(lab, monkeypatch, route, ready, direct):
+    import time
+    import database
+    import rep_bot
+    import v52_router
+    monkeypatch.setattr(database, "v52_feature_available", lambda *_: ready)
+    if ready:
+        with database.get_db() as conn:
+            conn.execute("UPDATE panels SET auth_cipher='synthetic-only',for_end_users=1 WHERE id=801")
+    def unexpected(*args, **kwargs):
+        raise AssertionError("legacy callback must not read or claim any purchase intent")
+    for name in ("create_user_action_intent", "get_user_action_intent", "begin_user_action_intent",
+                 "get_pricing_plans", "get_user_wallet_balance"):
+        monkeypatch.setattr(database, name, unexpected)
+    update, context = _event(route, actor=OWNER, bot_data={"enforce_v52_readiness": True})
+    context.user_data.update(referral_pending="keep", user_state={"step": "keep"}, fsm_state="keep")
+    original_state = dict(context.user_data)
+    ident = {"bot_id": context.bot.id, "actor_tg_id": OWNER, "chat_id": OWNER}
+    draft = v52_router.DEFAULT_FSM.set(ident, "support_ticket_body", payload={"synthetic": "keep"}, now=int(time.time()))
+    def snapshot():
+        with database.get_db() as conn:
+            return list(conn.iterdump())
+    before = snapshot()
+    try:
+        handler = user_portal.handle_user_callbacks if direct else rep_bot.handle_callback
+        asyncio.run(handler(update, context))
+        rendered = str(update.callback_query.edit_message_text.call_args)
+        assert "هیچ خرید یا برداشتی انجام نشد" in rendered
+        assert "v52:home:user" in rendered
+        assert ("به خانه برگردید" if ready else "فعلاً غیرفعال") in rendered
+        assert context.user_data == original_state
+        assert v52_router.DEFAULT_FSM.peek(ident, now=int(time.time())) == draft
+        assert snapshot() == before
+    finally:
+        v52_router.DEFAULT_FSM.clear(ident)
+
+
+@pytest.mark.parametrize("case", ["group", "foreign_chat", "admin", "blocked"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_legacy_buy_guard_rechecks_actor_scope(lab, monkeypatch, case, direct):
+    import database
+    import rep_bot
+    def unexpected(*args, **kwargs):
+        raise AssertionError("unauthorized legacy purchase must not be admitted")
+    monkeypatch.setattr(database, "begin_user_action_intent", unexpected)
+    actor = ROOT if case == "admin" else OWNER
+    if case == "admin":
+        with database.get_db() as conn:
+            conn.execute("UPDATE user_settings SET active_persona='admin' WHERE user_id=?", (actor,))
+    if case == "blocked":
+        with database.get_db() as conn:
+            conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?", (actor,))
+    update, context = _event("user:do_buy:stale", actor=actor,
+        chat_type="group" if case == "group" else "private",
+        chat_id=102 if case == "foreign_chat" else None,
+        bot_data={"enforce_v52_readiness": True})
+    context.user_data["referral_pending"] = "keep"
+    handler = user_portal.handle_user_callbacks if direct else rep_bot.handle_callback
+    asyncio.run(handler(update, context))
+    assert update.callback_query.answer.called
+    assert not update.callback_query.edit_message_text.called
+    assert context.user_data["referral_pending"] == "keep"
+
+
+def test_non_enforced_legacy_buy_keeps_compatibility(lab, monkeypatch):
+    import database
+    calls = []
+    monkeypatch.setattr(database, "begin_user_action_intent", lambda *a: calls.append(a) or {"status": "not_found"})
+    update, context = _event("user:do_buy:stale", actor=OWNER, bot_data={"enforce_v52_readiness": False})
+    asyncio.run(user_portal.handle_user_callbacks(update, context))
+    assert calls == [("stale", OWNER, "buy")]

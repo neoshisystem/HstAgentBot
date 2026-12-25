@@ -1822,7 +1822,7 @@ def _v52_blocked_notice(context, route):
     return f"{label}: شواهد آمادگی همین قابلیت کامل یا معتبر نیست."
 
 
-async def _v52_show_feature_help(update, context, key):
+async def _v52_show_feature_help(update, context, key, *, legacy_purchase=False):
     """Explain a closed affordance; resolve live identity, never run its action."""
     import identity_service
     from telegram_identity import retired
@@ -1866,11 +1866,26 @@ async def _v52_show_feature_help(update, context, key):
         await query.answer(denied, show_alert=True)
         return True
     title, body = guide
+    if legacy_purchase:
+        body = "این دکمه مربوط به مسیر قدیمی خرید است؛ با این درخواست هیچ خرید یا برداشتی انجام نشد.\n\n" + body
     home = "v52:home:" + persona
     page = render_page(title, body, persona=persona, parent_callback=home,
                        rows=[[button("↩ بازگشت به منوی اصلی", home)]])
     await _send_v52_page(query, page)
     return True
+
+
+async def _v52_guard_legacy_service_purchase(update, context):
+    """An enforced runtime never admits stale legacy purchase callbacks."""
+    if not getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
+        return False
+    query = getattr(update, "callback_query", None)
+    parts = str(getattr(query, "data", "") or "").split(":")
+    if len(parts) < 2 or parts[0] != "user" or parts[1] not in {
+        "buy_service", "confirm_buy", "do_buy",
+    }:
+        return False
+    return await _v52_show_feature_help(update, context, "service", legacy_purchase=True)
 
 
 async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
@@ -6910,6 +6925,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "⛔️ عملیات مدیریت کل فقط در گفت‌وگوی خصوصی ربات مجاز است.",
             show_alert=True
         )
+        return
+    if await _v52_guard_legacy_service_purchase(update, context):
         return
     # Leaving a workflow (menu/home/back/persona) or entering a new one must drop
     # every pending draft in both state stores, or the previous module steals the
