@@ -295,9 +295,15 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             nodes = obj["nodeResults"]
             if not isinstance(nodes, list):
                 return True
-            if any(not isinstance(node, Mapping) or type(node.get("nodeId")) is not int
-                   or node.get("status") != "applied" for node in nodes):
-                return True
+            seen_node_ids: set[int] = set()
+            for node in nodes:
+                if not isinstance(node, Mapping):
+                    return True
+                node_id = node.get("nodeId")
+                if (type(node_id) is not int or node_id <= 0 or node_id in seen_node_ids
+                        or node.get("status") != "applied"):
+                    return True
+                seen_node_ids.add(node_id)
         if "deleteOutcome" in obj and obj["deleteOutcome"] not in ("applied", "verified_absent"):
             return True
         if obj.get("deletePendingReason"):

@@ -74,6 +74,9 @@ import pytest
     {"nodeResults": [{"nodeId": 7, "status": "failed", "reason":"not applied"}]},
     {"nodeResults": [{"nodeId": 7, "status": "unknown"}]},
     {"nodeResults": [{"nodeId": True, "status": "applied"}]},
+    {"nodeResults": [{"nodeId": 0, "status": "applied"}]},
+    {"nodeResults": [{"nodeId": -3, "status": "applied"}]},
+    {"nodeResults": [{"nodeId": 7, "status": "applied"}, {"nodeId": 7, "status": "applied"}]},
     {"nodeResults": None},
     {"deleteOutcome": "pending", "deletePendingReason": "child_delete_pending"},
 ])
