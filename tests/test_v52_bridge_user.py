@@ -93,9 +93,16 @@ def test_scoped_service_catalog_has_no_wallet_intent(lab, monkeypatch):
     monkeypatch.setattr(database, "v52_feature_available", lambda *args: True)
     monkeypatch.setattr(database, "create_user_action_intent", lambda **kw: (_ for _ in ()).throw(AssertionError()))
     monkeypatch.setattr(purchase_checkout, "catalogue", lambda ctx: ([], []))
-    keyboard = user_portal.build_user_portal_keyboard()
-    routes = {button.text: button.callback_data for row in keyboard.inline_keyboard for button in row}
-    assert routes["🛒 خرید سرویس جدید"] == "v52:shop"
-    assert routes["🛍 فروشگاه کالای دیجیتال"] == "v52:shop:catalog"
+    def menu():
+        return {button.callback_data: button.text
+                for row in user_portal.build_user_portal_keyboard().inline_keyboard for button in row}
+
+    assert menu()["v52:shop"] == "🛒 خرید سرویس جدید (غیرفعال)"
+    assert menu()["v52:shop:catalog"] == "🛍 فروشگاه کالای دیجیتال"
+    text, buttons = _purchase_page("v52:shop")
+    assert "قابل خریدی وجود ندارد" in text and "v52:home:user" in buttons
+    with database.get_db() as conn:
+        conn.execute("UPDATE panels SET auth_cipher='synthetic-only',for_end_users=1 WHERE id=801")
+    assert menu()["v52:shop"] == "🛒 خرید سرویس جدید"
     text, buttons = _purchase_page("v52:shop")
     assert "قابل خریدی وجود ندارد" in text and "v52:home:user" in buttons

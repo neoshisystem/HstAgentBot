@@ -175,7 +175,13 @@ def test_c02_three_menus_only_offer_ready_feature_callbacks(lab, monkeypatch, re
                 route = button.callback_data or ""
                 if route.startswith("v52:") and not route.startswith("v52:persona:"):
                     gate = rep_bot._v52_route_feature(route, persona=persona)
-                    assert gate in {None, "preview", ready}, route
+                    if persona == "user" and route == "v52:shop":
+                        # Only this visible affordance may represent an unavailable gate;
+                        # the fixture has no configured auth and cannot sell services.
+                        assert gate == "corefinance"
+                        assert "غیرفعال" in button.text
+                    else:
+                        assert gate in {None, "preview", ready}, route
     root = {b.callback_data for row in admin_panel.build_admin_main_keyboard().inline_keyboard for b in row}
     if ready == "support":
         assert "v52:tickets" in root and "v52:panels" not in root
@@ -371,9 +377,21 @@ def test_user_service_and_digital_catalogues_have_independent_gates(lab, monkeyp
 
     availability = {None: finance or digital, "corefinance": finance, "digital": digital}
     monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: availability.get(feature, False))
-    buttons = {b.callback_data for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
-    assert ("v52:shop" in buttons) is finance
+    def menu():
+        return {b.callback_data: b.text for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
+
+    buttons = menu()
+    if finance or digital:
+        assert "v52:shop" in buttons
+        assert "غیرفعال" in buttons["v52:shop"]  # missing panel credential, no sale
+    else:
+        # Legacy presentation is separately selected when all v5.2 gates are off.
+        assert "user:buy_service" in buttons and "v52:shop" not in buttons
     assert ("v52:shop:catalog" in buttons) is digital
+    with database.get_db() as conn:
+        conn.execute("UPDATE panels SET auth_cipher='synthetic-only',for_end_users=1 WHERE id=801")
+    if finance or digital:
+        assert ("غیرفعال" not in menu()["v52:shop"]) is finance
     catalogue_calls = []
 
     def catalogue(ctx):
