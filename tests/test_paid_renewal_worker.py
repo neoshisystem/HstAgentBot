@@ -362,3 +362,24 @@ def test_card_order_with_conflicting_wallet_hold_is_not_dispatched(panel):
     assert _select("SELECT COUNT(*) FROM panel_operations")[0] == 0
     assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
     assert panel.writes == panel.resets == 0
+
+
+def test_explicit_node_pending_cannot_be_reconciled_from_master_renewal(panel, monkeypatch):
+    expected, now = _approve()
+    original = panel.request
+    async def pending(method, url, **kwargs):
+        response = await original(method, url, **kwargs)
+        if method == "POST" and "/clients/update/" in url:
+            return panel._response({"nodePending": True, "nodeResults":[{"nodeId":7,"status":"pending"}]})
+        return response
+    monkeypatch.setattr(panel, "request", pending)
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert json.loads(_select("SELECT evidence_json FROM panel_operations")[0])["node_apply_unverified"] is True
+    assert panel.client["expiryTime"] == expected["expires_at"] * 1000
+    reads = panel.reads
+    paid_renewal.process_pending(clock=lambda: now + 31)
+    assert panel.reads == reads
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert panel.writes == 1
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 0

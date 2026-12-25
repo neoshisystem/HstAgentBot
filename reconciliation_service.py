@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from panel_effects import node_application_unverified
 from crypto_store import decrypt_secret
 from operation_service import finalize_failure, finalize_success
 from operation_worker import claim_prepared
@@ -137,6 +138,9 @@ def reconcile_operation(
     def unknown(reason):
         return mark_unknown(conn, operation_id=operation_id, generation=generation,
                             evidence={"reason": reason}, now=now)
+
+    if node_application_unverified(row["evidence_json"]):
+        return unknown("node_apply_unverified")
 
     try:
         request = json.loads(decrypt_secret(row["request_cipher"], "hstagent/columns/v1"))

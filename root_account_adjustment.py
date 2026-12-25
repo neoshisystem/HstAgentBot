@@ -11,6 +11,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 import config
+from panel_effects import node_application_unverified
 import database
 from confirmation_service import consume_confirmation, create_confirmation
 from crypto_store import encrypt_secret
@@ -266,6 +267,8 @@ async def _panel_change(ctx, operation_id, generation, payload, expected, clock)
                                            before_write=before_write)
     else:
         result = await adapter.set_expiry(email, target["expires_at"], operation_id, before_write=before_write)
+    if node_application_unverified(result.evidence):
+        return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
     if result.state != "success":
         if result.state == "definite_failure" and result.evidence.get("network_call_made") is False:
             return MutationResult("definite_failure", {"not_applied_proven": True})

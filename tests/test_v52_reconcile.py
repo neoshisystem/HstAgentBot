@@ -151,3 +151,17 @@ def test_absence_not_proof_and_effect_check(monkeypatch):
     ).fetchone()[0] == "owner-manual"
     assert calls == [(501, "candidate-absent")]
     conn.close()
+
+
+def test_explicit_node_pending_does_not_accept_master_only_lookup(monkeypatch):
+    conn=_db(monkeypatch)
+    _add(conn,"pending-node",state="needs_reconciliation")
+    conn.execute("UPDATE panel_operations SET evidence_json=? WHERE operation_id='pending-node'",
+                 (json.dumps({"node_apply_unverified":True,"outcome":"unknown"}),))
+    conn.commit()
+    def unexpected(*_a, **_k):
+        raise AssertionError("master lookup is not authoritative node proof")
+    result=reconcile_operation(conn,operation_id="pending-node",lookup=unexpected,now=100)
+    assert result["state"]=="needs_reconciliation"
+    assert json.loads(conn.execute("SELECT evidence_json FROM panel_operations").fetchone()[0])["node_apply_unverified"] is True
+    assert conn.execute("SELECT lock_token FROM panel_operations").fetchone()[0]=="owner-pending-node"

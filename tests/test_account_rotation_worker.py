@@ -189,3 +189,26 @@ def test_changed_preview_revision_leaves_nonce_unused(panel):
     assert "تأیید انجام نشد" in _press(callback).text
     assert _operation() is None
     assert _select("SELECT consumed_at FROM action_confirmations WHERE nonce=?", (callback[7:],))[0] is None
+
+
+def test_explicit_node_pending_rotation_does_not_finalize_master_only(panel, monkeypatch):
+    import time
+    now=int(time.time())
+    old=panel.client["subId"]
+    callback=_queue("sub")
+    original=panel.request
+    async def pending(method,url,**kwargs):
+        response=await original(method,url,**kwargs)
+        if method=="POST" and "/clients/update/" in url:
+            return panel._response({"nodePending":True,"nodeResults":[{"nodeId":7,"status":"pending"}]})
+        return response
+    monkeypatch.setattr(panel,"request",pending)
+    rotation_service.process_pending(clock=lambda:now)
+    assert panel.client["subId"]!=old
+    assert _operation()["state"]=="needs_reconciliation"
+    assert json.loads(_operation()["evidence_json"])["node_apply_unverified"] is True
+    reads=panel.reads
+    rotation_service.process_pending(clock=lambda:now+31)
+    assert _operation()["state"]=="needs_reconciliation"
+    assert panel.reads==reads and panel.writes==1
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0]==0

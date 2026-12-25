@@ -11,6 +11,16 @@ from panel_adapters.models import CanonicalClient
 _GIB = 1024**3
 
 
+def node_application_unverified(evidence):
+    """Recognize the explicit, sanitized adapter marker even after persistence."""
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except (ValueError, TypeError):
+            return False
+    return isinstance(evidence, Mapping) and evidence.get("node_apply_unverified") is True
+
+
 def account_binding(conn, account_id, panel_id):
     row = conn.execute("SELECT * FROM accounts WHERE id=? AND panel_id=? AND deleted_at IS NULL",
                        (account_id, panel_id)).fetchone()

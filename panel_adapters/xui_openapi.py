@@ -279,6 +279,32 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         )
 
     @staticmethod
+    def _node_apply_unverified(result: _HttpResult) -> bool:
+        """A successful master HTTP response is not proof of node application.
+
+        3X-UI v3.13.0 reports applied/pending/failed with optional node and
+        deletion outcomes. Older responses without these fields retain the
+        existing read-back contract. Never expose raw node reasons.
+        """
+        obj = result.payload.get("obj") if isinstance(result.payload, Mapping) else None
+        if not isinstance(obj, Mapping):
+            return False
+        if "nodePending" in obj and obj["nodePending"] is not False:
+            return True
+        if "nodeResults" in obj:
+            nodes = obj["nodeResults"]
+            if not isinstance(nodes, list):
+                return True
+            if any(not isinstance(node, Mapping) or type(node.get("nodeId")) is not int
+                   or node.get("status") != "applied" for node in nodes):
+                return True
+        if "deleteOutcome" in obj and obj["deleteOutcome"] not in ("applied", "verified_absent"):
+            return True
+        if obj.get("deletePendingReason"):
+            return True
+        return False
+
+    @staticmethod
     def _explicit_failure(result: _HttpResult) -> bool:
         # A client update may have already applied to some inbounds before
         # returning 4xx/success:false. Never classify that response as proven
@@ -589,6 +615,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             sent = await self._post_full_client(identifier, payload)
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "write_or_preflight"})
+        if self._node_apply_unverified(sent):
+            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if not self._api_ok(sent):
             state = self._update_failure_state(sent)
             return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
@@ -753,6 +781,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             sent = await self._post_full_client(identifier, payload)
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "write_or_preflight"})
+        if self._node_apply_unverified(sent):
+            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if not self._api_ok(sent):
             state = "definite_failure" if self._explicit_failure(sent) else "unknown"
             return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
@@ -822,6 +852,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 if before_write is not None and not before_write():
                     return MutationResult("definite_failure", {"network_call_made": False})
                 sent = await self._post_full_client(identifier, payload)
+                if self._node_apply_unverified(sent):
+                    return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
                 if not self._api_ok(sent):
                     state = self._update_failure_state(sent)
                     return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
@@ -846,6 +878,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if before_write is not None and not before_write():
                 return MutationResult("definite_failure", {"network_call_made": False})
             sent = await self._request("POST", f"clients/resetTraffic/{quote(identifier, safe='')}")
+            if self._node_apply_unverified(sent):
+                return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
                 state = "definite_failure" if self._explicit_failure(sent) else "unknown"
                 return MutationResult(state, {"stage": "reset_write", "http_status": sent.status_code})
@@ -892,6 +926,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if before_write is not None and not before_write():
                 return MutationResult("definite_failure", {"network_call_made": False})
             sent = await self._post_full_client(identifier, payload)
+            if self._node_apply_unverified(sent):
+                return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
                 state = "definite_failure" if self._explicit_failure(sent) else "unknown"
                 return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
@@ -978,6 +1014,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 reset = await self._request(
                     "POST", f"clients/resetTraffic/{quote(email, safe='')}"
                 )
+                if self._node_apply_unverified(reset):
+                    return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
                 if not self._api_ok(reset):
                     return MutationResult("unknown", {
                         "stage": "reset_write", "http_status": reset.status_code,
@@ -1027,6 +1065,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                     return MutationResult("unknown", {"reason": "scope_changed_after_reset"})
                 return MutationResult("definite_failure", {"network_call_made": False})
             sent = await self._post_full_client(email, payload)
+            if self._node_apply_unverified(sent):
+                return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
                 return MutationResult(self._update_failure_state(sent), {
                     "stage": "write", "http_status": sent.status_code,
@@ -1181,6 +1221,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 "POST", "clients/bulkAdjust",
                 json_body={"emails": [email], "addBytes": quota_delta, "addDays": add_days},
             )
+            if self._node_apply_unverified(sent):
+                return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
                 return MutationResult("unknown", {
                     "stage": "bulk_adjust", "http_status": sent.status_code,
@@ -1334,6 +1376,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             )
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "create_write", "external_identifier": email})
+        if self._node_apply_unverified(sent):
+            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if not self._api_ok(sent):
             return MutationResult("unknown", {
                 "stage": "create_write", "http_status": sent.status_code,
@@ -1405,6 +1449,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             sent = await self._request("POST", endpoint, json_body={"emails": [identifier]})
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "enable_write"})
+        if self._node_apply_unverified(sent):
+            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if not self._api_ok(sent):
             return MutationResult("unknown", {"stage": "enable_write", "http_status": sent.status_code,
                                               "partial_application_possible": True})
@@ -1442,6 +1488,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                                        params={"keepTraffic": 1})
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "delete_write"})
+        if self._node_apply_unverified(sent):
+            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if not self._api_ok(sent):
             return MutationResult("unknown", {"stage": "delete_write", "http_status": sent.status_code,
                                               "partial_application_possible": True})
