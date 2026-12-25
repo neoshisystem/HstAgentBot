@@ -577,3 +577,86 @@ def test_non_enforced_legacy_menu_still_supported(lab, monkeypatch, persona):
     buttons = {b.callback_data for row in markup.inline_keyboard for b in row}
     assert not any(route.startswith("v52:featurehelp:") for route in buttons)
     assert ("user:buy_service" in buttons) is (persona == "user")
+
+
+@pytest.mark.parametrize('stored,route,event,parent,label',[
+    ('admin','panel_connection_name','text','v52:panels','مدیریت پنل‌ها'),
+    ('rep','support_reply','text','v52:tickets','پشتیبانی'),
+    ('admin','support_reply','photo','v52:tickets','پشتیبانی'),
+    ('rep','support_reply','photo','v52:tickets','پشتیبانی'),
+    ('end_user','support_ticket_body','text','v52:newticket','پشتیبانی'),
+    ('end_user','support_ticket_body','photo','v52:newticket','پشتیبانی'),
+])
+def test_readiness_closed_mid_draft_preserves_original_and_persona(lab,monkeypatch,stored,route,event,parent,label):
+    import time, v52_router
+    with database.get_db() as conn:
+        conn.execute('UPDATE user_settings SET active_persona=? WHERE user_id=?',(stored,ROOT))
+    u,c=_event('v52:home:admin',bot_data={'enforce_v52_readiness':True})
+    u.message=u.effective_message;u.callback_query=None
+    u.message.reply_text=AsyncMock();u.message.text='SYNTHETIC_PRIVATE_INPUT'
+    u.message.photo=[SimpleNamespace(file_id='SYNTHETIC_PRIVATE_PHOTO')] if event=='photo' else []
+    monkeypatch.setattr(database,'v52_feature_available',lambda feature=None:False)
+    def no_dispatch(*args,**kwargs):raise AssertionError('closed gate reached the action')
+    monkeypatch.setattr(rep_bot,'_v52_actor_context',no_dispatch)
+    identity=dict(bot_id=BOT,actor_tg_id=ROOT,chat_id=ROOT)
+    v52_router.DEFAULT_FSM.clear(identity)
+    entry=v52_router.DEFAULT_FSM.set(identity,route,payload={'synthetic':1},parent_callback=parent,now=int(time.time()))
+    try:
+        assert asyncio.run((rep_bot._route_v52_fsm_text if event=='text' else rep_bot._route_v52_fsm_photo)(u,c))
+        assert v52_router.DEFAULT_FSM.peek(identity,now=int(time.time())) is entry
+        args=u.message.reply_text.call_args
+        assert label in args.args[0] and 'پیش‌نویس تا پایان مهلت قبلی' in args.args[0]
+        assert 'SYNTHETIC_PRIVATE' not in args.args[0]
+        cb=[b.callback_data for row in args.kwargs['reply_markup'].inline_keyboard for b in row]
+        assert cb==['v52:home:'+('user' if stored=='end_user' else stored)]
+    finally:v52_router.DEFAULT_FSM.clear(identity)
+
+
+@pytest.mark.parametrize('mode',['replacement','expired'])
+def test_closed_draft_does_not_replace_new_form_or_extend_ttl(lab,monkeypatch,mode):
+    import time,v52_router
+    monkeypatch.setattr(database,'v52_feature_available',lambda feature=None:False)
+    u,c=_event('v52:home:admin',bot_data={'enforce_v52_readiness':True})
+    u.message=u.effective_message;u.callback_query=None;u.message.reply_text=AsyncMock()
+    identity=dict(bot_id=BOT,actor_tg_id=ROOT,chat_id=ROOT)
+    v52_router.DEFAULT_FSM.clear(identity)
+    now=int(time.time());entry=v52_router.DEFAULT_FSM.set(identity,'support_reply',now=now)
+    original=v52_router.route_text; replacement=[]
+    def route(*args,**kwargs):
+        result=original(*args,**kwargs)
+        if mode=='replacement':replacement.append(v52_router.DEFAULT_FSM.set(identity,'support_ticket_body',now=now))
+        else:monkeypatch.setattr(rep_bot.time,'time',lambda:entry.expires_at)
+        return result
+    monkeypatch.setattr(v52_router,'route_text',route)
+    try:
+        assert asyncio.run(rep_bot._route_v52_fsm_text(u,c))
+        assert v52_router.DEFAULT_FSM.peek(identity,now=int(time.time())) is (replacement[0] if replacement else None)
+        assert 'پیش‌نویس تا پایان مهلت قبلی' not in u.message.reply_text.call_args.args[0]
+    finally:v52_router.DEFAULT_FSM.clear(identity)
+
+
+@pytest.mark.parametrize('action,feature,persona,label',[
+    ('profile.pause','corefinance','user','خرید و امور مالی'),
+    ('bot.disable','multibot','admin','مدیریت بات‌ها'),
+    ('rotate_subscription_url','multipanel','user','مدیریت پنل‌ها'),
+    ('rotate_connection_credentials','uuid_disconnect','user','قطع دسترسی نشست قبلی'),
+])
+def test_closed_confirmation_guidance_leaves_nonce_unconsumed(lab,monkeypatch,action,feature,persona,label):
+    import time
+    from confirmation_service import create_confirmation
+    now=int(time.time());actor=ROOT if persona=='admin' else OWNER
+    context=SimpleNamespace(bot_data={'enforce_v52_readiness':True})
+    monkeypatch.setattr(database,'v52_feature_available',lambda requested=None:requested!=feature)
+    with database.get_db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        rec=create_confirmation(conn,actor_tg_id=actor,bot_id=BOT,action=action,target_type='synthetic',target_id=999,expected_revision=1,payload={},now=now)
+    def no_dispatch(*args,**kwargs):raise AssertionError('closed confirmation reached action')
+    for name in ('_v52_apply_profile_confirmation','_v52_apply_bot_action','_v52_account_rotation'):
+        monkeypatch.setattr(rep_bot,name,no_dispatch)
+    ctx=dict(actor_tg_id=actor,bot_id=BOT,chat_id=actor,chat_type='private')
+    page=rep_bot._v52_consume_confirmation(ctx,persona,rec['nonce'],context=context)
+    assert page.kind=='error' and label in page.text and 'هیچ تغییری انجام نشد' in page.text
+    assert 'v52:home:'+persona in [b.callback_data for row in page.reply_markup.inline_keyboard for b in row]
+    with database.get_db() as conn:
+        row=conn.execute('SELECT consumed_at,operation_id,expires_at FROM action_confirmations WHERE nonce=?',(rec['nonce'],)).fetchone()
+        assert tuple(row)==(None,None,rec['expires_at'])

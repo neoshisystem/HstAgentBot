@@ -1577,7 +1577,9 @@ def _v52_consume_confirmation(ctx, persona: str, nonce: str, *, context=None):
             return render_error("این عملیات هنوز مسیر اجرای تأییدشده ندارد.",
                                 persona=persona, parent_callback=parent)
         if _v52_feature_is_blocked(context, feature):
-            return render_error("این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
+            return render_error(_v52_blocked_feature_notice(context, feature)
+                                + " برای فعال‌سازی یا اطلاع از وضعیت، آمادگی قابلیت را با مدیر سامانه بررسی کنید."
+                                + " با این درخواست هیچ تغییری انجام نشد.",
                                 persona=persona, parent_callback=parent)
         now = int(time.time())
         if action in _ROTATION_FEATURES:
@@ -1840,7 +1842,11 @@ def _v52_blocked_notice(context, route):
         state = wizard_state(getattr(context, "user_data", {}))
         if state:
             route = state["return_callback"]
-    feature = _v52_route_feature(route)
+    return _v52_blocked_feature_notice(context, _v52_route_feature(route))
+
+
+def _v52_blocked_feature_notice(context, feature):
+    """Explain a specific readiness gate; never disclose manifest details."""
     label = {
         "multipanel": "مدیریت پنل‌ها", "corefinance": "خرید و امور مالی",
         "multibot": "مدیریت بات‌ها", "subgateway": "دامنه و درگاه اشتراک",
@@ -3540,6 +3546,24 @@ async def _submit_v52_order_receipt(update, context, role):
     return True
 
 
+async def _v52_refuse_closed_draft(context, message, identity, draft, role,
+                                    persona, route, user, chat):
+    """A gate closing mid-form must not swallow a still-valid private draft."""
+    authorized = (role in {"super_admin", "rep", "end_user"}
+                  and chat.type == "private" and chat.id == user.id)
+    restored = authorized and v52_router.DEFAULT_FSM.restore(
+        identity, draft, now=int(time.time()))
+    if not authorized:
+        text = "ادامهٔ این فرم برای هویت یا گفت‌وگوی فعلی مجاز نیست. هیچ تغییری انجام نشد."
+    else:
+        text = (_v52_blocked_notice(context, route)
+                + " برای فعال‌سازی یا اطلاع از وضعیت، با مدیر سامانه تماس بگیرید."
+                + " هیچ تغییری انجام نشد.")
+        if restored:
+            text += " پیش‌نویس تا پایان مهلت قبلی محفوظ است؛ پس از رفع مانع دوباره تلاش کنید."
+    await message.reply_text(text, reply_markup=build_v52_fsm_error_keyboard(persona))
+
+
 async def _route_v52_fsm_text(update, context):
     if _legacy_only_runtime(context):
         return False
@@ -3552,17 +3576,15 @@ async def _route_v52_fsm_text(update, context):
     route = v52_router.route_text(identity, message.text or "", now=int(time.time()))
     if route is False:
         return False
-    if _v52_route_is_blocked(context, route.name):
-        await message.reply_text(
-            "این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
-            reply_markup=build_actor_navigation_keyboard("end_user"),
-        )
-        return True
-    payload = dict(route.params.get("payload") or {})
     role, rep_actor = _persona_aware_role(
         user, chat, getattr(message, "message_thread_id", None),
     )
-    persona = "admin" if role == "super_admin" else "rep" if role == "rep" else "user"
+    persona = _persona_for_role(role)
+    if _v52_route_is_blocked(context, route.name):
+        await _v52_refuse_closed_draft(context, message, identity, support_draft,
+                                       role, persona, route.name, user, chat)
+        return True
+    payload = dict(route.params.get("payload") or {})
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     text_value = str(route.params.get("text") or "").strip()
     try:
@@ -4030,14 +4052,12 @@ async def _route_v52_fsm_photo(update, context):
                                    str(message.photo[-1].file_id), now=int(time.time()))
     if route is False:
         return False
-    if _v52_route_is_blocked(context, "support"):
-        await message.reply_text(
-            "این قابلیت در حال حاضر آمادهٔ استفاده نیست.",
-            reply_markup=build_actor_navigation_keyboard("end_user"),
-        )
-        return True
     role, rep_actor = _persona_aware_role(user, chat, getattr(message, "message_thread_id", None))
     persona = _persona_for_role(role)
+    if _v52_route_is_blocked(context, "support"):
+        await _v52_refuse_closed_draft(context, message, identity, support_draft,
+                                       role, persona, "support", user, chat)
+        return True
     ctx = _v52_actor_context(update, context, persona, rep_actor)
     try:
         import support_workflows
