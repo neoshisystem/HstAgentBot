@@ -1933,6 +1933,10 @@ def _v52_corefinance_unavailable(context):
         return True
 
 
+_REP_RENEW_UNAVAILABLE = ("تمدید سرویس فعلاً غیرفعال است؛ آمادگی امور مالی تأیید نشده. "
+                          "با مدیر سامانه تماس بگیرید. هیچ درخواست تمدید یا برداشت جدیدی انجام نشد.")
+
+
 _REP_ISSUE_UNAVAILABLE = ("صدور سرویس فعلاً غیرفعال است؛ آمادگی امور مالی تأیید نشده. "
                           "برای فعال‌سازی با مدیر سامانه تماس بگیرید. هیچ صدور یا برداشت جدیدی انجام نشد.")
 
@@ -6454,6 +6458,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                         reply_markup=build_actor_navigation_keyboard(role))
         return
 
+    if intent == "renew" and role == "rep" and _v52_corefinance_unavailable(context):
+        await update.message.reply_text(_REP_RENEW_UNAVAILABLE,
+                                        reply_markup=build_actor_navigation_keyboard(role))
+        return
+
     # 1. Action: New Account Allocation (Admin / Rep only)
     if intent == "new_account" and role in ("super_admin", "rep"):
         gb = float(params.get("gb", 20.0))
@@ -7006,6 +7015,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await _v52_guard_legacy_service_purchase(update, context):
         return
     if await _v52_guard_rep_issue_callback(update, context):
+        return
+    if (role == "rep" and data.split(":", 1)[0] in {"qrenew", "qrenew_confirm", "qrenew_execute"}
+            and _v52_corefinance_unavailable(context)):
+        await query.answer(_REP_RENEW_UNAVAILABLE, show_alert=True)
         return
     if await _v52_guard_legacy_user_renewal(update, context):
         return

@@ -102,3 +102,50 @@ def test_rep_issuance_nlp_closed_before_plan_or_intent(lab, monkeypatch):
     monkeypatch.setattr(database,"create_rep_action_intent",unexpected)
     asyncio.run(rep_bot.handle_message(update,context))
     assert "آمادگی امور مالی تأیید نشده" in update.message.replies[-1][0]
+
+
+@pytest.mark.parametrize("route", ["qrenew:SYN:synthetic", "qrenew_confirm:stale", "qrenew_execute:SYN:synthetic"])
+def test_rep_quick_renewal_closed_before_panel_or_confirmation(lab, monkeypatch, route):
+    import database
+    import rep_bot
+    update, context, _rep = _rep_event(route, False, monkeypatch)
+    def unexpected(*a, **k):
+        raise AssertionError("closed renewal may not access the panel or confirmation")
+    for name in ("get_account_renewal_confirmation", "create_account_renewal_confirmation", "begin_rep_renewal_intent", "get_plan", "is_account_in_rep_scope"):
+        monkeypatch.setattr(database, name, unexpected)
+    monkeypatch.setattr(rep_bot.xui_manager, "inspect_client", unexpected)
+    context.user_data["rep_state"] = {"action": "keep"}
+    asyncio.run(rep_bot.handle_callback(update, context))
+    assert "آمادگی امور مالی تأیید نشده" in str(update.callback_query.answer.call_args)
+    assert context.user_data["rep_state"] == {"action":"keep"}
+    assert not update.callback_query.edit_message_text.called
+
+
+@pytest.mark.parametrize("ready,enforce", [(True, True), (False, False)])
+def test_rep_quick_renewal_keeps_legacy_confirmation_checks_when_ready_or_unenforced(lab, monkeypatch, ready, enforce):
+    import database
+    import rep_bot
+    update, context, _rep = _rep_event("qrenew_confirm:stale", ready, monkeypatch)
+    context.bot_data["enforce_v52_readiness"] = enforce
+    seen = []
+    monkeypatch.setattr(database, "get_account_renewal_confirmation", lambda *a: seen.append(a) or None)
+    asyncio.run(rep_bot.handle_callback(update, context))
+    assert seen == [("stale", ROOT)]
+
+
+def test_rep_renewal_nlp_closed_before_panel_or_intent(lab, monkeypatch):
+    import database
+    import rep_bot
+    from test_xui_result_classification import FakeMessage
+    update, context, _rep = _rep_event("", False, monkeypatch)
+    update.callback_query = None
+    update.message = FakeMessage(text="Synthetic renewal")
+    update.effective_message = update.message
+    monkeypatch.setattr(rep_bot.nlp_matcher, "detect_intent", lambda _: ("renew", {"gb":20,"days":30,"email":"synthetic@test.invalid"}))
+    def unexpected(*a, **k):
+        raise AssertionError("closed NLP renewal must not access the panel or intent")
+    monkeypatch.setattr(rep_bot.xui_manager, "inspect_client", unexpected)
+    monkeypatch.setattr(database, "get_plan", unexpected)
+    monkeypatch.setattr(database, "begin_rep_renewal_intent", unexpected)
+    asyncio.run(rep_bot.handle_message(update, context))
+    assert "آمادگی امور مالی تأیید نشده" in update.message.replies[-1][0]
