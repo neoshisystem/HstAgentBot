@@ -86,6 +86,25 @@ def test_every_v52_callback_literal_in_the_product_is_reachable():
     assert offenders == []
 
 
+def test_feature_help_registry_has_exact_allowed_affordances():
+    # Keep the independent route registry synchronized with the finite
+    # read-only affordance IDs, not arbitrary v52 callback text.
+    from v52_ui_policy import _FEATURE_HELP
+
+    expected = {"panels", "bots", "domains", "cards", "plans", "shop",
+                "tickets", "ticketsettings", "abuse_admin", "tiers", "forums",
+                "coupons", "profiles", "catalog", "abuse_user", "service"}
+    assert set(_FEATURE_HELP) == expected
+    for key in expected:
+        raw = f"v52:featurehelp:{key}"
+        route = v52_router.route_callback(raw)
+        assert isinstance(route, v52_router.Route)
+        assert (route.handler, route.params) == ("show_feature_help", {"key": key})
+        assert len(raw.encode("utf-8")) <= 64
+    for invalid in ("", "unknown", "panels:1", "PANELS", "panels\n", "a" * 65):
+        assert not _resolves(f"v52:featurehelp:{invalid}")
+
+
 def test_second_and_third_back_press_stay_navigable():
     """Walk three hops down and back up; every emitted callback must resolve."""
     chain = ["v52:home:user", "v52:tickets", "v52:newticket", "v52:tickets:open"]

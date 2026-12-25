@@ -74,6 +74,10 @@ class FSMEntry:
 
 
 _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[str]], dict[str, Any]]], ...] = (
+    # The bridge handles this read-only route before action/readiness dispatch;
+    # only the known affordance identifiers are registered. Actual actor and
+    # per-key persona admission are rechecked by _v52_show_feature_help.
+    (re.compile(r"^v52:featurehelp:(panels|bots|domains|cards|plans|shop|tickets|ticketsettings|abuse_admin|tiers|forums|coupons|profiles|catalog|abuse_user|service)$"), "show_feature_help", "actor", lambda m: {"key": m[1]}),
     (re.compile(r"^v52:home:(admin|rep|user)$"), "route_home", "persona", lambda m: {"persona": m[1]}),
     # Legacy placeholder emitted by older builds' navigation rows; kept registered so
     # messages already delivered to users keep navigating instead of erroring.
