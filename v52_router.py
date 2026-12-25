@@ -128,8 +128,10 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     # account and add-on prices, all of which already exist as ``panels`` columns.
     (re.compile(r"^v52:paneladv:([1-9][0-9]{0,17})$"), "panel_advanced", "root", lambda m: {"panel_id": int(m[1])}),
     (re.compile(r"^v52:paneladvset:([1-9][0-9]{0,17}):(capacity|naming|suburl|test|addons)$"), "begin_panel_advanced", "root DM", lambda m: {"panel_id": int(m[1]), "field": m[2]}),
-    (re.compile(r"^v52:panelinbound:([1-9][0-9]{0,17})$"), "choose_panel_inbound", "root", lambda m: {"panel_id": int(m[1])}),
-    (re.compile(r"^v52:panelsetinbound:([1-9][0-9]{0,17}):([1-9][0-9]{0,17})$"), "set_panel_inbound", "root", lambda m: {"panel_id": int(m[1]), "inbound_id": int(m[2])}),
+    (re.compile(r"^v52:panelinbound:([1-9][0-9]{0,17})$"), "choose_panel_inbound", "root DM", lambda m: {"panel_id": int(m[1])}),
+    (re.compile(r"^v52:panelsetinbound:([1-9][0-9]{0,17}):([1-9][0-9]{0,17})$"), "set_panel_inbound", "root DM", lambda m: {"panel_id": int(m[1]), "inbound_id": int(m[2])}),
+    (re.compile(r"^v52:panelpick:([0-9a-f]{16}):(add|del|page):([0-9]{1,18})$"), "panel_inbound_action", "root DM", lambda m: {"nonce": m[1], "op": m[2], "value": int(m[3])}),
+    (re.compile(r"^v52:panelpick:([0-9a-f]{16}):(save|cancel)$"), "panel_inbound_action", "root DM", lambda m: {"nonce": m[1], "op": m[2]}),
     (re.compile(r"^v52:bots$"), "list_bots", "root", lambda m: {}),
     (re.compile(r"^v52:bot:(primary|rep)$"), "begin_register_bot", "root", lambda m: {"kind": m[1]}),
     # S60: the bot-management surface. ``v52:bots`` lists every registered bot and

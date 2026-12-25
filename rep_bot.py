@@ -1975,6 +1975,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     if query is None:
         return False
     data = str(query.data or "")
+    user_data = getattr(context, "user_data", None)
+    if (not data.startswith("v52:panelpick:") and isinstance(user_data, dict)
+            and user_data.get("v52_panel_inbound_draft")):
+        import panel_inbound_picker
+        panel_inbound_picker.invalidate(_v52_actor_context(update, context, "admin"))
     if data.startswith("v52:featurehelp:"):
         return await _v52_show_feature_help(update, context, data.removeprefix("v52:featurehelp:"))
     if data == "v52:persona:admin":
@@ -2210,59 +2215,15 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                          button("🏠 بازگشت به پیشخوان", "v52:home:admin")],
                     ],
                     parent_callback="v52:panels")
-            elif name == "choose_panel_inbound":
-                if persona != "admin" or not ctx.get("is_root"):
-                    raise PermissionError("انتخاب inbound پیش‌فرض فقط در اختیار root است.")
-                from ui_v52 import render_page, button, render_error
-                panel_id = int(params["panel_id"])
-                listing = await asyncio.to_thread(xui_manager.list_panel_inbounds, panel_id)
-                if listing.get("state") != "found":
-                    page = render_error(
-                        f"خواندن inboundهای پنل ممکن نشد ({listing.get('reason') or 'نامشخص'}).",
-                        persona="admin", parent_callback=f"v52:panel:{panel_id}")
+            elif name in {"choose_panel_inbound", "set_panel_inbound", "panel_inbound_action"}:
+                import panel_inbound_picker as picker
+                if name == "choose_panel_inbound":
+                    page = await picker.start(ctx, int(params["panel_id"]), xui_manager.list_panel_inbounds)
+                elif name == "set_panel_inbound":
+                    page = picker.legacy(ctx, int(params["panel_id"]))
                 else:
-                    inbounds = listing.get("inbounds") or []
-                    if not inbounds:
-                        page = render_error(
-                            "این پنل هیچ inbound فعالی برنگرداند.",
-                            persona="admin", parent_callback=f"v52:panel:{panel_id}")
-                    else:
-                        lines = ["inboundهای خوانده‌شده از پنل:", ""]
-                        rows = []
-                        for item in inbounds[:20]:
-                            lines.append(
-                                f"• id={item.get('id')} | {item.get('protocol') or '—'} | "
-                                f"پورت {item.get('port') or '—'} | {item.get('remark') or 'بدون نام'} | "
-                                f"{'فعال' if item.get('enable') else 'غیرفعال'}"
-                            )
-                            rows.append([button(
-                                f"انتخاب inbound {item.get('id')}",
-                                f"v52:panelsetinbound:{panel_id}:{item.get('id')}")])
-                        rows.append([button("بازگشت به پنل", f"v52:panel:{panel_id}")])
-                        page = render_page(
-                            "انتخاب Inbound پیش‌فرض ساخت اکانت", "\n".join(lines),
-                            persona="admin", page_kind="form", rows=rows)
-            elif name == "set_panel_inbound":
-                if persona != "admin" or not ctx.get("is_root"):
-                    raise PermissionError("ثبت inbound پیش‌فرض فقط در اختیار root است.")
-                from ui_v52 import render_page
-                panel_id = int(params["panel_id"])
-                inbound_id = int(params["inbound_id"])
-                with database.get_db() as conn:
-                    exists = conn.execute("SELECT 1 FROM panels WHERE id=?", (panel_id,)).fetchone()
-                    if exists is None:
-                        raise ValueError("پنل موردنظر وجود ندارد.")
-                    conn.execute(
-                        "UPDATE panels SET default_inbound_ids_json=?, revision=revision+1 "
-                        "WHERE id=?",
-                        (json.dumps([inbound_id]), panel_id),
-                    )
-                    conn.commit()
-                page = render_page(
-                    "Inbound پیش‌فرض ثبت شد",
-                    f"پنل {panel_id} اکنون اکانت‌های جدید را روی inbound {inbound_id} می‌سازد.",
-                    persona="admin", page_kind="result",
-                    parent_callback=f"v52:panel:{panel_id}")
+                    page = await picker.action(ctx, params["nonce"], params["op"],
+                                               params.get("value"), xui_manager.list_panel_inbounds)
             elif name == "begin_panel_config":
                 if persona != "admin" or not ctx.get("is_root") or getattr(update.effective_chat, "type", "") != "private":
                     raise PermissionError("تنظیم اتصال پنل فقط در پیوی root مجاز است.")
