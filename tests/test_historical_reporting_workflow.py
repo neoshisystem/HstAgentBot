@@ -362,3 +362,63 @@ def test_root_queue_shows_sanitized_node_proof_and_returns(panel):
     assert "تأیید نودها ناقص" not in terminal.text
     with database.get_db() as conn:
         assert [tuple(r) for r in conn.execute("SELECT * FROM panel_operations ORDER BY operation_id")] == before
+
+
+def test_root_queue_detail_preserves_page_two_and_clamps_after_shrink(panel):
+    with database.get_db() as conn:
+        for i in range(23):
+            _operation(conn, f"pending-{i:02}", updated=100+i)
+    second = _press("v52:ops:2", actor=ROOT, role="super_admin")
+    operation = next(b.callback_data for row in second.markup.inline_keyboard for b in row
+                     if b.text.startswith("جزئیات pending-00"))
+    detail = _press(operation, actor=ROOT, role="super_admin")
+    assert "pending-00" in detail.text
+    back = _button(detail, "v52:ops")
+    assert back == "v52:ops:2"
+    assert "صفحهٔ 2 از 2" in _press(back, actor=ROOT, role="super_admin").text
+    with database.get_db() as conn:
+        conn.execute("UPDATE panel_operations SET state='succeeded' WHERE operation_id != 'pending-00'")
+    shrunk = _press(back, actor=ROOT, role="super_admin")
+    assert "pending-00" in shrunk.text and "صفحهٔ 2 از 2" not in shrunk.text
+    direct = _press("v52:reconcile:pending-00", actor=ROOT, role="super_admin")
+    assert _button(direct, "v52:ops") == "v52:ops"
+
+
+def test_root_queue_origin_callback_bounded_and_legacy_id_unambiguous(monkeypatch):
+    from operations_ui import show_operations
+    from v52_router import route_callback
+    from config import ADMIN_TELEGRAM_ID
+    # Longest permitted origin and ID, including colon-bearing historical IDs.
+    oid = "p:2:" + "x" * 32
+    assert len(oid) == 36
+    root = {"actor_tg_id": ADMIN_TELEGRAM_ID, "bot_id": BOT}
+    monkeypatch.setattr(rep_bot.config, "ADMIN_TELEGRAM_ID", ROOT)
+    root["actor_tg_id"] = ROOT
+    page = show_operations(root, [{"operation_id": oid, "state": "prepared"}],
+                           page=999999999, total_pages=999999999)
+    cb = next(b.callback_data for row in page.reply_markup.inline_keyboard for b in row
+              if b.text.startswith("جزئیات"))
+    assert len(cb.encode()) <= 64
+    route = route_callback(cb)
+    assert route.handler == "show_operations" and route.scope == "root"
+    assert route.params == {"operation_id": oid, "queue_page": 999999999}
+    legacy = route_callback(f"v52:reconcile:{oid}")
+    assert legacy.params == {"operation_id": oid}
+    assert route_callback(f"v52:ops:0:{oid}").kind == "error"
+    assert route_callback(f"v52:ops:1000000000:{oid}").kind == "error"
+
+
+def test_root_queue_malformed_historical_id_does_not_hide_valid_rows(panel):
+    with database.get_db() as conn:
+        _operation(conn, "valid-op", updated=100)
+        _operation(conn, "x" * 64, updated=101)
+        _operation(conn, "invalid id", updated=102)
+        _operation(conn, "y" * 65, updated=103)
+    page = _press("v52:ops", actor=ROOT, role="super_admin")
+    assert "valid-op" in page.text
+    assert "شناسهٔ عملیات خارج از قالب پشتیبانی‌شده" in page.text
+    callbacks = [b.callback_data for row in page.markup.inline_keyboard for b in row]
+    assert "v52:reconcile:valid-op" in callbacks
+    assert all(len(cb.encode()) <= 64 for cb in callbacks)
+    assert not any("invalid id" in cb or "x" * 40 in cb or "y" * 40 in cb for cb in callbacks)
+    assert "عملیات معلقی برای تطبیق وجود ندارد" not in page.text
