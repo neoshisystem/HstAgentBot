@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -288,6 +288,13 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         elif getattr(update, "message", None) is not None:
             update_kind = "message"
 
+    # BadRequest is a NetworkError subclass in PTB; do not aggregate it or
+    # any other API/application errors. Only the library's polling transport
+    # failures are eligible for a separately-labelled, bounded alert stream.
+    polling_transport = (update is None and type(exc) in (NetworkError, TimedOut)
+        and any(frame.f_code.co_name == "get_updates"
+                and (frame.f_globals.get("__name__", "") in ("telegram._bot", "telegram.ext._extbot"))
+                for frame, _ in walk_tb(exc.__traceback__)))
     frames = deque(walk_tb(exc.__traceback__), maxlen=8)
     locations = [
         f"{os.path.basename(frame.f_code.co_filename)[:45]}:{line} in {frame.f_code.co_name[:45]}"
@@ -296,10 +303,35 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     summary = "\n".join([f"{type(exc).__name__[:80]} ({update_kind})", *reversed(locations)])[:650]
     alert = f"🚨 <b>خطای پیش‌بینی‌نشده</b>\n\n<pre>{html.escape(summary, quote=False)}</pre>"
 
+    if polling_transport:
+        # Preserve every occurrence in sanitized logs, even if a Telegram
+        # notification is coalesced or cannot be delivered during the outage.
+        logger.warning("Telegram polling transport error:\n%s", summary)
+        alert = ("⚠️ <b>اختلال ارتباط در دریافت پیام‌های تلگرام</b>\n"
+                 "مسیر دریافت پیام نیازمند تلاش مجدد است؛ وضعیت بازیابی هنوز تأیید نشده."
+                 f"\n\n<pre>{html.escape(summary, quote=False)}</pre>")
+
+    state = None
+    bot_data = getattr(context, "bot_data", None)
+    state_key = "_v52_polling_error_radar"
     try:
         import forum_manager
         chat_id, thread_id = forum_manager.resolve_topic_destination("errorlogs")
         if chat_id and thread_id:
+            if polling_transport and isinstance(bot_data, dict):
+                # One fixed slot per application's bot data (not per user).
+                # A changed destination or bot starts a new alert interval.
+                scope = (_bot_id_of(context), int(chat_id), int(thread_id))
+                now = time.monotonic()
+                prior = bot_data.get(state_key)
+                if isinstance(prior, dict) and prior.get("scope") == scope:
+                    if now - prior["first_at"] < 60:
+                        prior["pending"] += 1
+                        return
+                    if prior["pending"]:
+                        alert += f"\nرخدادهای مشابه ثبت‌شده از هشدار قبلی (با این مورد): {prior['pending'] + 1}"
+                state = {"scope": scope, "first_at": now, "pending": 0}
+                bot_data[state_key] = state  # reserve before awaiting send
             await context.bot.send_message(
                 chat_id=int(chat_id),
                 message_thread_id=int(thread_id),
@@ -308,6 +340,10 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
             return
     except Exception:
+        # A failed first send must not silence the next occurrence. Every
+        # suppressed occurrence also has its sanitized log above.
+        if state is not None and bot_data.get(state_key) is state:
+            bot_data.pop(state_key, None)
         logger.debug("Error-radar topic delivery failed")
 
     logger.error("Unhandled exception (error topic unavailable):\n%s", summary)
