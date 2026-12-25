@@ -35,6 +35,7 @@ def route_feature(route, *, persona=None):
 
 def available_menu_rows(rows, *, persona=None):
     import database
+    import sqlite3
 
     available = {}
     result = []
@@ -54,7 +55,24 @@ def available_menu_rows(rows, *, persona=None):
             if feature not in available:
                 available[feature] = database.v52_feature_available(
                     None if feature == "preview" else feature)
-            if available[feature]:
+            if persona == "user" and route == "v52:shop":
+                # Keep the service entry visible, without granting checkout access.
+                from telegram import InlineKeyboardButton
+                configured = False
+                if available[feature]:
+                    try:
+                        with database.get_db() as conn:
+                            configured = conn.execute(
+                                "SELECT 1 FROM panels WHERE lifecycle='active' AND is_hidden=0 "
+                                "AND for_end_users=1 AND lower(replace(panel_type,'_','-')) "
+                                "IN ('3x-ui','3xui','xui') AND length(trim(raw_url))>0 "
+                                "AND length(trim(auth_cipher))>0 LIMIT 1"
+                            ).fetchone() is not None
+                    except (OSError, ValueError, sqlite3.Error):
+                        configured = False
+                selected.append(button if configured else InlineKeyboardButton(
+                    button.text + " (غیرفعال)", callback_data=route))
+            elif available[feature]:
                 selected.append(button)
         if selected:
             result.append(selected)

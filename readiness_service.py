@@ -259,7 +259,7 @@ def deployment_readiness(conn, *, manifest_path, commit, targets=None):
         migration_versions=versions,
         bootstrap={
             "financial_edges": financial is not None,
-            "panels": default_panel is not None,
+            "panels": {"panels", "panel_counters", "panel_rep_assignments"} <= tables,
             "bots": primary is not None,
             "profiles": primary is not None and "subscription_profiles" in tables,
             "digital_catalog": {"digital_products", "digital_inventory"} <= tables,

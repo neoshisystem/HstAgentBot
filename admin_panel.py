@@ -3951,7 +3951,7 @@ def _register_setting_wizard(key: str, label: str, current_value=None) -> str:
     async def after_commit(update, context, values, notice):
         """A new group id must provision its report topics, exactly as the legacy
         text handler did — otherwise the operator saved an id with no topics."""
-        if key not in database.GROUP_ID_SETTING_KEYS:
+        if key != "main_group_id":
             return ""
         return await _provision_topics_after_group_change(
             update, context, values.get("value"))
