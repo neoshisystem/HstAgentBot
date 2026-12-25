@@ -551,3 +551,29 @@ def test_root_desk_bootstrap_excludes_untrusted_context(tmp_path, monkeypatch, c
         assert not conn.execute("SELECT 1 FROM representatives WHERE rep_code='root_admin_rep'").fetchone()
         assert not conn.execute("SELECT 1 FROM user_settings WHERE user_id=?", (ROOT,)).fetchone()
         assert not conn.execute("SELECT 1 FROM user_wallets WHERE user_id=?", (ROOT,)).fetchone()
+
+
+@pytest.mark.parametrize("persona", ["admin", "rep", "user"])
+def test_enforced_all_closed_primary_capabilities_remain_visible(lab, monkeypatch, persona):
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: False)
+    update, context = _event("v52:persona:" + persona, bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    buttons = {b.callback_data: b.text for row in markup.inline_keyboard for b in row}
+    expected = {"v52:featurehelp:" + key for key in _PRIMARY_AFFORDANCES[persona]}
+    assert {route for route in buttons if route.startswith("v52:featurehelp:")} == expected
+    assert all("غیرفعال" in buttons[route] for route in expected)
+    assert not set(_PRIMARY_AFFORDANCES[persona].values()) & set(buttons)
+    assert "user:buy_service" not in buttons
+    assert all(len(route.encode()) <= 64 for route in buttons)
+
+
+@pytest.mark.parametrize("persona", ["admin", "rep", "user"])
+def test_non_enforced_legacy_menu_still_supported(lab, monkeypatch, persona):
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: False)
+    update, context = _event("v52:persona:" + persona, bot_data={"legacy_only": True})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    buttons = {b.callback_data for row in markup.inline_keyboard for b in row}
+    assert not any(route.startswith("v52:featurehelp:") for route in buttons)
+    assert ("user:buy_service" in buttons) is (persona == "user")

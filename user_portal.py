@@ -162,9 +162,9 @@ def ensure_portal_customer_rows(user) -> None:
         logger.exception("user portal customer-row guarantee failed")
 
 
-def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMarkup:
+def build_user_portal_keyboard(base_role: str | None = None, *, enforce_readiness: bool = False) -> InlineKeyboardMarkup:
     """Build a focused consumer workspace after the v5.2 rollout."""
-    if _v52_ui_enabled():
+    if enforce_readiness or _v52_ui_enabled():
         rows = [
             [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
              InlineKeyboardButton("🛍 فروشگاه کالای دیجیتال", callback_data="v52:shop:catalog")],
@@ -251,7 +251,7 @@ async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, e
         f"• تعداد سرویس‌های متصل: **{len(linked_accs)} سرویس**\n\n"
         "👇 لطفاً بخش مورد نظر خود را انتخاب نمایید:"
     )
-    keyboard = build_user_portal_keyboard(base_role=role)
+    keyboard = build_user_portal_keyboard(base_role=role, enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
     # The portal menu used to append one «🎫 تیکت {account_code}» button per linked
     # account. That surfaced the raw panel client identifier (e.g.
     # ``default-pane-768db29…``) directly in the main menu and duplicated the
@@ -871,18 +871,18 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                     await query.message.reply_photo(
                         photo=qr_bytes, caption=deliv_text,
                         parse_mode=ParseMode.MARKDOWN,
-                        reply_markup=build_user_portal_keyboard()
+                        reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
                     )
                 except Exception:
                     logger.exception("Could not deliver purchase QR for %s; sending text fallback", code)
                     await query.message.reply_text(
                         deliv_text, parse_mode=ParseMode.MARKDOWN,
-                        reply_markup=build_user_portal_keyboard()
+                        reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
                     )
             else:
                 await query.message.reply_text(
                     deliv_text, parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=build_user_portal_keyboard()
+                    reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
                 )
             await query.answer("🎉 خرید با موفقیت انجام شد!")
             # The first successful purchase of an invited user pays the referrer
@@ -1379,7 +1379,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 f"• کسر از کیف پول: {price:,} تومان\n"
                 f"• موجودی باقیمانده: {new_bal:,} تومان",
                 parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_user_portal_keyboard()
+                reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
             )
             await query.answer("سرویس با موفقیت تمدید شد.")
         elif classify_xui_result(renew_res) == XUIResult.FAILURE:
@@ -1525,7 +1525,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
     if not isinstance(user_state, dict):
         context.user_data.pop("user_state", None)
         await update.message.reply_text("⛔️ وضعیت فرم معتبر نیست؛ از پورتال کاربری دوباره شروع کنید.",
-                                        reply_markup=build_user_portal_keyboard())
+                                        reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))))
         return True
 
     active_bot_id = getattr(getattr(context, "bot", None), "id", None)
@@ -1534,7 +1534,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         context.user_data.pop("user_state", None)
         await update.message.reply_text(
             "⛔️ این فرم در بات دیگری آغاز شده است؛ از پورتال همین بات دوباره شروع کنید.",
-            reply_markup=build_user_portal_keyboard(),
+            reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 
@@ -1543,7 +1543,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         context.user_data.pop("user_state", None)
         await update.message.reply_text(
             "⛔️ این فرم به کاربر دیگری تعلق دارد؛ از پورتال همین حساب دوباره شروع کنید.",
-            reply_markup=build_user_portal_keyboard(),
+            reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 
@@ -1595,7 +1595,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
             f"✅ اکانت {msg_text} با موفقیت به حساب تلگرام شما متصل گردید.\n"
             "از این پس می‌توانید وضعیت مصرف این سرویس را در بخش «📱 سرویس‌های من» مشاهده و تمدید نمایید.",
             parse_mode=ParseMode.MARKDOWN,
-            reply_markup=build_user_portal_keyboard(),
+            reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 

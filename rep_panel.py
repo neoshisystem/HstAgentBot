@@ -85,9 +85,9 @@ def _persona_switch_rows(base_role: str | None) -> list[list[InlineKeyboardButto
     return rows
 
 
-def build_rep_main_keyboard(base_role: str | None = None) -> InlineKeyboardMarkup:
+def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: bool = False) -> InlineKeyboardMarkup:
     """Build the representative workspace with v5.2 sales, profiles and support."""
-    if _v52_ui_enabled():
+    if enforce_readiness or _v52_ui_enabled():
         rows = [
             [InlineKeyboardButton("📋 سرویس‌های من", callback_data="rep:acc_list:all:1"),
              InlineKeyboardButton("🆕 صدور سرویس", callback_data="rep:new_acc_plans")],
@@ -104,7 +104,7 @@ def build_rep_main_keyboard(base_role: str | None = None) -> InlineKeyboardMarku
             [InlineKeyboardButton("🏷 تعرفه‌های همکاری", callback_data="rep:pricing")],
         ]
         rows.extend(_persona_switch_rows(base_role))
-        return InlineKeyboardMarkup(available_menu_rows(rows))
+        return InlineKeyboardMarkup(available_menu_rows(rows, persona="rep"))
     rows = [
         [InlineKeyboardButton("🆕 صدور اکانت جدید", callback_data="rep:new_acc_plans"),
          InlineKeyboardButton("📋 لیست اکانت‌های من", callback_data="rep:acc_list:all:1")],
@@ -150,7 +150,7 @@ async def show_rep_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"• تعداد اکانت‌های تحت پوشش: **{summary.get('tx_count', 0)} تراکنش**\n\n"
         "👇 لطفاً یکی از گزینه‌های زیر را انتخاب فرمایید:"
     )
-    keyboard = build_rep_main_keyboard(base_role=_base_role_for(update))
+    keyboard = build_rep_main_keyboard(base_role=_base_role_for(update), enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
 
     if edit_message and update.callback_query:
         try:
@@ -965,7 +965,7 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
     if not isinstance(rep_state, dict):
         context.user_data.pop("rep_state", None)
         await update.message.reply_text("⛔️ وضعیت فرم معتبر نیست؛ از پیشخوان نمایندگی دوباره شروع کنید.",
-                                        reply_markup=build_rep_main_keyboard())
+                                        reply_markup=build_rep_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))))
         return True
 
     parent = _fsm_parent_callback(rep_state, "rep")
@@ -975,7 +975,7 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
         context.user_data.pop("rep_state", None)
         await update.message.reply_text(
             "⛔️ این فرم در بات دیگری آغاز شده است؛ از پیشخوان همین بات دوباره شروع کنید.",
-            reply_markup=build_rep_main_keyboard(),
+            reply_markup=build_rep_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 
@@ -984,7 +984,7 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
         context.user_data.pop("rep_state", None)
         await update.message.reply_text(
             "⛔️ این فرم به کاربر دیگری تعلق دارد؛ از پیشخوان همین حساب دوباره شروع کنید.",
-            reply_markup=build_rep_main_keyboard(),
+            reply_markup=build_rep_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 
@@ -997,7 +997,7 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
         context.user_data.pop("rep_state", None)
         await update.message.reply_text(
             "⛔️ زمینه این درخواست متعلق به نمایندگی دیگری است یا دیگر معتبر نیست؛ از پیشخوان نمایندگی دوباره شروع کنید.",
-            reply_markup=build_rep_main_keyboard(),
+            reply_markup=build_rep_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 
