@@ -1979,9 +1979,18 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     user_data = getattr(context, "user_data", None)
     registered = v52_router.route_callback(data)
     if isinstance(registered, v52_router.Route) and not authz.allowed(update, context, route=registered):
-        if registered.scope.startswith("same actor/") or (getattr(update.effective_chat, "type", None) == "private"
-                and getattr(update.effective_chat, "id", None) == update.effective_user.id
-                and callable(getattr(query, "edit_message_text", None))):
+        # Keep navigation and help in place. Only denial pages associated
+        # with a private form or detail replace the previous card.
+        chat = getattr(update, "effective_chat", None)
+        actor = getattr(update, "effective_user", None)
+        private_card = (
+            registered.handler in {"rep_confirm", "follow_tier_price_link",
+                                   "set_ticket_status", "view_abuse"}
+            and getattr(chat, "type", None) == "private"
+            and getattr(chat, "id", None) == getattr(actor, "id", None)
+            and callable(getattr(query, "edit_message_text", None))
+        )
+        if registered.scope.startswith("same actor/") or private_card:
             from ui_v52 import render_error
             await _send_v52_page(query, render_error(authz.DENIED))
         else:
