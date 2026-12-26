@@ -3305,7 +3305,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     import checkout_ui
                     import wallet_checkout
                     row = _v52_bound_confirmation(ctx, nonce)
-                    if _v52_feature_is_blocked(context, "corefinance"):
+                    if row["consumed_at"] is None and _v52_feature_is_blocked(context, "corefinance"):
                         raise ValueError("پرداخت کیف‌پولی در حال حاضر آماده نیست.")
                     order = await wallet_checkout.confirm(ctx, row)
                     page = checkout_ui.show_order(ctx, order)

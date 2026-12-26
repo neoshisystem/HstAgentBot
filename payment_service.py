@@ -266,7 +266,7 @@ def create_card_attempt(
     now = _timestamp(now)
     with _atomic(conn):
         order = conn.execute(
-            "SELECT actor_tg_id,bot_id,status,expires_at,merchant_key,amount_toman,payment_rail "
+            "SELECT actor_tg_id,bot_id,status,expires_at,merchant_key,amount_toman,payment_rail,purpose "
             "FROM payment_orders WHERE order_id=?",
             (order_id,),
         ).fetchone()
@@ -287,9 +287,12 @@ def create_card_attempt(
             "FROM payment_attempts WHERE order_id=? AND state='pending' ORDER BY created_at DESC LIMIT 1",
             (order_id,),
         ).fetchone()
+        if prior is not None and now < int(prior[5]) + PAYMENT_ATTEMPT_TTL_SECONDS:
+            return _open_attempt_result(conn, prior)
+        if order[7] == "digital_product_buy":
+            from runtime_workers import require_digital_admission
+            require_digital_admission(bot_id)
         if prior is not None:
-            if now < int(prior[5]) + PAYMENT_ATTEMPT_TTL_SECONDS:
-                return _open_attempt_result(conn, prior)
             conn.execute(
                 "UPDATE payment_attempts SET state='expired' WHERE attempt_id=? AND state='pending'",
                 (str(prior[0]),),
