@@ -727,6 +727,7 @@ def init_db():
         # migration file would change the frozen schema_migrations count that the
         # v5.2 acceptance tests assert.
         cols_users = [c[1] for c in cur.execute("PRAGMA table_info(bot_users)").fetchall()]
+        migrate_admission = "registration_decided_at" not in cols_users
         for column_name, column_definition in (
             # Every pre-existing row must stay usable, so the default is approved.
             ("registration_status", "TEXT NOT NULL DEFAULT 'approved'"),
@@ -753,11 +754,18 @@ def init_db():
         )
         # Every row that exists before the registration policy is switched on is
         # treated as already decided, so an existing customer is never re-queued.
-        cur.execute(
-            "UPDATE bot_users SET registration_decided_at="
-            "COALESCE(registration_decided_at, created_at, CURRENT_TIMESTAMP) "
-            "WHERE registration_decided_at IS NULL AND registration_status='approved'"
-        )
+        if migrate_admission:
+            cur.execute(
+                "UPDATE bot_users SET registration_decided_at=COALESCE(created_at,CURRENT_TIMESTAMP) "
+                "WHERE registration_decided_at IS NULL AND registration_status='approved'"
+            )
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS removed_memberships (
+                telegram_id INTEGER PRIMARY KEY, is_blocked INTEGER NOT NULL,
+                registration_status TEXT NOT NULL, origin_bot_id INTEGER, assigned_rep_id INTEGER,
+                referred_by_user_id INTEGER, referred_by_code TEXT
+            )
+        """)
         cur.execute("""
         CREATE TABLE IF NOT EXISTS referral_rewards (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5523,8 +5531,11 @@ def create_payment_receipt(user_id: int, role: str, amount_toman: int, rep_id: i
         raise ValueError("Invalid receipt role")
     if role == "rep" and rep_id is None:
         raise ValueError("Representative receipt requires a representative ID")
+    from authorization_policy import current
     with get_db() as conn:
         cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        current(conn, user_id)
         for _ in range(8):
             code = f"RCP-{secrets.randbelow(100_000_000):08d}"
             try:
@@ -5622,6 +5633,8 @@ def submit_payment_receipt(
                 if prior["amount_toman"] != amount_toman:
                     raise ValueError("Receipt already submitted with a different amount")
                 return dict(prior)
+            from authorization_policy import current
+            current(conn, user_id, bot_id=source_bot_id)
             receipt_id = None
             for _ in range(8):
                 code = f"RCP-{secrets.randbelow(100_000_000):08d}"
@@ -5665,6 +5678,8 @@ def submit_payment_receipt(
                 raise ValueError("A different photo is already attached to this receipt")
             receipt_id = int(existing["id"])
             if not existing_photo:
+                from authorization_policy import current
+                current(conn, user_id, bot_id=source_bot_id)
                 cur.execute("""
                     UPDATE payment_receipts
                     SET receipt_photo_id = ?, receipt_note = ?,
@@ -6168,8 +6183,8 @@ def is_user_blocked(user_id: int, *, onboarding=False) -> bool:
     with get_db() as conn:
         if retired(conn, user_id):
             return True
-        row = conn.execute("SELECT is_blocked, registration_status FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
-        return bool(row and (row["is_blocked"] or (not onboarding and row["registration_status"] != "approved")))
+        from registration_service import admission_denied
+        return admission_denied(conn, user_id, onboarding=onboarding)
 
 
 def toggle_user_block(user_id: int) -> int:
@@ -6201,6 +6216,7 @@ def set_user_block_status(
             VALUES (?, ?)
             ON CONFLICT(telegram_id) DO UPDATE SET is_blocked = excluded.is_blocked
         """, (user_id, value))
+        cur.execute("UPDATE removed_memberships SET is_blocked=? WHERE telegram_id=?", (value, user_id))
         _insert_audit(
             cur, None, "", "", "set_user_block_status", int(actor_id),
             str(actor_name or "Admin"),
@@ -6314,6 +6330,15 @@ def delete_bot_user(tg_id: int) -> bool:
         cur.execute(
             "UPDATE accounts SET owner_tg_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE owner_tg_id = ?",
             (tg_id,)
+        )
+        cur.execute(
+            "INSERT INTO removed_memberships(telegram_id,is_blocked,registration_status,origin_bot_id,"
+            "assigned_rep_id,referred_by_user_id,referred_by_code) "
+            "SELECT telegram_id,COALESCE(is_blocked,0),registration_status,"
+            "origin_bot_id,assigned_rep_id,referred_by_user_id,referred_by_code "
+            "FROM bot_users WHERE telegram_id=? "
+            "ON CONFLICT(telegram_id) DO UPDATE SET is_blocked=MAX(is_blocked,excluded.is_blocked)",
+            (tg_id,),
         )
         cur.execute("DELETE FROM bot_users WHERE telegram_id = ?", (tg_id,))
         return cur.rowcount == 1

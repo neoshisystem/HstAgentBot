@@ -37,7 +37,8 @@ def current(conn, uid, *, bot_id=None, root=False, global_profile=False, recover
         "SELECT is_blocked,registration_status,origin_bot_id FROM bot_users WHERE telegram_id=?",
         (uid,),
     ).fetchone()
-    if row and (row[0] or (row[1] != "approved" and not registration_only)):
+    from registration_service import admission_denied
+    if admission_denied(conn, uid, bot_id=bot_id, onboarding=registration_only):
         raise PermissionError(DENIED)
     if bot_id is not None and database._table_present(conn, "bot_registry"):
         if conn.execute("SELECT 1 FROM bot_registry LIMIT 1").fetchone():

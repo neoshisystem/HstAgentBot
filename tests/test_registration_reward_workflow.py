@@ -18,6 +18,7 @@ from test_v52_bugfix_s51 import (
 )
 from test_callback_confirmations import db, OWNER, ROOT
 from test_paid_renewal_worker import panel, _approve
+from test_paid_goods_worker import product
 
 
 def purchase(conn, oid, *, user=JOINER_TG_ID, amount=101, status="completed",
@@ -461,3 +462,274 @@ def test_definitely_unapplied_legacy_attempt_does_not_count_as_purchase(s51):
     with database.get_db() as conn:
         purchase(conn,"real-after-failure")
     assert reg.pay_first_purchase_reward(JOINER_TG_ID,order_id="real-after-failure",order_amount=101)["amount_toman"]==100
+
+
+def _membership_dump():
+    with database.get_db() as conn:
+        return list(conn.iterdump())
+
+
+@pytest.mark.parametrize("state", ["missing", "deleted", "undecided", "blocked", "pending_approval", "rejected"])
+@pytest.mark.parametrize("entry", ["callback", "text"])
+def test_restricted_customer_entry(s51, state, entry):
+    uid = JOINER_TG_ID
+    _set_setting("registration_mode", "approval_required")
+    if state == "missing":
+        uid += 345
+    elif state == "deleted":
+        assert database.delete_bot_user(uid)
+    elif state != "undecided":
+        with database.get_db() as conn:
+            if state == "blocked":
+                conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?", (uid,))
+            else:
+                conn.execute("UPDATE bot_users SET registration_status=? WHERE telegram_id=?", (state, uid))
+    update, query, message = make_update(data="user:receipts" if entry == "callback" else "",
+                                         text="1234", user_id=uid)
+    ctx = make_context()
+    before = _membership_dump()
+    if entry == "callback":
+        asyncio.run(rep_bot.handle_callback(update, ctx))
+        assert not query.edits and query.answers[-1][1]
+    else:
+        update.callback_query = None
+        ctx.user_data["user_state"] = {"action": "awaiting_link_code", "ts": time.time(),
+                                       "bot_id": BOT_ID, "actor_tg_id": uid}
+        asyncio.run(rep_bot.handle_message(update, ctx))
+        assert "/start" in message.replies[-1][0]
+    assert before == _membership_dump()
+
+
+def test_registration_restart_does_not_admit_new_row(s51):
+    _set_setting("registration_mode", "approval_required")
+    database.init_db()
+    with database.get_db() as conn:
+        assert reg.register(conn, user_id=JOINER_TG_ID, bot_id=BOT_ID)["status"] == reg.STATUS_PENDING
+
+
+def test_restricted_rep_bot_and_undecided_origin(s51):
+    import authorization_policy as policy
+    with database.get_db() as conn:
+        reg.set_mode(conn, mode="approval_required", rep_id=s51["rep_id"])
+        with pytest.raises(PermissionError):
+            policy.current(conn, JOINER_TG_ID, bot_id=REP_BOT_ID)
+        conn.execute("UPDATE bot_users SET origin_bot_id=?,assigned_rep_id=? WHERE telegram_id=?",
+                     (REP_BOT_ID, s51["rep_id"], JOINER_TG_ID))
+        result = reg.register(conn, user_id=JOINER_TG_ID, bot_id=BOT_ID)
+        assert result["status"] == reg.STATUS_PENDING
+
+
+def test_legacy_restricted_entry_and_staff(s51):
+    import authorization_policy as policy
+    _set_setting("registration_mode", "referral_only")
+    with database.get_db() as conn:
+        policy.current(conn, ROOT_TG_ID, bot_id=BOT_ID)
+        policy.current(conn, ROOT_TG_ID+5, bot_id=REP_BOT_ID)
+        conn.execute("UPDATE bot_users SET role='rep' WHERE telegram_id=?", (JOINER_TG_ID,))
+        with pytest.raises(PermissionError):
+            policy.current(conn, JOINER_TG_ID, bot_id=BOT_ID)
+        assert reg.register(conn, user_id=JOINER_TG_ID, bot_id=BOT_ID)["status"] == reg.STATUS_AWAITING_REFERRAL
+    assert database.is_user_blocked(998877)
+    update, q, _ = make_update(data="user:reg_status", user_id=JOINER_TG_ID)
+    asyncio.run(rep_bot.handle_callback(update, make_context()))
+    assert q.edits
+
+
+@pytest.mark.parametrize("state", ["approved", "pending_approval", "rejected", "blocked"])
+def test_delete_requires_fresh_start_without_erasing_restrictions(s51, state):
+    import authorization_policy as policy
+    uid = JOINER_TG_ID
+    with database.get_db() as conn:
+        reg.set_mode(conn, mode="approval_required", rep_id=s51["rep_id"])
+        reg.register(conn, user_id=uid, bot_id=REP_BOT_ID, rep_id=s51["rep_id"])
+        if state == "rejected":
+            reg.reject(conn, user_id=uid, actor_id=ROOT_TG_ID)
+        if state == "approved":
+            reg.approve(conn, user_id=uid, actor_id=ROOT_TG_ID)
+        if state == "blocked":
+            conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?", (uid,))
+    assert database.delete_bot_user(uid)
+    with database.get_db() as conn:
+        assert not conn.execute("SELECT 1 FROM bot_users WHERE telegram_id=?", (uid,)).fetchone()
+    assert database.is_user_blocked(uid)
+    database.ensure_bot_user(uid)
+    with database.get_db() as conn:
+        with pytest.raises(PermissionError):
+            policy.current(conn, uid, bot_id=BOT_ID)
+        if state == "blocked":
+            assert database.is_user_blocked(uid, onboarding=True)
+            return
+        result = reg.register(conn, user_id=uid, bot_id=BOT_ID)
+        assert result["status"] == ("rejected" if state == "rejected" else "pending_approval")
+        assert conn.execute("SELECT origin_bot_id FROM bot_users WHERE telegram_id=?", (uid,)).fetchone()[0] == REP_BOT_ID
+
+
+def test_rejoin_does_not_duplicate_signup_reward(s51):
+    referred(signup=100)
+    reg.pay_signup_bonus(JOINER_TG_ID)
+    def history():
+        with database.get_db() as conn:
+            return [list(map(tuple, conn.execute("SELECT * FROM " + table))) for table in
+                    ("financial_ledger", "referral_rewards", "referral_reward_intents", "user_wallets", "audit_logs")]
+    before = history()
+    assert before[1] and before[2]
+    assert database.delete_bot_user(JOINER_TG_ID)
+    database.ensure_bot_user(JOINER_TG_ID)
+    with database.get_db() as conn:
+        reg.register(conn, user_id=JOINER_TG_ID, bot_id=BOT_ID, invite_code=_code_of(REFERRER_TG_ID))
+    reg.pay_signup_bonus(JOINER_TG_ID)
+    assert before == history()
+
+
+
+@pytest.mark.parametrize("phase", ["pending", "completed", "worker_during_absence"])
+def test_membership_delete_preserves_paid_history(product, phase):
+    from types import SimpleNamespace
+    from test_wallet_checkout_worker import _press, _quote_amount, _fund, _confirm_button, _now, _capture_count
+    from test_paid_goods_worker import _stage, _deliver, _state
+    from test_support_workflow import ticket
+    from test_callback_confirmations import BOT
+    ticket(rep=False)
+    pricing = _press(f"v52:goods:{product['id']}")
+    _fund(_quote_amount())
+    _press(_confirm_button(pricing))
+    now = _now()
+    _stage(now)
+    calls = []
+
+    async def send(**kwargs):
+        calls.append(kwargs["chat_id"])
+        return SimpleNamespace(message_id=90)
+
+    if phase == "completed":
+        _deliver(send, now)
+        assert _state()[0] == "completed" and calls == [OWNER]
+    else:
+        assert _state()[:3] == ("accepted", "ready", "pending")
+
+    def history():
+        with database.get_db() as conn:
+            assert conn.execute("PRAGMA foreign_keys").fetchone()[0]
+            assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+            return {table: list(map(tuple, conn.execute("SELECT * FROM " + table))) for table in
+                    ("financial_ledger", "user_wallets", "financial_holds", "payment_orders",
+                     "goods_fulfillments", "delivery_outbox", "scheduled_jobs", "digital_inventory",
+                     "support_tickets", "audit_logs")}
+
+    before = history()
+    assert before["support_tickets"] and before["financial_ledger"]
+    assert database.delete_bot_user(OWNER)
+    assert history() == before
+    if phase == "worker_during_absence":
+        _deliver(send, now+10)
+        assert not calls
+        assert _state() == ("accepted", "exception", "delivery_blocked", "operator_review")
+    database.ensure_bot_user(OWNER)
+    with database.get_db() as conn:
+        reg.register(conn, user_id=OWNER, bot_id=BOT)
+    _stage(now+60)
+    _deliver(send, now+60)
+    _deliver(send, now+120)
+    assert _capture_count() == 1
+    if phase == "worker_during_absence":
+        assert not calls and _state()[-1] == "operator_review"
+    else:
+        assert calls == [OWNER] and _state()[0] == "completed"
+
+
+def test_registration_migration_preserves_only_preexisting_rows(s51):
+    import authorization_policy as policy
+    _set_setting("registration_mode", "approval_required")
+    with database.get_db() as conn:
+        conn.execute("ALTER TABLE bot_users DROP COLUMN registration_decided_at")
+    database.init_db()
+    database.ensure_bot_user(890001)
+    database.init_db()
+    with database.get_db() as conn:
+        policy.current(conn, JOINER_TG_ID, bot_id=BOT_ID)
+        with pytest.raises(PermissionError):
+            policy.current(conn, 890001, bot_id=BOT_ID)
+
+
+def test_private_admission_entry_and_origin_scope(s51):
+    uid = JOINER_TG_ID
+    with database.get_db() as conn:
+        reg.set_mode(conn, mode="approval_required", rep_id=s51["rep_id"])
+    ctx = make_context(bot=FakeBot(REP_BOT_ID))
+    update, query, _ = make_update(data="user:receipts", user_id=uid)
+    before = _membership_dump()
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    assert not query.edits and before == _membership_dump()
+    start, _, _ = make_update(text="/start", user_id=uid)
+    asyncio.run(rep_bot.start_cmd(start, ctx))
+    assert _status_of(uid) == reg.STATUS_PENDING
+    for chat_id in (-777, uid + 1):
+        invalid, q, _ = make_update(data="user:referral_code", user_id=uid)
+        invalid.effective_chat.id = chat_id
+        invalid.effective_chat.type = "supergroup" if chat_id < 0 else "private"
+        before = _membership_dump()
+        asyncio.run(rep_bot.handle_callback(invalid, ctx))
+        assert not q.edits and before == _membership_dump()
+    with database.get_db() as conn:
+        reg.approve(conn, user_id=uid, actor_id=ROOT_TG_ID)
+    foreign, q, _ = make_update(data="user:receipts", user_id=uid)
+    asyncio.run(rep_bot.handle_callback(foreign, make_context()))
+    assert not q.edits
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    assert "سوابق پرداخت" in query.edits[-1][0]
+
+
+def test_repeated_removal_and_explicit_unblock(s51):
+    uid = JOINER_TG_ID
+    database.set_user_block_status(uid, True)
+    assert database.delete_bot_user(uid)
+    database.ensure_bot_user(uid)
+    assert database.delete_bot_user(uid)
+    assert database.is_user_blocked(uid, onboarding=True)
+    database.set_user_block_status(uid, False)
+    assert not database.is_user_blocked(uid, onboarding=True)
+    assert database.is_user_blocked(uid)
+    update, _, _ = make_update(text="/start", user_id=uid)
+    asyncio.run(rep_bot.start_cmd(update, make_context()))
+    assert not database.is_user_blocked(uid)
+
+
+@pytest.mark.parametrize("operation", ["create", "submit", "attach"])
+def test_legacy_receipt_entry_rechecks_admission(s51, operation):
+    uid = JOINER_TG_ID
+    draft = database.create_payment_receipt(uid, "end_user", 100)
+    _set_setting("registration_mode", "approval_required")
+    before = _membership_dump()
+    with pytest.raises(PermissionError):
+        if operation == "create":
+            database.create_payment_receipt(uid, "end_user", 100)
+        else:
+            database.submit_payment_receipt(uid, "end_user", 100, "fixture-photo", source_bot_id=BOT_ID,
+                                            receipt_id_or_code=draft if operation == "attach" else None)
+    assert before == _membership_dump()
+
+
+def test_origin_owner_resolved_when_rep_hint_is_missing(s51):
+    with database.get_db() as conn:
+        reg.set_mode(conn, mode="approval_required", rep_id=s51["rep_id"])
+        conn.execute("UPDATE bot_users SET origin_bot_id=? WHERE telegram_id=?", (REP_BOT_ID, JOINER_TG_ID))
+        assert reg.register(conn, user_id=JOINER_TG_ID, bot_id=BOT_ID)["status"] == reg.STATUS_PENDING
+
+
+def test_admin_delete_and_customer_reentry(s51):
+    uid = JOINER_TG_ID
+    ctx = make_context()
+    _set_setting("registration_mode", "approval_required")
+    foreign, _, _ = make_update(data=f"admin:do_del_user:{uid}", user_id=REFERRER_TG_ID)
+    before = _membership_dump()
+    asyncio.run(rep_bot.handle_callback(foreign, make_context()))
+    assert before == _membership_dump()
+    update, query, _ = make_update(data=f"admin:confirm_del_user:{uid}", user_id=ROOT_TG_ID)
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    buttons = _callbacks(query.edits[-1][1]["reply_markup"])
+    query.data = next(cb for cb in buttons if cb.startswith("admin:do_del_user:"))
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    assert not _status_of(uid)
+    start, _, _ = make_update(text="/start", user_id=uid)
+    asyncio.run(rep_bot.start_cmd(start, make_context()))
+    assert _status_of(uid) == reg.STATUS_PENDING
