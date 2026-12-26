@@ -3,6 +3,8 @@ import hashlib
 import html
 import json
 import logging
+import re
+import unicodedata
 import secrets
 import time
 
@@ -11,7 +13,6 @@ import database
 import payment_service as payments
 import receipt_file_evidence
 from confirmation_service import create_confirmation
-from order_service import release_order_resources
 from payment_service import _atomic
 
 logger = logging.getLogger(__name__)
@@ -83,7 +84,7 @@ def warning_lines(matches):
     return "\n".join(lines)
 
 
-def preview(receipt_id, actor, bot_id, action, *, verified_amount=None, bank_evidence=None, reason=None):
+def preview(receipt_id, actor, bot_id, action, *, verified_amount=None, bank_evidence=None, destination_suffix=None, reason=None):
     if action not in {"approve", "reject"}:
         raise ValueError("تصمیم رسید نامعتبر است.")
     now = int(time.time())
@@ -92,13 +93,30 @@ def preview(receipt_id, actor, bot_id, action, *, verified_amount=None, bank_evi
         if receipt["status"] != "pending":
             raise payments.ReviewConflict("این رسید دیگر در انتظار تصمیم نیست.")
         if receipt.get("order_id"):
-            payload = {"verified_amount": verified_amount, "bank_evidence": bank_evidence}
+            payload = {}
+            if action == "approve":
+                binding, suffix = payments.review_binding(conn, receipt["id"])
+                payload["binding"] = binding
+                if any(v is not None for v in (verified_amount, bank_evidence, destination_suffix)):
+                    from authorization_policy import current
+                    current(conn, actor, root=True, bot_id=bot_id)
+                    row = payments._receipt_context(conn, receipt["id"])
+                    if type(verified_amount) is not int or verified_amount != row[10]:
+                        raise ValueError("مبلغ با سفارش برابر نیست. رسید در انتظار بررسی می‌ماند.")
+                    if destination_suffix != suffix:
+                        raise ValueError("چهار رقم آخر مقصد را از گردش حساب مقصد بررسی کنید.")
+                    ref = unicodedata.normalize("NFKC", bank_evidence if isinstance(bank_evidence, str) else "")
+                    ref = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in ref.casefold())
+                    if not re.fullmatch(r"[a-z0-9]+(?:[-_/][a-z0-9]+)*", ref) or not 8 <= len(ref) <= 200:
+                        raise ValueError("شناسهٔ تراکنش گردش حساب باید ۸ تا ۲۰۰ نویسه باشد.")
+                    payload.update(verified_amount=verified_amount, destination_suffix=suffix,
+                                   reference_hash=hashlib.sha256(ref.encode()).hexdigest())
             confirmation = create_confirmation(
                 conn, actor_tg_id=actor, bot_id=bot_id, action="receipt."+action, target_type="receipt",
                 target_id=receipt["id"], expected_revision=1, payload=payload, now=now,
             )
         else:
-            if verified_amount is not None or bank_evidence is not None:
+            if verified_amount is not None or bank_evidence is not None or destination_suffix is not None:
                 raise ValueError("حل مغایرت مبلغ فقط برای رسید سفارش پشتیبانی می‌شود.")
             if action == "reject" and (not reason or len(reason) > 500):
                 raise ValueError("دلیل رد رسید لازم است.")
@@ -110,51 +128,62 @@ def preview(receipt_id, actor, bot_id, action, *, verified_amount=None, bank_evi
             )
             confirmation = {"nonce": nonce}
         confirmation["matches"] = _matches(conn, receipt, owner, actor, bot_id)
+        if receipt.get("order_id") and action == "approve":
+            confirmation["review_title"] = (
+                f"رسید {receipt['tracking_code']} با مبلغ {receipt['amount_toman']:,} تومان\n"
+                f"کارت مقصد ثبت‌شده •••• {suffix}"
+            )
         return confirmation
 
 
-def resolve_amount(conn, *, receipt_id, reviewer_tg_id, bot_id, nonce, amount, evidence, now):
-    if type(amount) is not int or amount <= 0 or not isinstance(evidence, str) or not 8 <= len(evidence.strip()) <= 200:
-        raise ValueError("positive bank amount and evidence reference are required")
+def resolve_amount(conn, *, receipt_id, reviewer_tg_id, bot_id, nonce, now):
+    """Commit a private root attestation against the frozen invoice, never a free credit."""
+    from authorization_policy import current
     with _atomic(conn):
-        row = payments._receipt_context(conn, receipt_id)
-        if (row is None or row[1] != "pending" or row[6] != bot_id or row[8] not in {"exception", "pending_review"}
-                or not payments._reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=payments.review_merchant(conn, row[4], row[7]))):
-            raise PermissionError("receipt is not awaiting an authorized amount decision")
-        from authorization_policy import current
+        _authorized_receipt(conn, receipt_id, reviewer_tg_id, bot_id)
         current(conn, reviewer_tg_id, root=True, bot_id=bot_id)
-        if reviewer_tg_id == row[3] or len("".join(evidence.split())) < 8 or not any(c.isalnum() for c in evidence):
-            raise PermissionError("مرجع بانکی یا بررسی‌کننده معتبر نیست.")
-        confirmation = conn.execute("SELECT payload_json FROM action_confirmations WHERE nonce=?", (nonce,)).fetchone()
-        if confirmation is None or json.loads(confirmation[0]) != {"verified_amount": amount, "bank_evidence": evidence}:
-            raise PermissionError("bank evidence does not match the confirmation")
-        reference_hash = hashlib.sha256("".join(evidence.casefold().split()).encode()).hexdigest()
-        conn.execute("INSERT INTO receipt_bank_evidence(reference_hash,receipt_id) VALUES(?,?)",
-                     (reference_hash, receipt_id))
+        row = payments._receipt_context(conn, receipt_id)
+        confirmation = conn.execute(
+            "SELECT payload_json FROM action_confirmations WHERE nonce=? AND action='receipt.approve'",
+            (nonce,),
+        ).fetchone()
+        if not confirmation or not row or row[1] != "pending" or row[8] not in {"exception", "pending_review"}:
+            raise payments.ReviewConflict("not pending manual reconciliation")
+        if row[8] == "exception":
+            job = conn.execute(
+                "SELECT result_json FROM scheduled_jobs WHERE job_key=? AND kind='payment_amount_exception' "
+                "AND state='operator_review'", (f"payment-amount-exception:{receipt_id}",),
+            ).fetchone()
+            detail = json.loads(job[0]) if job and job[0] else {}
+            if (detail.get("reason") not in {"amount_mismatch", "card_daily_limit"}
+                    or detail.get("receipt_id") != receipt_id or detail.get("order_id") != row[4]
+                    or detail.get("expected_toman") != row[10] or detail.get("received_toman") != row[2]):
+                raise payments.ReviewConflict("unrelated or stale payment exception")
+        if row[9] == "rep_settlement" and now >= row[12]:
+            raise payments.ReviewConflict("expired settlement requires separate review")
+        payload = json.loads(confirmation[0])
+        binding, suffix = payments.review_binding(conn, receipt_id, posting=True)
+        fingerprint = payload.get("reference_hash")
+        amount = row[10]
+        if (payload.get("binding") != binding or payload.get("verified_amount") != amount
+                or payload.get("destination_suffix") != suffix
+                or not re.fullmatch(r"[a-f0-9]{64}", fingerprint or "")):
+            raise PermissionError("stale or incomplete bank review")
+        inserted = conn.execute(
+            "INSERT INTO receipt_bank_evidence(reference_hash,receipt_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+            (fingerprint, receipt_id))
+        if inserted.rowcount != 1:
+            raise payments.ReviewConflict("duplicate bank evidence")
         conn.execute("UPDATE payment_receipts SET amount_toman=? WHERE id=? AND status='pending'", (amount, receipt_id))
-        if amount == row[10] and (now < row[12] or row[9] == "wallet_topup"):
-            state = "pending_review" if now < row[12] else "expired"
-            conn.execute("UPDATE payment_orders SET status=?,received_toman=0 WHERE order_id=?", (state, row[4]))
-            result = payments._approve_order_receipt(
-                conn, receipt_id=receipt_id, reviewer_tg_id=reviewer_tg_id,
-                bot_id=bot_id, nonce=nonce, now=now,
-            )
-        else:
-            payments._consume_nonce(conn, nonce=nonce, reviewer_tg_id=reviewer_tg_id,
-                                    bot_id=bot_id, action="approve", receipt_id=receipt_id, now=now)
-            conn.execute("UPDATE payment_receipts SET status='approved',reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
-                         (reviewer_tg_id, receipt_id))
-            conn.execute("UPDATE payment_attempts SET state='succeeded',verified_at=? WHERE attempt_id=?",
-                         (now, row[5]))
-            payments._credit_wallet_once(conn, receipt_id=receipt_id, order_id=row[4], user_id=row[3],
-                                         merchant_key=row[7], amount=amount, actor_id=reviewer_tg_id)
-            conn.execute("UPDATE payment_orders SET status='closed_refunded',received_toman=?,revision=revision+1 WHERE order_id=?",
-                         (amount, row[4]))
-            release_order_resources(conn, order_id=row[4], now=now)
-            result = {"status": "closed_refunded", "wallet_credit": amount}
+        conn.execute("UPDATE payment_orders SET status='pending_review',received_toman=0 WHERE order_id=?", (row[4],))
+        result = payments._approve_order_receipt(
+            conn, receipt_id=receipt_id, reviewer_tg_id=reviewer_tg_id, bot_id=bot_id, nonce=nonce, now=now,
+            resolved=True,
+        )
         database._insert_audit(conn.cursor(), None, "", "", "receipt_amount_resolved", reviewer_tg_id,
-                               "Receipt reviewer", {"receipt_id": receipt_id, "bank_evidence": evidence,
-                                                    "verified_amount": amount, "result": result}, result["status"])
+                               "Receipt reviewer", {"receipt_id": receipt_id, "source": "manual_statement",
+                                                    "declared_amount": row[2], "verified_amount": amount,
+                                                    "result": result}, result["status"])
         conn.execute("UPDATE scheduled_jobs SET state='complete' WHERE job_key=? AND state='operator_review'",
                      (f"payment-amount-exception:{receipt_id}",))
         return result
@@ -184,8 +213,10 @@ def confirm(nonce, actor, bot_id):
         payload = json.loads(confirmation["payload_json"])
         args = dict(receipt_id=receipt_id, reviewer_tg_id=actor, bot_id=bot_id, nonce=nonce, now=now)
         if payload.get("verified_amount") is not None:
-            result = resolve_amount(conn, **args, amount=payload["verified_amount"], evidence=payload["bank_evidence"])
+            result = resolve_amount(conn, **args)
         elif confirmation["action"] == "receipt.approve":
+            if not payload.get("binding"):
+                raise payments.ReviewConflict("stale receipt preview")
             result = payments.approve_order_receipt(conn, **args)
         elif confirmation["action"] == "receipt.reject":
             result = payments.reject_order_receipt(conn, **args)
@@ -265,20 +296,26 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
     elif prefix == RESOLVE or (legacy and prefix == REJECT):
         if legacy and prefix == RESOLVE:
             raise ValueError("این رسید مسیر ثبت مغایرت مبلغ سفارش ندارد.")
+        if not legacy:
+            from authorization_policy import current
+            with database.get_db() as conn:
+                current(conn, user.id, root=True, bot_id=bot.id)
         action = "receipt_reject_reason" if legacy else "receipt_amount_resolution"
         context.user_data["admin_state"] = {
             "action": action, "receipt_id": receipt["id"], "ts": time.time(),
             "return_callback": detail_callback, "review_bot_id": bot.id, "review_actor_id": user.id,
         }
         instruction = ("دلیل رد را در پیام بعد وارد کنید." if legacy else
-                       "مبلغ واقعی بانک به تومان و شناسهٔ مدرک بانکی را با فاصله وارد کنید.")
+                       "فقط در خصوصی از گردش حساب مقصد، مبلغ تومان، چهار رقم آخر کارت مقصد و شناسهٔ تراکنش را با فاصله وارد کنید. مثال ساختگی ۲۰۰ ۱۲۳۴ ۱۲۳۴۵۶۷۸. برای خروج «لغو» را بفرستید.")
         body = f"{title}\n{warning_lines(matches)}\n{instruction}"
         markup = Markup([back])
     else:
         action = "approve" if prefix == APPROVE else "reject"
         draft = preview(receipt["id"], user.id, bot.id, action)
         matches = draft["matches"]
-        rows = [[Button("تأیید تصمیم", callback_data=CONFIRM + draft["nonce"])]]
+        title = draft.get("review_title", title)
+        label = "واریز را در حساب مقصد بررسی و تأیید کردم" if not legacy and action == "approve" else "تأیید تصمیم"
+        rows = [[Button(label, callback_data=CONFIRM + draft["nonce"])]]
         if not legacy:
             rows.append([Button("ثبت مبلغ و مدرک بانکی", callback_data=RESOLVE + receipt_id)])
         rows.append(back)

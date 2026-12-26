@@ -46,6 +46,25 @@ def _new_order(conn, *, order_id, quote_id, now):
     )
 
 
+def _bind_attempt(conn, order_id, rid, now):
+    import payment_service
+    from crypto_store import encrypt_secret
+    conn.execute(
+        "INSERT OR IGNORE INTO bank_cards(id,merchant_key,card_number_cipher,card_holder,bank_name,"
+        "target_scope,priority,daily_limit_toman,is_active) VALUES(1,'root',?,'Fixture','Fixture','all',1,0,1)",
+        (encrypt_secret("4111111111111111", "hstagent/columns/v1"),),
+    )
+    conn.execute("UPDATE payment_orders SET status='awaiting_payment' WHERE order_id=?", (order_id,))
+    attempt = payment_service.create_card_attempt(
+        conn, order_id=order_id, actor_tg_id=101, bot_id=9001, now=now)
+    conn.execute("UPDATE payment_attempts SET state='submitted' WHERE attempt_id=?", (attempt["attempt_id"],))
+    conn.execute("UPDATE payment_orders SET status='pending_review' WHERE order_id=?", (order_id,))
+    conn.execute(
+        "UPDATE payment_receipts SET payment_attempt_id=?,bank_card_id=1,submitted_tehran_date=? WHERE id=?",
+        (attempt["attempt_id"], payment_service._tehran_date(now), rid),
+    )
+
+
 def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "BACKUP_ENCRYPTION_KEY",
@@ -89,6 +108,7 @@ def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
         invoice_id = int(invoice["id"])
         nonce = "W18OneUseNonce00000000001"
         with database.get_db() as conn:
+            _bind_attempt(conn, "w18-vpn-order", invoice_id, now)
             conn.execute(
                 "UPDATE payment_receipts SET order_id=?,bot_id=9001,merchant_key='root' WHERE id=?",
                 ("w18-vpn-order", invoice_id),
@@ -161,6 +181,7 @@ def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
         raced_id = int(raced["id"])
         raced_nonce = "W18RaceNonce000000000001"
         with database.get_db() as conn:
+            _bind_attempt(conn, "w18-vpn-order-race", raced_id, now)
             conn.execute(
                 "UPDATE payment_receipts SET order_id=?,bot_id=9001,merchant_key='root' WHERE id=?",
                 ("w18-vpn-order-race", raced_id),
@@ -203,6 +224,16 @@ def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
                 (raced_id,),
             ).fetchone()[0] == 1
         assert boundary == [False, False, False]
+
+        with database.get_db() as conn:
+            conn.execute(
+                "INSERT INTO action_confirmations(nonce,actor_tg_id,bot_id,action,target_type,"
+                "target_id,expected_revision,payload_json,expires_at) "
+                "VALUES('unbound',777,9001,'receipt.approve','receipt',?,1,'{}',?)",
+                (str(another["id"]), now + 600))
+        with pytest.raises(payment_service.ReviewConflict, match="bound payment attempt"):
+            database.approve_payment_receipt(another["id"], 777, "W18 reviewer", nonce="unbound", now=now)
+        assert database.get_user_wallet_balance(101) == balance_before
 
         assert Path(sentinel) != Path(database.DB_PATH)
     assert network_attempts == []

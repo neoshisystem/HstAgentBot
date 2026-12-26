@@ -3017,15 +3017,20 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
             if (admin_state.get("review_actor_id"), admin_state.get("review_bot_id")) != (actor, bot):
                 raise PermissionError("فرم بررسی رسید را دوباره در همین بات باز کنید.")
             if action == "receipt_amount_resolution":
-                amount_text, evidence = text.strip().split(maxsplit=1)
+                parts = text.split()
+                if len(parts) != 3 or len(parts[1]) != 4 or not parts[1].isdecimal():
+                    raise ValueError("مبلغ، چهار رقم آخر مقصد و شناسهٔ تراکنش گردش حساب لازم است.")
+                amount_text, suffix, evidence = parts
+                if not amount_text.replace(",", "").isdecimal() or len(amount_text) > 30:
+                    raise ValueError("مبلغ را به عدد و به تومان وارد کنید.")
                 amount = int(amount_text.replace(",", ""))
                 if amount <= 0 or not 8 <= len(evidence) <= 200:
                     raise ValueError("مبلغ مثبت و شناسهٔ مدرک بین ۸ تا ۲۰۰ نویسه لازم است.")
                 draft = receipt_review.preview(
                     int(admin_state["receipt_id"]), actor, bot, "approve",
-                    verified_amount=amount, bank_evidence=evidence,
+                    verified_amount=amount, bank_evidence=evidence, destination_suffix=f"{int(suffix):04d}",
                 )
-                header = f"مبلغ بانکی {amount:,} تومان. تصمیم را تأیید کنید."
+                header = f"واریز {amount:,} تومان به کارت •••• {suffix} را فقط پس از تطبیق گردش حساب تأیید کنید."
                 label = "تأیید مدرک بانکی"
             else:
                 draft = receipt_review.preview(int(admin_state["receipt_id"]), actor, bot, "reject", reason=text)
