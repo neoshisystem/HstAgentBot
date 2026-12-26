@@ -976,7 +976,7 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
         if existing is not None:
             order_id, status = str(existing["order_id"]), str(existing["status"])
             if existing["payment_rail"] != "card_to_card" or status in {"completed", "closed_refunded", "expired", "cancelled"}:
-                return checkout_ui.show_order(ctx, {**dict(existing), "actor_tg_id": actor_id})
+                return checkout_ui.order_detail(ctx, order_id)
         else:
             if purpose is not None and purpose[0] == "vpn_buy":
                 from purchase_checkout import create_sale_order
@@ -1116,52 +1116,63 @@ def _v52_begin_digital_import(ctx, product_id: int):
     )
 
 
-def _v52_orders_page(ctx, persona: str):
-    """List the acting user's own payment orders; another actor's orders never appear."""
+def _v52_orders_page(ctx, persona: str, page=1):
+    """Read this buyer's history and the existing reviewer queue in this bot."""
+    from checkout_ui import order_scope, _ORDER_STATES_FA, _ORDER_PURPOSES_FA
     from payment_service import _reviewer_authorized
-    from quote_service import QuoteError, _bot_context
+    from telegram_identity import placeholders
     from ui_v52 import button, render_page
-    from telegram_identity import family, placeholders, retired
-    actor_id = int(ctx.get("actor_tg_id") or 0)
-    bot_id = ctx.get("bot_id")
+    import re
+
     tasks = []
+    page_size = 10
     with database.get_db() as conn:
-        if retired(conn, actor_id):
-            raise PermissionError("شناسهٔ تلگرام بازنشسته شده است.")
-        users = family(conn, actor_id)
+        conn.execute("BEGIN")
+        bot_id, merchant, users = order_scope(conn, ctx)
+        scope = f"FROM payment_orders WHERE bot_id=? AND merchant_key=? AND actor_tg_id IN ({placeholders(users)})"
+        bindings = (bot_id, merchant, *users)
+        total = conn.execute("SELECT COUNT(*) " + scope, bindings).fetchone()[0]
+        pages = max(1, (total + page_size - 1) // page_size)
+        page = max(1, min(page, pages))
         rows = conn.execute(
-            "SELECT order_id,status,purpose,amount_toman,created_at FROM payment_orders "
-            f"WHERE actor_tg_id IN ({placeholders(users)}) ORDER BY created_at DESC, order_id LIMIT 12",
-            users,
+            "SELECT order_id,status,purpose,amount_toman " + scope +
+            " ORDER BY created_at DESC,order_id DESC LIMIT ? OFFSET ?",
+            (*bindings, page_size, (page - 1) * page_size),
         ).fetchall()
-        if ctx.get("chat_type") == "private" and ctx.get("chat_id") == actor_id and bot_id:
-            try:
-                merchant = _bot_context(conn, bot_id)["merchant_key"]
-            except QuoteError:
-                merchant = None
-            if merchant is not None and _reviewer_authorized(conn, reviewer_tg_id=actor_id, merchant_key=merchant):
-                tasks = conn.execute(
-                    "SELECT o.order_id FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
-                    "JOIN digital_products p ON p.id=q.product_id "
-                    "LEFT JOIN goods_fulfillments f ON f.order_id=o.order_id "
-                    "WHERE o.bot_id=? AND o.merchant_key=? AND o.purpose='digital_product_buy' "
-                    "AND o.payment_rail IN ('card_to_card','wallet') AND o.status='accepted' "
-                    "AND p.delivery_type='manual_fulfill' "
-                    "AND (f.state IS NULL OR f.state IN ('awaiting_manual','preparing')) "
-                    "ORDER BY o.created_at,o.order_id LIMIT 8", (bot_id, merchant),
-                ).fetchall()
+        if _reviewer_authorized(conn, reviewer_tg_id=ctx["actor_tg_id"], merchant_key=merchant):
+            tasks = conn.execute(
+                "SELECT o.order_id FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
+                "JOIN digital_products p ON p.id=q.product_id "
+                "LEFT JOIN goods_fulfillments f ON f.order_id=o.order_id "
+                "WHERE o.bot_id=? AND o.merchant_key=? AND o.purpose='digital_product_buy' "
+                "AND o.payment_rail IN ('card_to_card','wallet') AND o.status='accepted' "
+                "AND p.delivery_type='manual_fulfill' "
+                "AND (f.state IS NULL OR f.state IN ('awaiting_manual','preparing')) "
+                "ORDER BY o.created_at,o.order_id LIMIT 8", (bot_id, merchant),
+            ).fetchall()
+    body = f"تعداد سفارش‌های شما: {total} · صفحهٔ {page} از {pages}"
+    actions = []
+    for row in rows:
+        key = row["order_id"]
+        purpose = _ORDER_PURPOSES_FA.get(row["purpose"], "سفارش")
+        state = _ORDER_STATES_FA.get(row["status"], "نامشخص")
+        line = f"{purpose} · {row['amount_toman']:,} تومان · {state}"
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,36}", key):
+            actions.append([button(f"{line} · {key[:8]}", f"v52:orders:{page}:{key}")])
+        body += f"\n• {key[:12]} · {line}"
     if not rows:
-        body = "سفارشی برای این حساب ثبت نشده است."
-    else:
-        lines = [
-            f"• {str(row['order_id'])[:12]} · {row['status']} · "
-            f"{int(row['amount_toman']):,} تومان · {row['purpose']}"
-            for row in rows
-        ]
-        body = f"تعداد سفارش‌های شما: {len(rows)}\n" + "\n".join(lines)
-    actions = [[button(f"ثبت تحویل {task['order_id'][:12]}", f"v52:fulfill:{task['order_id']}")] for task in tasks]
+        body += "\nسفارشی برای این حساب ثبت نشده است."
+    nav = []
+    if page > 1:
+        nav.append(button("صفحهٔ قبل", f"v52:orders:{page - 1}"))
+    if page < pages:
+        nav.append(button("صفحهٔ بعد", f"v52:orders:{page + 1}"))
+    if nav:
+        actions.append(nav)
+    actions.extend([[button(f"ثبت تحویل {task['order_id'][:12]}", f"v52:fulfill:{task['order_id']}")] for task in tasks])
     return render_page("سفارش‌های من", body, persona=persona, rows=actions,
                        parent_callback="v52:home:" + persona)
+
 
 
 def _v52_finance_page(ctx):
@@ -2822,7 +2833,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 import rep_admin_ui
                 page = rep_admin_ui.show_sub_reps(ctx, int(params["rep_id"]), persona=persona)
             elif name == "list_orders":
-                page = _v52_orders_page(ctx, persona)
+                page = _v52_orders_page(ctx, persona, int(params.get("page", 1)))
+            elif name == "show_order_detail":
+                import checkout_ui
+                page = checkout_ui.order_detail(ctx, params["order_id"], params["page"])
             elif name == "show_finance":
                 page = _v52_finance_page(ctx)
             elif name == "list_panels":
@@ -3308,7 +3322,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     if row["consumed_at"] is None and _v52_feature_is_blocked(context, "corefinance"):
                         raise ValueError("پرداخت کیف‌پولی در حال حاضر آماده نیست.")
                     order = await wallet_checkout.confirm(ctx, row)
-                    page = checkout_ui.show_order(ctx, order)
+                    page = checkout_ui.order_detail(ctx, order["order_id"])
                 elif row is not None and row["target_type"] == "account_form":
                     import account_forms
                     page = account_forms.confirm(ctx, nonce)

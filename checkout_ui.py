@@ -28,6 +28,9 @@ _PAYMENT_STATES_FA = {
     "confirmed": "تأییدشده",
     "rejected": "رد شده",
     "late": "پرداخت با تأخیر",
+    "reserved": "مبلغ در کیف پول محفوظ است",
+    "released": "وجه محفوظ آزاد شده",
+    "review": "رسید در انتظار بررسی",
     "refunded": "بازگشت‌خورده",
     "cancelled": "لغو شده",
     "canceled": "لغو شده",
@@ -35,6 +38,11 @@ _PAYMENT_STATES_FA = {
     "unknown": "نامشخص",
 }
 _OPERATION_STATES_FA = {
+    "prepared": "آمادهٔ پردازش", "dispatching": "در حال انجام",
+    "awaiting_manual": "در صف تحویل دستی", "preparing": "در حال آماده‌سازی",
+    "ready": "آمادهٔ تحویل", "delivered": "انجام شده", "complete": "انجام شده",
+    "definite_failure": "ناموفق", "needs_reconciliation": "نیازمند بررسی",
+    "operator_review": "نیازمند بررسی", "exception": "نیازمند بررسی",
     "not_started": "شروع نشده",
     "pending": "در انتظار",
     "running": "در حال انجام",
@@ -46,6 +54,9 @@ _OPERATION_STATES_FA = {
     "unknown": "نامشخص",
 }
 _DELIVERY_STATES_FA = {
+    "notice_sent": "اعلان نتیجه ارسال شده",
+    "sending": "در حال ارسال", "delivery_unknown": "ارسال نامشخص",
+    "delivery_blocked": "ارسال متوقف شده",
     "not_started": "شروع نشده",
     "pending": "در انتظار",
     "in_progress": "در حال انجام",
@@ -512,6 +523,170 @@ def preview_receipt(
         return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
 
 
+_ORDER_STATES_FA = {
+    "awaiting_payment": "در انتظار پرداخت", "pending_review": "در انتظار بررسی",
+    "accepted": "پذیرفته شده", "completed": "تکمیل شده", "exception": "نیازمند پیگیری",
+    "expired": "منقضی شده", "cancelled": "لغو شده", "closed_refunded": "بسته شده",
+}
+_ORDER_PURPOSES_FA = {
+    "vpn_buy": "خرید سرویس", "vpn_renew": "تمدید سرویس", "vpn_addon": "افزونه سرویس",
+    "wallet_topup": "شارژ کیف پول", "rep_settlement": "تسویه نمایندگی",
+    "digital_product_buy": "خرید کالای دیجیتال",
+}
+
+
+def order_scope(conn, ctx):
+    from authorization_policy import current
+    from quote_service import _bot_context
+    from telegram_identity import family
+
+    actor = _actor(ctx)
+    bot = _positive(_get(ctx, "bot_id"), "bot_id")
+    if _get(ctx, "chat_type") != "private" or _get(ctx, "chat_id") != actor:
+        raise PermissionError("سفارش‌ها فقط در گفت‌وگوی خصوصی همان حساب قابل مشاهده‌اند.")
+    current(conn, actor, bot_id=bot)
+    return bot, _bot_context(conn, bot)["merchant_key"], family(conn, actor)
+
+
+def _order_payment_state(conn, order):
+    from order_service import _quote_holds
+    import json
+
+    order_id = order["order_id"]
+    if order["payment_rail"] == "wallet":
+        quote = conn.execute(
+            "SELECT price_edges_json FROM quotes WHERE quote_id=? AND actor_tg_id=? AND bot_id=? "
+            "AND merchant_key=? AND amount_toman=? AND purpose=?",
+            (order["quote_id"], order["actor_tg_id"], order["bot_id"], order["merchant_key"],
+             order["amount_toman"], order["purpose"]),
+        ).fetchone()
+        try:
+            expected = _quote_holds({"price_edges": json.loads(quote[0])}) if quote else {}
+        except (TypeError, ValueError):
+            return "unknown"
+        holds = conn.execute(
+            "SELECT h.source_key,h.amount_toman,h.state,h.captured_ledger_id,l.order_id AS ledger_order,"
+            "l.transaction_type,l.amount,l.business_key FROM financial_holds h "
+            "LEFT JOIN financial_ledger l ON l.id=h.captured_ledger_id WHERE h.order_id=?", (order_id,),
+        ).fetchall()
+        if expected and expected == {h["source_key"]: h["amount_toman"] for h in holds}:
+            if all(h["state"] == "active" and h["captured_ledger_id"] is None for h in holds):
+                return "reserved"
+            if all(h["state"] == "captured" and
+                   (h["ledger_order"], h["transaction_type"], h["amount"], h["business_key"]) ==
+                   (order_id, "debit", h["amount_toman"], f"order:{order_id}:capture:{h['source_key']}")
+                   for h in holds):
+                reversal = conn.execute(
+                    "SELECT 1 FROM financial_ledger l JOIN financial_holds h ON h.captured_ledger_id=l.reversal_of "
+                    "WHERE h.order_id=? LIMIT 1", (order_id,),
+                ).fetchone()
+                return "unknown" if reversal else "paid"
+            if all(h["state"] == "released" and h["captured_ledger_id"] is None for h in holds):
+                return "released"
+    elif order["payment_rail"] == "card_to_card":
+        from telegram_identity import current
+
+        row = conn.execute(
+            "SELECT a.state,a.verified_at,r.status,r.amount_toman FROM payment_attempts a "
+            "LEFT JOIN payment_receipts r ON r.payment_attempt_id=a.attempt_id AND r.order_id=a.order_id "
+            "AND r.bot_id=? AND r.merchant_key=a.merchant_key AND r.user_id IN (?,?) "
+            "WHERE a.order_id=? AND a.merchant_key=? AND a.rail='card_to_card' AND a.amount_toman=? "
+            "ORDER BY (r.status='approved') DESC,a.created_at DESC,a.attempt_id LIMIT 1",
+            (order["bot_id"], order["actor_tg_id"], current(conn, order["actor_tg_id"]),
+             order_id, order["merchant_key"], order["amount_toman"]),
+        ).fetchone()
+        if row:
+            if (row[0] == "succeeded" and row[1] is not None and row[2] == "approved"
+                    and row[3] == order["amount_toman"]):
+                return "confirmed"
+            if row[2] == "pending":
+                return "review"
+            if row[2] == "rejected":
+                return "rejected"
+            if row[0] == "pending":
+                return "awaiting_payment"
+    return "unknown"
+
+
+def order_detail(ctx, order_id, page=1, *, snapshot=None):
+    import database
+    from telegram_identity import placeholders
+
+    parent = f"v52:orders:{page}"
+    try:
+        with database.get_db() as conn:
+            conn.execute("BEGIN")
+            bot, merchant, actors = order_scope(conn, ctx)
+            order = conn.execute(
+                f"SELECT * FROM payment_orders WHERE order_id=? AND bot_id=? AND merchant_key=? "
+                f"AND actor_tg_id IN ({placeholders(actors)})", (order_id, bot, merchant, *actors),
+            ).fetchone()
+            if order is None:
+                raise PermissionError("این سفارش در محدودهٔ حساب شما پیدا نشد.")
+            if snapshot is not None and any(snapshot.get(key) != order[key]
+                                            for key in ("actor_tg_id", "bot_id", "merchant_key", "revision")):
+                raise PermissionError("اطلاعات سفارش تغییر کرده است. فهرست را دوباره باز کنید.")
+            payment = _order_payment_state(conn, order)
+            op = conn.execute(
+                "SELECT operation_id,state FROM panel_operations WHERE order_id=? AND bot_id=? "
+                f"AND actor_tg_id IN ({placeholders(actors)}) ORDER BY created_at DESC,operation_id DESC LIMIT 1",
+                (order_id, bot, *actors),
+            ).fetchone()
+            fulfillment = conn.execute("SELECT state FROM goods_fulfillments WHERE order_id=?", (order_id,)).fetchone()
+            job = conn.execute("SELECT state FROM scheduled_jobs WHERE job_key=? AND kind='fulfill_order'",
+                               ("fulfill:order:" + order_id,)).fetchone()
+            operation = op["state"] if op else fulfillment[0] if fulfillment else job[0] if job else "unknown"
+            if fulfillment and fulfillment[0] == "delivered":
+                delivery = "delivered"
+            else:
+                resource, purpose, key = ("goods_order", "digital_goods", order_id)
+                event = f"digital-order:{order_id}"
+                if order["purpose"] != "digital_product_buy":
+                    resource, purpose = ("operation", "panel_operation_result")
+                    key = op["operation_id"] if op else None
+                    result = {"succeeded": "succeeded", "definite_failure": "failed"}.get(op["state"] if op else None)
+                    event = f"panel-operation:{key}:{result}" if key and result else None
+                notice = conn.execute(
+                    "SELECT state,message_id,resource_id FROM delivery_outbox "
+                    "WHERE bot_id=? AND purpose=? AND resource_type=? AND event_key=? AND thread_id IS NULL "
+                    f"AND chat_id IN ({placeholders(actors)}) ORDER BY id DESC LIMIT 1",
+                    (bot, purpose, resource, event, *actors),
+                ).fetchone() if event else None
+                delivery = "unknown"
+                if notice:
+                    from crypto_store import CryptoStoreError, decrypt_secret
+                    try:
+                        matches = decrypt_secret(notice["resource_id"], "hstagent/columns/v1") == key
+                    except CryptoStoreError:
+                        matches = False
+                    if matches:
+                        delivery = notice["state"]
+                        if delivery == "sent":
+                            delivery = ("notice_sent" if resource == "operation" else "delivered") if notice["message_id"] else "unknown"
+            snapshot = dict(order)
+        return _render_order(ctx, snapshot, payment, operation, delivery, parent, _persona(ctx))
+    except (TypeError, ValueError, PermissionError) as exc:
+        return render_error(service_errors_fa.translate(exc), persona=_persona(ctx), parent_callback=parent)
+
+
+def _render_order(ctx, order, payment_state, operation_state, delivery_state, parent_callback, persona):
+    lines = [
+        f"سفارش: {order['order_id']}",
+        f"نوع: {_label_fa(order.get('purpose'), _ORDER_PURPOSES_FA)}",
+        f"مبلغ: {_money(order.get('amount_toman')):,} تومان",
+        f"وضعیت سفارش: {_label_fa(order.get('status'), _ORDER_STATES_FA)}",
+        f"وضعیت پرداخت: {_label_fa(payment_state, _PAYMENT_STATES_FA)}",
+        f"وضعیت عملیات: {_label_fa(operation_state, _OPERATION_STATES_FA)}",
+        f"وضعیت تحویل: {_label_fa(delivery_state, _DELIVERY_STATES_FA)}",
+    ]
+    if any(state in {"unknown", "needs_reconciliation", "operator_review", "delivery_unknown", "exception"}
+           for state in (payment_state, operation_state, delivery_state)):
+        lines.append("برای پیگیری وضعیت نامشخص، شناسهٔ سفارش را به پشتیبانی بدهید.")
+    if payment_state == "rejected":
+        lines.append("رسید رد شده است؛ اصلاح یا ارسال مجدد باید از مسیر مجاز انجام شود.")
+    return render_page("وضعیت سفارش", "\n".join(lines), persona=persona, page_kind="order",
+                       parent_callback=parent_callback or "v52:orders")
+
 def show_order(
     ctx: Any,
     order: Mapping[str, Any],
@@ -527,33 +702,19 @@ def show_order(
         if not isinstance(order, Mapping):
             raise ValueError("order snapshot is required")
         actor = _actor(ctx)
-        if int(order.get("actor_tg_id", actor)) != actor:
+        if order.get("actor_tg_id") != actor:
             raise PermissionError("order belongs to another actor")
         order_id = str(order.get("order_id") or "").strip()
         if not order_id:
             raise ValueError("order_id is required")
-        payment_state = str((payment or {}).get("status") or order.get("payment_status") or order.get("status") or "unknown")
-        operation_state = str((operation or {}).get("state") or "not_started")
-        delivery_state = str((delivery or {}).get("state") or "not_started")
-        lines = [
-            f"سفارش: {order_id}",
-            f"مبلغ: {_money(order.get('amount_toman')):,} تومان",
-            f"وضعیت پرداخت: {_label_fa(payment_state, _PAYMENT_STATES_FA)}",
-            f"وضعیت عملیات: {_label_fa(operation_state, _OPERATION_STATES_FA)}",
-            f"وضعیت تحویل: {_label_fa(delivery_state, _DELIVERY_STATES_FA)}",
-        ]
-        if payment_state in {"pending", "awaiting_payment", "unknown", "late", "rejected"}:
-            lines.append("پرداخت هنوز نهایی نشده است؛ هیچ تحویلی از این صفحه نتیجه‌گیری نمی‌شود.")
-        if payment_state == "unknown":
-            lines.append("وضعیت نامعلوم است؛ برای بررسی به مسیر پشتیبانی بازگردید. بازپرداخت خودکار انجام نمی‌شود.")
-        if payment_state == "rejected":
-            lines.append("رسید رد شده است؛ اصلاح یا ارسال مجدد باید از مسیر مجاز انجام شود.")
-        return render_page(
-            "وضعیت سفارش", "\n".join(lines),
-            persona=persona or _persona(ctx), page_kind="order",
-            parent_callback=parent_callback,
-            rows=[[button("بازگشت به سفارش‌ها", "v52:orders")]],
-        )
+        if _get(ctx, "bot_id") is not None:
+            if order.get("bot_id") != _get(ctx, "bot_id") or not order.get("merchant_key"):
+                raise PermissionError("اطلاعات مالکیت سفارش کامل نیست.")
+            return order_detail(ctx, order_id, snapshot=order)
+        return _render_order(ctx, order, str((payment or {}).get("status") or "unknown"),
+                             str((operation or {}).get("state") or "unknown"),
+                             str((delivery or {}).get("state") or "unknown"),
+                             parent_callback, persona or _persona(ctx))
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
 

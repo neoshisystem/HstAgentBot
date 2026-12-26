@@ -156,7 +156,7 @@ def test_approved_card_order_uses_frozen_target_after_quote_ttl(panel):
     assert tuple(_select("SELECT total_gb,expiry_time FROM accounts WHERE id=303")) == (
         expected["quota_bytes"] / 1024**3, expected["expires_at"] * 1000,
     )
-    assert "completed" in _press("v52:orders").text
+    assert "تکمیل شده" in _press("v52:orders").text
 
 
 def test_successful_panel_write_survives_worker_interruption(panel):
