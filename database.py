@@ -5609,6 +5609,19 @@ def submit_payment_receipt(
         cur.execute("BEGIN IMMEDIATE")
 
         if receipt_id_or_code is None:
+            # A retried direct submission has no FSM receipt id. Scope the
+            # Telegram file reference to this sender, source bot and desk.
+            prior = cur.execute("""
+                SELECT r.* FROM payment_receipts r
+                JOIN receipt_notification_outbox n ON n.receipt_id=r.id
+                WHERE r.user_id=? AND r.role=? AND r.rep_id IS ?
+                  AND r.receipt_photo_id=? AND n.source_bot_id IS ?
+                  AND r.status='pending' ORDER BY r.id DESC LIMIT 1
+            """, (user_id, role, rep_id, photo_id, source_bot_id)).fetchone()
+            if prior is not None:
+                if prior["amount_toman"] != amount_toman:
+                    raise ValueError("Receipt already submitted with a different amount")
+                return dict(prior)
             receipt_id = None
             for _ in range(8):
                 code = f"RCP-{secrets.randbelow(100_000_000):08d}"
@@ -5913,6 +5926,8 @@ def _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, *, action, re
     cur = conn.cursor()
     if receipt.get("order_id"):
         raise ValueError("An order receipt cannot use the legacy decision writer")
+    if type(admin_tg_id) is not int or receipt["user_id"] == admin_tg_id:
+        raise PermissionError("independent reviewer required")
     if receipt["status"] != "pending":
         return receipt
     if action == "reject":
@@ -6081,7 +6096,7 @@ def get_rep_credit_limit(rep_id: int) -> int:
         row = cur.execute("SELECT credit_limit_toman FROM representatives WHERE id = ?", (rep_id,)).fetchone()
         return row["credit_limit_toman"] if row and row["credit_limit_toman"] is not None else 5000000
 
-def update_rep_credit_limit(rep_id: int, credit_limit: int):
+def update_rep_credit_limit(rep_id: int, credit_limit: int, *, operator=None):
     if type(credit_limit) is not int:
         raise ValueError("Credit limit must be an integer")
     credit_limit = int(credit_limit)
@@ -6089,6 +6104,9 @@ def update_rep_credit_limit(rep_id: int, credit_limit: int):
         raise ValueError("Credit limit cannot be negative; use 0 for unlimited")
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if operator is not None:
+            from authorization_policy import require_root
+            require_root(conn, operator)
         if _table_present(conn,"rep_edges"):
             import rep_tree_service
             edges = conn.execute("SELECT id,billing_mode FROM rep_edges WHERE child_rep_id=? AND active=1",(rep_id,)).fetchall()
@@ -6141,14 +6159,17 @@ def is_retired_user(user_id: int) -> bool:
         return retired(conn, user_id)
 
 
-def is_user_blocked(user_id: int) -> bool:
+def is_user_blocked(user_id: int, *, onboarding=False) -> bool:
     from telegram_identity import retired
+
+    if type(user_id) is not int or user_id <= 0:
+        return True
 
     with get_db() as conn:
         if retired(conn, user_id):
             return True
-        row = conn.execute("SELECT is_blocked FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
-        return bool(row["is_blocked"]) if row else False
+        row = conn.execute("SELECT is_blocked, registration_status FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
+        return bool(row and (row["is_blocked"] or (not onboarding and row["registration_status"] != "approved")))
 
 
 def toggle_user_block(user_id: int) -> int:
@@ -6236,7 +6257,8 @@ def search_bot_users(query: str) -> list:
         """, (q, q, q)).fetchall()
         return [dict(r) for r in rows]
 
-def update_user_wallet_manual(user_id: int, delta_amount: int, description: str, actor_id: int, actor_name: str = "Admin") -> int:
+def update_user_wallet_manual(user_id: int, delta_amount: int, description: str, actor_id: int,
+                              actor_name: str = "Admin", *, bot_id=None) -> int:
     """Apply a manual wallet adjustment without permitting an accidental negative balance."""
     delta_amount = int(delta_amount)
     if delta_amount == 0:
@@ -6246,6 +6268,8 @@ def update_user_wallet_manual(user_id: int, delta_amount: int, description: str,
         cur.execute("BEGIN IMMEDIATE")
         row = cur.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
         current = int(row["balance_toman"] or 0) if row else 0
+        from authorization_policy import current as authorize
+        authorize(conn, actor_id, root=True, bot_id=bot_id)
         new_balance = current + delta_amount
         if new_balance < 0:
             raise ValueError("Insufficient wallet balance for this deduction")

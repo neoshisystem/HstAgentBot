@@ -496,7 +496,7 @@ def list_coupons(conn: sqlite3.Connection) -> list[dict]:
 
 
 def create_coupon(
-    conn: sqlite3.Connection, *, code: Any, discount_toman: Any, budget_toman: Any,
+    conn: sqlite3.Connection, *, actor, code: Any, discount_toman: Any, budget_toman: Any,
     max_uses: Any, expires_at: Any, issuer_key: str = "root",
     discount_percent: Any = 0,
 ) -> dict:
@@ -509,6 +509,10 @@ def create_coupon(
     column stay ``CHECK(discount_toman>0)`` without rebuilding the table or adding a
     19th migration.
     """
+    from authorization_policy import require_root
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    require_root(conn, actor)
     selected = _clean_coupon_code(code)
     if coupon_row(conn, selected) is not None:
         raise PromotionError(f"کوپن «{selected}» از قبل وجود دارد.")

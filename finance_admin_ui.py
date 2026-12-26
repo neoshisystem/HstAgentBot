@@ -851,7 +851,7 @@ def apply_coupon_new(ctx, value, *, parent_callback: str | None = None):
         promotions = _promotions()
         with _db() as conn:
             created = promotions.create_coupon(
-                conn, code=code,
+                conn, actor={"id": _actor(ctx), "bot_id": _get(ctx, "bot_id")}, code=code,
                 discount_toman=None if percent else discount_value,
                 budget_toman=_optional_int(budget, "سقف بودجه"),
                 max_uses=_optional_int(uses, "حداکثر تعداد استفاده"),
@@ -1338,7 +1338,7 @@ def _commit_new_coupon(values, actor):
     days = int(values.get("days") or 0)
     with _db() as conn:
         created = promotions.create_coupon(
-            conn, code=str(values["code"]),
+            conn, actor=actor, code=str(values["code"]),
             # A percentage coupon has no fixed amount, so its cap stays open and the
             # budget is the only bound; a fixed coupon's discount is the amount.
             discount_toman=None if kind == "percent" else value,
@@ -1480,6 +1480,7 @@ def start_finance_wizard(context, query, flow_key: str, *, parent_callback: str)
         context.user_data, flow_key, return_callback=parent_callback,
         message_id=getattr(message, "message_id", None),
         chat_id=getattr(chat, "id", None))
+    state["issuing_bot_id"] = getattr(getattr(context, "bot", None), "id", None)
     try:
         v52_router.DEFAULT_FSM.clear(context)
     except Exception:

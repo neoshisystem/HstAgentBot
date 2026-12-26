@@ -909,7 +909,14 @@ async def wizard_handle_callback(update: Any, context: Any, action: str,
         return True
     if action == "confirm":
         try:
-            notice = wizard_confirm(state, _wizard_actor(update))
+            actor = _wizard_actor(update)
+            from authorization_policy import ROOT_FORMS, allowed, DENIED
+            if state["flow"] in ROOT_FORMS:
+                if (not allowed(update, context, root=True)
+                        or state.get("issuing_bot_id") != _wizard_context(update, context)["bot_id"]):
+                    raise PermissionError(DENIED)
+                actor.update(_wizard_context(update, context))
+            notice = wizard_confirm(state, actor)
         except Exception as exc:
             # The write failed, so the wizard stays open on its preview card with the
             # reason: the operator can fix a value instead of re-entering everything.

@@ -2668,6 +2668,10 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
             )
         except ValueError as exc:
             return await _reply_fsm_validation_error(update,context,admin_state,f"مقدار باید عددی و معتبر باشد: {exc}")
+        except PermissionError:
+            context.user_data.pop("admin_state", None)
+            await update.message.reply_text("دسترسی مدیریت معتبر نیست. /start را بفرستید.")
+            return True
         context.user_data.pop("admin_state",None)
         await _reply_profile_after_action(update, admin_state, target_uid, notice, context=context)
         return True
@@ -2676,7 +2680,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         target_rid = admin_state.get("target_rep_id")
         try:
             limit_val = int(text.replace(",", "").strip())
-            database.update_rep_credit_limit(target_rid, limit_val)
+            database.update_rep_credit_limit(target_rid, limit_val, operator={"id": update.effective_user.id})
             limit_text = f"{limit_val:,} تومان" if limit_val > 0 else "نامحدود"
             await update.message.reply_text(
                 f"✅ **سقف اعتبار نماینده بروزرسانی شد.**\n\n• سقف اعتبار جدید: **{limit_text}**",
@@ -2685,6 +2689,10 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
             )
         except ValueError as exc:
             return await _reply_fsm_validation_error(update,context,admin_state,f"مقدار باید عددی و معتبر باشد: {exc}")
+        except PermissionError:
+            context.user_data.pop("admin_state", None)
+            await update.message.reply_text("دسترسی مدیریت معتبر نیست. /start را بفرستید.")
+            return True
         context.user_data.pop("admin_state",None)
         return True
 
@@ -3727,7 +3735,8 @@ def _register_money_wizards() -> None:
         amount = int(values["amount"])
         new_balance = database.update_user_wallet_manual(
             target, amount, "شارژ / کسر دستی توسط ادمین کل",
-            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin")
+            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin",
+            bot_id=actor.get("bot_id"))
         return (f"کیف پول کاربر {target} بروزرسانی شد.\n"
                 f"میزان {'افزایش' if amount >= 0 else 'کاهش'}: {_wz_money(abs(amount))}\n"
                 f"مانده جدید: {_wz_money(new_balance)}")
@@ -3752,7 +3761,7 @@ def _register_money_wizards() -> None:
     def commit_credit(values, actor):
         rep_id = int(values["rep_id"])
         limit = int(values["limit"])
-        database.update_rep_credit_limit(rep_id, limit)
+        database.update_rep_credit_limit(rep_id, limit, operator=actor)
         return (f"سقف اعتبار نماینده بروزرسانی شد.\n"
                 f"سقف جدید: {'نامحدود' if limit <= 0 else _wz_money(limit)}")
 
@@ -4130,6 +4139,7 @@ def _start_admin_wizard(context, query, flow_key: str, parent_cb: str, *,
         context.user_data, flow_key, return_callback=parent_cb, origin=origin, ref=ref,
         seed=seed, message_id=getattr(message, "message_id", None),
         chat_id=getattr(chat, "id", None))
+    state["issuing_bot_id"] = getattr(getattr(context, "bot", None), "id", None)
     context.user_data.pop("admin_state", None)
     return state
 

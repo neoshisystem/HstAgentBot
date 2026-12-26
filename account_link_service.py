@@ -96,7 +96,7 @@ def resolve_link_candidates(ctx, identifier: str) -> dict:
 
 
 def claim_or_access(ctx, account_id: int) -> dict:
-    """Claim an unowned account with CAS, or honor an existing owner/grant unchanged."""
+    """Resolve existing access. An account id is never proof of ownership."""
     actor = _actor(ctx)
     if actor["blocked"] and not actor["root"]:
         return {"status": "denied", "account_id": int(account_id)}
@@ -118,26 +118,13 @@ def claim_or_access(ctx, account_id: int) -> dict:
         if account is None or account["deleted_at"] is not None:
             return {"status": "not_found", "account_id": exact_id}
 
+        from authorization_policy import current
+        try:
+            current(conn, actor["id"])
+        except PermissionError:
+            return {"status": "denied", "account_id": exact_id}
         if account["owner_tg_id"] is None:
-            member = conn.execute(
-                "SELECT is_blocked FROM bot_users WHERE telegram_id=?",
-                (actor["id"],),
-            ).fetchone()
-            if member is None or (bool(member["is_blocked"]) and not actor["root"]):
-                return {"status": "denied", "account_id": exact_id}
-            changed = conn.execute(
-                "UPDATE accounts SET owner_tg_id=?,acl_revision=acl_revision+1 "
-                "WHERE id=? AND owner_tg_id IS NULL AND deleted_at IS NULL",
-                (actor["id"], exact_id),
-            ).rowcount
-            if changed == 1:
-                return {"status": "claimed", "account_id": exact_id, "owner_tg_id": actor["id"]}
-            account = conn.execute(
-                "SELECT id,owner_tg_id,deleted_at FROM accounts WHERE id=?",
-                (exact_id,),
-            ).fetchone()
-            if account is None or account["deleted_at"] is not None:
-                return {"status": "not_found", "account_id": exact_id}
+            return {"status": "proof_required", "account_id": exact_id}
 
         if int(account["owner_tg_id"]) == actor["id"]:
             return {"status": "owner", "account_id": exact_id, "owner_tg_id": actor["id"]}

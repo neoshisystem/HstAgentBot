@@ -44,6 +44,7 @@ import ui_v52
 import finance_manager
 import message_edit
 import profile_360
+import authorization_policy as authz
 from receipt_notifications import process_receipt_notification_outbox
 import sub_manager
 from xui_result import XUIResult, classify_xui_result
@@ -511,7 +512,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if role == "unauthorized_group":
         return
-    if database.is_user_blocked(user.id):
+    if database.is_user_blocked(user.id, onboarding=True):
         await update.message.reply_text("⛔️ دسترسی حساب شما به این بات توسط مدیریت مسدود شده است.")
         return
     if await _apply_registration_gate(
@@ -1976,6 +1977,14 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         return False
     data = str(query.data or "")
     user_data = getattr(context, "user_data", None)
+    registered = v52_router.route_callback(data)
+    if isinstance(registered, v52_router.Route) and not authz.allowed(update, context, route=registered):
+        if registered.scope.startswith("same actor/"):
+            from ui_v52 import render_error
+            await _send_v52_page(query, render_error(authz.DENIED))
+        else:
+            await query.answer(authz.DENIED, show_alert=True)
+        return True
     if (not data.startswith("v52:panelpick:") and isinstance(user_data, dict)
             and user_data.get("v52_panel_inbound_draft")):
         import panel_inbound_picker
@@ -2036,10 +2045,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         except PermissionError:
             await query.answer("تحویل کانفیگ فقط در گفت‌وگوی خصوصی خودتان مجاز است.", show_alert=True)
             return True
-    try:
-        route = v52_router.route_callback(data, context=ctx)
-    except Exception:
-        route = None
+    route = registered
     page = None
     if data.startswith(("v52:settle:", "v52:edgepay:", "v52:extra:", "v52:extraok:")) and isinstance(route, v52_router.Route):
         import finance_workflows
@@ -3051,7 +3057,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 _v52_confirmation_identity(ctx)
                 result = account_link_service.claim_or_access(ctx, params["account_id"])
                 if result["status"] not in {"claimed", "owner", "grant_access", "root_access"}:
-                    raise PermissionError("این حساب قابل اتصال نیست.")
+                    raise PermissionError("برای اتصال، مالکیت باید توسط پشتیبانی تأیید شود.")
                 page = render_page("اتصال حساب", f"دسترسی حساب {params['account_id']} تأیید شد.",
                                    persona=persona, parent_callback="v52:home:user")
             elif name == "show_link":
@@ -4078,7 +4084,7 @@ async def link_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"✅ دسترسی حساب `{code}` برای این حساب تلگرام تأیید شد.\nاکنون می‌توانید سرویس را از پورتال مشاهده کنید.",
                                         parse_mode=ParseMode.MARKDOWN)
     else:
-        await update.message.reply_text("⛔️ این حساب قابل اتصال یا مشاهده نیست.", parse_mode=ParseMode.MARKDOWN)
+        await update.message.reply_text("⛔️ برای اتصال، مالکیت باید توسط پشتیبانی تأیید شود.", parse_mode=ParseMode.MARKDOWN)
 
 async def pricing_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -6066,6 +6072,8 @@ async def handle_goods_document(update, context):
     if (not message or not getattr(message,"document",None) or not chat or chat.type!="private"
             or not getattr(getattr(context,"bot",None),"id",None)):
         return False
+    if not authz.allowed(update, context, root=True):
+        return False
     ctx=_v52_actor_context(update,context,"admin")
     entry=v52_router.DEFAULT_FSM.peek(ctx,now=int(time.time()))
     if (not message or not getattr(message,"document",None) or not chat or chat.type!="private"
@@ -6111,6 +6119,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Order-bound attempts are handled before legacy wallet receipts.
     if await _submit_v52_order_receipt(update, context, role):
+        return
+    if not authz.allowed(update, context):
         return
     if await _route_v52_fsm_photo(update, context):
         return
@@ -6244,8 +6254,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == "unauthorized_group":
         return
 
-    if database.is_user_blocked(user.id):
-        await update.message.reply_text("⛔️ دسترسی شما به این بات توسط مدیریت مسدود شده است.")
+    referral = role == "end_user" and context.user_data.get("referral_pending")
+    if (database.is_user_blocked(user.id, onboarding=True) if referral else database.is_user_blocked(user.id)):
+        await update.message.reply_text("⛔️ دسترسی فعال نیست. برای بررسی وضعیت /start را بفرستید.")
         return
     if role == "super_admin" and chat.type != "private":
         return
@@ -6295,11 +6306,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("referral_pending", None)
         return
 
+    if not authz.allowed(update, context):
+        await update.message.reply_text(authz.DENIED)
+        return
     # A live step-by-step wizard owns the next text message. It is consulted before
     # the draft FSM and the legacy per-module forms because it is the most recently
     # started conversation state, and it keeps the chat on a single screen.
     from ui_v52 import wizard_handle_text, wizard_state
     active_wizard = wizard_state(context.user_data)
+    if active_wizard and active_wizard["flow"] in authz.ROOT_FORMS and not authz.allowed(update, context, root=True):
+        ui_v52.clear_wizard(context.user_data)
+        await update.message.reply_text(authz.DENIED)
+        return
     if active_wizard and active_wizard["flow"] == "admin_setting_referral_purchase_reward_percent":
         # This legacy form accepts arbitrary text. Validate before the generic
         # finance readiness notice, without allowing preview or commit past it.
@@ -6972,6 +6990,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     import receipt_review
     data = str(query.data or "")
+    resolved = v52_router.route_callback(data) if data.startswith("v52:") else None
+    route = resolved if isinstance(resolved, v52_router.Route) else None
+    if not authz.allowed(update, context, route=route):
+        await query.answer(authz.DENIED, show_alert=True)
+        return
     if data.startswith(receipt_review.CALLBACKS):
         await _handle_receipt_review_callback(update, context, data)
         return

@@ -225,6 +225,13 @@ def _ensure_inventory_identity(db):
         db.execute("INSERT OR IGNORE INTO digital_inventory_identity(digest,inventory_id) VALUES(?,?)",(digest,row["id"]))
 
 
+def import_structured_item(actor, product_id, card):
+    from authorization_policy import require_root
+    with _database_connection(None) as db, _atomic(db):
+        require_root(db, actor)
+        return import_inventory(product_id, [card], conn=db)
+
+
 def import_inventory(
     product_id: int,
     items: Iterable[str | Mapping[str, Any]],

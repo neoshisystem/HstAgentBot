@@ -362,8 +362,10 @@ def submit_receipt(
         raise PaymentError("attempt UUID is invalid") from exc
 
     from telegram_identity import current
+    from authorization_policy import current as authorize
 
     with _atomic(conn):
+        authorize(conn, actor_tg_id, bot_id=bot_id)
         attempt = conn.execute(
             "SELECT a.attempt_id,a.order_id,a.rail,a.merchant_key,a.assigned_card_id,"
             "a.amount_toman,a.state,a.created_at,o.actor_tg_id,o.bot_id,o.status,"
@@ -498,9 +500,10 @@ def _reviewer_authorized(
     conn: sqlite3.Connection, *, reviewer_tg_id: int, merchant_key: str,
 ) -> bool:
     import config
-    from telegram_identity import retired
-
-    if retired(conn, reviewer_tg_id):
+    from authorization_policy import current
+    try:
+        current(conn, reviewer_tg_id)
+    except PermissionError:
         return False
     row = conn.execute(
         "SELECT role,rep_id,is_blocked FROM bot_users WHERE telegram_id=?",
@@ -749,6 +752,8 @@ def _approve_order_receipt(
             raise ReviewConflict("receipt is missing, not pending or belongs to another bot")
         if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=review_merchant(conn, row[4], str(row[7]))):
             raise ReviewerNotAuthorized("reviewer is not root admin or an operator of this merchant")
+        if row[3] == reviewer_tg_id:
+            raise ReviewerNotAuthorized("independent reviewer required")
         _consume_nonce(
             conn, nonce=nonce, reviewer_tg_id=reviewer_tg_id,
             bot_id=bot_id, action="approve", receipt_id=receipt_id, now=now,
@@ -878,6 +883,8 @@ def _reject_order_receipt(
             raise ReviewConflict("receipt is missing, not pending or already reviewed")
         if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=review_merchant(conn, row[4], str(row[7]))):
             raise ReviewerNotAuthorized("reviewer is not authorized for this merchant")
+        if row[3] == reviewer_tg_id:
+            raise ReviewerNotAuthorized("independent reviewer required")
         _consume_nonce(
             conn, nonce=nonce, reviewer_tg_id=reviewer_tg_id,
             bot_id=bot_id, action="reject", receipt_id=receipt_id, now=now,

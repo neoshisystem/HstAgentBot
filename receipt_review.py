@@ -30,6 +30,8 @@ def _authorized_receipt(conn, receipt_id, actor, bot_id):
     if row is None:
         raise PermissionError("رسید در محدودهٔ دسترسی این بات و کاربر نیست.")
     receipt = dict(row)
+    if receipt["user_id"] == actor:
+        raise PermissionError("ثبت‌کننده نمی‌تواند رسید خودش را بررسی کند.")
     order_id = receipt.get("order_id")
     if order_id:
         source = receipt["bot_id"]
@@ -119,6 +121,10 @@ def resolve_amount(conn, *, receipt_id, reviewer_tg_id, bot_id, nonce, amount, e
         if (row is None or row[1] != "pending" or row[6] != bot_id or row[8] not in {"exception", "pending_review"}
                 or not payments._reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=payments.review_merchant(conn, row[4], row[7]))):
             raise PermissionError("receipt is not awaiting an authorized amount decision")
+        from authorization_policy import current
+        current(conn, reviewer_tg_id, root=True, bot_id=bot_id)
+        if reviewer_tg_id == row[3] or len("".join(evidence.split())) < 8 or not any(c.isalnum() for c in evidence):
+            raise PermissionError("مرجع بانکی یا بررسی‌کننده معتبر نیست.")
         confirmation = conn.execute("SELECT payload_json FROM action_confirmations WHERE nonce=?", (nonce,)).fetchone()
         if confirmation is None or json.loads(confirmation[0]) != {"verified_amount": amount, "bank_evidence": evidence}:
             raise PermissionError("bank evidence does not match the confirmation")

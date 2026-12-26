@@ -304,3 +304,29 @@ def test_late_purchase_credits_only_its_seller_wallet_once(panel, monkeypatch, s
     with pytest.raises(payment_service.ReviewConflict):
         receipt_review.confirm(nonce, ROOT, bot)
     assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+
+
+def test_payer_cannot_review_own_receipt(panel):
+    receipt_id, _, _ = _receipt()
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_users SET role='admin' WHERE telegram_id=?", (OWNER,))
+    with pytest.raises(PermissionError):
+        receipt_review.preview(receipt_id, OWNER, BOT, "approve")
+    assert _select("SELECT status FROM payment_receipts")[0] == "pending"
+    assert _select("SELECT count(*) FROM financial_ledger")[0] == 0
+
+
+@pytest.mark.parametrize("reviewer,evidence", [(102, "BANK-FIXTURE-OVERRIDE"), (ROOT, "--------")])
+def test_unverified_amount_cannot_consume_confirmation_or_credit(panel, reviewer, evidence):
+    receipt_id, _, _ = _receipt(amount=150)
+    _confirm(receipt_id)
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_users SET role='admin' WHERE telegram_id=?", (reviewer,))
+    nonce = receipt_review.preview(receipt_id, reviewer, BOT, "approve",
+                                   verified_amount=300, bank_evidence=evidence)["nonce"]
+    with database.get_db() as conn:
+        before = list(conn.iterdump())
+    with pytest.raises(PermissionError):
+        receipt_review.confirm(nonce, reviewer, BOT)
+    with database.get_db() as conn:
+        assert list(conn.iterdump()) == before
