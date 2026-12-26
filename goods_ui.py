@@ -420,38 +420,29 @@ def admin_shop_page(ctx: Any, *, parent_callback: str | None = "v52:home:admin")
     """Admin dashboard: stats + paginated catalog link + category management."""
     try:
         _require_root(ctx)
+        from goods_service import low_stock_events
+
         with database.get_db() as conn:
-            from goods_service import reclaim_expired_stock
-            reclaim_expired_stock(conn)
-            product_rows = conn.execute(
-                "SELECT p.*, c.title AS category_title FROM digital_products p "
-                "LEFT JOIN digital_categories c ON c.id=p.category_id "
-                "ORDER BY p.sort_order, p.id"
-            ).fetchall()
+            active_count = conn.execute(
+                "SELECT COUNT(*) FROM digital_products WHERE is_active=1"
+            ).fetchone()[0]
             cat_count = conn.execute(
                 "SELECT COUNT(*) FROM digital_categories WHERE is_active=1"
             ).fetchone()[0]
-            low_stock = conn.execute(
-                "SELECT di.product_id, COUNT(*) AS cnt, dp.title "
-                "FROM digital_inventory di "
-                "JOIN digital_products dp ON dp.id=di.product_id "
-                "WHERE di.status='available' AND dp.is_active=1 "
-                "GROUP BY di.product_id HAVING cnt <= 3 ORDER BY cnt "
-                "LIMIT 3"
-            ).fetchall()
-        total = len(product_rows)
+            low_stock = sorted(
+                low_stock_events(conn=conn),
+                key=lambda event: (event["available_count"], event["product_id"]),
+            )[:3]
         lines = [
-            "🛍 **داشبورد مدیریت فروشگاه**",
-            "",
-            f"📊 **آمار**",
-            f"• تعداد محصولات فعال: {total}",
+            "📊 آمار",
+            f"• تعداد محصولات فعال: {active_count}",
             f"• تعداد دسته‌بندی‌ها: {cat_count}",
         ]
         if low_stock:
             lines.append("")
-            lines.append("⚠️ **هشدار کمبود موجودی:**")
+            lines.append("⚠️ هشدار کمبود موجودی:")
             for row in low_stock:
-                lines.append(f"• #{row['product_id']} {row['title']} — {row['cnt']} عدد باقی‌مانده")
+                lines.append(f"• #{row['product_id']} {row['title']} — {row['available_count']} عدد باقی‌مانده")
         buttons = [
             [button("➕ افزودن محصول / کالای جدید", "v52:shop:new")],
             [button("📋 مدیریت کالاها و انبار", "v52:shop:catalog:1")],
