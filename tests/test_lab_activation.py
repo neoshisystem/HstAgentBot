@@ -162,22 +162,99 @@ def test_c01_caller_supplied_representative_never_authorizes_navigation(lab, cas
     update.callback_query.edit_message_text.assert_not_called()
 
 
-@pytest.mark.parametrize("ready", ["corefinance", "multipanel", "multibot", "subgateway", "digital", "support", "forums", "uuid_disconnect"])
-def test_c02_three_menus_only_offer_ready_feature_callbacks(lab, monkeypatch, ready):
-    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, ready})
-    for keyboard in (admin_panel.build_admin_main_keyboard(), rep_panel.build_rep_main_keyboard(),
-                     user_portal.build_user_portal_keyboard()):
-        for row in keyboard.inline_keyboard:
-            for button in row:
-                route = button.callback_data or ""
-                if route.startswith("v52:") and not route.startswith("v52:persona:"):
-                    gate = rep_bot._v52_route_feature(route)
-                    assert gate in {None, "preview", ready}, route
-    root = {b.callback_data for row in admin_panel.build_admin_main_keyboard().inline_keyboard for b in row}
-    if ready == "support":
-        assert "v52:tickets" in root and "v52:panels" not in root
-    if ready == "multipanel":
-        assert "v52:panels" in root and "v52:tickets" not in root
+_PRIMARY_AFFORDANCES = {
+    "admin": {"panels": "v52:panels", "bots": "v52:bots", "domains": "v52:domains",
+              "cards": "v52:cards", "plans": "v52:plans", "shop": "v52:shop",
+              "tickets": "v52:tickets", "ticketsettings": "v52:ticketsettings",
+              "abuse_admin": "v52:abuse:list", "tiers": "v52:tiers",
+              "forums": "v52:forums:root", "coupons": "v52:coupons"},
+    "rep": {"profiles": "v52:profiles", "shop": "v52:shop",
+            "tickets": "v52:tickets", "domains": "v52:domains"},
+    "user": {"catalog": "v52:shop:catalog", "profiles": "v52:profiles",
+             "tickets": "v52:tickets", "abuse_user": "v52:abuse",
+             "service": "v52:shop"},
+}
+
+
+@pytest.mark.parametrize("ready", ["corefinance", "multipanel", "multibot", "subgateway", "digital", "support", "forums", "uuid_disconnect", "four", "all"])
+def test_c02_three_menus_offer_ready_actions_or_readonly_guidance(lab, monkeypatch, ready):
+    from readiness_service import FEATURES
+    gates = (set(FEATURES) if ready == "all" else
+             {"digital", "support", "forums", "multibot"} if ready == "four" else {ready})
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature is None or feature in gates)
+    for persona, keyboard in (
+        ("admin", admin_panel.build_admin_main_keyboard()),
+        ("rep", rep_panel.build_rep_main_keyboard()),
+        ("user", user_portal.build_user_portal_keyboard()),
+    ):
+        buttons = {b.callback_data: b.text for row in keyboard.inline_keyboard for b in row}
+        assert all(len(route.encode()) <= 64 for route in buttons)
+        expected = set()
+        for key, route in _PRIMARY_AFFORDANCES[persona].items():
+            gate = rep_bot._v52_route_feature(route, persona=persona)
+            ready_action = (gate in {None, "preview"} or gate in gates) and key != "service"
+            help_route = "v52:featurehelp:" + key
+            assert (route in buttons) is ready_action
+            assert (help_route in buttons) is not ready_action
+            chosen = route if ready_action else help_route
+            assert ("غیرفعال" in buttons[chosen]) is not ready_action
+            expected.add(chosen)
+        assert {k for k in buttons if k.startswith("v52:") and not k.startswith("v52:persona:")} == expected
+
+
+@pytest.mark.parametrize("persona,key,expected", [
+    ("admin","panels","مهاجرت"), ("admin","forums","مدیریت تاپیک"),
+    ("rep","domains","با مدیر"), ("user","service","با مدیر"),
+    ("user","catalog","با مدیر"), ("user","tickets","با مدیر"),
+])
+def test_feature_help_is_role_specific_and_readonly(lab, monkeypatch, persona, key, expected):
+    actor = ROOT if persona == "admin" else OWNER
+    with database.get_db() as conn:
+        if persona == "rep":
+            conn.execute("UPDATE representatives SET telegram_id=? WHERE id=202", (OWNER,))
+        conn.execute("INSERT INTO user_settings(user_id,first_connect_mode,active_persona) VALUES(?,0,?) "
+                     "ON CONFLICT(user_id) DO UPDATE SET active_persona=excluded.active_persona",
+                     (actor, "end_user" if persona == "user" else persona))
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature is None)
+    def dump():
+        with database.get_db() as conn:
+            return tuple(conn.iterdump())
+    before = dump()
+    update, context = _event("v52:featurehelp:" + key, actor=actor,
+                            bot_data={"enforce_v52_readiness": True})
+    # Direct bridge role parameter is deliberately wrong; real identity must win.
+    asyncio.run(rep_bot._dispatch_v52_callback(update, context, role="super_admin" if persona != "admin" else "end_user"))
+    text = output(update.callback_query)
+    assert expected in text and "غیرفعال" in text
+    assert "synthetic-private.invalid" not in text and "SYNTHETIC_PRIVATE_PANEL" not in text
+    markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    assert {b.callback_data for row in markup.inline_keyboard for b in row} == {"v52:home:" + persona}
+    assert any("بازگشت" in b.text for row in markup.inline_keyboard for b in row)
+    assert dump() == before
+
+
+@pytest.mark.parametrize("case", ["ordinary", "forged_role", "blocked", "group", "wrong_chat", "unknown_key", "unknown_actor", "retired"])
+def test_feature_help_denies_bad_identity_or_unknown_route(lab, monkeypatch, case):
+    actor = ROOT if case in {"blocked","group","wrong_chat","unknown_key","retired"} else OWNER
+    if case == "unknown_actor":
+        actor = 99999
+    with database.get_db() as conn:
+        conn.execute("UPDATE user_settings SET active_persona='admin' WHERE user_id=?", (ROOT,))
+        if case == "forged_role":
+            conn.execute("UPDATE bot_users SET role='super_admin' WHERE telegram_id=?", (OWNER,))
+        if case == "blocked":
+            conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?", (ROOT,))
+    if case == "retired":
+        import telegram_identity
+        monkeypatch.setattr(telegram_identity,"retired",lambda conn, actor_id: True)
+    update, context = _event("v52:featurehelp:" + ("madeup" if case == "unknown_key" else "panels"),
+                            actor=actor, chat_type="group" if case == "group" else "private",
+                            chat_id=OWNER if case == "wrong_chat" else None,
+                            bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot._dispatch_v52_callback(update, context, role="super_admin"))
+    assert not update.callback_query.edit_message_text.called
+    assert update.callback_query.answer.call_args.kwargs["show_alert"]
+    assert "مدیریت پنل" not in output(update.callback_query)
 
 
 @pytest.mark.parametrize("ui,expected", [(0, "خاموش"), (1, "شواهد")])
@@ -359,3 +436,227 @@ def test_c09_failed_cleanup_retains_application_before_retry(lab):
             await runtime.stop_registered_bots(repeat)
     asyncio.run(exercise())
     assert not runtime._ACTIVE
+
+
+
+@pytest.mark.parametrize("finance,digital", [(False, False), (True, False), (False, True), (True, True)])
+def test_user_service_and_digital_catalogues_have_independent_gates(lab, monkeypatch, finance, digital):
+    import purchase_checkout
+
+    availability = {None: finance or digital, "corefinance": finance, "digital": digital}
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: availability.get(feature, False))
+    def menu():
+        return {b.callback_data: b.text for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
+
+    buttons = menu()
+    if finance or digital:
+        assert "v52:shop" not in buttons
+        assert "غیرفعال" in buttons["v52:featurehelp:service"]  # missing panel credential, no sale
+    else:
+        # Legacy presentation is separately selected when all v5.2 gates are off.
+        assert "user:buy_service" in buttons and "v52:shop" not in buttons
+    assert ("v52:shop:catalog" in buttons) is digital
+    assert ("v52:featurehelp:catalog" in buttons) is (finance and not digital)
+    with database.get_db() as conn:
+        conn.execute("UPDATE panels SET auth_cipher='synthetic-only',for_end_users=1 WHERE id=801")
+    if finance or digital:
+        after = menu()
+        assert ("v52:shop" in after) is finance
+        assert ("v52:featurehelp:service" in after) is not finance
+    catalogue_calls = []
+
+    def catalogue(ctx):
+        catalogue_calls.append(ctx)
+        return [], []
+
+    monkeypatch.setattr(purchase_checkout, "catalogue", catalogue)
+    update, context = _event("v52:shop", actor=OWNER, bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    assert bool(catalogue_calls) is finance
+    assert update.callback_query.edit_message_text.called is finance
+    if not finance:
+        assert update.callback_query.answer.call_args.kwargs["show_alert"]
+    assert rep_bot._v52_route_is_blocked(context, "v52:shop:catalog") is not digital
+    assert not rep_bot._v52_route_is_blocked(context, "v52:orders")
+
+
+def _fresh_root_database(tmp_path, monkeypatch):
+    from pathlib import Path
+    from migrations_runner import apply_migrations
+
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "fresh.sqlite3")
+    for module in (config, database, rep_bot):
+        monkeypatch.setattr(module, "ADMIN_TELEGRAM_ID", ROOT)
+    database.init_db()
+    with database.get_db() as conn:
+        apply_migrations(conn, Path(database.__file__).with_name("migrations"), now=1_800_000_000)
+        for key, value in (
+            ("v52_persona_switcher_enabled", "1"),
+            ("v52_multi_bot_enabled", "0"),
+            ("v52_ui_enabled", "0"),
+        ):
+            conn.execute("UPDATE system_settings SET value=? WHERE key=?", (value, key))
+
+
+def _fresh_start(*, actor=ROOT, chat_type="private", chat_id=None):
+    update, context = _event("start", actor=actor, chat_type=chat_type, chat_id=chat_id,
+                             bot_data={"enforce_v52_readiness": True})
+    update.message = update.effective_message
+    update.message.reply_text = AsyncMock()
+    asyncio.run(rep_bot.start_cmd(update, context))
+    return update
+
+
+@pytest.mark.parametrize("existing_balance", [None, 137])
+def test_fresh_root_opens_all_desks_with_finance_and_multibot_off(tmp_path, monkeypatch, existing_balance):
+    _fresh_root_database(tmp_path, monkeypatch)
+    if existing_balance is not None:
+        with database.get_db() as conn:
+            conn.execute("INSERT INTO user_wallets(user_id,balance_toman) VALUES(?,?)", (ROOT, existing_balance))
+    initial = _fresh_start()
+    assert _persona() == "admin"
+    initial.message.reply_text.assert_awaited()
+    assert not database.v52_feature_available("corefinance")
+    assert not database.v52_feature_available("multibot")
+    for target, expected in (("user", "end_user"), ("rep", "rep"), ("admin", "admin")):
+        update, context = _event("v52:persona:" + target, bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        assert _persona() == expected
+        update.callback_query.edit_message_text.assert_awaited()
+        _fresh_start()
+        assert _persona() == expected
+    with database.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM representatives WHERE rep_code='root_admin_rep'").fetchone()[0] == 1
+        assert conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=?", (ROOT,)).fetchone()[0] == (existing_balance or 0)
+        for table in ("bot_customers", "payment_orders", "financial_ledger", "accounts"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("case", ["foreign_actor", "wrong_private_chat", "blocked", "retired"])
+def test_root_desk_bootstrap_excludes_untrusted_context(tmp_path, monkeypatch, case):
+    _fresh_root_database(tmp_path, monkeypatch)
+    actor = OWNER if case == "foreign_actor" else ROOT
+    chat_id = OWNER if case == "wrong_private_chat" else actor
+    with database.get_db() as conn:
+        if case == "blocked":
+            conn.execute("INSERT INTO bot_users(telegram_id,role,is_blocked) VALUES(?,'end_user',1)", (ROOT,))
+        if case == "retired":
+            from telegram_identity import ensure_schema
+
+            ensure_schema(conn)
+            conn.execute("INSERT INTO telegram_identity_transfers VALUES(?,?,?,?,?)",
+                         (ROOT, ROOT + 10, ROOT, 0, "fixture-retired"))
+    _fresh_start(actor=actor, chat_id=chat_id)
+    with database.get_db() as conn:
+        assert not conn.execute("SELECT 1 FROM representatives WHERE rep_code='root_admin_rep'").fetchone()
+        assert not conn.execute("SELECT 1 FROM user_settings WHERE user_id=?", (ROOT,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM user_wallets WHERE user_id=?", (ROOT,)).fetchone()
+
+
+@pytest.mark.parametrize("persona", ["admin", "rep", "user"])
+def test_enforced_all_closed_primary_capabilities_remain_visible(lab, monkeypatch, persona):
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: False)
+    update, context = _event("v52:persona:" + persona, bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    buttons = {b.callback_data: b.text for row in markup.inline_keyboard for b in row}
+    expected = {"v52:featurehelp:" + key for key in _PRIMARY_AFFORDANCES[persona]}
+    assert {route for route in buttons if route.startswith("v52:featurehelp:")} == expected
+    assert all("غیرفعال" in buttons[route] for route in expected)
+    assert not set(_PRIMARY_AFFORDANCES[persona].values()) & set(buttons)
+    assert "user:buy_service" not in buttons
+    assert all(len(route.encode()) <= 64 for route in buttons)
+
+
+@pytest.mark.parametrize("persona", ["admin", "rep", "user"])
+def test_non_enforced_legacy_menu_still_supported(lab, monkeypatch, persona):
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: False)
+    update, context = _event("v52:persona:" + persona, bot_data={"legacy_only": True})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    buttons = {b.callback_data for row in markup.inline_keyboard for b in row}
+    assert not any(route.startswith("v52:featurehelp:") for route in buttons)
+    assert ("user:buy_service" in buttons) is (persona == "user")
+
+
+@pytest.mark.parametrize('stored,route,event,parent,label',[
+    ('admin','panel_connection_name','text','v52:panels','مدیریت پنل‌ها'),
+    ('rep','support_reply','text','v52:tickets','پشتیبانی'),
+    ('admin','support_reply','photo','v52:tickets','پشتیبانی'),
+    ('rep','support_reply','photo','v52:tickets','پشتیبانی'),
+    ('end_user','support_ticket_body','text','v52:newticket','پشتیبانی'),
+    ('end_user','support_ticket_body','photo','v52:newticket','پشتیبانی'),
+])
+def test_readiness_closed_mid_draft_preserves_original_and_persona(lab,monkeypatch,stored,route,event,parent,label):
+    import time, v52_router
+    with database.get_db() as conn:
+        conn.execute('UPDATE user_settings SET active_persona=? WHERE user_id=?',(stored,ROOT))
+    u,c=_event('v52:home:admin',bot_data={'enforce_v52_readiness':True})
+    u.message=u.effective_message;u.callback_query=None
+    u.message.reply_text=AsyncMock();u.message.text='SYNTHETIC_PRIVATE_INPUT'
+    u.message.photo=[SimpleNamespace(file_id='SYNTHETIC_PRIVATE_PHOTO')] if event=='photo' else []
+    monkeypatch.setattr(database,'v52_feature_available',lambda feature=None:False)
+    def no_dispatch(*args,**kwargs):raise AssertionError('closed gate reached the action')
+    monkeypatch.setattr(rep_bot,'_v52_actor_context',no_dispatch)
+    identity=dict(bot_id=BOT,actor_tg_id=ROOT,chat_id=ROOT)
+    v52_router.DEFAULT_FSM.clear(identity)
+    entry=v52_router.DEFAULT_FSM.set(identity,route,payload={'synthetic':1},parent_callback=parent,now=int(time.time()))
+    try:
+        assert asyncio.run((rep_bot._route_v52_fsm_text if event=='text' else rep_bot._route_v52_fsm_photo)(u,c))
+        assert v52_router.DEFAULT_FSM.peek(identity,now=int(time.time())) is entry
+        args=u.message.reply_text.call_args
+        assert label in args.args[0] and 'پیش‌نویس تا پایان مهلت قبلی' in args.args[0]
+        assert 'SYNTHETIC_PRIVATE' not in args.args[0]
+        cb=[b.callback_data for row in args.kwargs['reply_markup'].inline_keyboard for b in row]
+        assert cb==['v52:home:'+('user' if stored=='end_user' else stored)]
+    finally:v52_router.DEFAULT_FSM.clear(identity)
+
+
+@pytest.mark.parametrize('mode',['replacement','expired'])
+def test_closed_draft_does_not_replace_new_form_or_extend_ttl(lab,monkeypatch,mode):
+    import time,v52_router
+    monkeypatch.setattr(database,'v52_feature_available',lambda feature=None:False)
+    u,c=_event('v52:home:admin',bot_data={'enforce_v52_readiness':True})
+    u.message=u.effective_message;u.callback_query=None;u.message.reply_text=AsyncMock()
+    identity=dict(bot_id=BOT,actor_tg_id=ROOT,chat_id=ROOT)
+    v52_router.DEFAULT_FSM.clear(identity)
+    now=int(time.time());entry=v52_router.DEFAULT_FSM.set(identity,'support_reply',now=now)
+    original=v52_router.route_text; replacement=[]
+    def route(*args,**kwargs):
+        result=original(*args,**kwargs)
+        if mode=='replacement':replacement.append(v52_router.DEFAULT_FSM.set(identity,'support_ticket_body',now=now))
+        else:monkeypatch.setattr(rep_bot.time,'time',lambda:entry.expires_at)
+        return result
+    monkeypatch.setattr(v52_router,'route_text',route)
+    try:
+        assert asyncio.run(rep_bot._route_v52_fsm_text(u,c))
+        assert v52_router.DEFAULT_FSM.peek(identity,now=int(time.time())) is (replacement[0] if replacement else None)
+        assert 'پیش‌نویس تا پایان مهلت قبلی' not in u.message.reply_text.call_args.args[0]
+    finally:v52_router.DEFAULT_FSM.clear(identity)
+
+
+@pytest.mark.parametrize('action,feature,persona,label',[
+    ('profile.pause','corefinance','user','خرید و امور مالی'),
+    ('bot.disable','multibot','admin','مدیریت بات‌ها'),
+    ('rotate_subscription_url','multipanel','user','مدیریت پنل‌ها'),
+    ('rotate_connection_credentials','uuid_disconnect','user','قطع دسترسی نشست قبلی'),
+])
+def test_closed_confirmation_guidance_leaves_nonce_unconsumed(lab,monkeypatch,action,feature,persona,label):
+    import time
+    from confirmation_service import create_confirmation
+    now=int(time.time());actor=ROOT if persona=='admin' else OWNER
+    context=SimpleNamespace(bot_data={'enforce_v52_readiness':True})
+    monkeypatch.setattr(database,'v52_feature_available',lambda requested=None:requested!=feature)
+    with database.get_db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        rec=create_confirmation(conn,actor_tg_id=actor,bot_id=BOT,action=action,target_type='synthetic',target_id=999,expected_revision=1,payload={},now=now)
+    def no_dispatch(*args,**kwargs):raise AssertionError('closed confirmation reached action')
+    for name in ('_v52_apply_profile_confirmation','_v52_apply_bot_action','_v52_account_rotation'):
+        monkeypatch.setattr(rep_bot,name,no_dispatch)
+    ctx=dict(actor_tg_id=actor,bot_id=BOT,chat_id=actor,chat_type='private')
+    page=rep_bot._v52_consume_confirmation(ctx,persona,rec['nonce'],context=context)
+    assert page.kind=='error' and label in page.text and 'هیچ تغییری انجام نشد' in page.text
+    assert 'v52:home:'+persona in [b.callback_data for row in page.reply_markup.inline_keyboard for b in row]
+    with database.get_db() as conn:
+        row=conn.execute('SELECT consumed_at,operation_id,expires_at FROM action_confirmations WHERE nonce=?',(rec['nonce'],)).fetchone()
+        assert tuple(row)==(None,None,rec['expires_at'])

@@ -547,3 +547,22 @@ def test_the_dm_intake_handler_is_wired_to_the_service():
     assert "await message.delete()" in source
     assert '"bot_register_token"' in (REPO_ROOT / "v52_router.py").read_text(
         encoding="utf-8")
+
+
+def test_only_main_group_wizard_provisions_standard_report_topics(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    import ui_v52
+
+    sync = AsyncMock(return_value="synced")
+    monkeypatch.setattr(admin_panel, "_provision_topics_after_group_change", sync)
+    for key in ("sandbox_group_id", "end_user_sandbox_group_id", "main_group_id"):
+        flow_name = admin_panel._register_setting_wizard(key, "fixture", "0")
+        flow = ui_v52.WIZARD_FLOWS[flow_name]
+        result = asyncio.run(flow.after_commit(None, None, {"value": "-1001234567890"}, ""))
+        if key != "main_group_id":
+            assert result == ""
+            sync.assert_not_awaited()
+        else:
+            assert result == "synced"
+            sync.assert_awaited_once()

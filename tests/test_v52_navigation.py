@@ -42,3 +42,10 @@ def test_all_page_kinds_have_exit():
     assert "draft_fsm" not in state and "v52_draft_fsm" not in state
     assert state["accepted_order"]["order_id"] == "accepted-42"
     assert state["payment_state"]["receipt_id"] == "receipt-9"
+
+
+def test_same_parent_and_home_render_one_exit():
+    for role in ("admin", "user", "rep"):
+        home = "v52:home:" + role
+        page = render_page("عنوان", persona=role, parent_callback=home)
+        assert _callbacks(page).count(home) == 1

@@ -96,21 +96,19 @@ def test_two_claimants_and_ambiguous_code(tmp_path, monkeypatch):
         assert candidates["status"] == "resolved"
         assert candidates["account_ids"] == [710]
 
-        # Separate SQLite connections race on the same ownerless account. BEGIN
-        # IMMEDIATE plus the WHERE owner_tg_id IS NULL CAS permits one winner.
+        # An account id and a concurrent lookup are not proof of ownership.
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(
                 lambda actor: linker.claim_or_access(actor, 710),
                 (claimant_a, claimant_b),
             ))
-        assert sorted(item["status"] for item in results) == ["claimed", "denied"]
+        assert sorted(item["status"] for item in results) == ["proof_required", "proof_required"]
         with database.get_db() as conn:
             owner = conn.execute(
                 "SELECT owner_tg_id,acl_revision FROM accounts WHERE id=710"
             ).fetchone()
-        winner = int(owner["owner_tg_id"])
-        assert winner in {501, 502}
-        assert int(owner["acl_revision"]) == 2
+        assert owner["owner_tg_id"] is None
+        assert int(owner["acl_revision"]) == 1
 
         grant_access = linker.claim_or_access(claimant_a, 720)
         assert grant_access["status"] == "grant_access"

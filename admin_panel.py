@@ -60,7 +60,7 @@ HIDDEN_SETTINGS = frozenset({"ticket_code_seq"})
 #: JSON markers here (``v52.bootstrap.financial_cutoff``); they are not operator
 #: settings. They used to leak into «سایر پارامترها», where the ``_`` in every JSON
 #: key was read as Markdown italic and Telegram rejected the whole page.
-HIDDEN_SETTING_PREFIXES = ("v52.bootstrap.",)
+HIDDEN_SETTING_PREFIXES = ("v52.bootstrap.", "v52.seed.")
 
 
 def is_hidden_setting(key) -> bool:
@@ -178,9 +178,15 @@ def build_settings_category_page(cat_key: str):
             f"• **{escape_markdown(label)}**\n"
             f"   مقدار فعلی: {setting_value_display(key, setting['value'])}\n"
             f"   {escape_markdown(setting_description(setting))}")
+        callback = f"admin:prompt_setting:{key}:{cat_key}"
+        if len(callback.encode("utf-8")) > 64 and settings_category_of(key) == cat_key:
+            callback = f"admin:prompt_setting:{key}"
+        if len(callback.encode("utf-8")) > 64:
+            lines.append("ویرایش این گزینه به دلیل طول شناسه در دسترس نیست.")
+            continue
         rows.append([InlineKeyboardButton(
             f"⚙️ {label}",
-            callback_data=f"admin:prompt_setting:{key}:{cat_key}",
+            callback_data=callback,
         )])
     if cat_key == "group":
         rows.append([InlineKeyboardButton(
@@ -501,9 +507,9 @@ async def _dispatch_v52_from_admin(update, context):
 
 # --- Keyboards ---
 
-def build_admin_main_keyboard() -> InlineKeyboardMarkup:
+def build_admin_main_keyboard(*, enforce_readiness: bool = False) -> InlineKeyboardMarkup:
     """Return the focused v5.2 admin workspace after rollout."""
-    if _v52_admin_enabled():
+    if enforce_readiness or _v52_admin_enabled():
         return InlineKeyboardMarkup(available_menu_rows([
             [InlineKeyboardButton("🖥 مدیریت پنل‌ها", callback_data="v52:panels"),
              InlineKeyboardButton("🤖 مدیریت بات‌ها", callback_data="v52:bots")],
@@ -532,7 +538,7 @@ def build_admin_main_keyboard() -> InlineKeyboardMarkup:
             # --- Persona Switcher ---
             [InlineKeyboardButton("🧑‍💼 ورود به میزکار نمایندگی", callback_data="v52:persona:rep")],
             [InlineKeyboardButton("👤 پورتال کاربری", callback_data="v52:persona:user")],
-        ]))
+        ], persona="admin"))
     rows = [
         [InlineKeyboardButton("👥 مدیریت نماینده‌ها", callback_data="admin:reps"),
          InlineKeyboardButton("👤 مدیریت کاربران", callback_data="admin:users")],
@@ -544,6 +550,7 @@ def build_admin_main_keyboard() -> InlineKeyboardMarkup:
          InlineKeyboardButton("🏊 استخر آزاد", callback_data="admin:pool")],
         [InlineKeyboardButton("📦 بسته‌های رزرو در انتظار", callback_data="admin:reserves"),
          InlineKeyboardButton("🛠 تنظیمات پیشرفته سامانه", callback_data="admin:settings")],
+        [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
         [InlineKeyboardButton("💾 پشتیبان‌گیری سریع دیتابیس", callback_data="admin:backup")],
     ]
     # The persona switcher is a navigation guarantee, not a v5.2-only feature: the
@@ -679,7 +686,7 @@ async def show_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYP
         "👇 بخش مورد نظر را از دکمه‌های زیر انتخاب کنید:"
     )
     
-    keyboard = build_admin_main_keyboard()
+    keyboard = build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
     if edit_message and update.callback_query:
         # The dashboard is reached from a receipt, and a receipt is a PHOTO
         # message. Editing its text is illegal, and the old `except BadRequest:
@@ -1180,6 +1187,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             [InlineKeyboardButton("💳 تنظیمات شماره کارت و حساب", callback_data="admin:prompt_card_settings")],
             [InlineKeyboardButton("🎁 کدهای تخفیف و کوپن‌ها", callback_data="v52:coupons")],
             [InlineKeyboardButton("↩️ لغو و عودت وجه سفارش", callback_data="v52:refunds")],
+            [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
             [InlineKeyboardButton("📑 تاریخچه کل فیش‌ها و تراکنش‌ها", callback_data="admin:recent_tx:all")]
         ]
         keyboard = build_back_to_admin_keyboard(extra_btns)
@@ -1454,7 +1462,8 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         )
         keyboard = build_back_to_admin_keyboard()
         await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        await query.answer("همگام‌سازی تکمیل شد.")
+        await query.answer("همگام‌سازی تکمیل شد." if result.get("status") == "success"
+                           else "همگام‌سازی ناموفق بود.")
 
     # 8. Critical Accounts Audit — read-only through the selected root-scoped adapter.
     elif action == "audit":
@@ -1462,14 +1471,15 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             adapter = _get_admin_panel_adapter(context=context)
             clients = await adapter.list_clients(scope_filter="all")
             audit_res = [
-                {"action": str(getattr(client, "email", "") or "panel_client"),
-                 "result_status": "enabled" if getattr(client, "enable", False) else "disabled"}
+                {"action": str(getattr(client, "email", "") or "حساب بدون نام"),
+                 "result_status": "فعال" if getattr(client, "enable", False) else "غیرفعال"}
                 for client in clients
             ]
         except Exception:
             logger.exception("Scoped panel adapter read failed in admin audit view")
-            audit_res = []
-        report_text = xui_manager.format_audit_report(audit_res)
+            report_text = "دریافت اطلاعات پنل ناموفق بود. وضعیت حساب‌ها نامشخص است."
+        else:
+            report_text = xui_manager.format_audit_report(audit_res)
         keyboard = build_back_to_admin_keyboard()
         await query.edit_message_text(
             f"⚠️ <b>گزارش اکانت‌های بحرانی و روبه‌اتمام:</b>\n\n{report_text}",
@@ -2037,6 +2047,9 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         # the wizard over the same message: a visible double edit on every launch.
         # A flow that can open now owns the message and returns from here.
         if action == "prompt_setting":
+            if is_hidden_setting(sub_action):
+                await query.answer("این پارامتر داخلی قابل ویرایش نیست.", show_alert=True)
+                return
             _setting_cat = parts[3] if len(parts) > 3 else settings_category_of(sub_action)
             prompt_parent_cb = f"admin:settings_cat:{_setting_cat}"
             _setting_rows = {s["key"]: s for s in database.get_all_settings()}
@@ -2607,7 +2620,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         context.user_data.pop("admin_state",None)
         await update.message.reply_text(
             f"✅ اطلاعات کارت بانکی با موفقیت ویرایش شد.\nشماره کارت: {c_num}\nصاحب حساب: {c_holder}\nبانک: {c_bank}",
-            reply_markup=build_admin_main_keyboard())
+            reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))))
         return True
 
     if action == "profile_note":
@@ -2655,23 +2668,31 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
             )
         except ValueError as exc:
             return await _reply_fsm_validation_error(update,context,admin_state,f"مقدار باید عددی و معتبر باشد: {exc}")
+        except PermissionError:
+            context.user_data.pop("admin_state", None)
+            await update.message.reply_text("دسترسی مدیریت معتبر نیست. /start را بفرستید.")
+            return True
         context.user_data.pop("admin_state",None)
-        await _reply_profile_after_action(update, admin_state, target_uid, notice)
+        await _reply_profile_after_action(update, admin_state, target_uid, notice, context=context)
         return True
 
     elif action == "edit_credit_limit":
         target_rid = admin_state.get("target_rep_id")
         try:
             limit_val = int(text.replace(",", "").strip())
-            database.update_rep_credit_limit(target_rid, limit_val)
+            database.update_rep_credit_limit(target_rid, limit_val, operator={"id": update.effective_user.id})
             limit_text = f"{limit_val:,} تومان" if limit_val > 0 else "نامحدود"
             await update.message.reply_text(
                 f"✅ **سقف اعتبار نماینده بروزرسانی شد.**\n\n• سقف اعتبار جدید: **{limit_text}**",
                 parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_admin_main_keyboard()
+                reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
             )
         except ValueError as exc:
             return await _reply_fsm_validation_error(update,context,admin_state,f"مقدار باید عددی و معتبر باشد: {exc}")
+        except PermissionError:
+            context.user_data.pop("admin_state", None)
+            await update.message.reply_text("دسترسی مدیریت معتبر نیست. /start را بفرستید.")
+            return True
         context.user_data.pop("admin_state",None)
         return True
 
@@ -2709,7 +2730,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         if not rep_info:
             await update.message.reply_text(
                 "❌ نماینده یافت نشد.",
-                reply_markup=build_admin_main_keyboard(),
+                reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
             )
             context.user_data.pop("admin_state", None)
             return True
@@ -2732,7 +2753,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
                 f"• شرح: `{desc}`\n"
                 f"• **مانده بدهی جدید:** **{new_bal:,} تومان**",
                 parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_admin_main_keyboard()
+                reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
             )
             context.user_data.pop("admin_state", None)
             return True
@@ -2759,7 +2780,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
                 f"• گروه/تاپیک: `{r_grp}` / `{r_top}`\n"
                 f"• فیلتر اسکوپ: `{r_scope}`",
                 parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_admin_main_keyboard()
+                reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
             )
             context.user_data.pop("admin_state", None)
             return True
@@ -2779,7 +2800,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
                 f"• قیمت نماینده: **{rep_p:,} تومان**\n"
                 f"• قیمت کاربر: **{user_p:,} تومان**",
                 parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_admin_main_keyboard()
+                reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
             )
             context.user_data.pop("admin_state", None)
             return True
@@ -2886,7 +2907,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
                 f"• مشخصات: {p_gb} گیگ / {p_days} روز\n"
                 f"• قیمت نماینده: {p_rep_p:,} ت | کاربر: {p_user_p:,} ت",
                 parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_admin_main_keyboard()
+                reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
             )
             context.user_data.pop("admin_state", None)
             return True
@@ -2900,7 +2921,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         chat_id, code = int(parts[0]), parts[1]
         res = database.link_user_to_account(code, chat_id, allow_reassign=True)
         if res.get("status") == "ok":
-            await update.message.reply_text(f"✅ اکانت `{code}` به Chat ID `{chat_id}` متصل گردید.", reply_markup=build_admin_main_keyboard())
+            await update.message.reply_text(f"✅ اکانت `{code}` به Chat ID `{chat_id}` متصل گردید.", reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))))
         else:
             return await _reply_fsm_validation_error(update,context,admin_state,f"عملیات انجام نشد: {res.get('message') or 'ورودی معتبر نیست.'}")
         context.user_data.pop("admin_state",None)
@@ -2944,7 +2965,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         else:
             return await _reply_fsm_validation_error(update,context,admin_state,f"اتصال انجام نشد: {linked.get('message') or 'کد اکانت معتبر نیست.'}")
         context.user_data.pop("admin_state",None)
-        await _reply_profile_after_action(update, admin_state, target_user_id, response)
+        await _reply_profile_after_action(update, admin_state, target_user_id, response, context=context)
         return True
 
     elif action == "unlink_user_account":
@@ -2955,7 +2976,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
         context.user_data.pop("admin_state",None)
         await _reply_profile_after_action(
             update, admin_state, target_user_id,
-            f"✅ اتصال اکانت `{text}` از کاربر `{target_user_id}` قطع شد.")
+            f"✅ اتصال اکانت `{text}` از کاربر `{target_user_id}` قطع شد.", context=context)
         return True
 
     elif action == "edit_rep":
@@ -2968,7 +2989,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
             database.update_rep_full(
                 target_rep_id, r_name, r_code, int(r_tg), int(r_group), int(r_topic), r_scope
             )
-            await update.message.reply_text("✅ اطلاعات نماینده به‌روزرسانی شد.", reply_markup=build_admin_main_keyboard())
+            await update.message.reply_text("✅ اطلاعات نماینده به‌روزرسانی شد.", reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))))
         except ValueError as exc:
             return await _reply_fsm_validation_error(update,context,admin_state,f"شناسه‌ها باید عددی و معتبر باشند: {exc}")
         context.user_data.pop("admin_state",None)
@@ -2982,7 +3003,7 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
             gb = float(parts[0].translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")))
             days = int(parts[1].translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")))
             database.update_plan_specs(admin_state["plan_code"], parts[2], gb, days)
-            await update.message.reply_text("✅ حجم، زمان و نام پلن به‌روزرسانی شد.", reply_markup=build_admin_main_keyboard())
+            await update.message.reply_text("✅ حجم، زمان و نام پلن به‌روزرسانی شد.", reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))))
         except ValueError as exc:
             return await _reply_fsm_validation_error(update,context,admin_state,f"ویرایش پلن انجام نشد: {exc}")
         context.user_data.pop("admin_state",None)
@@ -2996,15 +3017,20 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
             if (admin_state.get("review_actor_id"), admin_state.get("review_bot_id")) != (actor, bot):
                 raise PermissionError("فرم بررسی رسید را دوباره در همین بات باز کنید.")
             if action == "receipt_amount_resolution":
-                amount_text, evidence = text.strip().split(maxsplit=1)
+                parts = text.split()
+                if len(parts) != 3 or len(parts[1]) != 4 or not parts[1].isdecimal():
+                    raise ValueError("مبلغ، چهار رقم آخر مقصد و شناسهٔ تراکنش گردش حساب لازم است.")
+                amount_text, suffix, evidence = parts
+                if not amount_text.replace(",", "").isdecimal() or len(amount_text) > 30:
+                    raise ValueError("مبلغ را به عدد و به تومان وارد کنید.")
                 amount = int(amount_text.replace(",", ""))
                 if amount <= 0 or not 8 <= len(evidence) <= 200:
                     raise ValueError("مبلغ مثبت و شناسهٔ مدرک بین ۸ تا ۲۰۰ نویسه لازم است.")
                 draft = receipt_review.preview(
                     int(admin_state["receipt_id"]), actor, bot, "approve",
-                    verified_amount=amount, bank_evidence=evidence,
+                    verified_amount=amount, bank_evidence=evidence, destination_suffix=f"{int(suffix):04d}",
                 )
-                header = f"مبلغ بانکی {amount:,} تومان. تصمیم را تأیید کنید."
+                header = f"واریز {amount:,} تومان به کارت •••• {suffix} را فقط پس از تطبیق گردش حساب تأیید کنید."
                 label = "تأیید مدرک بانکی"
             else:
                 draft = receipt_review.preview(int(admin_state["receipt_id"]), actor, bot, "reject", reason=text)
@@ -3714,7 +3740,8 @@ def _register_money_wizards() -> None:
         amount = int(values["amount"])
         new_balance = database.update_user_wallet_manual(
             target, amount, "شارژ / کسر دستی توسط ادمین کل",
-            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin")
+            actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin",
+            bot_id=actor.get("bot_id"))
         return (f"کیف پول کاربر {target} بروزرسانی شد.\n"
                 f"میزان {'افزایش' if amount >= 0 else 'کاهش'}: {_wz_money(abs(amount))}\n"
                 f"مانده جدید: {_wz_money(new_balance)}")
@@ -3739,7 +3766,7 @@ def _register_money_wizards() -> None:
     def commit_credit(values, actor):
         rep_id = int(values["rep_id"])
         limit = int(values["limit"])
-        database.update_rep_credit_limit(rep_id, limit)
+        database.update_rep_credit_limit(rep_id, limit, operator=actor)
         return (f"سقف اعتبار نماینده بروزرسانی شد.\n"
                 f"سقف جدید: {'نامحدود' if limit <= 0 else _wz_money(limit)}")
 
@@ -3911,7 +3938,12 @@ def _register_setting_wizard(key: str, label: str, current_value=None) -> str:
     else:
         step = ui_v52.WizardStep(
             "value", label,
-            hint="مقدار جدید را وارد کنید. برای شناسهٔ گروه، عدد را همان‌طور که هست بفرستید.",
+            hint=("شناسهٔ گروه را همراه علامت منفی آن وارد کنید." if key in database.GROUP_ID_SETTING_KEYS
+                  else "حجم را به گیگابایت وارد کنید." if key.endswith("_gb")
+                  else "مدت را به روز وارد کنید." if key.endswith("_days")
+                  else "زمان را به ثانیه وارد کنید." if key.endswith("_sec")
+                  else "درصد را به صورت عدد وارد کنید." if key.endswith("_percent")
+                  else f"مقدار جدید «{label}» را وارد کنید."),
             parse=lambda raw: _wz_text(raw, label, maximum=200))
 
     # The wizard renders HTML and escapes its own text, so the value is taken bare.
@@ -3933,7 +3965,7 @@ def _register_setting_wizard(key: str, label: str, current_value=None) -> str:
     async def after_commit(update, context, values, notice):
         """A new group id must provision its report topics, exactly as the legacy
         text handler did — otherwise the operator saved an id with no topics."""
-        if key not in database.GROUP_ID_SETTING_KEYS:
+        if key != "main_group_id":
             return ""
         return await _provision_topics_after_group_change(
             update, context, values.get("value"))
@@ -4112,11 +4144,12 @@ def _start_admin_wizard(context, query, flow_key: str, parent_cb: str, *,
         context.user_data, flow_key, return_callback=parent_cb, origin=origin, ref=ref,
         seed=seed, message_id=getattr(message, "message_id", None),
         chat_id=getattr(chat, "id", None))
+    state["issuing_bot_id"] = getattr(getattr(context, "bot", None), "id", None)
     context.user_data.pop("admin_state", None)
     return state
 
 
-async def _reply_profile_after_action(update, admin_state, user_id, notice: str) -> bool:
+async def _reply_profile_after_action(update, admin_state, user_id, notice: str, *, context=None) -> bool:
     """Return the operator to the profile card after a saved management action.
 
     A management action started from a 360-degree card must end on that card. The
@@ -4129,7 +4162,7 @@ async def _reply_profile_after_action(update, admin_state, user_id, notice: str)
     if rendered is None:
         await update.message.reply_text(
             notice + "\n\n⚠️ پروفایل این کاربر دیگر در دسترس نیست.",
-            parse_mode=ParseMode.MARKDOWN, reply_markup=build_admin_main_keyboard())
+            parse_mode=ParseMode.MARKDOWN, reply_markup=build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))))
         return True
     body, keyboard = rendered
     await update.message.reply_text(body, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)

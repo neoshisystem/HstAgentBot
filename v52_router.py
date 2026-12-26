@@ -74,6 +74,10 @@ class FSMEntry:
 
 
 _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[str]], dict[str, Any]]], ...] = (
+    # The bridge handles this read-only route before action/readiness dispatch;
+    # only the known affordance identifiers are registered. Actual actor and
+    # per-key persona admission are rechecked by _v52_show_feature_help.
+    (re.compile(r"^v52:featurehelp:(panels|bots|domains|cards|plans|shop|tickets|ticketsettings|abuse_admin|tiers|forums|coupons|profiles|catalog|abuse_user|service)$"), "show_feature_help", "actor", lambda m: {"key": m[1]}),
     (re.compile(r"^v52:home:(admin|rep|user)$"), "route_home", "persona", lambda m: {"persona": m[1]}),
     # Legacy placeholder emitted by older builds' navigation rows; kept registered so
     # messages already delivered to users keep navigating instead of erroring.
@@ -124,8 +128,10 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     # account and add-on prices, all of which already exist as ``panels`` columns.
     (re.compile(r"^v52:paneladv:([1-9][0-9]{0,17})$"), "panel_advanced", "root", lambda m: {"panel_id": int(m[1])}),
     (re.compile(r"^v52:paneladvset:([1-9][0-9]{0,17}):(capacity|naming|suburl|test|addons)$"), "begin_panel_advanced", "root DM", lambda m: {"panel_id": int(m[1]), "field": m[2]}),
-    (re.compile(r"^v52:panelinbound:([1-9][0-9]{0,17})$"), "choose_panel_inbound", "root", lambda m: {"panel_id": int(m[1])}),
-    (re.compile(r"^v52:panelsetinbound:([1-9][0-9]{0,17}):([1-9][0-9]{0,17})$"), "set_panel_inbound", "root", lambda m: {"panel_id": int(m[1]), "inbound_id": int(m[2])}),
+    (re.compile(r"^v52:panelinbound:([1-9][0-9]{0,17})$"), "choose_panel_inbound", "root DM", lambda m: {"panel_id": int(m[1])}),
+    (re.compile(r"^v52:panelsetinbound:([1-9][0-9]{0,17}):([1-9][0-9]{0,17})$"), "set_panel_inbound", "root DM", lambda m: {"panel_id": int(m[1]), "inbound_id": int(m[2])}),
+    (re.compile(r"^v52:panelpick:([0-9a-f]{16}):(add|del|page):([0-9]{1,18})$"), "panel_inbound_action", "root DM", lambda m: {"nonce": m[1], "op": m[2], "value": int(m[3])}),
+    (re.compile(r"^v52:panelpick:([0-9a-f]{16}):(save|cancel)$"), "panel_inbound_action", "root DM", lambda m: {"nonce": m[1], "op": m[2]}),
     (re.compile(r"^v52:bots$"), "list_bots", "root", lambda m: {}),
     (re.compile(r"^v52:bot:(primary|rep)$"), "begin_register_bot", "root", lambda m: {"kind": m[1]}),
     # S60: the bot-management surface. ``v52:bots`` lists every registered bot and
@@ -269,11 +275,15 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:ticketfile:([1-9][0-9]{0,17})$"), "support_attachment", "message scope", lambda m: {"message_id": int(m[1])}),
     (re.compile(r"^v52:close:([A-Za-z0-9_-]{1,32})$"), "close_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:reopen:([A-Za-z0-9_-]{1,32})$"), "reopen_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
+    (re.compile(r"^v52:ticket:([A-Za-z0-9_-]{1,32}):(open|answered|closed|all):([1-9][0-9]{0,5})$"),
+     "reply_or_escalate", "ticket scope",
+     lambda m: {"ticket_id": m[1], "queue_group": m[2], "queue_page": int(m[3])}),
     (re.compile(r"^v52:ticket:([A-Za-z0-9_-]{1,32})$"), "reply_or_escalate", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:escalate:([A-Za-z0-9_-]{1,32})$"), "reply_or_escalate", "assigned seller/root", lambda m: {"ticket_id": m[1], "action": "escalate"}),
     (re.compile(r"^v52:transfer:([1-9][0-9]{0,17})$"), "reply_or_escalate", "root preview", lambda m: {"account_id": int(m[1]), "action": "transfer"}),
     (re.compile(r"^v52:ops$"), "show_operations", "root", lambda m: {}),
     (re.compile(r"^v52:ops:([1-9][0-9]{0,8})$"), "show_operations", "root", lambda m: {"page": int(m[1])}),
+    (re.compile(r"^v52:ops:([1-9][0-9]{0,8}):([A-Za-z0-9._:-]{1,36})$"), "show_operations", "root", lambda m: {"operation_id": m[2], "queue_page": int(m[1])}),
     (re.compile(r"^v52:reconcile:([A-Za-z0-9._:-]{1,36})$"), "show_operations", "root", lambda m: {"operation_id": m[1]}),
     (re.compile(r"^v52:refund:([A-Za-z0-9._:-]{1,53})$"), "preview_refund", "payer/root", lambda m: {"refund_id": m[1]}),
     (re.compile(r"^v52:rf:([A-Za-z0-9_-]{16})$"), "review_refund", "root DM", lambda m: {"token":m[1]}),

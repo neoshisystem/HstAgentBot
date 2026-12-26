@@ -106,3 +106,166 @@ def test_three_delivery_flows(tmp_path, monkeypatch):
     assert unauthorized.kind == "error"
     assert len(claims) == 1
     assert attempts == []
+
+
+from test_lab_activation import lab, db, ROOT, BOT
+
+
+def test_product_draft_backward_steps_do_not_write(lab):
+    import time
+    import database
+    import v52_router
+    ctx = dict(actor_tg_id=ROOT, chat_id=ROOT, bot_id=BOT, persona="admin", chat_type="private")
+    for delivery in ("auto_inventory", "file_document"):
+        answers = dict(title="Sample", category_title="Category", delivery_type=delivery)
+        for current, target in [("category", "title"), ("delivery", "category"), ("file", "delivery"),
+                                ("price", "file" if delivery == "file_document" else "delivery"),
+                                ("description", "price"), ("audience", "description")]:
+            _, rows = goods_ui._render_wizard_step(ctx, current, answers, "v52:shop")
+            assert any("لغو" in b.text for row in rows for b in row)
+            data = next(b.callback_data for row in rows for b in row if "گام قبل" in b.text)
+            goods_ui.handle_product_wizard_choice(ctx, *data.split(":")[-2:])
+            state = v52_router.DEFAULT_FSM.peek(ctx, now=int(time.time()))
+            assert state.payload["step"] == target
+    text, rows = goods_ui.build_product_wizard_step(ctx, {"step": "price"}, value="invalid")
+    assert "base_price" not in text and "تومان" in text and len(rows) >= 2
+    with database.get_db() as conn:
+        assert not conn.execute("SELECT COUNT(*) FROM digital_products WHERE title='Sample'").fetchone()[0]
+
+
+
+from test_lab_activation import db, lab
+
+
+def test_admin_shop_dashboard_uses_active_count_and_inventory_contract(lab, monkeypatch):
+    import asyncio
+
+    import admin_panel
+    import database
+    import rep_bot
+    from goods_service import import_inventory, save_product
+    from test_lab_activation import OWNER, ROOT
+    from test_root_admin_return import _event
+
+    attempts = _guard_network(monkeypatch)
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, "digital"})
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")
+        conn.execute("UPDATE user_settings SET active_persona='admin' WHERE user_id=?", (ROOT,))
+
+    def product(code, title, *, threshold=2, stock=0, active=True, delivery="auto_inventory"):
+        row = save_product(product_code=code, title=title, category_id=7, delivery_type=delivery,
+                           user_price=200, rep_price=150, is_active=active,
+                           stock_warning_threshold=threshold)
+        if stock:
+            import_inventory(row["id"], [f"synthetic-{code}-{i}" for i in range(stock)])
+
+    product("zero", "صفر <نمونه>")
+    product("low", "یک موجود", stock=1)
+    product("equal", "برابر آستانه", threshold=1, stock=1)
+    product("disabled", "هشدار خاموش", threshold=0)
+    product("manual", "تحویل دستی", delivery="manual_fulfill")
+    product("inactive", "کالای غیرفعال", active=False)
+
+    def inventory():
+        with database.get_db() as conn:
+            return [tuple(row) for row in conn.execute("SELECT * FROM digital_inventory ORDER BY id")]
+
+    def navigate(route, actor=ROOT):
+        update, context = _event(route, actor=actor, bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        return update.callback_query.edit_message_text.call_args
+
+    before = inventory()
+    entry = next(b.callback_data for row in admin_panel.build_admin_main_keyboard().inline_keyboard
+                 for b in row if b.callback_data == "v52:shop")
+    call = navigate(entry)
+    body = str(call.args[0] if call.args else call.kwargs["text"])
+    assert "**" not in body
+    assert "تعداد محصولات فعال: 5" in body
+    assert "تعداد دسته‌بندی‌ها: 1" in body
+    assert "صفر &lt;نمونه&gt; — 0" in body and "یک موجود — 1" in body
+    assert all(title not in body for title in ("برابر آستانه", "هشدار خاموش", "تحویل دستی", "کالای غیرفعال"))
+    routes = {b.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for b in row}
+    assert {"v52:shop:categories", "v52:shop:catalog:1", "v52:home:admin"} <= routes
+    back = navigate(next(route for route in routes if route == "v52:home:admin"))
+    assert any(b.callback_data == entry for row in back.kwargs["reply_markup"].inline_keyboard for b in row)
+    non_root = navigate(entry, actor=OWNER)
+    assert non_root is None or "کمبود موجودی" not in str(non_root)
+    assert inventory() == before and not attempts
+
+
+
+def test_category_management_links_existing_product_wizard(lab, monkeypatch):
+    import asyncio
+    import time
+    from unittest.mock import AsyncMock
+
+    import admin_panel
+    import database
+    import rep_bot
+    import v52_router
+    from test_lab_activation import BOT, OWNER, ROOT
+    from test_root_admin_return import _event
+
+    attempts = _guard_network(monkeypatch)
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, "digital"})
+    with database.get_db() as conn:
+        conn.execute("UPDATE user_settings SET active_persona='admin' WHERE user_id=?", (ROOT,))
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'دسته موجود')")
+
+    def snapshot():
+        with database.get_db() as conn:
+            return {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
+                    for table in ("digital_categories", "digital_products")}
+
+    def unwrap(call):
+        if call is None:
+            return "", {}
+        text = str(call.args[0] if call.args else call.kwargs["text"])
+        rows = {b.callback_data: b.text for row in call.kwargs["reply_markup"].inline_keyboard
+                for b in row if b.callback_data}
+        assert all(0 < len(route.encode("utf-8")) <= 64 for route in rows)
+        return text, rows
+
+    def navigate(route, actor=ROOT, chat_type="private"):
+        update, context = _event(route, actor=actor, chat_type=chat_type,
+                                 bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        return unwrap(update.callback_query.edit_message_text.call_args)
+
+    def type_text(text):
+        update, context = _event("message", bot_data={"enforce_v52_readiness": True})
+        update.message = update.effective_message
+        update.message.text = text
+        update.message.reply_text = AsyncMock()
+        assert asyncio.run(rep_bot._route_v52_fsm_text(update, context))
+        return unwrap(update.message.reply_text.call_args)
+
+    before = snapshot()
+    shop = next(b.callback_data for row in admin_panel.build_admin_main_keyboard().inline_keyboard
+                for b in row if b.callback_data == "v52:shop")
+    _, dashboard = navigate(shop)
+    category = next(route for route in dashboard if route == "v52:shop:categories")
+    body, rows = navigate(category)
+    assert "دسته موجود" in body
+    assert "در گام «دسته‌بندی»" in body and "مرحلهٔ تأیید ویزارد محصول" in body
+    assert rows[shop] == "بازگشت به مدیریت فروشگاه"
+    wizard = next(route for route in rows if route == "v52:shop:new")
+    first, first_rows = navigate(wizard)
+    assert "نام محصول" in first and first_rows[shop] == "لغو"
+    _, step_two = type_text("محصول آزمایشی ناتمام")
+    new_category = next(route for route in step_two if route == "v52:shop:wiz:category:__new__")
+    prompt, draft_rows = navigate(new_category)
+    assert "نام دسته‌بندی جدید" in prompt
+    _, delivery = type_text("دسته آزمایشی ناتمام")
+    assert snapshot() == before
+    cancel = next(route for route in delivery if delivery[route] == "لغو")
+    _, restored = navigate(cancel)
+    assert category in restored
+    scope = {"actor_tg_id": ROOT, "bot_id": BOT, "chat_id": ROOT}
+    assert v52_router.DEFAULT_FSM.peek(scope, now=int(time.time())) is None
+    for actor, chat_type in ((OWNER, "private"), (ROOT, "group")):
+        text, denied = navigate(category, actor=actor, chat_type=chat_type)
+        assert "دسته موجود" not in text and wizard not in denied
+    assert snapshot() == before and not attempts

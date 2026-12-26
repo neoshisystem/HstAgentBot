@@ -300,3 +300,58 @@ def test_wallet_paid_but_unstarted_order_can_cancel_after_binding_changes(panel)
     assert _select("SELECT state FROM financial_holds")[0] == "released"
     assert panel.writes == 0 and _capture_count() == 0
     assert _select("SELECT COUNT(*) FROM panel_operations")[0] == 0
+
+
+@pytest.mark.parametrize("closed", ["digital", "corefinance", "worker"])
+def test_digital_admission_denies_stale_buttons(product, monkeypatch, closed):
+    import runtime_workers
+    pricing = _press(f"v52:goods:{product['id']}")
+    _fund(_quote_amount())
+    confirm = _confirm_button(pricing)
+    card = _button(pricing, "v52:order:")
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature != closed)
+    if closed == "worker":
+        monkeypatch.setattr(runtime_workers, "digital_ready", lambda bot: False, raising=False)
+    with database.get_db() as conn:
+        before = list(conn.iterdump())
+    _press(confirm)
+    _press(card)
+    with database.get_db() as conn:
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong", "closed"])
+def test_digital_accepted_recovery(product, monkeypatch, fault, caplog):
+    import base64
+    from test_paid_goods_worker import ITEM
+    pricing = _press(f"v52:goods:{product['id']}")
+    _fund(_quote_amount())
+    confirm = _confirm_button(pricing)
+    _press(confirm)
+    now = _now()
+    assert _order_status() == "accepted"
+    monkeypatch.setattr(paid_goods, "_next_warning", 0.0)
+    with monkeypatch.context() as env:
+        if fault == "missing":
+            env.delenv("BACKUP_ENCRYPTION_KEY")
+        elif fault == "wrong":
+            env.setenv("BACKUP_ENCRYPTION_KEY", base64.urlsafe_b64encode(bytes(32)).decode())
+        else:
+            env.setattr(database, "v52_feature_available", lambda feature=None: False)
+            assert _select("SELECT order_id FROM payment_orders")[0] in _press(confirm).text
+        paid_goods.process_pending(clock=lambda: now)
+        paid_goods.process_pending(clock=lambda: now + 1)
+    assert ITEM not in caplog.text
+    assert sum("Digital fulfillment backlog" in r.message for r in caplog.records) == int(fault != "closed")
+    assert _order_status() == "accepted"
+    if fault != "closed":
+        assert _select("SELECT state FROM scheduled_jobs WHERE kind='fulfill_order'")[0] == "operator_review"
+        assert _capture_count() == 0
+        assert tuple(_select("SELECT status,exposed_at FROM digital_inventory")) == ("reserved", None)
+        assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='digital_goods'")[0] == 0
+        paid_goods.process_pending(clock=lambda: now + 2)
+        assert _capture_count() == 0
+        return
+    assert _capture_count() == 1
+    assert _select("SELECT status FROM digital_inventory")[0] == "sold"
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='digital_goods'")[0] == 1

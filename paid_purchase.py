@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import uuid
 
+from panel_effects import node_application_unverified
 import database
 from crypto_store import encrypt_secret
 from operation_service import OperationConflict, _atomic, _canonical
@@ -132,6 +133,8 @@ async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment)
     if not set(spec["inbound_ids"]) <= eligible_inbounds(await adapter.list_inbounds()):
         return not_written("purchase_inbound_changed_before_write")
     effect = await adapter.create_client(spec)
+    if node_application_unverified(effect.evidence):
+        return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
     if effect.state == "definite_failure":
         return not_written("adapter_proved_no_purchase_write")
     if effect.state == "success" and effect.expected_effect.get("client_created") is True:

@@ -62,3 +62,21 @@ def test_scope_and_price_configuration(monkeypatch):
     assert "5,000" in settlement.text and "3,500" in settlement.text
     assert "999999" not in settlement.text
     assert attempts == []
+
+
+
+def test_legacy_tariff_hub_lists_read_only_plans_when_finance_is_unready(monkeypatch, tmp_path):
+    import database
+    from test_v52_s57_ecosystem import _ecosystem_db, _root_ctx
+
+    with _ecosystem_db(monkeypatch, tmp_path, filename="tariff-readiness.sqlite3"):
+        for ready in (False, True):
+            monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: ready)
+            page = finance_admin_ui.tariff_hub(_root_ctx(), parent_callback="admin:main")
+            routes = {b.callback_data for row in page.reply_markup.inline_keyboard for b in row}
+            assert "admin:main" in routes
+            assert ("v52:plan:20gb_30d" in routes) is ready
+            assert ("admin:prompt_add_plan" in routes) is ready
+            assert ("ویرایش تعرفه‌ها تا آماده‌شدن" in page.text) is not ready
+            if not ready:
+                assert "۲۰ گیگ ۱ ماهه" in page.text

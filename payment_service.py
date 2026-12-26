@@ -266,7 +266,7 @@ def create_card_attempt(
     now = _timestamp(now)
     with _atomic(conn):
         order = conn.execute(
-            "SELECT actor_tg_id,bot_id,status,expires_at,merchant_key,amount_toman,payment_rail "
+            "SELECT actor_tg_id,bot_id,status,expires_at,merchant_key,amount_toman,payment_rail,purpose "
             "FROM payment_orders WHERE order_id=?",
             (order_id,),
         ).fetchone()
@@ -287,9 +287,12 @@ def create_card_attempt(
             "FROM payment_attempts WHERE order_id=? AND state='pending' ORDER BY created_at DESC LIMIT 1",
             (order_id,),
         ).fetchone()
+        if prior is not None and now < int(prior[5]) + PAYMENT_ATTEMPT_TTL_SECONDS:
+            return _open_attempt_result(conn, prior)
+        if order[7] == "digital_product_buy":
+            from runtime_workers import require_digital_admission
+            require_digital_admission(bot_id)
         if prior is not None:
-            if now < int(prior[5]) + PAYMENT_ATTEMPT_TTL_SECONDS:
-                return _open_attempt_result(conn, prior)
             conn.execute(
                 "UPDATE payment_attempts SET state='expired' WHERE attempt_id=? AND state='pending'",
                 (str(prior[0]),),
@@ -362,8 +365,13 @@ def submit_receipt(
         raise PaymentError("attempt UUID is invalid") from exc
 
     from telegram_identity import current
+    from authorization_policy import current as authorize
 
     with _atomic(conn):
+        try:
+            authorize(conn, actor_tg_id, bot_id=bot_id)
+        except PermissionError as exc:
+            raise PaymentError("active Telegram user identity is unavailable") from exc
         attempt = conn.execute(
             "SELECT a.attempt_id,a.order_id,a.rail,a.merchant_key,a.assigned_card_id,"
             "a.amount_toman,a.state,a.created_at,o.actor_tg_id,o.bot_id,o.status,"
@@ -498,9 +506,10 @@ def _reviewer_authorized(
     conn: sqlite3.Connection, *, reviewer_tg_id: int, merchant_key: str,
 ) -> bool:
     import config
-    from telegram_identity import retired
-
-    if retired(conn, reviewer_tg_id):
+    from authorization_policy import current
+    try:
+        current(conn, reviewer_tg_id)
+    except PermissionError:
         return False
     row = conn.execute(
         "SELECT role,rep_id,is_blocked FROM bot_users WHERE telegram_id=?",
@@ -729,6 +738,54 @@ def _amount_exception(conn: sqlite3.Connection, *, receipt_id: int, order_id: st
     }
 
 
+def review_binding(conn, receipt_id, *, posting=False):
+    """Authenticate the assigned destination and bind a private manual review."""
+    import hashlib
+    from telegram_identity import current
+
+    attempt = conn.execute(
+        "SELECT a.*,r.submitted_tehran_date AS receipt_day,r.user_id AS payer,"
+        "r.amount_toman AS declared,o.bot_id AS source,o.actor_tg_id AS buyer,"
+        "o.revision AS order_revision,o.purpose AS purpose,c.merchant_key AS owner,"
+        "c.card_number_cipher AS destination,c.daily_limit_toman AS ceiling "
+        "FROM payment_receipts r JOIN payment_orders o ON o.order_id=r.order_id "
+        "JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id AND a.order_id=o.order_id "
+        "JOIN bank_cards c ON c.id=r.bank_card_id AND c.id=a.assigned_card_id "
+        "WHERE r.id=? AND r.bot_id=o.bot_id AND r.merchant_key=o.merchant_key "
+        "AND a.merchant_key=o.merchant_key AND a.rail=o.payment_rail AND a.rail='card_to_card' "
+        "AND a.amount_toman=o.amount_toman AND a.state='submitted' AND r.status='pending'",
+        (receipt_id,),
+    ).fetchone()
+    if attempt is None or not attempt["receipt_day"]:
+        raise ReviewConflict("receipt lacks a bound payment attempt")
+    merchant, _ = _bot_merchant(conn, attempt["source"])
+    card = _open_attempt_result(conn, attempt)["card"]
+    try:
+        number = decrypt_secret(attempt["destination"], "hstagent/columns/v1")
+        digits = re.sub(r"\D", "", number)
+    except Exception as exc:
+        raise ReviewConflict("cannot verify destination") from exc
+    if (current(conn, attempt["buyer"]) != attempt["payer"] or merchant != attempt["merchant_key"]
+            or review_merchant(conn, attempt["order_id"], merchant) != attempt["owner"]
+            or not isinstance(card, dict) or card.get("merchant_key") != attempt["owner"]
+            or card.get("bank_card_id") != attempt["assigned_card_id"]
+            or card.get("card_number") != number or len(digits) < 4):
+        raise ReviewConflict("receipt destination or buyer changed")
+    limit = attempt["ceiling"]
+    if posting and limit:
+        other = conn.execute(
+            "SELECT COALESCE(SUM(amount_toman),0) FROM payment_receipts "
+            "WHERE bank_card_id=? AND submitted_tehran_date=? AND id<>? "
+            "AND status IN ('pending','approved')",
+            (attempt["assigned_card_id"], attempt["receipt_day"], receipt_id),
+        ).fetchone()[0]
+        if other + attempt["amount_toman"] > limit:
+            raise ReviewConflict("submission-day card capacity exceeded")
+    fields = [attempt[k] for k in ("attempt_id", "order_id", "source", "payer", "merchant_key",
+              "purpose", "amount_toman", "declared", "receipt_day", "order_revision", "evidence_cipher")]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest(), digits[-4:]
+
+
 def _approve_order_receipt(
     conn: sqlite3.Connection,
     *,
@@ -737,6 +794,7 @@ def _approve_order_receipt(
     bot_id: int,
     nonce: str,
     now: int,
+    resolved: bool = False,
 ) -> dict:
     """CAS-approve one pending receipt and post wallet/settlement or enqueue fulfillment."""
     receipt_id = _positive(receipt_id, "receipt_id")
@@ -749,11 +807,29 @@ def _approve_order_receipt(
             raise ReviewConflict("receipt is missing, not pending or belongs to another bot")
         if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=review_merchant(conn, row[4], str(row[7]))):
             raise ReviewerNotAuthorized("reviewer is not root admin or an operator of this merchant")
+        if row[3] == reviewer_tg_id:
+            raise ReviewerNotAuthorized("independent reviewer required")
         _consume_nonce(
             conn, nonce=nonce, reviewer_tg_id=reviewer_tg_id,
             bot_id=bot_id, action="approve", receipt_id=receipt_id, now=now,
         )
         expected, received = int(row[10]), int(row[2])
+        if row[8] not in {"pending_review", "expired"}:
+            raise ReviewConflict("receipt requires separate review")
+        binding, _ = review_binding(conn, receipt_id, posting=received == expected)
+        payload = json.loads(conn.execute(
+            "SELECT payload_json FROM action_confirmations WHERE nonce=?", (nonce,),
+        ).fetchone()[0])
+        # The internal W08 API also supports a decision-only nonce with an empty payload.
+        if payload != {}:
+            if "reference_hash" in payload:
+                if (not resolved or payload.get("verified_amount") != expected
+                        or not conn.execute("SELECT 1 FROM receipt_bank_evidence "
+                                            "WHERE receipt_id=? AND reference_hash=?",
+                                            (receipt_id, payload["reference_hash"])).fetchone()):
+                    raise ReviewConflict("bank resolution requires a recorded attestation")
+            elif payload != {"binding": binding}:
+                raise ReviewConflict("stale receipt preview")
         if received != expected:
             return _amount_exception(
                 conn, receipt_id=receipt_id, order_id=str(row[4]),
@@ -878,6 +954,8 @@ def _reject_order_receipt(
             raise ReviewConflict("receipt is missing, not pending or already reviewed")
         if not _reviewer_authorized(conn, reviewer_tg_id=reviewer_tg_id, merchant_key=review_merchant(conn, row[4], str(row[7]))):
             raise ReviewerNotAuthorized("reviewer is not authorized for this merchant")
+        if row[3] == reviewer_tg_id:
+            raise ReviewerNotAuthorized("independent reviewer required")
         _consume_nonce(
             conn, nonce=nonce, reviewer_tg_id=reviewer_tg_id,
             bot_id=bot_id, action="reject", receipt_id=receipt_id, now=now,

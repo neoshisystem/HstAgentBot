@@ -123,8 +123,10 @@ def test_r066_same_name_selection_keeps_exact_id(db):
         c.execute("INSERT INTO accounts(id,account_code,email) VALUES(304,?,'other@example.invalid')",(code,))
     page=access_ui.show_link_candidates({"actor_tg_id":OWNER},code)
     assert _button(SimpleNamespace(markup=page.reply_markup),"v52:link:304")=="v52:link:304"
-    _press("v52:link:304")
-    assert _select("SELECT owner_tg_id FROM accounts WHERE id=304")[0]==OWNER
+    # Selection still carries the exact id but cannot stand in for proof.
+    page = _press("v52:link:304")
+    assert "پشتیبانی" in page.text
+    assert _select("SELECT owner_tg_id FROM accounts WHERE id=304")[0] is None
     assert _select("SELECT owner_tg_id FROM accounts WHERE id=303")[0] is None
 
 

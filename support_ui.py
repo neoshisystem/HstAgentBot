@@ -37,8 +37,10 @@ def _root(ctx: Any) -> bool:
 
 
 def _persona(ctx: Any) -> str:
-    role = str(_value(ctx, "persona", "user") or "user").lower()
-    return "admin" if _root(ctx) or role in {"admin", "root"} else "rep" if role in {"rep", "representative"} else "user"
+    role = str(_value(ctx, "persona", "") or "").lower()
+    if _root(ctx) and role in {"", "admin", "root"}:
+        return "admin"
+    return "rep" if role in {"rep", "representative"} else "user"
 
 
 _TICKET_GROUPS = (("open", "🟡 باز"), ("answered", "🟢 پاسخ‌داده"),
@@ -58,6 +60,7 @@ def tickets_page(
         selected = str(group or "open").strip().lower()
         if selected not in {key for key, _ in _TICKET_GROUPS}:
             selected = "open"
+        import support_service
         import support_workflows
         if service is None:
             tickets, total, page, pages = support_workflows.queue_page(ctx, group=selected, page=page)
@@ -67,12 +70,12 @@ def tickets_page(
             pages = max(1, (total+11)//12)
             page = max(1, min(int(page), pages))
             tickets = all_tickets[(page-1)*12:page*12]
-        rows = [[button(f"{str(item['ticket_id'])[:8]} · {item['status']}",
-                        "v52:ticket:" + str(item["ticket_id"]))]
+        rows = [[button(f"{str(item['ticket_id'])[:8]} · {support_service.ticket_status_label(item['status'])}",
+                        f"v52:ticket:{item['ticket_id']}:{selected}:{page}")]
                 for item in tickets]
         rows += support_workflows.navigation(f"v52:tickets:{selected}", page, pages)
         rows.append([button("➕ ارسال تیکت جدید", "v52:newticket")])
-        if _root(ctx):
+        if _root(ctx) and _persona(ctx) == "admin":
             # The status catalog is the operator's own surface; it is offered from
             # the ticket section itself so it is reachable where the need arises.
             rows.append([button("⚙️ تنظیمات تیکت و وضعیت‌ها", "v52:ticketsettings")])
@@ -81,7 +84,7 @@ def tickets_page(
         rows.append([button(label, callback) for label, callback in marks[:2]])
         rows.append([button(label, callback) for label, callback in marks[2:]])
         body = (
-            f"وضعیت نمایش: {selected}\n"
+            f"وضعیت نمایش: {dict(_TICKET_GROUPS)[selected]}\n"
             f"تعداد تیکت‌های قابل مشاهده: {total}\nصفحهٔ {page} از {pages}\n"
             "گزارش‌های تخلف مسیر جداگانه‌ای دارند و در این صف نمایش داده نمی‌شوند."
         )
@@ -114,7 +117,11 @@ def begin_ticket(
         if selected not in {"general", "finance", "disorder", "delete_request"}:
             raise ValueError("unsupported ticket type")
         if not submit:
-            detail = f"ثبت تیکت پشتیبانی\nشناسه کاربر: {actor}\nحساب: {aid or 'بدون حساب'}\nنوع درخواست: {selected}"
+            labels = {"general": "عمومی", "finance": "مالی", "disorder": "اختلال سرویس",
+                      "delete_request": "درخواست حذف حساب"}
+            detail = (f"ثبت تیکت پشتیبانی\nشناسه کاربر: {actor}\nحساب: {aid or 'بدون حساب'}"
+                      f"\nنوع درخواست: {labels[selected]}\nشرح مشکل را در پیام بعدی ارسال کنید."
+                      "\nاز ارسال رمز یا اطلاعات محرمانه خودداری کنید.")
             if selected == "delete_request":
                 detail += "\nاین درخواست فقط تیکت می‌سازد؛ حذف خودکار حساب انجام نمی‌شود."
             return render_page("پشتیبانی", detail, persona=_persona(ctx), page_kind="form",

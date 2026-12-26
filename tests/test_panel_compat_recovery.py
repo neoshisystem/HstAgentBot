@@ -197,3 +197,12 @@ def test_native_readback_rejects_a_binding_changed_during_the_read(panel):
     assert result["state"] == "needs_reconciliation"
     assert _select("SELECT enable FROM accounts WHERE id=303")[0] == 1
     assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+
+
+def test_legacy_dispatch_preserves_explicit_node_pending_marker():
+    from panel_compat_recovery import normalize_result
+    result=normalize_result(MutationResult("unknown",{"node_apply_unverified":True,"reason":"node_apply_unverified","raw":"do not persist"}),
+                            {"quota_bytes":123},"binding")
+    assert result.state=="unknown"
+    assert result.evidence["node_apply_unverified"] is True
+    assert "raw" not in result.evidence

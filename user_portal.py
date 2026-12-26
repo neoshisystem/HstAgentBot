@@ -162,12 +162,12 @@ def ensure_portal_customer_rows(user) -> None:
         logger.exception("user portal customer-row guarantee failed")
 
 
-def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMarkup:
+def build_user_portal_keyboard(base_role: str | None = None, *, enforce_readiness: bool = False) -> InlineKeyboardMarkup:
     """Build a focused consumer workspace after the v5.2 rollout."""
-    if _v52_ui_enabled():
+    if enforce_readiness or _v52_ui_enabled():
         rows = [
             [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
-             InlineKeyboardButton("🛍 فروشگاه سرویس و محصولات", callback_data="v52:shop")],
+             InlineKeyboardButton("🛍 فروشگاه کالای دیجیتال", callback_data="v52:shop:catalog")],
             [InlineKeyboardButton("👤 پروفایل‌های اشتراک", callback_data="v52:profiles"),
              InlineKeyboardButton("💳 کیف پول", callback_data="user:wallet")],
             [InlineKeyboardButton("🎫 تیکت‌های من", callback_data="v52:tickets"),
@@ -180,13 +180,14 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
             [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
         ]
         rows.extend(persona_switch_rows(base_role))
-        return InlineKeyboardMarkup(available_menu_rows(rows))
+        return InlineKeyboardMarkup(available_menu_rows(rows, persona="user"))
     rows = [
         [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
          InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="user:buy_service")],
         [InlineKeyboardButton("💳 کیف پول و شارژ حساب", callback_data="user:wallet"),
          InlineKeyboardButton("🔗 اتصال اکانت به تلگرام", callback_data="user:prompt_link")],
         [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
+        [InlineKeyboardButton("📦 محصولات خریداری‌شده من", callback_data="user:digital_goods:1")],
         [InlineKeyboardButton("🎁 دعوت از دوستان (کد معرف)", callback_data="user:referral")],
     ]
     rows.extend(persona_switch_rows(base_role))
@@ -250,7 +251,7 @@ async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, e
         f"• تعداد سرویس‌های متصل: **{len(linked_accs)} سرویس**\n\n"
         "👇 لطفاً بخش مورد نظر خود را انتخاب نمایید:"
     )
-    keyboard = build_user_portal_keyboard(base_role=role)
+    keyboard = build_user_portal_keyboard(base_role=role, enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
     # The portal menu used to append one «🎫 تیکت {account_code}» button per linked
     # account. That surfaced the raw panel client identifier (e.g.
     # ``default-pane-768db29…``) directly in the main menu and duplicated the
@@ -288,10 +289,19 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
     user = update.effective_user
     chat = update.effective_chat
 
+    # Direct portal calls must enforce the same guard before touching any draft.
+    if getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
+        from rep_bot import _v52_guard_legacy_service_purchase, _v52_guard_legacy_user_renewal
+        if await _v52_guard_legacy_service_purchase(update, context):
+            return
+        if await _v52_guard_legacy_user_renewal(update, context):
+            return
+
     # Any navigation leaves the private referral input step, including Cancel.
     context.user_data.pop("referral_pending", None)
 
-    if database.is_user_blocked(user.id):
+    from authorization_policy import allowed, onboarding
+    if (not allowed(update, context) if onboarding(update) else database.is_user_blocked(user.id)):
         await query.answer("⛔️ دسترسی شما به ربات مسدود شده است.", show_alert=True)
         return
 
@@ -862,18 +872,18 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                     await query.message.reply_photo(
                         photo=qr_bytes, caption=deliv_text,
                         parse_mode=ParseMode.MARKDOWN,
-                        reply_markup=build_user_portal_keyboard()
+                        reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
                     )
                 except Exception:
                     logger.exception("Could not deliver purchase QR for %s; sending text fallback", code)
                     await query.message.reply_text(
                         deliv_text, parse_mode=ParseMode.MARKDOWN,
-                        reply_markup=build_user_portal_keyboard()
+                        reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
                     )
             else:
                 await query.message.reply_text(
                     deliv_text, parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=build_user_portal_keyboard()
+                    reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
                 )
             await query.answer("🎉 خرید با موفقیت انجام شد!")
             # The first successful purchase of an invited user pays the referrer
@@ -1151,20 +1161,23 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
     # 6.1 Digital Purchases History
     elif action == "digital_goods":
-        page = max(1, int(parts[3])) if len(parts) > 3 else 1
+        if len(parts) != 3 or not parts[2].isascii() or not parts[2].isdigit() or len(parts[2]) > 9:
+            await query.answer("شماره صفحه معتبر نیست.", show_alert=True)
+            return
+        page = max(1, int(parts[2]))
         per_page = 10
-        offset_val = (page - 1) * per_page
         with database.get_db() as conn:
             total = conn.execute(
                 "SELECT COUNT(*) FROM digital_inventory WHERE sold_to_tg_id=? AND status='sold'",
                 (user.id,)).fetchone()[0]
+            page = min(page, max(1, (total + per_page - 1) // per_page))
+            offset_val = (page - 1) * per_page
             items = conn.execute(
-                "SELECT di.id,di.product_id,di.secret_cipher,di.sold_at,"
-                "dp.title,dp.usage_guide "
+                "SELECT di.id,di.sold_at,dp.title "
                 "FROM digital_inventory di "
                 "JOIN digital_products dp ON dp.id=di.product_id "
                 "WHERE di.sold_to_tg_id=? AND di.status='sold' "
-                "ORDER BY di.sold_at DESC LIMIT ? OFFSET ?",
+                "ORDER BY di.sold_at DESC, di.id DESC LIMIT ? OFFSET ?",
                 (user.id, per_page, offset_val)).fetchall()
         total_pages = max(1, (total + per_page - 1) // per_page)
         lines = ["📦 **محصولات خریداری‌شده من:**\n"]
@@ -1177,10 +1190,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 pid = int(item["id"])
                 title = str(item["title"] or "بدون نام")
                 sold_at = time.strftime("%Y-%m-%d", time.localtime(
-                    int(item["sold_at"]))) if item.get("sold_at") else "?"
-                lines.append(f"• `#{pid}` {title} ({sold_at})")
+                    int(item["sold_at"]))) if item["sold_at"] else "?"
+                from telegram.helpers import escape_markdown
+                lines.append(f"• `#{pid}` {escape_markdown(title, version=1)} ({sold_at})")
                 extra_btns.append([InlineKeyboardButton(
-                    f"🔐 {title[:30]}", callback_data=f"user:digital_goods_detail:{pid}")])
+                    f"🔐 {title[:30]}", callback_data=f"user:digital_goods_detail:{pid}:{page}")])
             # Pagination
             nav = []
             if page > 1:
@@ -1189,13 +1203,18 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 nav.append(InlineKeyboardButton("بعد ▶️", callback_data=f"user:digital_goods:{page+1}"))
             if nav:
                 extra_btns.append(nav)
-        extra_btns.append([InlineKeyboardButton("🏠 منوی اصلی کاربری", callback_data="user:main")])
         keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:main")
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer()
 
     elif action == "digital_goods_detail":
-        inv_id = int(parts[3]) if len(parts) > 3 else 0
+        if (len(parts) not in (3, 4) or any(not part.isascii() or not part.isdigit()
+                                           for part in parts[2:]) or len(parts[2]) > 19
+                or int(parts[2]) > 2**63 - 1 or (len(parts) == 4 and len(parts[3]) > 9)):
+            await query.answer("شناسه یا صفحه معتبر نیست.", show_alert=True)
+            return
+        inv_id = int(parts[2])
+        origin = max(1, int(parts[3])) if len(parts) == 4 else 1
         from crypto_store import decrypt_secret
         with database.get_db() as conn:
             row = conn.execute(
@@ -1222,13 +1241,9 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             block = str(data)
         html_text = compose_delivery_text(
             str(row["title"] or "محصول"), block,
-            usage_guide=str(row.get("usage_guide") or ""),
+            usage_guide=str(row["usage_guide"] or ""),
         )
-        extra_btns = [
-            [InlineKeyboardButton("🏠 منوی اصلی کاربری", callback_data="user:main"),
-             InlineKeyboardButton("↩️ بازگشت به لیست", callback_data="user:digital_goods:1")]
-        ]
-        keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:digital_goods:1")
+        keyboard = build_back_to_user_keyboard(back_callback=f"user:digital_goods:{origin}")
         await query.edit_message_text(
             html_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         await query.answer()
@@ -1365,7 +1380,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 f"• کسر از کیف پول: {price:,} تومان\n"
                 f"• موجودی باقیمانده: {new_bal:,} تومان",
                 parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_user_portal_keyboard()
+                reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
             )
             await query.answer("سرویس با موفقیت تمدید شد.")
         elif classify_xui_result(renew_res) == XUIResult.FAILURE:
@@ -1511,7 +1526,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
     if not isinstance(user_state, dict):
         context.user_data.pop("user_state", None)
         await update.message.reply_text("⛔️ وضعیت فرم معتبر نیست؛ از پورتال کاربری دوباره شروع کنید.",
-                                        reply_markup=build_user_portal_keyboard())
+                                        reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))))
         return True
 
     active_bot_id = getattr(getattr(context, "bot", None), "id", None)
@@ -1520,7 +1535,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         context.user_data.pop("user_state", None)
         await update.message.reply_text(
             "⛔️ این فرم در بات دیگری آغاز شده است؛ از پورتال همین بات دوباره شروع کنید.",
-            reply_markup=build_user_portal_keyboard(),
+            reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 
@@ -1529,7 +1544,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         context.user_data.pop("user_state", None)
         await update.message.reply_text(
             "⛔️ این فرم به کاربر دیگری تعلق دارد؛ از پورتال همین حساب دوباره شروع کنید.",
-            reply_markup=build_user_portal_keyboard(),
+            reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 
@@ -1581,7 +1596,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
             f"✅ اکانت {msg_text} با موفقیت به حساب تلگرام شما متصل گردید.\n"
             "از این پس می‌توانید وضعیت مصرف این سرویس را در بخش «📱 سرویس‌های من» مشاهده و تمدید نمایید.",
             parse_mode=ParseMode.MARKDOWN,
-            reply_markup=build_user_portal_keyboard(),
+            reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 

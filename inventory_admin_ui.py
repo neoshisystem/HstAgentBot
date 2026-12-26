@@ -494,8 +494,8 @@ def _commit_structured_item(values, actor):
     card = _structured_card(values)
     if not card:
         raise ValueError("هیچ فیلدی پر نشده است؛ برای ساخت آیتم حداقل یک مقدار لازم است.")
-    from goods_service import import_inventory
-    inserted = import_inventory(product_id, [card])
+    from goods_service import import_structured_item
+    inserted = import_structured_item(actor, product_id, card)
     if not inserted:
         raise ValueError("درج آیتم در انبار انجام نشد.")
     return (f"آیتم ساختاریافته در انبار محصول {product_id} ثبت شد.\n"
@@ -522,6 +522,7 @@ def begin_structured_item(context, query, product_id: int, *,
         message_id=getattr(message, "message_id", None),
         chat_id=getattr(chat, "id", None),
     )
+    state["issuing_bot_id"] = getattr(getattr(context, "bot", None), "id", None)
     try:
         v52_router.DEFAULT_FSM.clear(context)
     except Exception:

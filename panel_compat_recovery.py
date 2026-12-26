@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from operation_service import _atomic, finalize_failure, finalize_success
 from operation_worker import _public_evidence, claim_prepared
 from order_payment import valid_payment
-from panel_effects import account_binding, account_projection, exact_effect
+from panel_effects import account_binding, account_projection, exact_effect, node_application_unverified
 from payment_service import approved_card_receipts
 from reconciliation_service import mark_unknown
 from v52_models import MutationResult
@@ -38,6 +38,8 @@ def payment_bound(conn, operation, *, before_send=False):
 def normalize_result(result, expected, binding):
     """Preserve only vetted evidence whose effect matches the prepared target."""
     evidence = {"stage": STAGE, "account_binding": binding}
+    if node_application_unverified(result.evidence):
+        return MutationResult("unknown", {**evidence, "reason": "node_apply_unverified", "node_apply_unverified": True})
     if result.state == "success":
         effect = exact_effect(expected, result.expected_effect)
         if effect is not None:

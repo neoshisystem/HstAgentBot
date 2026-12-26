@@ -149,7 +149,10 @@ def test_the_preview_escapes_the_card():
     assert "<pre>" in preview
 
 
-def test_the_commit_inserts_exactly_one_record(monkeypatch):
+def test_the_commit_inserts_exactly_one_record(monkeypatch, tmp_path):
+    import database
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "inventory.sqlite")
+    database.init_db()
     inserted = []
 
     def fake_import(product_id, items, **kwargs):

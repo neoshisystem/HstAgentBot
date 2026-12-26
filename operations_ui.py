@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import html
+import re
 from typing import Any
 
 import config
@@ -49,6 +50,7 @@ def show_operations(
     parent_callback: str | None = None,
     page: int = 1,
     total_pages: int = 1,
+    detail: bool = False,
 ):
     """Show sanitized reconciliation records; unknown remains locked for proof-based review."""
     try:
@@ -57,22 +59,33 @@ def show_operations(
         rows = []
         lines = []
         uncertain = False
+        node_unverified = False
         for operation in operations:
             if not isinstance(operation, Mapping):
                 continue
             safe = _safe_fields(operation)
-            operation_id = str(safe.get("operation_id") or "").strip()
-            if not operation_id or len(operation_id.encode("utf-8")) > 64:
-                continue
+            operation_id = str(safe.get("operation_id") or "")
+            valid_id = re.fullmatch(r"[A-Za-z0-9._:-]{1,36}", operation_id) is not None
             state = str(safe.get("state") or "unknown")
-            lines.append(html.escape(f"عملیات: {operation_id} | وضعیت: {state} | پنل: {safe.get('panel_id', '—')} | بات: {safe.get('bot_id', '—')}"))
+            pending_node = (safe.get("node_apply_unverified") is True
+                            and state in {"prepared", "dispatching", "unknown", "needs_reconciliation"})
+            label = " | تأیید نودها ناقص" if pending_node else ""
+            identity = operation_id if valid_id else "شناسهٔ عملیات خارج از قالب پشتیبانی‌شده؛ جزئیات خودکار در دسترس نیست؛ بررسی دستی لازم است."
+            lines.append(html.escape(f"عملیات: {identity} | وضعیت: {state} | پنل: {safe.get('panel_id', '—')} | بات: {safe.get('bot_id', '—')}{label}"))
             if state in {"unknown", "needs_reconciliation"}:
                 uncertain = True
-            rows.append([button(f"جزئیات {operation_id[:18]}", f"v52:reconcile:{operation_id}")])
+            if pending_node:
+                node_unverified = True
+            if not detail and valid_id:
+                callback = f"v52:ops:{page}:{operation_id}" if page > 1 else f"v52:reconcile:{operation_id}"
+                rows.append([button(f"جزئیات {operation_id[:18]}", callback)])
         if not lines:
             lines.append("عملیات معلقی برای تطبیق وجود ندارد.")
         if uncertain:
             lines.append("برای عملیات نامعلوم، تا دریافت شاهد مثبت/منفی معتبر، قفل حفظ می‌شود و موفقیت فرض نمی‌شود.")
+        if node_unverified:
+            lines.append("تأیید مستر به‌تنهایی کافی نیست؛ شاهد معتبر نتیجهٔ عملیات در نودهای مربوط لازم است. "
+                         "تا تعیین تکلیف، قفل و وجه رزروشده (در صورت وجود) حفظ می‌شوند؛ تکرار، تحویل یا بازپرداخت خودکار انجام نمی‌شود.")
         if total_pages > 1:
             nav = []
             if page > 1:

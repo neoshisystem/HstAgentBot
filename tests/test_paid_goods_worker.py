@@ -22,6 +22,7 @@ ITEM = "OFFLINE-GOODS-<item>&"
 @pytest.fixture
 def product(panel, monkeypatch):
     monkeypatch.setattr("outbox_worker._default_rate_delay", lambda *_: 0)
+    monkeypatch.setattr("runtime_workers.digital_ready", lambda bot: bot in {BOT, OTHER_BOT})
     with database.get_db() as conn:
         conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")
     return _product("auto_inventory")
@@ -322,3 +323,138 @@ def test_pending_receipt_keeps_stock_until_authorized_rejection(product):
                              bot_id=BOT, nonce=nonce["nonce"], now=expires + 2)
     assert _select("SELECT status FROM payment_orders")[0] == "expired"
     assert tuple(_select("SELECT status,order_id FROM digital_inventory")) == ("available", None)
+
+
+
+def test_user_digital_catalogue_preview_back_does_not_order(panel, monkeypatch):
+    import user_portal
+    from test_root_admin_return import _event
+
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, "digital"})
+
+    def navigate(route):
+        update, context = _event(route, actor=OWNER, bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        call = update.callback_query.edit_message_text.call_args
+        buttons = {b.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for b in row if b.callback_data}
+        return str(call.args), buttons
+
+    def snapshot():
+        with database.get_db() as conn:
+            return {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+                    for table in ("digital_inventory", "user_wallets", "payment_orders",
+                                  "financial_ledger", "delivery_outbox")}
+
+    menu = {b.callback_data for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
+    entry = next(route for route in menu if route == "v52:shop:catalog")
+    assert not any(route.startswith("v52:goods:") for route in navigate(entry)[1])
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")
+    item = _product("auto_inventory")
+    before = snapshot()
+    _, populated = navigate(entry)
+    text, preview = navigate(next(route for route in populated if route == f"v52:goods:{item['id']}"))
+    assert "23,000" in text and ITEM not in text
+    assert "v52:shop" not in preview
+    assert f"v52:goods:{item['id']}" in navigate(next(route for route in preview if route == entry))[1]
+    assert before == snapshot()
+    assert _select("SELECT COUNT(*) FROM quotes")[0] == 1
+
+
+def test_delivery_path_lifecycle():
+    import runtime_workers as workers
+
+    async def exercise():
+        central = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=BOT))
+        sender = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=OTHER_BOT))
+        wait = asyncio.Event().wait
+        workers.start(central, [("paid-fulfillment", wait)])
+        try:
+            assert not workers.digital_ready(OTHER_BOT)
+            state = workers.start(sender, [("order-notices", wait)])
+            assert workers.digital_ready(OTHER_BOT)
+            assert not workers.digital_ready(BOT)
+            state["tasks"][0].cancel()
+            assert not workers.digital_ready(OTHER_BOT)
+            await workers.stop(sender)
+            workers.start(sender, [("order-notices", wait)])
+            assert workers.digital_ready(OTHER_BOT)
+            await workers.stop(central)
+            assert not workers.digital_ready(OTHER_BOT)
+        finally:
+            await workers.stop(sender)
+            await workers.stop(central)
+
+    asyncio.run(exercise())
+
+
+def test_card_admission_after_selection_preserves_existing_order(product, monkeypatch):
+    preview = _preview(product)
+    entry = _button(preview, "v52:order:")
+    selected = _press(entry)
+    pay = _button(selected, "v52:pay:")
+    order = _select("SELECT order_id FROM payment_orders")[0]
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature != "digital")
+    with database.get_db() as conn:
+        before = list(conn.iterdump())
+    assert order in _press(entry).text
+    _press(pay)
+    with database.get_db() as conn:
+        assert list(conn.iterdump()) == before
+
+
+def test_card_stages_and_delivers_once_when_admission_closes(product, monkeypatch):
+    now = _buy(product)
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: False)
+    _stage(now)
+    calls = []
+
+    async def send(**request):
+        calls.append(request["chat_id"])
+        return SimpleNamespace(message_id=87)
+
+    _deliver(send, now + 1)
+    _stage(now + 2)
+    _deliver(send, now + 3)
+    assert calls == [OWNER]
+    assert _state() == ("completed", "delivered", "sent", "complete")
+
+
+def test_actual_callback_requires_live_sender_in_same_loop(panel):
+    import runtime_workers as workers
+
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")
+    item = _product("auto_inventory")
+    data = _button(_preview(item), "v52:order:")
+
+    async def exercise():
+        central = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=OTHER_BOT))
+        sender = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=BOT))
+        wait = asyncio.Event().wait
+        pages = []
+
+        async def edit(text, **kwargs):
+            pages.append(text)
+
+        async def answer(*args, **kwargs):
+            pass
+
+        update = SimpleNamespace(
+            callback_query=SimpleNamespace(data=data, edit_message_text=edit, answer=answer, message=None),
+            effective_user=SimpleNamespace(id=OWNER), effective_chat=SimpleNamespace(id=OWNER, type="private"))
+        ctx = SimpleNamespace(bot=sender.bot, user_data={}, bot_data={"enforce_v52_readiness": True})
+        workers.start(central, [("paid-fulfillment", wait), ("order-notices", wait)])
+        try:
+            await rep_bot._dispatch_v52_callback(update, ctx, role="end_user")
+            assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
+            workers.start(sender, [("order-notices", wait)])
+            await rep_bot._dispatch_v52_callback(update, ctx, role="end_user")
+            assert "انتخاب روش پرداخت" in pages[-1]
+            assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 1
+            assert _select("SELECT status FROM digital_inventory")[0] == "reserved"
+        finally:
+            await workers.stop(sender)
+            await workers.stop(central)
+
+    asyncio.run(exercise())
