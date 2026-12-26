@@ -281,3 +281,69 @@ def test_marzban_missing_delivery_reader_retains_reconciliation(s51,monkeypatch)
     with database.get_db() as conn:
         op=conn.execute('SELECT state FROM panel_operations WHERE operation_id=?',(out['operation_id'],)).fetchone()
         assert op['state']=='needs_reconciliation'
+
+
+@pytest.mark.parametrize("fault", ["generation", "lease", "binding", "missing_config", "lost_during_timeout", "preflight", "success"])
+def test_direct_purchase_preserves_financial_state_after_dispatch(s51, monkeypatch, fault):
+    import user_portal
+    from test_v52_bugfix_s51 import ROOT_TG_ID, make_update, make_context
+
+    class ChangingAdapter(Adapter):
+        async def list_clients(self):
+            if fault == "preflight":
+                raise TimeoutError
+            return []
+
+        async def create_client(self, spec):
+            result = await super().create_client(spec)
+            if fault == "lost_during_timeout":
+                with database.get_db() as conn:
+                    conn.execute("UPDATE panel_operations SET generation=generation+1")
+                raise TimeoutError
+            return result
+
+        async def get_client_configs(self, email):
+            with database.get_db() as conn:
+                if fault == "generation":
+                    conn.execute("UPDATE panel_operations SET generation=generation+1")
+                elif fault == "lease":
+                    conn.execute("UPDATE panel_operations SET lease_until=1")
+                elif fault == "binding":
+                    conn.execute("UPDATE accounts SET revision=revision+1 WHERE email=?", (email,))
+            return await super().get_client_configs(email)
+
+    adapter = ChangingAdapter("missing_config" if fault == "missing_config" else "success")
+    database.record_user_payment(JOINER_TG_ID, 500, "fixture", ROOT_TG_ID, "Root")
+    database.add_or_update_plan("direct-test", "Direct", 20, 30, 100, 100)
+    with database.get_db() as conn:
+        conn.execute("UPDATE pricing_plans SET panel_scope='all' WHERE plan_code='direct-test'")
+        conn.execute("UPDATE panels SET default_inbound_ids_json='[7]',username_strategy='numeric_id_random'")
+    intent = database.create_user_action_intent(user_id=JOINER_TG_ID, action_type="buy",
+        plan_code="direct-test", plan_name="Direct", gb=20, days=30, amount=100)
+    monkeypatch.setattr(user_portal.xui_manager, "allocate_pool_client",
+                        lambda *args, **kwargs: {"status": "unknown", "state": "unknown", "dispatched": False})
+    monkeypatch.setattr(user_portal.xui_manager, "get_panel_adapter", lambda _: adapter)
+    for _ in range(2):
+        update, _, _ = make_update(data=f"user:do_buy:{intent}", user_id=JOINER_TG_ID)
+        asyncio.run(user_portal.handle_user_callbacks(update, make_context()))
+
+    expected = {"preflight": "refunded", "success": "succeeded"}.get(fault, "needs_reconciliation")
+    assert database.get_user_action_intent(intent, JOINER_TG_ID)["status"] == expected
+    assert adapter.calls == (0 if fault == "preflight" else 1)
+    assert database.get_user_wallet_balance(JOINER_TG_ID) == (500 if fault == "preflight" else 400)
+    assert database.get_user_locked_amount(JOINER_TG_ID) == (100 if expected == "needs_reconciliation" else 0)
+    with database.get_db() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM referral_legacy_debits WHERE intent_id=?", (intent,)
+        ).fetchone()[0] == 1
+        lock = conn.execute("SELECT token FROM operation_locks WHERE lock_key=?",
+                            (f"user-buy:{JOINER_TG_ID}",)).fetchone()
+        if expected == "needs_reconciliation":
+            assert lock[0] == conn.execute(
+                "SELECT operation_lock_token FROM user_action_intents WHERE intent_id=?", (intent,)
+            ).fetchone()[0]
+        else:
+            assert lock is None
+        if fault in {"generation", "lease", "binding", "lost_during_timeout"}:
+            assert conn.execute("SELECT state FROM panel_operations").fetchone()[0] == "dispatching"
+            assert conn.execute("SELECT sub_id_cipher FROM accounts").fetchone()[0] is None

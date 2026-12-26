@@ -403,21 +403,22 @@ async def provision_account(
     from operation_worker import claim_prepared
     claim = claim_prepared(conn, operation_id=ticket['operation_id'], lease_seconds=120)
     if not claim or claim.get('state') != 'claimed':
-        raise ProvisioningError('prepared creation could not be claimed')
+        # Another worker may own the durable dispatch. Do not authorize a refund.
+        return {"state": "unknown", "operation_id": ticket["operation_id"],
+                "account_id": ticket["account_id"], "locks_retained": True}
     ticket['generation'] = claim['generation']
     from panel_effects import account_binding
     ticket['account_binding'] = account_binding(conn, ticket['account_id'], ticket['panel_id'])
     comment = str(kwargs.get("comment") or "")
     spec = build_create_spec(ticket, comment=comment)
+    dispatch_error = None
     try:
         result = await adapter.create_client(spec)
     except Exception as exc:
-        # The request may or may not have reached the panel: keep the lock.
-        outcome = finalize_provisioning(
-            conn, ticket, {"state": "unknown", "evidence": {"exception": type(exc).__name__}})
-        conn.commit()
-        outcome["dispatch_error"] = type(exc).__name__
-        return outcome
+        # The request may have reached the panel. Use the same ownership fence
+        # for timeouts and for results returned by the adapter.
+        dispatch_error = type(exc).__name__
+        result = {"state": "unknown", "evidence": {"exception": dispatch_error}}
     state = getattr(result, 'state', None) or (result.get('state') if isinstance(result, Mapping) else None)
     mapping = None
     if state == 'success':
@@ -438,17 +439,21 @@ async def provision_account(
             result = {'state': 'unknown', 'evidence': {'reason': 'creation_delivery_readback_incomplete'}}
     with _atomic(conn):
         current = conn.execute('SELECT state,generation,lease_until FROM panel_operations WHERE operation_id=?', (ticket['operation_id'],)).fetchone()
-        if current is None or current['generation'] != ticket['generation']:
-            raise ProvisioningError('dispatch ownership changed during readback')
-        if (current['state'] not in {'dispatching','needs_reconciliation'}
-                or (current['lease_until'] is not None and current['lease_until'] <= int(time.time()))
+        if (current is None or current['generation'] != ticket['generation']
+                or current['state'] != 'dispatching'
+                or current['lease_until'] is None or current['lease_until'] <= int(time.time())
                 or account_binding(conn, ticket['account_id'], ticket['panel_id']) != ticket['account_binding']):
-            result = {'state': 'unknown', 'evidence': {'reason': 'creation_binding_or_lease_changed'}}
-            mapping = None
+            # Creation may already exist. Leave the durable operation to its
+            # current owner or lease recovery, and keep the caller's funds held.
+            return {"state": "unknown", "operation_id": ticket["operation_id"],
+                    "account_id": ticket["account_id"], "locks_retained": True}
         if mapping is not None and (getattr(result, 'state', None) or (result.get('state') if isinstance(result, Mapping) else None)) == 'success':
             conn.execute('UPDATE accounts SET sub_id=NULL,sub_id_cipher=?,expiry_time=?,total_gb=?,enable=1 WHERE id=?', mapping)
         outcome = finalize_provisioning(conn, ticket, result)
     conn.commit()
+    if dispatch_error is not None:
+        outcome["dispatch_error"] = dispatch_error
+        return outcome
     outcome["ticket"] = ticket
     return outcome
 
