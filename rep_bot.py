@@ -1979,7 +1979,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
     user_data = getattr(context, "user_data", None)
     registered = v52_router.route_callback(data)
     if isinstance(registered, v52_router.Route) and not authz.allowed(update, context, route=registered):
-        if registered.scope.startswith("same actor/"):
+        if registered.scope.startswith("same actor/") or (getattr(update.effective_chat, "type", None) == "private"
+                and getattr(update.effective_chat, "id", None) == update.effective_user.id
+                and callable(getattr(query, "edit_message_text", None))):
             from ui_v52 import render_error
             await _send_v52_page(query, render_error(authz.DENIED))
         else:
@@ -3056,10 +3058,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 from ui_v52 import render_page
                 _v52_confirmation_identity(ctx)
                 result = account_link_service.claim_or_access(ctx, params["account_id"])
-                if result["status"] not in {"claimed", "owner", "grant_access", "root_access"}:
-                    raise PermissionError("برای اتصال، مالکیت باید توسط پشتیبانی تأیید شود.")
-                page = render_page("اتصال حساب", f"دسترسی حساب {params['account_id']} تأیید شد.",
-                                   persona=persona, parent_callback="v52:home:user")
+                if result["status"] in {"owner", "grant_access", "root_access"}:
+                    notice = f"دسترسی حساب {params['account_id']} تأیید شد."
+                else:
+                    notice = "اتصال انجام نشد. برای تأیید مالکیت با پشتیبانی تماس بگیرید."
+                page = render_page("اتصال حساب", notice, persona=persona,
+                                   parent_callback="v52:home:user")
             elif name == "show_link":
                 import subscription_ui
                 page = subscription_ui.show_link(ctx, int(params["profile_id"]))
@@ -6256,7 +6260,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     referral = role == "end_user" and context.user_data.get("referral_pending")
     if (database.is_user_blocked(user.id, onboarding=True) if referral else database.is_user_blocked(user.id)):
-        await update.message.reply_text("⛔️ دسترسی فعال نیست. برای بررسی وضعیت /start را بفرستید.")
+        await update.message.reply_text("⛔️ دسترسی فعال نیست. برای بررسی وضعیت /start را بفرستید.",
+                                        reply_markup=build_actor_navigation_keyboard(role))
         return
     if role == "super_admin" and chat.type != "private":
         return
@@ -6307,7 +6312,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not authz.allowed(update, context):
-        await update.message.reply_text(authz.DENIED)
+        await update.message.reply_text(authz.DENIED, reply_markup=build_actor_navigation_keyboard(role))
         return
     # A live step-by-step wizard owns the next text message. It is consulted before
     # the draft FSM and the legacy per-module forms because it is the most recently
@@ -6316,7 +6321,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     active_wizard = wizard_state(context.user_data)
     if active_wizard and active_wizard["flow"] in authz.ROOT_FORMS and not authz.allowed(update, context, root=True):
         ui_v52.clear_wizard(context.user_data)
-        await update.message.reply_text(authz.DENIED)
+        await update.message.reply_text(authz.DENIED, reply_markup=build_actor_navigation_keyboard(role))
         return
     if active_wizard and active_wizard["flow"] == "admin_setting_referral_purchase_reward_percent":
         # This legacy form accepts arbitrary text. Validate before the generic
@@ -7004,7 +7009,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⛔️ دسترسی غیرمجاز در این تاپیک.", show_alert=True)
         return
 
-    if database.is_user_blocked(user.id):
+    if not authz.onboarding(update) and database.is_user_blocked(user.id):
         await query.answer("⛔️ دسترسی شما به این بات مسدود شده است.", show_alert=True)
         return
     data = query.data or ""

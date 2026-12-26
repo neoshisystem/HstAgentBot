@@ -365,7 +365,10 @@ def submit_receipt(
     from authorization_policy import current as authorize
 
     with _atomic(conn):
-        authorize(conn, actor_tg_id, bot_id=bot_id)
+        try:
+            authorize(conn, actor_tg_id, bot_id=bot_id)
+        except PermissionError as exc:
+            raise PaymentError("active Telegram user identity is unavailable") from exc
         attempt = conn.execute(
             "SELECT a.attempt_id,a.order_id,a.rail,a.merchant_key,a.assigned_card_id,"
             "a.amount_toman,a.state,a.created_at,o.actor_tg_id,o.bot_id,o.status,"

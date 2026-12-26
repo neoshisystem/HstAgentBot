@@ -27,7 +27,7 @@ def _seed_root_bot(database, now):
             (now,),
         )
         conn.execute(
-            "UPDATE bot_users SET role='super_admin',is_blocked=0 WHERE telegram_id=101"
+            "INSERT INTO bot_users(telegram_id,role,is_blocked) VALUES(777,'super_admin',0)"
         )
 
 
@@ -71,10 +71,10 @@ def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
         outbox_before = database.get_receipt_notification_outbox(legacy_id)
         assert outbox_before and outbox_before["status"] == "pending"
 
-        approved = database.approve_payment_receipt(legacy_id, 101, "W18 reviewer")
+        approved = database.approve_payment_receipt(legacy_id, 777, "W18 reviewer")
         assert approved["status"] == "approved"
         assert database.get_user_wallet_balance(101) == 500
-        replay = database.approve_payment_receipt(legacy_id, 101, "W18 reviewer")
+        replay = database.approve_payment_receipt(legacy_id, 777, "W18 reviewer")
         assert replay["status"] == "approved"
         assert database.get_user_wallet_balance(101) == 500
         outbox_after = database.get_receipt_notification_outbox(legacy_id)
@@ -96,7 +96,7 @@ def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
             conn.execute(
                 "INSERT INTO action_confirmations(nonce,actor_tg_id,bot_id,action,target_type,"
                 "target_id,expected_revision,payload_json,expires_at,consumed_at,operation_id) "
-                "VALUES(?,101,9001,'receipt.approve','receipt',?,1,'{}',?,NULL,NULL)",
+                "VALUES(?,777,9001,'receipt.approve','receipt',?,1,'{}',?,NULL,NULL)",
                 (nonce, str(invoice_id), now + 600),
             )
         balance_before = database.get_user_wallet_balance(101)
@@ -112,7 +112,7 @@ def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
 
         monkeypatch.setattr(payment_service, "approve_order_receipt", inspect_boundary)
         result = database.approve_payment_receipt(
-            invoice_id, 101, "W18 reviewer", nonce=nonce, now=now,
+            invoice_id, 777, "W18 reviewer", nonce=nonce, now=now,
         )
         assert boundary == [False]
         assert result["status"] == "accepted"
@@ -147,7 +147,7 @@ def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
             )
         import pytest
         with pytest.raises(ValueError, match="one-use"):
-            database.approve_payment_receipt(int(another["id"]), 101, "W18 reviewer")
+            database.approve_payment_receipt(int(another["id"]), 777, "W18 reviewer")
 
         assert database.get_user_wallet_balance(101) == balance_before
 
@@ -168,7 +168,7 @@ def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
             conn.execute(
                 "INSERT INTO action_confirmations(nonce,actor_tg_id,bot_id,action,target_type,"
                 "target_id,expected_revision,payload_json,expires_at,consumed_at,operation_id) "
-                "VALUES(?,101,9001,'receipt.approve','receipt',?,1,'{}',?,NULL,NULL)",
+                "VALUES(?,777,9001,'receipt.approve','receipt',?,1,'{}',?,NULL,NULL)",
                 (raced_nonce, str(raced_id), now + 600),
             )
 
@@ -177,7 +177,7 @@ def test_legacy_topup_and_new_invoice_separate(tmp_path, monkeypatch):
         def approve_race():
             try:
                 return database.approve_payment_receipt(
-                    raced_id, 101, "W18 reviewer", nonce=raced_nonce, now=now,
+                    raced_id, 777, "W18 reviewer", nonce=raced_nonce, now=now,
                 )
             except Exception as exc:
                 return exc

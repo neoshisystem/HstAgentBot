@@ -157,3 +157,23 @@ def test_invalid_identity_has_no_legacy_or_current_authority(db):
         update, ctx = request(uid, "user:main")
         assert not authorization_policy.allowed(update, ctx)
         assert not authorization_policy.allowed(update, ctx, root=True)
+
+
+def test_registration_continuation_is_private_and_not_a_general_grant(db):
+    import authorization_policy as policy
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_users SET registration_status='awaiting_referral' WHERE telegram_id=?", (OWNER,))
+    update, ctx = request(OWNER, "user:referral_code")
+    assert policy.allowed(update, ctx)
+    ctx.bot.id = DISABLED_BOT
+    assert not policy.allowed(update, ctx)
+    ctx.bot.id = BOT
+    update.effective_chat.type = "group"
+    assert not policy.allowed(update, ctx)
+    update.effective_chat.type = "private"
+    update.callback_query.data = "user:wallet"
+    assert not policy.allowed(update, ctx)
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?", (OWNER,))
+    update.callback_query.data = "user:referral_code"
+    assert not policy.allowed(update, ctx)

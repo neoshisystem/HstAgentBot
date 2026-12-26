@@ -300,7 +300,8 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
     # Any navigation leaves the private referral input step, including Cancel.
     context.user_data.pop("referral_pending", None)
 
-    if database.is_user_blocked(user.id):
+    from authorization_policy import allowed, onboarding
+    if (not allowed(update, context) if onboarding(update) else database.is_user_blocked(user.id)):
         await query.answer("⛔️ دسترسی شما به ربات مسدود شده است.", show_alert=True)
         return
 

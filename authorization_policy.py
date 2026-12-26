@@ -6,7 +6,6 @@ Never infer a grant from a role label supplied by a callback or draft.
 import sqlite3
 
 import config
-import database
 from telegram_identity import retired
 
 DENIED = "دسترسی به این عملیات مجاز نیست. برای بررسی وضعیت /start را بفرستید."
@@ -27,7 +26,9 @@ RESOURCE_SCOPES = frozenset({
 })
 
 
-def current(conn, uid, *, bot_id=None, root=False, global_profile=False):
+def current(conn, uid, *, bot_id=None, root=False, global_profile=False, recovery_target=None,
+            registration_only=False):
+    import database
     if type(uid) is not int or uid <= 0 or retired(conn, uid):
         raise PermissionError(DENIED)
     if root and uid != config.ADMIN_TELEGRAM_ID:
@@ -36,7 +37,7 @@ def current(conn, uid, *, bot_id=None, root=False, global_profile=False):
         "SELECT is_blocked,registration_status,origin_bot_id FROM bot_users WHERE telegram_id=?",
         (uid,),
     ).fetchone()
-    if row and (row[0] or row[1] != "approved"):
+    if row and (row[0] or (row[1] != "approved" and not registration_only)):
         raise PermissionError(DENIED)
     if bot_id is not None and database._table_present(conn, "bot_registry"):
         if conn.execute("SELECT 1 FROM bot_registry LIMIT 1").fetchone():
@@ -46,6 +47,12 @@ def current(conn, uid, *, bot_id=None, root=False, global_profile=False):
                                (bot_id,)).fetchone()
             if not bot or bot[0] != "active":
                 raise PermissionError(DENIED)
+            if (root and recovery_target and conn.execute(
+                    "SELECT 1 FROM bot_registry WHERE bot_id=? AND is_primary=1 AND status='pending'",
+                    (recovery_target,)).fetchone()):
+                # Review only. The confirmation service still checks the issuing
+                # bot, target, nonce, action and current revision under lock.
+                return
             if global_profile and not root and row and not row[2] and bot[1] is None and not bot[2]:
                 return
             from registration_service import registration_tenant, RegistrationError
@@ -67,7 +74,17 @@ def require_root(conn, actor):
     current(conn, uid, root=True, bot_id=actor.get("bot_id"))
 
 
+def onboarding(update):
+    data = getattr(getattr(update, "callback_query", None), "data", None)
+    chat = getattr(update, "effective_chat", None)
+    user = getattr(update, "effective_user", None)
+    return (data in ("user:reg_status", "user:referral_code")
+            and getattr(chat, "type", None) == "private"
+            and getattr(chat, "id", None) == getattr(user, "id", None))
+
+
 def allowed(update, context, *, route=None, root=False):
+    import database
     user = getattr(update, "effective_user", None)
     chat = getattr(update, "effective_chat", None)
     uid = getattr(user, "id", None)
@@ -82,17 +99,36 @@ def allowed(update, context, *, route=None, root=False):
                  or type(bot_id) is not int or bot_id <= 0):
         return False
     try:
+        if route is None and not root and onboarding(update):
+            if type(bot_id) is not int or bot_id <= 0:
+                return False
+            with database.get_db() as conn:
+                current(conn, uid, bot_id=bot_id, registration_only=True)
+            return True
         if not root and database.is_user_blocked(uid):
             return False
         with database.get_db() as conn:
             if root or database._table_present(conn, "bot_registry"):
                 # Global profile actions are owner-checked by the subscription
-                # service. A signed confirmation is still bound to its issuer.
+                # service. Each confirmation is still bound to its issuer.
                 profile = route is not None and route.handler in {
                     "list_profiles", "show_profile", "preview_enabled", "preview_delete",
                     "begin_rename", "consume_and_dispatch", "cancel_confirmation",
                 }
-                current(conn, uid, bot_id=bot_id, root=root, global_profile=profile)
+                target = (route.params["bot_id"] if route is not None
+                          and route.handler in {"bot_view", "bot_pending_preview"} else None)
+                if (route is not None and route.handler in {"consume_and_dispatch", "cancel_confirmation"}
+                        and uid == config.ADMIN_TELEGRAM_ID and getattr(chat, "type", None) == "private"
+                        and getattr(chat, "id", None) == uid):
+                    pending = conn.execute(
+                        "SELECT target_id FROM action_confirmations WHERE nonce=? AND actor_tg_id=? "
+                        "AND bot_id=? AND action='bot.activate' AND target_type='bot_registry' "
+                        "AND consumed_at IS NULL", (route.params["nonce"], uid, bot_id),
+                    ).fetchone()
+                    if pending:
+                        root, target = True, pending[0]
+                current(conn, uid, bot_id=bot_id, root=root, global_profile=profile,
+                        recovery_target=target)
     except (PermissionError, sqlite3.Error):
         return False
     return True
