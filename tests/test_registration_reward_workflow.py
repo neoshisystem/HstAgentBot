@@ -733,3 +733,17 @@ def test_admin_delete_and_customer_reentry(s51):
     start, _, _ = make_update(text="/start", user_id=uid)
     asyncio.run(rep_bot.start_cmd(start, make_context()))
     assert _status_of(uid) == reg.STATUS_PENDING
+
+
+def test_global_profile_still_requires_secondary_admission(db):
+    import authorization_policy as policy
+    from test_callback_confirmations import OTHER_BOT
+    with database.get_db() as conn:
+        policy.current(conn, OWNER, bot_id=OTHER_BOT, global_profile=True)
+        with pytest.raises(PermissionError):
+            policy.current(conn, OWNER, bot_id=OTHER_BOT)
+        reg.set_mode(conn, mode="approval_required", bot_id=OTHER_BOT)
+        with pytest.raises(PermissionError):
+            policy.current(conn, OWNER, bot_id=OTHER_BOT, global_profile=True)
+        with pytest.raises(PermissionError):
+            policy.current(conn, 987651, bot_id=OTHER_BOT, global_profile=True)

@@ -38,7 +38,8 @@ def current(conn, uid, *, bot_id=None, root=False, global_profile=False, recover
         (uid,),
     ).fetchone()
     from registration_service import admission_denied
-    if admission_denied(conn, uid, bot_id=bot_id, onboarding=registration_only):
+    if admission_denied(conn, uid, bot_id=bot_id, onboarding=registration_only,
+                        global_profile=global_profile and not root):
         raise PermissionError(DENIED)
     if bot_id is not None and database._table_present(conn, "bot_registry"):
         if conn.execute("SELECT 1 FROM bot_registry LIMIT 1").fetchone():

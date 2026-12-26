@@ -319,7 +319,7 @@ def removed_membership(conn, actor):
         return conn.execute("SELECT * FROM removed_memberships WHERE telegram_id=?", (actor,)).fetchone()
 
 
-def admission_denied(conn, actor, *, bot_id=None, onboarding=False):
+def admission_denied(conn, actor, *, bot_id=None, onboarding=False, global_profile=False):
     """Read-only decision for operational entry. Only register may grant admission."""
     row = _current(conn, actor)
     if row and row["is_blocked"]:
@@ -343,10 +343,17 @@ def admission_denied(conn, actor, *, bot_id=None, onboarding=False):
     try:
         if source and _table_exists(conn, "bot_registry") and conn.execute(
                 "SELECT 1 FROM bot_registry LIMIT 1").fetchone():
-            tenant = registration_tenant(conn, source)
-            if rep and rep != tenant:
-                return True
-            rep = tenant
+            # A global profile may use an active secondary without a seller.
+            # Keep its own admission mode and the caller's existing issuer checks.
+            secondary = global_profile and row and not origin and conn.execute(
+                "SELECT 1 FROM bot_registry WHERE bot_id=? AND status='active' "
+                "AND rep_id IS NULL AND is_primary=0", (source,),
+            ).fetchone()
+            if not secondary:
+                tenant = registration_tenant(conn, source)
+                if rep and rep != tenant:
+                    return True
+                rep = tenant
         return resolve_mode(conn, bot_id=source, rep_id=rep, read_only=True) != "open"
     except (RegistrationError, ValueError, TypeError):
         return True
