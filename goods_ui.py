@@ -1224,7 +1224,14 @@ def show_category_management(ctx: Any, *,
                 "WHERE p.category_id=c.id AND p.is_active=1) AS product_count "
                 "FROM digital_categories c ORDER BY c.sort_order, c.id"
             ).fetchall()
-        lines = ["🏷 مدیریت دسته‌بندی‌ها", ""]
+        lines = [
+            "🏷 مدیریت دسته‌بندی‌ها",
+            "",
+            "برای ساخت دسته، ویزارد افزودن محصول را باز کنید. پس از وارد کردن نام محصول، "
+            "در گام «دسته‌بندی» گزینهٔ «دسته‌بندی جدید» را بزنید.",
+            "ثبت دسته در مرحلهٔ تأیید ویزارد محصول انجام می‌شود.",
+            "",
+        ]
         if not cats:
             lines.append("هیچ دسته‌بندی‌ای ثبت نشده است.")
         for c in cats:
@@ -1233,6 +1240,7 @@ def show_category_management(ctx: Any, *,
                 f"#{c['id']} · {c['title']} | {c['product_count']} محصول | {status}"
             )
         return "\n".join(lines), [
+            [button("➕ باز کردن ویزارد افزودن محصول", "v52:shop:new")],
             [button("بازگشت به مدیریت فروشگاه", parent_callback or "v52:shop")],
         ]
     except (TypeError, ValueError, PermissionError) as exc:

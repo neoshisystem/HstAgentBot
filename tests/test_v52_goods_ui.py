@@ -193,3 +193,79 @@ def test_admin_shop_dashboard_uses_active_count_and_inventory_contract(lab, monk
     non_root = navigate(entry, actor=OWNER)
     assert non_root is None or "کمبود موجودی" not in str(non_root)
     assert inventory() == before and not attempts
+
+
+
+def test_category_management_links_existing_product_wizard(lab, monkeypatch):
+    import asyncio
+    import time
+    from unittest.mock import AsyncMock
+
+    import admin_panel
+    import database
+    import rep_bot
+    import v52_router
+    from test_lab_activation import BOT, OWNER, ROOT
+    from test_root_admin_return import _event
+
+    attempts = _guard_network(monkeypatch)
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, "digital"})
+    with database.get_db() as conn:
+        conn.execute("UPDATE user_settings SET active_persona='admin' WHERE user_id=?", (ROOT,))
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'دسته موجود')")
+
+    def snapshot():
+        with database.get_db() as conn:
+            return {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
+                    for table in ("digital_categories", "digital_products")}
+
+    def unwrap(call):
+        if call is None:
+            return "", {}
+        text = str(call.args[0] if call.args else call.kwargs["text"])
+        rows = {b.callback_data: b.text for row in call.kwargs["reply_markup"].inline_keyboard
+                for b in row if b.callback_data}
+        assert all(0 < len(route.encode("utf-8")) <= 64 for route in rows)
+        return text, rows
+
+    def navigate(route, actor=ROOT, chat_type="private"):
+        update, context = _event(route, actor=actor, chat_type=chat_type,
+                                 bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        return unwrap(update.callback_query.edit_message_text.call_args)
+
+    def type_text(text):
+        update, context = _event("message", bot_data={"enforce_v52_readiness": True})
+        update.message = update.effective_message
+        update.message.text = text
+        update.message.reply_text = AsyncMock()
+        assert asyncio.run(rep_bot._route_v52_fsm_text(update, context))
+        return unwrap(update.message.reply_text.call_args)
+
+    before = snapshot()
+    shop = next(b.callback_data for row in admin_panel.build_admin_main_keyboard().inline_keyboard
+                for b in row if b.callback_data == "v52:shop")
+    _, dashboard = navigate(shop)
+    category = next(route for route in dashboard if route == "v52:shop:categories")
+    body, rows = navigate(category)
+    assert "دسته موجود" in body
+    assert "در گام «دسته‌بندی»" in body and "مرحلهٔ تأیید ویزارد محصول" in body
+    assert rows[shop] == "بازگشت به مدیریت فروشگاه"
+    wizard = next(route for route in rows if route == "v52:shop:new")
+    first, first_rows = navigate(wizard)
+    assert "نام محصول" in first and first_rows[shop] == "لغو"
+    _, step_two = type_text("محصول آزمایشی ناتمام")
+    new_category = next(route for route in step_two if route == "v52:shop:wiz:category:__new__")
+    prompt, draft_rows = navigate(new_category)
+    assert "نام دسته‌بندی جدید" in prompt
+    _, delivery = type_text("دسته آزمایشی ناتمام")
+    assert snapshot() == before
+    cancel = next(route for route in delivery if delivery[route] == "لغو")
+    _, restored = navigate(cancel)
+    assert category in restored
+    scope = {"actor_tg_id": ROOT, "bot_id": BOT, "chat_id": ROOT}
+    assert v52_router.DEFAULT_FSM.peek(scope, now=int(time.time())) is None
+    for actor, chat_type in ((OWNER, "private"), (ROOT, "group")):
+        text, denied = navigate(category, actor=actor, chat_type=chat_type)
+        assert "دسته موجود" not in text and wizard not in denied
+    assert snapshot() == before and not attempts
