@@ -7,6 +7,8 @@ allocation while rendering a resend action.
 from __future__ import annotations
 
 import random
+import sqlite3
+from threading import Lock
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 import html
@@ -70,8 +72,8 @@ def _root(ctx: Any) -> bool:
 
 
 def _persona(ctx: Any) -> str:
-    raw = str(_value(ctx, "persona", "user") or "user").lower()
-    if _root(ctx) or raw in {"root", "admin"}:
+    raw = str(_value(ctx, "persona", "") or "").lower()
+    if raw in {"root", "admin"} or (not raw and _root(ctx)):
         return "admin"
     return "rep" if raw in {"rep", "representative"} else "user"
 
@@ -244,6 +246,9 @@ def preview_product(
         if not re.fullmatch(r"v52:(?:q|order):[A-Za-z0-9_-]{16,40}", callback):
             raise ValueError("checkout callback باید nonce معتبر و حداکثر ۶۴ بایت باشد.")
         from checkout_ui import wallet_option, coupon_option, _quote_lines
+        from goods_service import valid_quote_days, validity_label
+
+        validity = validity_label(valid_quote_days(quote.get("spec") or snapshot.get("spec") or {}))
         rows = [[button("ادامه به checkout همان quote", callback)]]
         if wallet := wallet_option(ctx, quote):
             rows.append(wallet)
@@ -252,7 +257,7 @@ def preview_product(
         return render_page(
             "پیش‌نمایش کالا",
             f"محصول: {title}\nنوع تحویل: {delivery}\nموجودی: {stock_text}\n"
-            f"مبلغ قطعی quote: {amount:,} تومان\n" + "\n".join(_quote_lines(amount, quote, [])) + "\n" +
+            f"اعتبار: {validity}\nمبلغ قطعی quote: {amount:,} تومان\n" + "\n".join(_quote_lines(amount, quote, [])) + "\n" +
             "تأیید این صفحه سفارش تازه یا تخصیص موجودی را تکراری ایجاد نمی‌کند.",
             persona=_persona(ctx), page_kind="preview", parent_callback=parent_callback,
             rows=rows,
@@ -379,11 +384,13 @@ def _category_id(conn, title: str) -> int:
     selected = str(title).strip()
     if not selected or len(selected) > 120:
         raise ValueError("نام دسته‌بندی باید بین ۱ تا ۱۲۰ نویسه باشد.")
-    row = conn.execute(
-        "SELECT id FROM digital_categories WHERE title=? ORDER BY id LIMIT 1", (selected,)
-    ).fetchone()
-    if row is not None:
-        return int(row["id"])
+    matches = conn.execute(
+        "SELECT id,is_active FROM digital_categories WHERE title=? ORDER BY id LIMIT 2", (selected,)
+    ).fetchall()
+    if matches:
+        if len(matches) != 1 or not matches[0]["is_active"]:
+            raise ValueError("این نام مبهم یا غیرفعال است. دسته را از فهرست انتخاب کنید.")
+        return int(matches[0]["id"])
     cursor = conn.execute(
         "INSERT INTO digital_categories(title,parent_id,description,sort_order,is_active) "
         "VALUES(?,NULL,'',0,1)",
@@ -420,38 +427,29 @@ def admin_shop_page(ctx: Any, *, parent_callback: str | None = "v52:home:admin")
     """Admin dashboard: stats + paginated catalog link + category management."""
     try:
         _require_root(ctx)
+        from goods_service import low_stock_events
+
         with database.get_db() as conn:
-            from goods_service import reclaim_expired_stock
-            reclaim_expired_stock(conn)
-            product_rows = conn.execute(
-                "SELECT p.*, c.title AS category_title FROM digital_products p "
-                "LEFT JOIN digital_categories c ON c.id=p.category_id "
-                "ORDER BY p.sort_order, p.id"
-            ).fetchall()
+            active_count = conn.execute(
+                "SELECT COUNT(*) FROM digital_products WHERE is_active=1"
+            ).fetchone()[0]
             cat_count = conn.execute(
                 "SELECT COUNT(*) FROM digital_categories WHERE is_active=1"
             ).fetchone()[0]
-            low_stock = conn.execute(
-                "SELECT di.product_id, COUNT(*) AS cnt, dp.title "
-                "FROM digital_inventory di "
-                "JOIN digital_products dp ON dp.id=di.product_id "
-                "WHERE di.status='available' AND dp.is_active=1 "
-                "GROUP BY di.product_id HAVING cnt <= 3 ORDER BY cnt "
-                "LIMIT 3"
-            ).fetchall()
-        total = len(product_rows)
+            low_stock = sorted(
+                low_stock_events(conn=conn),
+                key=lambda event: (event["available_count"], event["product_id"]),
+            )[:3]
         lines = [
-            "🛍 **داشبورد مدیریت فروشگاه**",
-            "",
-            f"📊 **آمار**",
-            f"• تعداد محصولات فعال: {total}",
+            "📊 آمار",
+            f"• تعداد محصولات فعال: {active_count}",
             f"• تعداد دسته‌بندی‌ها: {cat_count}",
         ]
         if low_stock:
             lines.append("")
-            lines.append("⚠️ **هشدار کمبود موجودی:**")
+            lines.append("⚠️ هشدار کمبود موجودی:")
             for row in low_stock:
-                lines.append(f"• #{row['product_id']} {row['title']} — {row['cnt']} عدد باقی‌مانده")
+                lines.append(f"• #{row['product_id']} {row['title']} — {row['available_count']} عدد باقی‌مانده")
         buttons = [
             [button("➕ افزودن محصول / کالای جدید", "v52:shop:new")],
             [button("📋 مدیریت کالاها و انبار", "v52:shop:catalog:1")],
@@ -476,7 +474,10 @@ def admin_product_detail(ctx: Any, product_id: int, *, parent_callback: str | No
             ).fetchone()
             if row is None:
                 raise ValueError("محصول موردنظر یافت نشد.")
+            from goods_service import product_validity, validity_label
+
             stock = _available_stock(conn, pid)
+            validity = validity_label(product_validity(conn, pid))
         delivery = str(row["delivery_type"])
         lines = [
             f"شناسه: {pid}",
@@ -487,14 +488,16 @@ def admin_product_detail(ctx: Any, product_id: int, *, parent_callback: str | No
             f"قیمت نماینده: {int(row['rep_price']):,} تومان",
             f"قیمت کاربر: {int(row['user_price']):,} تومان",
             f"موجودی قابل فروش: {stock}",
+            f"اعتبار: {validity}",
             f"وضعیت: {'فعال' if row['is_active'] else 'غیرفعال'}",
         ]
         buttons = [
             [button("📦 مدیریت موجودی و افزودن کد/آیتم به انبار محصول", f"v52:shop:stock:{pid}")],
-            [button("✏️ ویرایش قیمت و وضعیت (فعال/غیرفعال)", f"v52:shop:edit:{pid}")],
+            [button("✏️ ویرایش قیمت، اعتبار و وضعیت", f"v52:shop:edit:{pid}")],
             [button("🛍 گزارش فروش این کالا", f"v52:shop:sales:{pid}:1")],
             [button("🗑 حذف محصول", f"v52:shop:delete:{pid}")],
-            [button("بازگشت به مدیریت فروشگاه", parent_callback or "v52:shop")],
+            [button("بازگشت به فهرست کالاها" if (parent_callback or "").startswith("v52:shop:catalog:")
+                    else "بازگشت به مدیریت فروشگاه", parent_callback or "v52:shop")],
         ]
         return "\n".join(lines), buttons
     except (TypeError, ValueError, PermissionError) as exc:
@@ -530,10 +533,17 @@ def _render_wizard_step(ctx: Any, step: str, answers: Mapping[str, Any],
         parent_callback=parent_callback, now=_now())
     summary = _wizard_summary(answers)
     cancel = [[button("لغو", parent_callback or "v52:shop")]]
+    if step not in {"title", "preview"}:
+        # Bind back to the displayed step so an old button cannot skip a step.
+        cancel.insert(0, [button("بازگشت به گام قبل", f"v52:shop:wiz:delivery:back_{step}")])
+    is_file = answers.get("delivery_type") == "file_document" or step == "file"
+    def progress(number):
+        total = 7 if is_file else 6
+        return f"گام {number} از {total}".translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
     prompts = {
         "title": "گام ۱ از ۶ — نام محصول را در پیام بعدی ارسال کنید.",
-        "price": "گام ۵ از ۶ — قیمت پایه به تومان را ارسال کنید (فقط عدد).",
-        "description": "گام ۶ از ۶ — راهنمای استفاده/توضیحات را ارسال کنید یا رد کنید.",
+        "price": progress(5 if is_file else 4) + " — قیمت پایه به تومان را ارسال کنید (فقط عدد).",
+        "description": progress(6 if is_file else 5) + " — راهنمای استفاده/توضیحات را ارسال کنید یا رد کنید.",
     }
     if step == "title":
         return prompts["title"] + summary, cancel
@@ -548,7 +558,9 @@ def _render_wizard_step(ctx: Any, step: str, answers: Mapping[str, Any],
         cat_rows = []
         for title, val in choices:
             cat_rows.append([button(title, f"v52:shop:wiz:category:{val}")])
-        return "گام ۲ از ۶ — دسته‌بندی را انتخاب کنید یا یک دستهٔ جدید بسازید." + summary, cat_rows
+        return "گام ۲ از ۶ — دسته‌بندی را انتخاب کنید یا یک دستهٔ جدید بسازید." + summary, cat_rows + cancel
+    if step == "validity":
+        return "اعتبار محصول: «دائمی» یا تعداد روز (نمونه: ۳۰) را بنویسید." + summary, cancel
     if step in prompts:
         rows = cancel
         if step == "description":
@@ -559,21 +571,23 @@ def _render_wizard_step(ctx: Any, step: str, answers: Mapping[str, Any],
             [button("تحویل خودکار از موجودی انبار / کد دیجیتال", "v52:shop:wiz:delivery:auto_inventory")],
             [button("تحویل دستی توسط ادمین", "v52:shop:wiz:delivery:manual_fulfill")],
             [button("فایل / سند دیجیتال", "v52:shop:wiz:delivery:file_document")],
-            [button("لغو", parent_callback or "v52:shop")],
+            *cancel,
         ]
     if step == "file":
-        return "فایل محصول را به‌صورت Document در همین گفت‌وگوی خصوصی ارسال کنید." + summary, cancel
+        return progress(4) + " — فایل محصول را به‌صورت سند (Document) در همین گفت‌وگوی خصوصی ارسال کنید." + summary, cancel
     if step == "audience":
-        return "گام ۴ از ۶ — گروه مخاطب مجاز را انتخاب کنید." + summary, [
+        return progress(7 if is_file else 6) + " — گروه مخاطب مجاز را انتخاب کنید." + summary, [
             [button("همه", "v52:shop:wiz:audience:all")],
             [button("فقط نمایندگان", "v52:shop:wiz:audience:rep")],
             [button("فقط کاربران", "v52:shop:wiz:audience:user")],
-            [button("لغو", parent_callback or "v52:shop")],
+            *cancel,
         ]
     return _render_product_preview(answers, parent_callback)
 
 
 def _render_product_preview(answers: Mapping[str, Any], parent_callback: str | None):
+    from goods_service import validity_label
+
     body = "\n".join([
         "پیش‌نمایش محصول جدید",
         "",
@@ -583,11 +597,13 @@ def _render_product_preview(answers: Mapping[str, Any], parent_callback: str | N
         f"گروه مخاطب: {_AUDIENCE_LABELS.get(str(answers.get('audience')), answers.get('audience', ''))}",
         f"قیمت پایه: {int(answers.get('base_price') or 0):,} تومان",
         f"راهنمای استفاده: {'ثبت شده' if answers.get('description') else 'ندارد'}",
+        f"اعتبار: {validity_label(answers.get('validity_days', 0))}",
         "\nبا تأیید نهایی محصول و دستهٔ جدید (در صورت نیاز) ثبت می‌شوند.",
     ])
     return body, [
         [button("✅ تأیید و ثبت محصول", "v52:shop:wiz:confirm")],
         [button("✏️ ویرایش پاسخ‌ها", "v52:shop:wiz:edit")],
+        [button("اعتبار دائمی یا مدت‌دار", "v52:shop:wiz:delivery:validity")],
         [button("لغو", parent_callback or "v52:shop")],
     ]
 
@@ -603,27 +619,52 @@ def _persist_wizard_product(ctx: Any, answers: Mapping[str, Any], parent_callbac
     if not title or not category_title or delivery not in {"auto_inventory", "manual_fulfill", "file_document"}:
         raise ValueError("اطلاعات ویزارد ناقص است؛ لطفاً از ابتدا شروع کنید.")
     rep_price, user_price = _audience_prices(audience, base)
-    with database.get_db() as conn:
-        category_id = _category_id(conn, category_title)
-        conn.commit()
     file_fields = {}
     if delivery == "file_document":
         from crypto_store import decrypt_secret
         import json
-        file_fields = json.loads(decrypt_secret(answers["file_reference"],"hstagent/columns/v1"))
-        if file_fields["file_bot_id"] != _bot_id(ctx):
+        reference = answers.get("file_reference")
+        if not reference:
+            raise ValueError("سند محصول ثبت نشده است.")
+        file = json.loads(decrypt_secret(reference, "hstagent/columns/v1"))
+        if not isinstance(file, dict) or file.get("file_bot_id") != _bot_id(ctx):
             raise ValueError("فایل از بات دیگری ثبت شده است.")
-    saved = goods_service.save_product({
-        "product_code": "PRD-" + str(random.randint(1000, 9999)),
-        "category_id": category_id,
-        "title": title,
-        "description": description,
-        "delivery_type": delivery,
-        "rep_price": rep_price,
-        "user_price": user_price,
-        "is_active": True,
-        **file_fields,
-    })
+        file_fields = {key: file.get(key) for key in ("file_telegram_id", "file_bot_id")}
+
+    from operation_service import _atomic
+    with database.get_db() as conn, _atomic(conn):
+        selected_id = answers.get("category_id")
+        if selected_id is None:
+            category_id = _category_id(conn, category_title)
+        else:
+            category_id = _positive(selected_id, "category_id")
+        category = conn.execute("SELECT title,is_active FROM digital_categories WHERE id=?",
+                                (category_id,)).fetchone()
+        if category is None or not category["is_active"] or category["title"] != category_title:
+            raise ValueError("دسته‌بندی تغییر کرده است. ویزارد را دوباره باز کنید.")
+
+        # A single writer owns the lookup and insert. Start at a random slot
+        # and examine each possible four-digit code at most once.
+        used = {row[0] for row in conn.execute(
+            "SELECT product_code FROM digital_products WHERE product_code GLOB 'PRD-[1-9][0-9][0-9][0-9]'")}
+        start = random.randint(1000, 9999) - 1000
+        code = next((code for offset in range(9000)
+                     if (code := f"PRD-{1000 + (start + offset) % 9000}") not in used), None)
+        if code is None:
+            raise ValueError("کد چهاررقمی آزاد برای محصول باقی نمانده است.")
+        saved = goods_service.save_product({
+            "product_code": code,
+            "category_id": category_id,
+            "title": title,
+            "description": description,
+            "delivery_type": delivery,
+            "rep_price": rep_price,
+            "user_price": user_price,
+            "is_active": True,
+            **file_fields,
+        }, conn=conn)
+        goods_service.set_product_usage_guide(int(saved["id"]), description, conn=conn)
+        goods_service.set_product_validity(conn, int(saved["id"]), answers.get("validity_days", 0))
     pid = int(saved["id"])
     lines = ["✅ محصول ثبت شد.", f"شناسه: {pid}", f"نام: {title}",
              f"دسته‌بندی: {category_title}",
@@ -636,20 +677,28 @@ def _persist_wizard_product(ctx: Any, answers: Mapping[str, Any], parent_callbac
     ]
 
 
+_product_confirmation_lock = Lock()
+
+
 def confirm_product_wizard(ctx: Any, *, parent_callback: str | None = "v52:shop"):
     """Explicitly confirm the staged product and persist its category/product."""
     try:
         _require_root(ctx)
         import v52_router
-        entry = v52_router.DEFAULT_FSM.peek(ctx, now=_now())
-        if entry is None or entry.state != "goods_product_draft":
-            raise ValueError("ویزارد افزودن محصول فعال نیست؛ از ابتدا شروع کنید.")
-        payload = dict(entry.payload or {})
-        if payload.get("step") != "preview":
-            raise ValueError("ابتدا همهٔ گام‌ها را تکمیل کنید.")
-        result = _persist_wizard_product(ctx, payload, parent_callback)
-        v52_router.DEFAULT_FSM.clear(ctx)
-        return result
+        with _product_confirmation_lock:
+            entry = v52_router.DEFAULT_FSM.peek(ctx, now=_now())
+            if entry is None or entry.state != "goods_product_draft":
+                raise ValueError("ویزارد افزودن محصول فعال نیست؛ از ابتدا شروع کنید.")
+            payload = dict(entry.payload or {})
+            if payload.get("step") != "preview":
+                raise ValueError("ابتدا همهٔ گام‌ها را تکمیل کنید.")
+            try:
+                result = _persist_wizard_product(ctx, payload, parent_callback)
+            except sqlite3.Error:
+                body, rows = _render_product_preview(payload, parent_callback)
+                return "ثبت انجام نشد. برای تلاش دوباره تأیید کنید یا ویزارد را لغو کنید.\n\n" + body, rows
+            v52_router.DEFAULT_FSM.clear(ctx)
+            return result
     except (TypeError, ValueError, PermissionError) as exc:
         return str(exc), [[button("بازگشت به مدیریت فروشگاه", parent_callback or "v52:shop")]]
 
@@ -671,6 +720,15 @@ def build_product_wizard_step(ctx: Any, payload: Mapping[str, Any], *, value: An
         source = dict(payload or {})
         answers = {key: val for key, val in source.items() if key != "step"}
         current = str(source.get("step") or "title")
+        if current == "validity":
+            from goods_service import parse_product_validity
+
+            try:
+                answers["validity_days"] = parse_product_validity(value)
+            except ValueError as exc:
+                text, rows = _render_wizard_step(ctx, "validity", answers, parent_callback)
+                return f"{exc}\n\n{text}", rows
+            return _render_wizard_step(ctx, "preview", answers, parent_callback)
         # ``preview`` is the staged confirmation card, not one of the answered steps:
         # the edit control re-enters the wizard from it, so it must be accepted here.
         if current not in _WIZARD_STEPS and current != "preview":
@@ -697,6 +755,7 @@ def build_product_wizard_step(ctx: Any, payload: Mapping[str, Any], *, value: An
                         if row is None:
                             raise ValueError("دسته‌بندی انتخاب‌شده یافت نشد یا غیرفعال است.")
                         answers["category_title"] = str(row["title"])
+                        answers["category_id"] = int(row["id"])
                     answers.pop("_wz_cat_pending_new", None)
                 elif raw == "__new__":
                     # User clicked "➕ جدید" — keep step, show text prompt
@@ -707,6 +766,7 @@ def build_product_wizard_step(ctx: Any, payload: Mapping[str, Any], *, value: An
                     if not raw or len(raw) > 120:
                         raise ValueError("نام دسته‌بندی باید بین ۱ تا ۱۲۰ نویسه باشد.")
                     answers["category_title"] = raw
+                    answers.pop("category_id", None)
                     answers.pop("_wz_cat_pending_new", None)
             elif current == "delivery":
                 if str(value) not in {"auto_inventory", "manual_fulfill", "file_document"}:
@@ -717,9 +777,18 @@ def build_product_wizard_step(ctx: Any, payload: Mapping[str, Any], *, value: An
                     raise ValueError("Document معتبر را در همین بات ارسال کنید.")
                 answers.update(value)
             elif current == "price":
-                answers["base_price"] = _money(str(value).replace(",", "").strip(), "base_price")
+                try:
+                    answers["base_price"] = _money(str(value).replace(",", "").strip(), "base_price")
+                except ValueError:
+                    prompt, rows = _render_wizard_step(ctx, current, answers, parent_callback)
+                    return "قیمت باید عدد صحیح نامنفی به تومان باشد. نمونه: ۵۰۰۰۰\n" + prompt, rows
             elif current == "description":
-                answers["description"] = str(value).strip()[:1000]
+                from goods_service import MAX_USAGE_GUIDE_BYTES
+                guide = str(value).strip()
+                if len(guide.encode("utf-8")) > MAX_USAGE_GUIDE_BYTES:
+                    prompt, rows = _render_wizard_step(ctx, current, answers, parent_callback)
+                    return f"راهنما باید حداکثر {MAX_USAGE_GUIDE_BYTES} بایت باشد.\n" + prompt, rows
+                answers["description"] = guide
             elif current == "audience":
                 if str(value) not in _AUDIENCE_LABELS:
                     raise ValueError("گروه مخاطب نامعتبر است.")
@@ -747,6 +816,28 @@ def handle_product_wizard_choice(ctx: Any, field: str, value: str, *,
             raise ValueError("ویزارد افزودن محصول فعال نیست؛ از ابتدا شروع کنید.")
         payload = dict(entry.payload or {})
         current = str(payload.get("step"))
+        if field == "delivery" and value == "validity" and current == "preview":
+            payload.pop("step", None)
+            return _render_wizard_step(ctx, "validity", payload, parent_callback)
+        if field == "delivery" and value == "back_validity" and current == "validity":
+            payload.pop("step", None)
+            return _render_wizard_step(ctx, "preview", payload, parent_callback)
+        if field == "delivery" and value.startswith("back_"):
+            if value != "back_" + current or current not in _WIZARD_STEPS[1:]:
+                raise ValueError("این دکمه مربوط به گام فعلی نیست.")
+            payload.pop("step", None)
+            if current == "category" and payload.pop("_wz_cat_pending_new", False):
+                return _render_wizard_step(ctx, current, payload, parent_callback)
+            previous = _WIZARD_STEPS[_WIZARD_STEPS.index(current) - 1]
+            if previous == "file" and payload.get("delivery_type") != "file_document":
+                previous = "delivery"
+            fields = ("title", "category_title", "delivery_type", "file_reference",
+                      "base_price", "description", "audience")
+            for key in fields[_WIZARD_STEPS.index(previous):]:
+                payload.pop(key, None)
+            if "category_title" not in payload:
+                payload.pop("category_id", None)
+            return _render_wizard_step(ctx, previous, payload, parent_callback)
         if field == "confirm":
             return confirm_product_wizard(ctx, parent_callback=parent_callback)
         if field == "edit" and current == "preview":
@@ -796,6 +887,7 @@ def begin_stock_import(ctx: Any, product_id: int, *, parent_callback: str | None
                     f"v52:shop:stock:block:{pid}")],
             [button("🧩 ویزارد ساخت آیتم ساختاریافته",
                     f"v52:shop:stock:wiz:{pid}")],
+            [button("مدیریت اقلام قابل فروش", f"v52:shop:sl:{pid}:1")],
             [button("بازگشت به محصول", f"v52:shop:product:{pid}")],
         ]
     except (TypeError, ValueError, PermissionError) as exc:
@@ -828,6 +920,94 @@ _STOCK_MODE_PROMPTS = {
         "مقادیر رمزنگاری می‌شوند و در لاگ نمایش داده نمی‌شوند."
     ),
 }
+
+
+def managed_stock_page(ctx, product_id, page=1):
+    from goods_service import managed_stock
+    import v52_router
+
+    back = f"v52:shop:stock:{product_id}"
+    try:
+        ids, page, pages = managed_stock(ctx, product_id, page=page)
+        v52_router.DEFAULT_FSM.clear(ctx)
+    except (PermissionError, ValueError):
+        return "موجودی در این مسیر در دسترس نیست.", [[button("بازگشت", back)]]
+    rows = []
+    for item in ids:
+        rows.append([button(f"ویرایش قلم {item}", f"v52:shop:si:e:{product_id}:{item}:{page}"),
+                     button("خروج از موجودی", f"v52:shop:si:r:{product_id}:{item}:{page}")])
+    nav = [button(label, f"v52:shop:sl:{product_id}:{target}")
+           for label, target in (("قبلی", page-1), ("بعدی", page+1)) if 1 <= target <= pages]
+    if nav:
+        rows.append(nav)
+    rows.append([button("بازگشت به ورود موجودی", back)])
+    text = f"اقلام قابل فروش · صفحه {page} از {pages}\nمقادیر اقلام پنهان هستند."
+    return (text if ids else text + "\nقلم قابل فروش وجود ندارد."), rows
+
+
+def _stock_confirm_card(ctx, payload, back):
+    from secrets import token_hex
+    import v52_router
+
+    nonce = token_hex(16)
+    v52_router.DEFAULT_FSM.set(ctx, "inventory_digital_confirm", payload={**payload, "nonce": nonce},
+                               parent_callback=back, now=_now())
+    choice = "جایگزین" if payload.get("replacement") is not None else "از فروش خارج"
+    return f"قلم {payload['item']} {choice} می‌شود. تأیید می‌کنید؟", [
+        [button("تأیید", f"v52:shop:sc:{nonce}")], [button("لغو و بازگشت", back)],
+    ]
+
+
+def begin_stock_change(ctx, product_id, item, page, operation):
+    from goods_service import managed_stock
+    import v52_router
+
+    back = f"v52:shop:sl:{product_id}:{page}"
+    try:
+        managed_stock(ctx, product_id, inventory_id=item)
+    except (PermissionError, ValueError):
+        return "قلم برای این عملیات در دسترس نیست.", [[button("بازگشت", back)]]
+    payload = {"product_id": product_id, "item": item, "page": page}
+    if operation == "r":
+        return _stock_confirm_card(ctx, payload, back)
+    v52_router.DEFAULT_FSM.set(ctx, "inventory_digital_replace", payload=payload,
+                               parent_callback=back, now=_now())
+    return "مقدار جایگزین را در همین گفت‌وگوی خصوصی بفرستید. مقدار فعلی نمایش داده نمی‌شود.", [
+        [button("لغو و بازگشت", back)],
+    ]
+
+
+def stage_stock_replacement(ctx, payload, text, back):
+    from crypto_store import encrypt_secret
+    from goods_service import managed_stock
+
+    try:
+        managed_stock(ctx, payload["product_id"], inventory_id=payload["item"])
+        if not text.strip() or len(text.encode("utf-8")) > 8192:
+            return "مقدار خالی یا بیش از حد طولانی است. از فهرست دوباره تلاش کنید.", [[button("بازگشت", back)]]
+        cipher = encrypt_secret(text, "hstagent/columns/v1")
+    except (PermissionError, ValueError):
+        return "آماده‌سازی جایگزین ممکن نبود.", [[button("بازگشت", back)]]
+    return _stock_confirm_card(ctx, {**payload, "replacement": cipher}, back)
+
+
+def confirm_stock_change(ctx, nonce):
+    from goods_service import archive_managed_stock
+    import v52_router
+
+    entry = v52_router.DEFAULT_FSM.peek(ctx, now=_now())
+    if entry is None or entry.state != "inventory_digital_confirm" or entry.payload.get("nonce") != nonce:
+        return "این تأیید معتبر نیست.", [[button("بازگشت به مدیریت فروشگاه", "v52:shop")]]
+    payload = entry.payload
+    back = entry.parent_callback
+    v52_router.DEFAULT_FSM.clear(ctx)
+    try:
+        result = archive_managed_stock(ctx, payload["product_id"], payload["item"],
+                                       replacement=payload.get("replacement"))
+        text = "قلم از فروش خارج شد." if result is None else f"قلم با شناسهٔ جدید {result} جایگزین شد."
+    except (PermissionError, ValueError, sqlite3.Error):
+        text = "عملیات انجام نشد. دسترسی، وضعیت قلم یا تکراری نبودن جایگزین را بررسی کنید."
+    return text, [[button("بازگشت به فهرست", back)]]
 
 
 def begin_stock_import_mode(ctx: Any, product_id: int, mode: str, *,
@@ -893,7 +1073,7 @@ def begin_product_edit(ctx: Any, product_id: int, *, parent_callback: str | None
             "📘 راهنمای استفاده: " + (f"{len(guide)} کاراکتر ثبت شده" if guide else "ثبت نشده")
         )
         rows = [
-            [button("💵 تغییر قیمت پایه", f"v52:shop:price:{pid}")],
+            [button("💵 تغییر قیمت پایه یا اعتبار", f"v52:shop:price:{pid}")],
             [button("📘 راهنمای استفاده / توضیحات محصول", f"v52:shop:guide:{pid}")],
             [button("🔁 فعال/غیرفعال کردن", f"v52:shop:toggle:{pid}")],
             [button("بازگشت به محصول", f"v52:shop:product:{pid}")],
@@ -1012,7 +1192,8 @@ def begin_product_price(ctx: Any, product_id: int, *, parent_callback: str | Non
             parent_callback=parent_callback, now=_now())
         text = (
             f"محصول #{pid} · {row['title']}\n"
-            "قیمت پایهٔ جدید را به تومان در پیام بعدی ارسال کنید (فقط عدد)."
+            "قیمت پایهٔ جدید را به تومان (فقط عدد) ارسال کنید.\n"
+            "برای تغییر فقط اعتبار بنویسید «دائمی» یا «مدت ۳۰» (تعداد روز)."
         )
         return text, [[button("بازگشت به محصول", f"v52:shop:product:{pid}")]]
     except (TypeError, ValueError, PermissionError) as exc:
@@ -1025,7 +1206,19 @@ def apply_product_price(ctx: Any, payload: Mapping[str, Any], value: Any, *,
     try:
         _require_root(ctx)
         pid = _positive((payload or {}).get("product_id"), "product_id")
-        base = _money(str(value).replace(",", "").strip(), "base_price")
+        from goods_service import parse_product_validity, set_product_validity
+        from operation_service import _atomic
+
+        text = str(value).strip()
+        duration = (parse_product_validity(text.removeprefix("مدت ").strip())
+                    if text in {"دائم", "دائمی"} or text.startswith("مدت ") else None)
+        if duration is not None:
+            with database.get_db() as conn, _atomic(conn):
+                if conn.execute("SELECT 1 FROM digital_products WHERE id=?", (pid,)).fetchone() is None:
+                    raise ValueError("محصول موردنظر یافت نشد.")
+                set_product_validity(conn, pid, duration)
+            return admin_product_detail(ctx, pid, parent_callback=parent_callback)
+        base = _money(text.replace(",", ""), "base_price")
         with database.get_db() as conn:
             row = conn.execute(
                 "SELECT rep_price,user_price FROM digital_products WHERE id=?", (pid,)).fetchone()
@@ -1056,11 +1249,11 @@ def preview_product_delete(ctx: Any, product_id: int, *, parent_callback: str | 
         if row is None:
             raise ValueError("محصول موردنظر یافت نشد.")
         text = (
-            f"حذف محصول #{pid} · {row['title']}\n"
-            "این عملیات بازگشت‌پذیر نیست. برای تأیید نهایی دکمهٔ زیر را بزنید."
+            f"غیرفعال‌سازی محصول #{pid} · {row['title']}\n"
+            "محصول از فروش خارج می‌شود و سابقهٔ آن باقی می‌ماند."
         )
         rows = [
-            [button("✅ تأیید حذف نهایی", f"v52:shop:delete:{pid}:confirm")],
+            [button("✅ تأیید غیرفعال‌سازی", f"v52:shop:delete:{pid}:confirm")],
             [button("لغو و بازگشت", f"v52:shop:product:{pid}")],
         ]
         return text, rows
@@ -1142,11 +1335,11 @@ def show_admin_product_catalog_page(ctx: Any, page: int, *,
         nav = []
         if page > 1:
             nav.append(button("◀️ صفحهٔ قبل", f"v52:shop:catalog:{page - 1}"))
-        nav.append(button(f"📄 {page}/{total_pages}", "v52:shop"))
         if page < total_pages:
             nav.append(button("صفحهٔ بعد ▶️", f"v52:shop:catalog:{page + 1}"))
         if nav:
             buttons.append(nav)
+        buttons.append([button("بازگشت به مدیریت فروشگاه", parent_callback or "v52:shop")])
         return "\n".join(lines), buttons
     except (TypeError, ValueError, PermissionError) as exc:
         return str(exc), [[button("بازگشت", parent_callback or "v52:shop")]]
@@ -1207,7 +1400,14 @@ def show_category_management(ctx: Any, *,
                 "WHERE p.category_id=c.id AND p.is_active=1) AS product_count "
                 "FROM digital_categories c ORDER BY c.sort_order, c.id"
             ).fetchall()
-        lines = ["🏷 مدیریت دسته‌بندی‌ها", ""]
+        lines = [
+            "🏷 مدیریت دسته‌بندی‌ها",
+            "",
+            "برای ساخت دسته، ویزارد افزودن محصول را باز کنید. پس از وارد کردن نام محصول، "
+            "در گام «دسته‌بندی» گزینهٔ «دسته‌بندی جدید» را بزنید.",
+            "ثبت دسته در مرحلهٔ تأیید ویزارد محصول انجام می‌شود.",
+            "",
+        ]
         if not cats:
             lines.append("هیچ دسته‌بندی‌ای ثبت نشده است.")
         for c in cats:
@@ -1216,6 +1416,7 @@ def show_category_management(ctx: Any, *,
                 f"#{c['id']} · {c['title']} | {c['product_count']} محصول | {status}"
             )
         return "\n".join(lines), [
+            [button("➕ باز کردن ویزارد افزودن محصول", "v52:shop:new")],
             [button("بازگشت به مدیریت فروشگاه", parent_callback or "v52:shop")],
         ]
     except (TypeError, ValueError, PermissionError) as exc:

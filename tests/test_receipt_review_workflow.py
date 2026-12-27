@@ -108,10 +108,18 @@ def test_amount_exception_has_a_bounded_bank_evidence_resolution(panel, verified
     receipt_id, order, _ = _receipt(amount=150)
     _, result = _confirm(receipt_id)
     assert result["status"] == "exception"
-    receipt, result = _confirm(receipt_id, verified_amount=verified, bank_evidence="BANK-FIXTURE-REFERENCE")
+    if verified != 200:
+        before = _snapshot()
+        with pytest.raises(ValueError):
+            _confirm(receipt_id, verified_amount=verified, bank_evidence="BANK-FIXTURE-REFERENCE",
+                     destination_suffix="1111")
+        assert before == _snapshot()
+        return
+    receipt, result = _confirm(receipt_id, verified_amount=verified, bank_evidence="BANK-FIXTURE-REFERENCE",
+                               destination_suffix="1111")
     assert receipt["status"] == "approved"
     assert _select("SELECT balance_toman FROM user_wallets WHERE user_id=?", (OWNER,))[0] == verified
-    expected = "accepted" if verified == 200 else "closed_refunded"
+    expected = "accepted"
     assert _select("SELECT status FROM payment_orders WHERE order_id=?", (order["order_id"],))[0] == expected
     assert _select("SELECT state FROM scheduled_jobs WHERE kind='payment_amount_exception'")[0] == "complete"
 
@@ -119,12 +127,15 @@ def test_amount_exception_has_a_bounded_bank_evidence_resolution(panel, verified
 def test_bank_reference_is_unique_independently_of_the_receipt_image(panel):
     first, _, _ = _receipt(amount=150)
     _confirm(first)
-    _confirm(first, verified_amount=200, bank_evidence="BANK-SAME-REFERENCE")
+    _confirm(first, verified_amount=200, destination_suffix="1111", bank_evidence="BANK-SAME-REFERENCE")
     second, _, _ = _receipt(actor=102, photo="fixture-receipt")
-    with pytest.raises(Exception):
-        _confirm(second, verified_amount=200, bank_evidence="BANK-SAME-REFERENCE")
+    nonce = _nonce(second, verified_amount=200, destination_suffix="1111", bank_evidence="bank-same-reference")
+    before = _snapshot()
+    with pytest.raises(payment_service.ReviewConflict, match="duplicate"):
+        receipt_review.confirm(nonce, ROOT, BOT)
+    assert before == _snapshot()
     assert _select("SELECT status FROM payment_receipts WHERE id=?", (second,))[0] == "pending"
-    _confirm(second, verified_amount=200, bank_evidence="BANK-INDEPENDENT-REFERENCE")
+    _confirm(second, verified_amount=200, destination_suffix="1111", bank_evidence="BANK-INDEPENDENT-REFERENCE")
     assert _select("SELECT status FROM payment_receipts WHERE id=?", (second,))[0] == "approved"
 
 
@@ -178,8 +189,16 @@ def test_amount_resolution_form_works_from_the_admin_text_entry(panel, monkeypat
     assert ctx.user_data["admin_state"]["ts"] > 0
     message.text = "200 BANK-TEXT-REFERENCE"
     assert asyncio.run(admin_panel.process_admin_text_input(update, ctx))
-    nonce = message.replies[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data.split(":")[1]
-    receipt_review.confirm(nonce, ROOT, BOT)
+    assert _select("SELECT COUNT(*) FROM receipt_bank_evidence")[0] == 0
+    assert _select("SELECT status FROM payment_receipts")[0] == "pending"
+    message.text = "200 1111 BANK-TEXT-REFERENCE"
+    assert asyncio.run(admin_panel.process_admin_text_input(update, ctx))
+    query.data = message.replies[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data
+    assert query.data.startswith("rreview:") and "BANK-TEXT-REFERENCE" not in str(message.replies)
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+    assert "BANK-TEXT-REFERENCE" not in str(_snapshot())
     assert _select("SELECT status FROM payment_receipts")[0] == "approved"
 
 
@@ -214,7 +233,7 @@ def test_reject_amount_exception_finishes_review_and_order(panel, monkeypatch, l
 def test_bank_resolution_audit_failure_rolls_back_evidence_and_money(panel):
     receipt_id, _, _ = _receipt(amount=150)
     _confirm(receipt_id)
-    nonce = _nonce(receipt_id, verified_amount=175, bank_evidence="BANK-ROLLBACK-REFERENCE")
+    nonce = _nonce(receipt_id, verified_amount=200, bank_evidence="BANK-ROLLBACK-REFERENCE", destination_suffix="1111")
     with database.get_db() as conn:
         conn.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs "
                      "BEGIN SELECT RAISE(ABORT,'fixture audit'); END")
@@ -242,8 +261,8 @@ def test_expired_purchase_bank_resolution_credits_actual_amount_and_releases_cap
                                                  bot_id=BOT, amount_toman=150, receipt_photo_id="late-proof", now=now)
     _confirm(receipt["receipt_id"])
     monkeypatch.setattr(receipt_review, "time", SimpleNamespace(time=lambda: order["expires_at"]+1))
-    _, result = _confirm(receipt["receipt_id"], verified_amount=200, bank_evidence="BANK-LATE-PURCHASE")
-    assert result == {"status":"closed_refunded", "wallet_credit":200}
+    _, result = _confirm(receipt["receipt_id"], verified_amount=200, destination_suffix="1111", bank_evidence="BANK-LATE-PURCHASE")
+    assert result["status"] == "closed_refunded" and result["wallet_credit"] == 200
     assert _select("SELECT state FROM capacity_reservations")[0] == "released"
     assert _select("SELECT balance_toman FROM user_wallets WHERE user_id=?", (OWNER,))[0] == 200
     assert _select("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='order_fulfillment'")[0] == 0
@@ -304,3 +323,119 @@ def test_late_purchase_credits_only_its_seller_wallet_once(panel, monkeypatch, s
     with pytest.raises(payment_service.ReviewConflict):
         receipt_review.confirm(nonce, ROOT, bot)
     assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+
+
+def test_payer_cannot_review_own_receipt(panel):
+    receipt_id, _, _ = _receipt()
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_users SET role='admin' WHERE telegram_id=?", (OWNER,))
+    with pytest.raises(PermissionError):
+        receipt_review.preview(receipt_id, OWNER, BOT, "approve")
+    assert _select("SELECT status FROM payment_receipts")[0] == "pending"
+    assert _select("SELECT count(*) FROM financial_ledger")[0] == 0
+
+
+@pytest.mark.parametrize("reviewer,evidence", [(102, "BANK-FIXTURE-OVERRIDE"), (ROOT, "--------")])
+def test_unverified_amount_cannot_consume_confirmation_or_credit(panel, reviewer, evidence):
+    receipt_id, _, _ = _receipt(amount=150)
+    _confirm(receipt_id)
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_users SET role='admin' WHERE telegram_id=?", (reviewer,))
+    before = _snapshot()
+    with pytest.raises((PermissionError, ValueError)):
+        receipt_review.preview(receipt_id, reviewer, BOT, "approve",
+                               verified_amount=200, bank_evidence=evidence, destination_suffix="1111")
+    with database.get_db() as conn:
+        assert list(conn.iterdump()) == before
+
+
+def _snapshot():
+    with database.get_db() as conn:
+        return list(conn.iterdump())
+
+
+def test_free_text_cannot_authorize_reconciliation(panel):
+    rid, _, _ = _receipt(amount=150)
+    _confirm(rid)
+    before = _snapshot()
+    with pytest.raises((ValueError, PermissionError)):
+        _confirm(rid, verified_amount=200, bank_evidence="BANK-UNBOUND-REFERENCE")
+    assert before == _snapshot()
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE bank_cards SET daily_limit_toman=199",
+    "UPDATE payment_receipts SET merchant_key='rep:202'",
+    "UPDATE bank_cards SET merchant_key='rep:202'",
+])
+def test_commit_rechecks_scope_and_limit(panel, change):
+    rid, _, _ = _receipt()
+    nonce = _nonce(rid)
+    with database.get_db() as conn:
+        conn.execute(change)
+    before = _snapshot()
+    with pytest.raises((ValueError, PermissionError)):
+        receipt_review.confirm(nonce, ROOT, BOT)
+    assert before == _snapshot()
+
+
+@pytest.mark.parametrize("change", ["expiry", "demotion", "revision"])
+def test_stale_manual_decision_leaves_no_trace(panel, change):
+    rid, _, _ = _receipt()
+    database.ensure_bot_user(982, role="admin")
+    nonce = receipt_review.preview(rid, 982, BOT, "approve")["nonce"]
+    with database.get_db() as conn:
+        if change == "expiry":
+            conn.execute("UPDATE action_confirmations SET expires_at=1 WHERE nonce=?", (nonce,))
+        elif change == "revision":
+            conn.execute("UPDATE payment_orders SET revision=revision+1")
+        else:
+            conn.execute("UPDATE bot_users SET role='end_user' WHERE telegram_id=982")
+    before = _snapshot()
+    with pytest.raises((ValueError, PermissionError)):
+        receipt_review.confirm(nonce, 982, BOT)
+    assert before == _snapshot()
+
+
+def test_correction_checks_destination_and_projected_submission_day_total(panel):
+    rid, _, _ = _receipt(amount=150)
+    _confirm(rid)
+    _receipt(actor=102, photo="another")
+    before = _snapshot()
+    with pytest.raises(ValueError):
+        _nonce(rid, verified_amount=200, destination_suffix="2222", bank_evidence="BANK-CAPACITY")
+    assert before == _snapshot()
+    nonce = _nonce(rid, verified_amount=200, destination_suffix="1111", bank_evidence="BANK-CAPACITY")
+    with database.get_db() as conn:
+        conn.execute("UPDATE bank_cards SET daily_limit_toman=399")
+    before = _snapshot()
+    with pytest.raises(payment_service.ReviewConflict):
+        receipt_review.confirm(nonce, ROOT, BOT)
+    assert before == _snapshot()
+    with database.get_db() as conn:
+        conn.execute("UPDATE bank_cards SET daily_limit_toman=400")
+    receipt_review.confirm(nonce, ROOT, BOT)
+    assert _select("SELECT SUM(amount) FROM financial_ledger")[0] == 200
+    assert _select("SELECT count(*) FROM receipt_bank_evidence")[0] == 1
+
+
+def test_settlement_debt_rechecked_before_posting(panel):
+    from test_finance_workflows import REP, EDGE, _debt, _settlement_quote
+    now = int(time.time())
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO bot_users(telegram_id,role,rep_id) VALUES(?,'rep',202)", (REP,))
+        conn.execute("INSERT INTO rep_edges(id,parent_key,child_rep_id,billing_mode,credit_limit_toman,"
+                     "debt_toman,active,started_at) VALUES(?,'root',202,'credit',1000,0,1,?)", (EDGE, now))
+        _debt(conn, EDGE, "root", 200, "review-debt")
+    _, order = _settlement_quote(bot=BOT)
+    with database.get_db() as conn:
+        attempt = payment_service.create_card_attempt(conn, order_id=order["order_id"],
+                                                      actor_tg_id=REP, bot_id=BOT, now=now)
+        rid = payment_service.submit_receipt(conn, attempt_id=attempt["attempt_id"], actor_tg_id=REP,
+                    bot_id=BOT, amount_toman=200, receipt_photo_id="settlement", now=now)["receipt_id"]
+    nonce = _nonce(rid)
+    database.register_rep_payment(202, 100, "Synthetic partial payment", ROOT, "Root")
+    before = _snapshot()
+    with pytest.raises(payment_service.ReviewConflict, match="debt"):
+        receipt_review.confirm(nonce, ROOT, BOT)
+    assert before == _snapshot()

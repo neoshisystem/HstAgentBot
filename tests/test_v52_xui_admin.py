@@ -64,3 +64,82 @@ def test_admin_adjustments_preserve_unrelated_fields(monkeypatch):
     failed_readback = asyncio.run(make(partial).set_traffic("a@example.test", "set_quota_bytes", 2048, "op-partial"))
     assert failed_readback.state == "unknown"
     assert network_attempts == []
+
+
+import pytest
+
+@pytest.mark.parametrize("node_obj", [
+    {"nodePending": True},
+    {"nodePending": False, "nodeResults": [{"nodeId": 7, "status": "pending", "reason":"timeout"}]},
+    {"nodeResults": [{"nodeId": 7, "status": "failed", "reason":"not applied"}]},
+    {"nodeResults": [{"nodeId": 7, "status": "unknown"}]},
+    {"nodeResults": [{"nodeId": True, "status": "applied"}]},
+    {"nodeResults": [{"nodeId": 0, "status": "applied"}]},
+    {"nodeResults": [{"nodeId": -3, "status": "applied"}]},
+    {"nodeResults": [{"nodeId": 7, "status": "applied"}, {"nodeId": 7, "status": "applied"}]},
+    {"nodeResults": None},
+    {"deleteOutcome": "pending", "deletePendingReason": "child_delete_pending"},
+])
+def test_unverified_node_effect_is_not_success_even_if_master_readback_matches(monkeypatch, node_obj):
+    _, network_attempts = _guard_offline(monkeypatch)
+    s = Session(Response({"success":True,"obj":client()}), Response({"success":True,"obj":node_obj}),
+                Response({"success":True,"obj":client(quota=2048)}))
+    result=asyncio.run(make(s).set_traffic("a@example.test","set_quota_bytes",2048,"op-node"))
+    assert result.state == "unknown"
+    assert result.evidence["node_apply_unverified"] is True
+    assert len(s.calls)==2
+    assert network_attempts==[]
+
+
+@pytest.mark.parametrize("node_obj", [
+    {},
+    {"nodePending":False, "nodeResults":[]},
+    {"nodeResults":[{"nodeId":7,"status":"applied"},{"nodeId":8,"status":"applied"}]},
+])
+def test_legacy_and_applied_node_mutations_still_require_readback(monkeypatch,node_obj):
+    _, network_attempts = _guard_offline(monkeypatch)
+    s=Session(Response({"success":True,"obj":client()}),Response({"success":True,"obj":node_obj}),
+              Response({"success":True,"obj":client(quota=2048)}))
+    result=asyncio.run(make(s).set_traffic("a@example.test","set_quota_bytes",2048,"op-node"))
+    assert result.state=="success"
+    assert len(s.calls)==3
+    assert network_attempts==[]
+
+
+def test_multi_inbound_create_pending_node_does_not_deliver(monkeypatch):
+    from test_v52_xui_mutations import adapter, create_spec, Session as MutationSession, Response as MutationResponse
+    _, attempts = _guard_offline(monkeypatch)
+    spec = create_spec(); spec["inbound_ids"] = [7, 8]
+    transport = MutationSession(MutationResponse(404,{"success":False}),
+        MutationResponse(200,{"success":True,"obj":{"nodePending":True,"nodeResults":[
+            {"nodeId":7,"status":"applied"},{"nodeId":8,"status":"pending"}]}}))
+    result=asyncio.run(adapter(transport).create_client(spec))
+    assert result.state=="unknown" and result.evidence["node_apply_unverified"] is True
+    assert transport.calls[1][2]["json"]["inboundIds"]==[7,8]
+    assert len(transport.calls)==2 and attempts==[]
+
+
+def test_delete_pending_even_if_master_would_show_absent(monkeypatch):
+    _, attempts = _guard_offline(monkeypatch)
+    s=Session(Response({"success":True,"obj":client()}),Response({"success":True,"obj":{"deleteOutcome":"pending","deletePendingReason":"child_delete_pending"}}),
+              Response({"success":False},404))
+    result=asyncio.run(make(s).delete_client("a@example.test","op-delete"))
+    assert result.state=="unknown" and result.evidence["node_apply_unverified"] is True
+    assert len(s.calls)==2 and attempts==[]
+
+
+def test_delete_verified_absent_requires_local_readback(monkeypatch):
+    _, attempts = _guard_offline(monkeypatch)
+    s=Session(Response({"success":True,"obj":client()}),Response({"success":True,"obj":{"deleteOutcome":"verified_absent"}}),
+              Response({"success":False},404))
+    result=asyncio.run(make(s).delete_client("a@example.test","op-delete"))
+    assert result.state=="success" and len(s.calls)==3 and attempts==[]
+
+
+def test_bulk_enable_partial_node_result_not_success(monkeypatch):
+    _, attempts = _guard_offline(monkeypatch)
+    s=Session(Response({"success":True,"obj":client(enabled=False)}),Response({"success":True,"obj":{"changed":1,
+              "nodeResults":[{"nodeId":7,"status":"failed"}]}}),Response({"success":True,"obj":client()}))
+    result=asyncio.run(make(s).set_client_enabled("a@example.test",True,"op-enable"))
+    assert result.state=="unknown" and result.evidence["node_apply_unverified"] is True
+    assert len(s.calls)==2 and attempts==[]

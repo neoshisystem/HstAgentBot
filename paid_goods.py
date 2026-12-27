@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import time
 
 import database
@@ -11,7 +12,7 @@ from financial_service import capture_holds
 from goods_fulfillment import FulfillmentError, FulfillmentEvidenceMissing, _prepare_file, _prepare_inventory
 from goods_service import reserve_inventory
 from operation_service import _atomic
-from order_payment import cancel_unstarted_wallet, valid_payment
+from order_payment import valid_payment
 from order_service import expire_unpaid_orders
 from outbox_service import enqueue_delivery
 from quote_service import load_quote_for_actor
@@ -91,7 +92,7 @@ def _prepare(conn, job, now):
 
 def _candidates(conn, *, now, limit):
     return conn.execute(
-        "SELECT o.order_id,j.result_json FROM scheduled_jobs j "
+        "SELECT o.order_id,j.state,j.result_json FROM scheduled_jobs j "
         "JOIN payment_orders o ON j.job_key=?||o.order_id "
         "LEFT JOIN goods_fulfillments f ON f.order_id=o.order_id "
         "WHERE j.kind='fulfill_order' AND j.due_at<=? AND o.purpose='digital_product_buy' "
@@ -102,11 +103,33 @@ def _candidates(conn, *, now, limit):
     ).fetchall()
 
 
-def process_pending(*, limit=10, clock=time.time):
-    if not (database.v52_feature_available("digital") and database.v52_feature_available("corefinance")):
+_next_warning = 0.0
+
+
+def _warn_backlog(conn, now):
+    global _next_warning
+    tick = time.monotonic()
+    if tick < _next_warning:
         return
+    count, oldest = conn.execute(
+        "SELECT COUNT(*),MIN(j.due_at) FROM scheduled_jobs j "
+        "JOIN payment_orders o ON j.job_key=?||o.order_id "
+        "WHERE o.purpose='digital_product_buy' AND j.kind='fulfill_order' "
+        "AND (j.state='operator_review' OR (j.state='pending' AND j.due_at<=?))",
+        (JOB_PREFIX, now - 300),
+    ).fetchone()
+    if count:
+        _next_warning = tick + 300
+        logger.warning("Digital fulfillment backlog count=%d oldest_seconds=%d",
+                       count, max(0, now - int(oldest or 0)))
+
+
+def process_pending(*, limit=10, clock=time.time):
+    """Stage accepted liabilities even while new checkout is disabled."""
     now = int(clock())
     with database.get_db() as conn:
+        if not database._table_present(conn, "payment_orders"):
+            return
         expire_unpaid_orders(conn, now=now, purpose="digital_product_buy")
         orders = _candidates(conn, now=now, limit=limit)
     for job in orders:
@@ -129,12 +152,20 @@ def process_pending(*, limit=10, clock=time.time):
                 if current["state"] == "running" and (manual is None or manual["state"] != "ready"):
                     continue
                 _prepare(conn, job, now)
-        except ValueError as exc:
+        except sqlite3.Error:
+            # Transaction rolled back before any sender was involved. A later
+            # tick may retry staging under the same order and outbox keys.
+            continue
+        except Exception:
+            # A rolled-back preparation (including key/authentication failure)
+            # is not evidence of a failed purchase. Preserve holds and stock.
             with database.get_db() as conn, _atomic(conn):
-                if not conn.execute("SELECT 1 FROM delivery_outbox WHERE event_key=? AND purpose=?",
-                                    (EVENT_PREFIX + job["order_id"], PURPOSE)).fetchone():
-                    cancelled = False if isinstance(exc,FulfillmentEvidenceMissing) else cancel_unstarted_wallet(conn, job["order_id"], now)
-                    _job_state(conn, job["order_id"], "complete" if cancelled else "operator_review")
-            logger.info("Digital order %s requires review: %s", job["order_id"], type(exc).__name__)
-        except Exception as exc:
-            logger.warning("Digital staging for %s will retry: %s", job["order_id"], type(exc).__name__)
+                conn.execute(
+                    "UPDATE scheduled_jobs SET state='operator_review',lease_token=NULL,lease_until=NULL "
+                    "WHERE kind='fulfill_order' AND job_key=? AND state=? AND result_json IS ? "
+                    "AND NOT EXISTS(SELECT 1 FROM delivery_outbox WHERE event_key=? AND purpose=?)",
+                    (JOB_PREFIX + job["order_id"], job["state"], job["result_json"],
+                     EVENT_PREFIX + job["order_id"], PURPOSE),
+                )
+    with database.get_db() as conn:
+        _warn_backlog(conn, now)

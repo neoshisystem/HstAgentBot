@@ -11,6 +11,7 @@ import secrets
 import time
 import uuid
 
+from panel_effects import node_application_unverified
 import database
 from access_service import _actor, _authorize_row
 from confirmation_service import consume_confirmation, create_confirmation
@@ -212,6 +213,8 @@ def _dispatch(conn, row, claim, envelope, kind, ready, clock):
         mutate = getattr(adapter, KINDS[kind])
         options = {"require_uuid_inbounds": True} if kind == "cred" else {}
         result = await mutate(request["email"], request["candidate"], operation_id, **options)
+        if node_application_unverified(result.evidence):
+            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if result.state == "definite_failure" and result.evidence.get("network_call_made") is False:
             return _no_write("adapter_proved_no_rotation_write")
         if result.state == "success" and _effect_matches(
@@ -299,7 +302,7 @@ def _process(conn, op_id, *, ready, clock):
                 (int(clock()), op_id, row["generation"], row["updated_at"]),
             ).rowcount
         baseline = json.loads(row["expected_effect_json"]).get("baseline")
-        if not touched or not isinstance(baseline, Mapping):
+        if not touched or not isinstance(baseline, Mapping) or node_application_unverified(row["evidence_json"]):
             return
         if not _matches_binding(_binding(conn, row["account_id"]), request):
             return

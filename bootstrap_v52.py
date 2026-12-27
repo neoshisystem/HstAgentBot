@@ -129,7 +129,7 @@ def _ensure_default_panel(conn: sqlite3.Connection, panel_spec: Any, now: int) -
     return panel_id
 
 
-def _map_reserved_packages(conn: sqlite3.Connection, default_panel_id: int) -> int:
+def _map_reserved_packages(conn: sqlite3.Connection, default_panel_id: int | None) -> int:
     mismatched = conn.execute(
         "SELECT r.id FROM reserved_packages r LEFT JOIN accounts a ON a.id=r.account_id "
         "WHERE r.account_id IS NOT NULL AND r.panel_id IS NOT NULL "
@@ -237,12 +237,18 @@ def bootstrap_legacy_panel(conn, panel_spec, now):
 
 
 def bootstrap_installation_panel(conn, now):
-    """Use the configured default panel or create the maintenance panel on first install."""
+    """Use a default only for legacy scope; a panel-free installation is valid."""
     with _atomic(conn):
         panel = conn.execute(
             "SELECT id,panel_code,name,panel_type,lifecycle FROM panels WHERE is_default=1"
         ).fetchone()
         if panel is None:
+            needs_default = conn.execute(
+                "SELECT 1 FROM accounts WHERE panel_id IS NULL UNION ALL "
+                "SELECT 1 FROM reserved_packages WHERE panel_id IS NULL AND account_id IS NULL LIMIT 1"
+            ).fetchone()
+            if not needs_default:
+                return {"panel_id": None, "mapped_reservations": _map_reserved_packages(conn, None)}
             if conn.execute("SELECT 1 FROM panels LIMIT 1").fetchone():
                 raise BootstrapError("select a default panel before mapping legacy accounts")
             panel = {

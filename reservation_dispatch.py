@@ -6,6 +6,7 @@ import logging
 import time
 import uuid
 
+from panel_effects import node_application_unverified
 import database
 import config
 from crypto_store import decrypt_secret, encrypt_secret
@@ -89,6 +90,8 @@ def _dispatch(ticket, binding, target, send, clock):
             if not owned or panel is None or panel[0]!='active' or panel['revision']!=binding.get('panel_revision',panel['revision']):
                 return MutationResult('definite_failure',{'not_applied_proven':True})
             result=send(binding['email'],payload['request']['params'],op_id)
+            if node_application_unverified(getattr(result, 'evidence', None)):
+                return MutationResult('unknown', {'reason':'node_apply_unverified','node_apply_unverified':True})
             state=getattr(result,'state','unknown')
             actual=getattr(result,'expected_effect',None)
             if state=='success':
@@ -195,6 +198,8 @@ async def activate_manual(reservation_id, ctx):
 
 def _recovery_ticket(conn, row, now):
     """Restore only the original operation and exact reservation lock pair."""
+    if node_application_unverified(row["evidence_json"]):
+        return None  # Master readback alone is insufficient.
     if (row["generation"] <= 0 or row["lease_until"] is not None
             or row["state"] not in {"dispatching", "needs_reconciliation"}):
         return None

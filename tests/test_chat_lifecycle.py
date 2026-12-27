@@ -247,7 +247,7 @@ def test_valid_representative_input_cleans_recorded_prompt(monkeypatch):
     assert "rep_state" not in context.user_data
 
 
-def test_invalid_user_input_keeps_prompt_for_retry(monkeypatch):
+def test_stale_link_input_cleans_prompt_without_lookup(monkeypatch):
     uid = 93015
     update, _ = text_update("missing-account", uid)
     state = {
@@ -262,9 +262,9 @@ def test_invalid_user_input_keeps_prompt_for_retry(monkeypatch):
     bot = FakeBot()
     context = SimpleNamespace(user_data={"user_state": state}, bot=bot)
     assert asyncio.run(user_portal.process_user_text_input(update, context)) is True
-    assert context.user_data["user_state"] is state
-    assert state["prompt_msg_id"] == 910
-    assert bot.deleted == []
+    assert "user_state" not in context.user_data
+    assert "prompt_msg_id" not in state
+    assert bot.deleted == [(uid, 910)]
 
 
 def test_admin_prompt_handler_stores_prompt_message_id(monkeypatch):

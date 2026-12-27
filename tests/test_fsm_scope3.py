@@ -107,16 +107,15 @@ def test_rep_validation_error_preserves_state_and_offers_controls(monkeypatch):
     assert "rep:retry_form" in controls and "rep:cancel_form" in controls
 
 
-def test_user_validation_error_preserves_state_and_offers_controls(monkeypatch):
-    now=user_portal.time.time()
-    update,msg=text_update("NO-SUCH-ACCOUNT",93006)
-    state={"action":"awaiting_link_code","user_id":93006,"ts":now-1,"return_callback":"user:main"}
-    context=SimpleNamespace(user_data={"user_state":state})
-    monkeypatch.setattr(user_portal.database,"link_user_to_account",lambda *a,**k:{"status":"not_found"})
-    assert asyncio.run(user_portal.process_user_text_input(update,context)) is True
-    assert context.user_data["user_state"] is state and state["attempts"]==1
-    controls=callback_values(msg.replies[0][1]["reply_markup"])
-    assert "user:retry_form" in controls and "user:cancel_form" in controls
+def test_unbound_link_form_exits_with_navigation(monkeypatch):
+    update, msg = text_update("fixture identifier", 93006)
+    state = {"action": "awaiting_link_code", "user_id": 93006,
+             "ts": user_portal.time.time(), "return_callback": "user:main"}
+    context = SimpleNamespace(user_data={"user_state": state})
+    assert asyncio.run(user_portal.process_user_text_input(update, context)) is True
+    assert "user_state" not in context.user_data
+    assert "پشتیبانی" in msg.replies[0][0]
+    assert "user:main" in callback_values(msg.replies[0][1]["reply_markup"])
 
 
 def test_admin_cancel_form_clears_state_and_returns_to_parent(monkeypatch):

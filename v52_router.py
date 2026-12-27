@@ -26,7 +26,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     "account_form",
     "goods_manual_secret", "support_ticket_body", "support_reply",
     "panel_connection_url", "panel_connection_token",
-    "inventory_manual_batch", "inventory_digital_batch",
+    "inventory_manual_batch", "inventory_digital_batch", "inventory_digital_replace", "inventory_digital_confirm",
     "addon_quantity", "root_adjustment",
     "ownership_transfer", "ownership_transfer_reason", "goods_product_draft",
     "goods_product_price", "goods_product_guide",
@@ -74,6 +74,12 @@ class FSMEntry:
 
 
 _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[str]], dict[str, Any]]], ...] = (
+    # The bridge handles this read-only route before action/readiness dispatch;
+    # only the known affordance identifiers are registered. Actual actor and
+    # per-key persona admission are rechecked by _v52_show_feature_help.
+    (re.compile(r"^v52:featurehelp:(panels|bots|domains|cards|plans|shop|tickets|ticketsettings|abuse_admin|tiers|forums|coupons|profiles|catalog|abuse_user|service)$"), "show_feature_help", "actor", lambda m: {"key": m[1]}),
+    (re.compile(r"^v52:ri:([a-f0-9]{32})$"), "radar_incident", "root DM", lambda m: {"tracking_id": m[1]}),
+    (re.compile(r"^v52:rp:([a-f0-9]{32}):([1-9][0-9]{0,17})$"), "radar_customer_profile", "root DM", lambda m: {"tracking_id": m[1], "customer_id": int(m[2])}),
     (re.compile(r"^v52:home:(admin|rep|user)$"), "route_home", "persona", lambda m: {"persona": m[1]}),
     # Legacy placeholder emitted by older builds' navigation rows; kept registered so
     # messages already delivered to users keep navigating instead of erroring.
@@ -124,8 +130,10 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     # account and add-on prices, all of which already exist as ``panels`` columns.
     (re.compile(r"^v52:paneladv:([1-9][0-9]{0,17})$"), "panel_advanced", "root", lambda m: {"panel_id": int(m[1])}),
     (re.compile(r"^v52:paneladvset:([1-9][0-9]{0,17}):(capacity|naming|suburl|test|addons)$"), "begin_panel_advanced", "root DM", lambda m: {"panel_id": int(m[1]), "field": m[2]}),
-    (re.compile(r"^v52:panelinbound:([1-9][0-9]{0,17})$"), "choose_panel_inbound", "root", lambda m: {"panel_id": int(m[1])}),
-    (re.compile(r"^v52:panelsetinbound:([1-9][0-9]{0,17}):([1-9][0-9]{0,17})$"), "set_panel_inbound", "root", lambda m: {"panel_id": int(m[1]), "inbound_id": int(m[2])}),
+    (re.compile(r"^v52:panelinbound:([1-9][0-9]{0,17})$"), "choose_panel_inbound", "root DM", lambda m: {"panel_id": int(m[1])}),
+    (re.compile(r"^v52:panelsetinbound:([1-9][0-9]{0,17}):([1-9][0-9]{0,17})$"), "set_panel_inbound", "root DM", lambda m: {"panel_id": int(m[1]), "inbound_id": int(m[2])}),
+    (re.compile(r"^v52:panelpick:([0-9a-f]{16}):(add|del|page):([0-9]{1,18})$"), "panel_inbound_action", "root DM", lambda m: {"nonce": m[1], "op": m[2], "value": int(m[3])}),
+    (re.compile(r"^v52:panelpick:([0-9a-f]{16}):(save|cancel)$"), "panel_inbound_action", "root DM", lambda m: {"nonce": m[1], "op": m[2]}),
     (re.compile(r"^v52:bots$"), "list_bots", "root", lambda m: {}),
     (re.compile(r"^v52:bot:(primary|rep)$"), "begin_register_bot", "root", lambda m: {"kind": m[1]}),
     # S60: the bot-management surface. ``v52:bots`` lists every registered bot and
@@ -164,7 +172,10 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:edgepay:([1-9][0-9]{0,17})$"), "manual_edge_payment", "root DM", lambda m: {"edge_id":int(m[1])}),
     (re.compile(r"^v52:extra:([A-Za-z0-9._-]{1,36})$"), "begin_additional_payment", "root DM", lambda m: {"order_id":m[1]}),
     (re.compile(r"^v52:extraok:([A-Za-z0-9_-]{24})$"), "confirm_additional_payment", "root DM", lambda m: {"nonce":m[1]}),
-    (re.compile(r"^v52:orders$"), "list_orders", "actor", lambda m: {}),
+    (re.compile(r"^v52:orders(?::([1-9][0-9]{0,7}))?$"), "list_orders", "actor",
+     lambda m: {"page": int(m[1] or 1)}),
+    (re.compile(r"^v52:orders:([1-9][0-9]{0,7}):([A-Za-z0-9_-]{1,36})$"), "show_order_detail", "actor",
+     lambda m: {"page": int(m[1]), "order_id": m[2]}),
     (re.compile(r"^v52:account:([1-9][0-9]{0,17})$"), "open_account_profiles", "view_config", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:subreps:([1-9][0-9]{0,17})$"), "show_sub_reps", "root", lambda m: {"rep_id": int(m[1])}),
     (re.compile(r"^v52:repnew:([1-9][0-9]{0,17})$"), "rep_begin", "own parent/root", lambda m: {"rep_id":int(m[1])}),
@@ -203,6 +214,9 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:shop:wiz:(confirm|edit)$"), "product_wizard_choice", "root", lambda m: {"field": m[1], "value": ""}),
     (re.compile(r"^v52:shop:wiz:skip:([a-z_]+)$"), "product_wizard_choice", "root", lambda m: {"field": "skip", "value": ""}),
     (re.compile(r"^v52:shop:product:([1-9][0-9]{0,17})$"), "admin_product_detail", "root", lambda m: {"product_id": int(m[1])}),
+    (re.compile(r"^v52:shop:sl:([1-9][0-9]{0,17}):([1-9][0-9]{0,7})$"), "managed_stock_list", "root", lambda m: {"product_id": int(m[1]), "page": int(m[2])}),
+    (re.compile(r"^v52:shop:si:([er]):([1-9][0-9]{0,17}):([1-9][0-9]{0,17}):([1-9][0-9]{0,7})$"), "managed_stock_stage", "root", lambda m: {"operation": m[1], "product_id": int(m[2]), "item": int(m[3]), "page": int(m[4])}),
+    (re.compile(r"^v52:shop:sc:([a-f0-9]{32})$"), "managed_stock_confirm", "root", lambda m: {"nonce": m[1]}),
     (re.compile(r"^v52:shop:stock:([1-9][0-9]{0,17})$"), "begin_product_stock", "root", lambda m: {"product_id": int(m[1])}),
     # S60 — the explicit split modes and the structured-item wizard. The bare route
     # above now renders the chooser, so these three carry the operator's decision.
@@ -267,13 +281,19 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:abuse:list(?::([1-9][0-9]{0,5}))?$"), "list_abuse", "root", lambda m: {"page": int(m[1] or 1)}),
     (re.compile(r"^v52:abuse:view:([A-Za-z0-9_-]{1,32})$"), "view_abuse", "root", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:ticketfile:([1-9][0-9]{0,17})$"), "support_attachment", "message scope", lambda m: {"message_id": int(m[1])}),
+    (re.compile(r"^v52:tickettext:([1-9][0-9]{0,17}):([1-9][0-9]?)$"),
+     "support_text", "actor DM", lambda m: {"message_id": int(m[1]), "page": int(m[2])}),
     (re.compile(r"^v52:close:([A-Za-z0-9_-]{1,32})$"), "close_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:reopen:([A-Za-z0-9_-]{1,32})$"), "reopen_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
+    (re.compile(r"^v52:ticket:([A-Za-z0-9_-]{1,32}):(open|answered|closed|all):([1-9][0-9]{0,5})$"),
+     "reply_or_escalate", "ticket scope",
+     lambda m: {"ticket_id": m[1], "queue_group": m[2], "queue_page": int(m[3])}),
     (re.compile(r"^v52:ticket:([A-Za-z0-9_-]{1,32})$"), "reply_or_escalate", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:escalate:([A-Za-z0-9_-]{1,32})$"), "reply_or_escalate", "assigned seller/root", lambda m: {"ticket_id": m[1], "action": "escalate"}),
     (re.compile(r"^v52:transfer:([1-9][0-9]{0,17})$"), "reply_or_escalate", "root preview", lambda m: {"account_id": int(m[1]), "action": "transfer"}),
     (re.compile(r"^v52:ops$"), "show_operations", "root", lambda m: {}),
     (re.compile(r"^v52:ops:([1-9][0-9]{0,8})$"), "show_operations", "root", lambda m: {"page": int(m[1])}),
+    (re.compile(r"^v52:ops:([1-9][0-9]{0,8}):([A-Za-z0-9._:-]{1,36})$"), "show_operations", "root", lambda m: {"operation_id": m[2], "queue_page": int(m[1])}),
     (re.compile(r"^v52:reconcile:([A-Za-z0-9._:-]{1,36})$"), "show_operations", "root", lambda m: {"operation_id": m[1]}),
     (re.compile(r"^v52:refund:([A-Za-z0-9._:-]{1,53})$"), "preview_refund", "payer/root", lambda m: {"refund_id": m[1]}),
     (re.compile(r"^v52:rf:([A-Za-z0-9_-]{16})$"), "review_refund", "root DM", lambda m: {"token":m[1]}),

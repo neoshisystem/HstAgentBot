@@ -94,7 +94,7 @@ def navigation_footer(
     present = {str(getattr(item, "callback_data", "") or "")
                for row in keyboard for item in row}
     row: list[InlineKeyboardButton] = []
-    if parent_callback and not _has_back_control(keyboard):
+    if parent_callback and parent_callback != home_callback and not _has_back_control(keyboard):
         row.append(button("↩ بازگشت", parent_callback))
     if home_callback not in present:
         row.append(button("⌂ خانه", home_callback))
@@ -849,6 +849,22 @@ async def wizard_cancel(update: Any, context: Any) -> bool:
                                 bot_id=actor["bot_id"], now=_wizard_now(None))
     clear_wizard(context.user_data)
     parent = state.get("return_callback") or None
+    if (state.get("persona") == "admin" and isinstance(parent, str)
+            and parent.startswith("admin:settings_cat:")):
+        import admin_panel
+        import database
+        dest = parent.split(":", 2)[2]
+        actor = _wizard_context(update, context)
+        if (dest in {*admin_panel.SETTINGS_CATEGORY_TITLES, "other"}
+                and actor["chat_type"] == "private" and actor["actor_tg_id"]
+                and actor["actor_tg_id"] == actor["chat_id"]
+                and database.get_user_role(actor["actor_tg_id"], actor["chat_id"], None)[0] == "super_admin"):
+            text, rows = admin_panel.build_settings_category_page(dest)
+            page = RenderedPage("ویرایش لغو شد.\n\n" + text,
+                                admin_panel.build_back_to_admin_keyboard(rows), parse_mode="Markdown")
+            await _wizard_edit_or_send(update, context, page, state)
+            await _wizard_drop_user_message(update)
+            return True
     page = render_page("لغو شد", "❌ عملیات فرم لغو شد و هیچ تغییری ثبت نشد.",
                        persona=state.get("persona") or "admin", parent_callback=parent)
     await _wizard_edit_or_send(update, context, page, state)
@@ -893,7 +909,14 @@ async def wizard_handle_callback(update: Any, context: Any, action: str,
         return True
     if action == "confirm":
         try:
-            notice = wizard_confirm(state, _wizard_actor(update))
+            actor = _wizard_actor(update)
+            from authorization_policy import ROOT_FORMS, allowed, DENIED
+            if state["flow"] in ROOT_FORMS:
+                if (not allowed(update, context, root=True)
+                        or state.get("issuing_bot_id") != _wizard_context(update, context)["bot_id"]):
+                    raise PermissionError(DENIED)
+                actor.update(_wizard_context(update, context))
+            notice = wizard_confirm(state, actor)
         except Exception as exc:
             # The write failed, so the wizard stays open on its preview card with the
             # reason: the operator can fix a value instead of re-entering everything.

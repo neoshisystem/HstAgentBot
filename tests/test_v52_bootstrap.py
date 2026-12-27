@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+# Load Telegram entry-point modules against the real config before legacy fixtures swap it.
+import admin_panel, panel_admin_ui, purchase_checkout, readiness_evidence, rep_bot, user_portal
+
 from bootstrap_v52 import (
     BootstrapError,
     bootstrap_financial_edges,
@@ -570,6 +573,10 @@ def test_unresolved_reservation_activation_lock_blocks_cutover(install_db):
 
 def test_restart_preserves_operator_tariffs_and_offer_rules(install_db):
     db = install_db
+    # This is an existing operator-managed default, not an implicit new-install panel.
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO panels(panel_code,name,panel_type,lifecycle,is_default,created_at) "
+                     "VALUES('existing','Existing','3x-ui','maintenance',1,1)")
     panel = _install(db)["default_panel_id"]
     with db.get_db() as conn:
         conn.execute("UPDATE pricing_plans SET name='edited',gb=31,days=19,is_quick=0,sort_order=88 "
@@ -607,7 +614,10 @@ def test_startup_sample_data_requires_explicit_staging_opt_in(install_db, monkey
         assert conn.execute("SELECT COUNT(*) FROM coupons").fetchone()[0] == 1
 
 
-def test_runtime_uses_evidence_for_selected_feature_and_preserves_admin_disable(install_db, monkeypatch, tmp_path):
+@pytest.mark.parametrize("installed_metadata", [False, True])
+def test_runtime_uses_evidence_for_selected_feature_and_preserves_admin_disable(
+    install_db, monkeypatch, tmp_path, installed_metadata
+):
     import hashlib
     import json
 
@@ -626,6 +636,11 @@ def test_runtime_uses_evidence_for_selected_feature_and_preserves_admin_disable(
     monkeypatch.setenv("BUILD_COMMIT", commit)
     monkeypatch.setenv("V52_UI_ENABLED", "1")
     db = install_db
+    monkeypatch.setattr(db, "__file__", str(tmp_path / "database.py"))
+    build_file = tmp_path / ".build_info"
+    if installed_metadata:
+        build_file.write_text(commit, encoding="ascii")
+        monkeypatch.setenv("BUILD_COMMIT", "b" * 40)
     _install(db)
     assert db.get_setting("v52_ui_enabled") == "0"
     assert not db.v52_feature_available("support")
@@ -636,6 +651,100 @@ def test_runtime_uses_evidence_for_selected_feature_and_preserves_admin_disable(
     db.set_setting("v52_ui_enabled", "0")
     _install(db)
     assert not db.v52_feature_available("support")
-    monkeypatch.setenv("BUILD_COMMIT", "b" * 40)
+    if installed_metadata:
+        build_file.write_text("b" * 40, encoding="ascii")
+        monkeypatch.setenv("BUILD_COMMIT", commit)
+    else:
+        monkeypatch.setenv("BUILD_COMMIT", "b" * 40)
     with pytest.raises(ValueError, match="readiness blocked"):
         db.set_setting("v52_ui_enabled", "1")
+
+
+def test_fresh_installation_without_panel_does_not_publish_offers(install_db):
+    from bootstrap_v52 import require_financial_activation
+    db = install_db
+    first = _install(db)
+    assert first["default_panel_id"] is None
+    with db.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM panels").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM plan_panels").fetchone()[0] == 0
+        require_financial_activation(conn)
+        conn.execute("INSERT INTO panels(panel_code,name,panel_type,lifecycle,is_default,created_at) "
+                     "VALUES('later','Later','3x-ui','maintenance',0,1)")
+    assert _install(db)["default_panel_id"] is None
+    with db.get_db() as conn:
+        require_financial_activation(conn)
+        assert tuple(conn.execute("SELECT COUNT(*),SUM(is_default) FROM panels").fetchone()) == (1,0)
+        assert conn.execute("SELECT COUNT(*) FROM plan_panels").fetchone()[0] == 0
+
+
+def test_installation_existing_nondefault_without_legacy_is_valid(install_db):
+    db = install_db
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO panels(panel_code,name,panel_type,lifecycle,is_default,created_at) "
+                     "VALUES('existing','Existing','3x-ui','maintenance',0,1)")
+    assert _install(db)["default_panel_id"] is None
+    with db.get_db() as conn:
+        assert tuple(conn.execute("SELECT COUNT(*),SUM(is_default) FROM panels").fetchone()) == (1,0)
+        assert conn.execute("SELECT COUNT(*) FROM plan_panels").fetchone()[0] == 0
+
+
+def test_panel_setup_and_service_visibility_without_default(install_db, monkeypatch):
+    """The setup gate requires real contract evidence, not an already registered panel."""
+    from types import SimpleNamespace
+    import sys
+    import admin_panel, panel_admin_ui, purchase_checkout, readiness_evidence, rep_bot, user_portal
+
+    db = install_db
+    _install(db)
+    for module in (admin_panel, purchase_checkout, rep_bot, user_portal):
+        monkeypatch.setattr(module, "database", db)
+    monkeypatch.setattr(panel_admin_ui, "config", sys.modules["config"])
+    # Unit-style fixture only. No manifest file/real Telegram or panel access.
+    evidence = {
+        "EV-01:suite": {"sha256": "a" * 64, "verified": True},
+        "EV-05:bot_identity": {"sha256": "b" * 64, "verified": True,
+                               "observations": {"bot_id": 77}},
+    }
+    contracts = dict.fromkeys(("finance_acceptance", "multipanel_contract",
+                               "digital_contract", "support_contract",
+                               "forums_contract", "multibot_contract"), True)
+    monkeypatch.setattr(readiness_evidence, "load_readiness_evidence",
+                        lambda *a, **k: {"evidence": evidence, "contracts": contracts, "errors": {}})
+    with db.get_db() as conn:
+        conn.execute("UPDATE system_settings SET value='1' WHERE key='v52_ui_enabled'")
+        assert conn.execute("SELECT COUNT(*) FROM panels").fetchone()[0] == 0
+
+    def buttons(markup):
+        return {b.callback_data: b.text for row in markup.inline_keyboard for b in row}
+
+    state = SimpleNamespace(bot_data={"enforce_v52_readiness": True}, user_data={})
+    assert db.v52_feature_available("multipanel")
+    assert "v52:panels" in buttons(admin_panel.build_admin_main_keyboard())
+    assert not rep_bot._v52_route_is_blocked(state, "v52:panelnew")
+    rootctx = {"actor_tg_id": 9090, "chat_id": 9090, "chat_type": "private", "is_root": True}
+    with db.get_db() as conn:
+        panel_admin_ui.require_admin_read(conn, rootctx)
+        with pytest.raises(PermissionError):
+            panel_admin_ui.require_admin_read(conn, {"actor_tg_id": 101, "chat_id": 101, "chat_type": "private"})
+    assert "3X-UI" in str(panel_admin_ui.begin_add_panel(rootctx).reply_markup)
+    db.ensure_bot_user(101, "fixture", "Fixture", role="end_user")
+    assert purchase_checkout.catalogue({"actor_tg_id": 101, "bot_id": 77}) == ([], [])
+    menu = buttons(user_portal.build_user_portal_keyboard())
+    assert "v52:shop" not in menu
+    assert "غیرفعال" in menu["v52:featurehelp:service"]
+    assert "v52:shop:catalog" in menu
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO panels(panel_code,name,panel_type,lifecycle,is_default,raw_url,auth_cipher,host,created_at) "
+                     "VALUES('fixture','Fixture','3x-ui','active',0,'https://panel.example.invalid','synthetic','panel.example.invalid',1)")
+    assert "غیرفعال" not in buttons(user_portal.build_user_portal_keyboard())["v52:shop"]
+    contracts["finance_acceptance"] = False
+    menu = buttons(user_portal.build_user_portal_keyboard())
+    assert "v52:shop" not in menu
+    assert "غیرفعال" in menu["v52:featurehelp:service"]
+    assert rep_bot._v52_route_is_blocked(state, "corefinance")
+    contracts["multipanel_contract"] = False
+    assert rep_bot._v52_route_is_blocked(state, "v52:panelnew")
+    menu = buttons(admin_panel.build_admin_main_keyboard())
+    assert "v52:panels" not in menu
+    assert "غیرفعال" in menu["v52:featurehelp:panels"]

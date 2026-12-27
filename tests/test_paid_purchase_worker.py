@@ -279,3 +279,23 @@ def test_two_orders_compete_for_last_observed_capacity_slot(purchase_panel):
     assert sum("ظرفیت فروش این پنل تکمیل" in page.text for page in pages) == 1
     assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 1
     assert _select("SELECT COUNT(*) FROM capacity_reservations")[0] == 1
+
+
+def test_explicit_node_pending_purchase_keeps_capacity_and_never_delivers_master_only(purchase_panel, monkeypatch):
+    now = _approve_purchase()
+    original = purchase_panel.request
+    async def pending(method, url, **kwargs):
+        response = await original(method, url, **kwargs)
+        if method == "POST" and url.endswith("/clients/add"):
+            return purchase_panel.response({"nodePending": True, "nodeResults":[{"nodeId":7,"status":"pending"}]})
+        return response
+    monkeypatch.setattr(purchase_panel, "request", pending)
+    paid_renewal.process_pending(clock=lambda: now)
+    _assert_pending()
+    assert purchase_panel.created is not None
+    assert json.loads(_purchase()["evidence_json"])["node_apply_unverified"] is True
+    calls=len(purchase_panel.calls)
+    paid_renewal.process_pending(clock=lambda: now + 31)
+    _assert_pending()
+    assert len(purchase_panel.calls)==calls
+    assert purchase_panel.writes==1

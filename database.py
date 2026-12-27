@@ -727,6 +727,7 @@ def init_db():
         # migration file would change the frozen schema_migrations count that the
         # v5.2 acceptance tests assert.
         cols_users = [c[1] for c in cur.execute("PRAGMA table_info(bot_users)").fetchall()]
+        migrate_admission = "registration_decided_at" not in cols_users
         for column_name, column_definition in (
             # Every pre-existing row must stay usable, so the default is approved.
             ("registration_status", "TEXT NOT NULL DEFAULT 'approved'"),
@@ -753,11 +754,18 @@ def init_db():
         )
         # Every row that exists before the registration policy is switched on is
         # treated as already decided, so an existing customer is never re-queued.
-        cur.execute(
-            "UPDATE bot_users SET registration_decided_at="
-            "COALESCE(registration_decided_at, created_at, CURRENT_TIMESTAMP) "
-            "WHERE registration_decided_at IS NULL AND registration_status='approved'"
-        )
+        if migrate_admission:
+            cur.execute(
+                "UPDATE bot_users SET registration_decided_at=COALESCE(created_at,CURRENT_TIMESTAMP) "
+                "WHERE registration_decided_at IS NULL AND registration_status='approved'"
+            )
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS removed_memberships (
+                telegram_id INTEGER PRIMARY KEY, is_blocked INTEGER NOT NULL,
+                registration_status TEXT NOT NULL, origin_bot_id INTEGER, assigned_rep_id INTEGER,
+                referred_by_user_id INTEGER, referred_by_code TEXT
+            )
+        """)
         cur.execute("""
         CREATE TABLE IF NOT EXISTS referral_rewards (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -946,6 +954,8 @@ def init_db():
         # service restart leaves the live database fully provisioned instead of
         # waiting for the first ticket page, product edit or import preview to do it.
         # No nineteenth migration file exists, so the frozen count is untouched.
+        from radar_incidents import ensure_schema as ensure_radar_schema
+        ensure_radar_schema(conn)
         ensure_ticket_statuses_table(conn)
         import inventory_import_service
         inventory_import_service.ensure_staging_table(conn)
@@ -5523,8 +5533,11 @@ def create_payment_receipt(user_id: int, role: str, amount_toman: int, rep_id: i
         raise ValueError("Invalid receipt role")
     if role == "rep" and rep_id is None:
         raise ValueError("Representative receipt requires a representative ID")
+    from authorization_policy import current
     with get_db() as conn:
         cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        current(conn, user_id)
         for _ in range(8):
             code = f"RCP-{secrets.randbelow(100_000_000):08d}"
             try:
@@ -5609,6 +5622,21 @@ def submit_payment_receipt(
         cur.execute("BEGIN IMMEDIATE")
 
         if receipt_id_or_code is None:
+            # A retried direct submission has no FSM receipt id. Scope the
+            # Telegram file reference to this sender, source bot and desk.
+            prior = cur.execute("""
+                SELECT r.* FROM payment_receipts r
+                JOIN receipt_notification_outbox n ON n.receipt_id=r.id
+                WHERE r.user_id=? AND r.role=? AND r.rep_id IS ?
+                  AND r.receipt_photo_id=? AND n.source_bot_id IS ?
+                  AND r.status='pending' ORDER BY r.id DESC LIMIT 1
+            """, (user_id, role, rep_id, photo_id, source_bot_id)).fetchone()
+            if prior is not None:
+                if prior["amount_toman"] != amount_toman:
+                    raise ValueError("Receipt already submitted with a different amount")
+                return dict(prior)
+            from authorization_policy import current
+            current(conn, user_id, bot_id=source_bot_id)
             receipt_id = None
             for _ in range(8):
                 code = f"RCP-{secrets.randbelow(100_000_000):08d}"
@@ -5652,6 +5680,8 @@ def submit_payment_receipt(
                 raise ValueError("A different photo is already attached to this receipt")
             receipt_id = int(existing["id"])
             if not existing_photo:
+                from authorization_policy import current
+                current(conn, user_id, bot_id=source_bot_id)
                 cur.execute("""
                     UPDATE payment_receipts
                     SET receipt_photo_id = ?, receipt_note = ?,
@@ -5913,6 +5943,8 @@ def _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, *, action, re
     cur = conn.cursor()
     if receipt.get("order_id"):
         raise ValueError("An order receipt cannot use the legacy decision writer")
+    if type(admin_tg_id) is not int or receipt["user_id"] == admin_tg_id:
+        raise PermissionError("independent reviewer required")
     if receipt["status"] != "pending":
         return receipt
     if action == "reject":
@@ -6081,7 +6113,7 @@ def get_rep_credit_limit(rep_id: int) -> int:
         row = cur.execute("SELECT credit_limit_toman FROM representatives WHERE id = ?", (rep_id,)).fetchone()
         return row["credit_limit_toman"] if row and row["credit_limit_toman"] is not None else 5000000
 
-def update_rep_credit_limit(rep_id: int, credit_limit: int):
+def update_rep_credit_limit(rep_id: int, credit_limit: int, *, operator=None):
     if type(credit_limit) is not int:
         raise ValueError("Credit limit must be an integer")
     credit_limit = int(credit_limit)
@@ -6089,6 +6121,9 @@ def update_rep_credit_limit(rep_id: int, credit_limit: int):
         raise ValueError("Credit limit cannot be negative; use 0 for unlimited")
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if operator is not None:
+            from authorization_policy import require_root
+            require_root(conn, operator)
         if _table_present(conn,"rep_edges"):
             import rep_tree_service
             edges = conn.execute("SELECT id,billing_mode FROM rep_edges WHERE child_rep_id=? AND active=1",(rep_id,)).fetchall()
@@ -6141,14 +6176,17 @@ def is_retired_user(user_id: int) -> bool:
         return retired(conn, user_id)
 
 
-def is_user_blocked(user_id: int) -> bool:
+def is_user_blocked(user_id: int, *, onboarding=False) -> bool:
     from telegram_identity import retired
+
+    if type(user_id) is not int or user_id <= 0:
+        return True
 
     with get_db() as conn:
         if retired(conn, user_id):
             return True
-        row = conn.execute("SELECT is_blocked FROM bot_users WHERE telegram_id = ?", (user_id,)).fetchone()
-        return bool(row["is_blocked"]) if row else False
+        from registration_service import admission_denied
+        return admission_denied(conn, user_id, onboarding=onboarding)
 
 
 def toggle_user_block(user_id: int) -> int:
@@ -6180,6 +6218,7 @@ def set_user_block_status(
             VALUES (?, ?)
             ON CONFLICT(telegram_id) DO UPDATE SET is_blocked = excluded.is_blocked
         """, (user_id, value))
+        cur.execute("UPDATE removed_memberships SET is_blocked=? WHERE telegram_id=?", (value, user_id))
         _insert_audit(
             cur, None, "", "", "set_user_block_status", int(actor_id),
             str(actor_name or "Admin"),
@@ -6236,7 +6275,8 @@ def search_bot_users(query: str) -> list:
         """, (q, q, q)).fetchall()
         return [dict(r) for r in rows]
 
-def update_user_wallet_manual(user_id: int, delta_amount: int, description: str, actor_id: int, actor_name: str = "Admin") -> int:
+def update_user_wallet_manual(user_id: int, delta_amount: int, description: str, actor_id: int,
+                              actor_name: str = "Admin", *, bot_id=None) -> int:
     """Apply a manual wallet adjustment without permitting an accidental negative balance."""
     delta_amount = int(delta_amount)
     if delta_amount == 0:
@@ -6246,6 +6286,8 @@ def update_user_wallet_manual(user_id: int, delta_amount: int, description: str,
         cur.execute("BEGIN IMMEDIATE")
         row = cur.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
         current = int(row["balance_toman"] or 0) if row else 0
+        from authorization_policy import current as authorize
+        authorize(conn, actor_id, root=True, bot_id=bot_id)
         new_balance = current + delta_amount
         if new_balance < 0:
             raise ValueError("Insufficient wallet balance for this deduction")
@@ -6290,6 +6332,15 @@ def delete_bot_user(tg_id: int) -> bool:
         cur.execute(
             "UPDATE accounts SET owner_tg_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE owner_tg_id = ?",
             (tg_id,)
+        )
+        cur.execute(
+            "INSERT INTO removed_memberships(telegram_id,is_blocked,registration_status,origin_bot_id,"
+            "assigned_rep_id,referred_by_user_id,referred_by_code) "
+            "SELECT telegram_id,COALESCE(is_blocked,0),registration_status,"
+            "origin_bot_id,assigned_rep_id,referred_by_user_id,referred_by_code "
+            "FROM bot_users WHERE telegram_id=? "
+            "ON CONFLICT(telegram_id) DO UPDATE SET is_blocked=MAX(is_blocked,excluded.is_blocked)",
+            (tg_id,),
         )
         cur.execute("DELETE FROM bot_users WHERE telegram_id = ?", (tg_id,))
         return cur.rowcount == 1

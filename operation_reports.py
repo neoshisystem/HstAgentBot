@@ -4,6 +4,7 @@ import re
 import config
 import database
 from report_service import read_snapshot
+from panel_effects import node_application_unverified
 
 
 def operation_page(ctx, operation_id=None, *, page=1, page_size=20):
@@ -28,7 +29,12 @@ def operation_page(ctx, operation_id=None, *, page=1, page_size=20):
         page = min(page,pages)
         rows = conn.execute(
             "SELECT p.operation_id,p.order_id,p.actor_tg_id,p.bot_id,p.account_id,p.panel_id,p.kind,p.state,"
-            "p.created_at,p.updated_at " + source + " ORDER BY p.updated_at DESC,p.operation_id DESC LIMIT ? OFFSET ?",
+            "p.created_at,p.updated_at,p.evidence_json " + source + " ORDER BY p.updated_at DESC,p.operation_id DESC LIMIT ? OFFSET ?",
             (*params,page_size,(page-1)*page_size),
         ).fetchall()
-        return {"operations":[dict(row) for row in rows],"total":total,"page":page,"total_pages":pages}
+        operations = []
+        for row in rows:
+            record = dict(row)
+            record["node_apply_unverified"] = node_application_unverified(record.pop("evidence_json"))
+            operations.append(record)
+        return {"operations":operations,"total":total,"page":page,"total_pages":pages}

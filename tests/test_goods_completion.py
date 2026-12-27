@@ -203,7 +203,7 @@ def test_r148_document_wizard_to_purchase_and_delivery(product):
     seen=[]
     async def send(**kw):seen.append(kw);return SimpleNamespace(message_id=90)
     _deliver(send,now)
-    assert seen==[{"chat_id":OWNER,"document":"wizard-file"}]
+    assert seen==[{"chat_id":OWNER,"document":"wizard-file","caption":"راهنمای آزمون","parse_mode":None}]
 
 
 @pytest.mark.parametrize("change",["disabled","deleted","price","file","bot"])

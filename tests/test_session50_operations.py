@@ -1,5 +1,6 @@
 """Root adjustments and crash recovery with synthetic panel I/O."""
 import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -380,3 +381,44 @@ def test_root_and_legacy_renewal_share_account_guard(panel, monkeypatch):
     monkeypatch.setattr(panel, "request", observe_lock)
     root_press(yes)
     assert panel.writes == 1 and _select("SELECT state FROM panel_operations")[0] == "succeeded"
+
+
+def test_explicit_node_pending_reservation_retains_both_locks(panel, monkeypatch):
+    rid=reserve()
+    before = _select("SELECT COUNT(*) FROM financial_ledger")[0]
+    panel.client["enable"]=False
+    original=panel.request
+    async def pending(method,url,**kwargs):
+        response=await original(method,url,**kwargs)
+        if method=="POST" and "/clients/update/" in url:
+            return panel._response({"nodePending":True,"nodeResults":[{"nodeId":7,"status":"pending"}]})
+        return response
+    monkeypatch.setattr(panel,"request",pending)
+    monkeypatch.setattr(rep_bot,"send_admin_log",lambda *a:None)
+    monkeypatch.setattr(scheduler_service,"due_expiry_warnings",lambda *a,**kw:[])
+    sweep(NOW)
+    assert database.get_reservation_by_id(rid)["status"]=="pending"
+    assert _select("SELECT state FROM panel_operations")[0]=="needs_reconciliation"
+    assert json.loads(_select("SELECT evidence_json FROM panel_operations")[0])["node_apply_unverified"] is True
+    sweep(NOW+121)
+    assert database.get_reservation_by_id(rid)["status"]=="pending"
+    assert _select("SELECT COUNT(*) FROM operation_locks")[0]==2
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0]==before
+    assert panel.writes==1
+
+
+def test_explicit_node_pending_root_adjustment_keeps_lock(panel,monkeypatch):
+    yes=_button(root_press("v52:expiry:303:unlimited_time"),"v52:ok:")
+    original=panel.request
+    async def pending(method,url,**kwargs):
+        response=await original(method,url,**kwargs)
+        if method=="POST":
+            return panel._response({"nodePending":True})
+        return response
+    monkeypatch.setattr(panel,"request",pending)
+    root_press(yes)
+    root_press(yes)
+    assert panel.writes==1
+    assert _select("SELECT state FROM panel_operations")[0]=="needs_reconciliation"
+    assert json.loads(_select("SELECT evidence_json FROM panel_operations")[0])["node_apply_unverified"] is True
+    assert _select("SELECT COUNT(*) FROM operation_locks")[0]==1

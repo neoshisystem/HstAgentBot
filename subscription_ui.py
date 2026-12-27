@@ -171,9 +171,9 @@ def _profile_link(conn, profile, canonical_host: str | None = None) -> str | Non
 
 
 def _persona(ctx: Any, actor: int) -> str:
-    if _is_root(actor):
-        return "admin"
     value = ctx.get("persona") if isinstance(ctx, Mapping) else getattr(ctx, "persona", None)
+    if _is_root(actor) and str(value or "admin").lower() not in {"user", "end_user", "rep", "representative"}:
+        return "admin"
     return "rep" if str(value or "").lower() in {"rep", "representative"} else "user"
 
 

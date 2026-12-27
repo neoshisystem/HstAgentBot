@@ -384,6 +384,9 @@ def tariff_hub(ctx, *, parent_callback: str | None = None):
                 "SELECT COUNT(*) FROM panels WHERE lifecycle='active'").fetchone()[0])
             tier_count = int(conn.execute(
                 "SELECT COUNT(*) FROM tier_policies").fetchone()[0])
+        import database
+
+        read_only = parent_callback == "admin:main" and not database.v52_feature_available("corefinance")
         active = [plan for plan in plans if int(plan.get("is_active", 1) or 0)]
         lines = [
             f"• تعداد تعرفه‌ها: {len(plans)} (فعال: {len(active)})",
@@ -399,6 +402,9 @@ def tariff_hub(ctx, *, parent_callback: str | None = None):
         ]
         rows = [[button("📂 مدیریت دسته‌بندی‌های تعرفه", "v52:plancats"),
                  button("🎖 سطوح و قیمت اختصاصی", "v52:tiers")]]
+        if read_only:
+            lines = lines[:4] + ["", "ویرایش تعرفه‌ها تا آماده‌شدن خرید و امور مالی در دسترس نیست.", ""]
+            rows = []
         for plan in plans:
             dot = "🟢" if int(plan.get("is_active", 1) or 0) else "🔴"
             emoji = str(plan.get("category_emoji") or "")
@@ -407,8 +413,12 @@ def tariff_hub(ctx, *, parent_callback: str | None = None):
                 f"{float(plan['gb']):g} گیگ/{int(plan['days'])} روز · "
                 f"کاربر {_money(plan['user_price'])} ت"
             )
-            rows.append([button(label[:60], f"v52:plan:{plan['plan_code']}")])
-        rows.append([button("➕ تعریف تعرفهٔ جدید", "admin:prompt_add_plan")])
+            if read_only:
+                lines.append(label)
+            else:
+                rows.append([button(label[:60], f"v52:plan:{plan['plan_code']}")])
+        if not read_only:
+            rows.append([button("➕ تعریف تعرفهٔ جدید", "admin:prompt_add_plan")])
         return render_page(
             "🏷 مدیریت تعرفه‌ها، دسته‌بندی‌ها و پنل‌ها", "\n".join(lines),
             persona="admin", rows=rows, parent_callback=parent_callback)
@@ -841,7 +851,7 @@ def apply_coupon_new(ctx, value, *, parent_callback: str | None = None):
         promotions = _promotions()
         with _db() as conn:
             created = promotions.create_coupon(
-                conn, code=code,
+                conn, actor={"id": _actor(ctx), "bot_id": _get(ctx, "bot_id")}, code=code,
                 discount_toman=None if percent else discount_value,
                 budget_toman=_optional_int(budget, "سقف بودجه"),
                 max_uses=_optional_int(uses, "حداکثر تعداد استفاده"),
@@ -1328,7 +1338,7 @@ def _commit_new_coupon(values, actor):
     days = int(values.get("days") or 0)
     with _db() as conn:
         created = promotions.create_coupon(
-            conn, code=str(values["code"]),
+            conn, actor=actor, code=str(values["code"]),
             # A percentage coupon has no fixed amount, so its cap stays open and the
             # budget is the only bound; a fixed coupon's discount is the amount.
             discount_toman=None if kind == "percent" else value,
@@ -1470,6 +1480,7 @@ def start_finance_wizard(context, query, flow_key: str, *, parent_callback: str)
         context.user_data, flow_key, return_callback=parent_callback,
         message_id=getattr(message, "message_id", None),
         chat_id=getattr(chat, "id", None))
+    state["issuing_bot_id"] = getattr(getattr(context, "bot", None), "id", None)
     try:
         v52_router.DEFAULT_FSM.clear(context)
     except Exception:

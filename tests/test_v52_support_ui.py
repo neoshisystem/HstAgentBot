@@ -77,3 +77,19 @@ def test_abuse_entry_and_escalation(monkeypatch):
                                              service=FakeSupport())
     assert escalated.kind == "result" and escalations == ["ticket-101"]
     assert attempts == []
+
+
+def test_localized_ticket_guidance_and_filters(monkeypatch):
+    from unittest.mock import Mock
+    import support_ui
+
+    monkeypatch.setattr(support_ui, "_root", lambda ctx: True)
+    ctx = {"actor_tg_id": 101, "chat_id": 101, "chat_type": "private", "bot_id": 9, "persona": "user"}
+    text = support_ui.begin_ticket(ctx).text
+    assert "disorder" not in text and "ارسال کنید" in text
+    service = Mock()
+    service.list_tickets.return_value = []
+    for group in ("open", "closed", "answered", "all"):
+        page = support_ui.tickets_page(ctx, group=group, service=service)
+        assert "وضعیت نمایش: " + group not in page.text
+        assert all(b.callback_data != "v52:ticketsettings" for row in page.reply_markup.inline_keyboard for b in row)

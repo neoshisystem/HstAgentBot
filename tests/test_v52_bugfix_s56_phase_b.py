@@ -331,6 +331,7 @@ def test_blocking_a_user_re_renders_the_card_and_keeps_the_origin(monkeypatch, t
 
 
 def test_a_wallet_charge_returns_to_the_profile_not_the_main_menu(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "ADMIN_TELEGRAM_ID", ROOT_TG_ID)
     with _migrated_db(monkeypatch, tmp_path, filename="phaseb-charge.sqlite3"):
         with database.get_db() as conn:
             _apply_migrations(conn)

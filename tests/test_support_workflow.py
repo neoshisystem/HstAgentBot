@@ -139,8 +139,11 @@ def test_case_queues_reach_the_thirteenth_case(support_env,abuse):
     assert route+":2" in callbacks(first)
     second=_press(route+":2",actor=ROOT,role="super_admin")
     prefix="v52:abuse:view:" if abuse else "v52:ticket:"
-    first_ids={c for c in callbacks(first) if c.startswith(prefix)}
-    second_ids={c for c in callbacks(second) if c.startswith(prefix)}
+    def ticket_links(page):
+        return {":".join(c.split(":")[:3]) for c in callbacks(page) if c.startswith(prefix)}
+
+    first_ids={c for c in callbacks(first) if c.startswith(prefix)} if abuse else ticket_links(first)
+    second_ids={c for c in callbacks(second) if c.startswith(prefix)} if abuse else ticket_links(second)
     assert first_ids | second_ids == {prefix+item["ticket_id"] for item in items}
     assert not first_ids & second_ids
     assert len(second.text)<4096
@@ -155,7 +158,7 @@ def test_retired_custom_status_keeps_cases_in_original_queue(support_env,group):
         statuses.delete_status(conn,"custom_state")
         assert not statuses.is_active_code(conn,"custom_state")
     assert any(row["ticket_id"]==item["ticket_id"] for row in support.list_tickets(ctx(ROOT),status=group))
-    assert "v52:ticket:"+item["ticket_id"] in callbacks(_press("v52:tickets:"+group,actor=ROOT,role="super_admin"))
+    assert f"v52:ticket:{item['ticket_id']}:{group}:1" in callbacks(_press("v52:tickets:"+group,actor=ROOT,role="super_admin"))
 
 
 def test_creation_records_responsible_operator_event_in_same_transaction(support_env):
@@ -238,10 +241,10 @@ def test_queue_pages_do_not_mix_two_sellers(support_env):
     own=ticket()
     other=support.create_ticket(ctx(102),304,"other seller")
     viewer=_press("v52:tickets:all",actor=303,role="user")
-    assert "v52:ticket:"+own["ticket_id"] in callbacks(viewer)
-    assert "v52:ticket:"+other["ticket_id"] not in callbacks(viewer)
+    assert f"v52:ticket:{own['ticket_id']}:all:1" in callbacks(viewer)
+    assert f"v52:ticket:{other['ticket_id']}:all:1" not in callbacks(viewer)
     root=_press("v52:tickets:all",actor=ROOT,role="super_admin")
-    assert "v52:ticket:"+other["ticket_id"] in callbacks(root)
+    assert f"v52:ticket:{other['ticket_id']}:all:1" in callbacks(root)
 
 
 def test_revoked_operator_cannot_download_an_old_attachment(support_env):
@@ -295,3 +298,52 @@ def test_unauthorized_account_does_not_trigger_panel_probe(support_env,monkeypat
     send(actor=102,text="not my account")
     assert calls==[]
     assert _select("SELECT COUNT(*) FROM support_tickets")[0]==0
+
+
+
+def test_ticket_portal_keeps_status_catalog_filter_and_page(db, monkeypatch):
+    import user_portal
+    from test_root_admin_return import _event
+
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in {None, "support"})
+    open_item = ticket("fixture open", rep=False)
+    items = [ticket("fixture closed", rep=False) for _ in range(13)]
+    custom_id = items[-1]["ticket_id"]
+    with database.get_db() as conn:
+        conn.executemany("UPDATE support_tickets SET status='closed' WHERE ticket_id=?",
+                         [(row["ticket_id"],) for row in items])
+        statuses.create_status(conn, code="review_done", title_fa="بررسی سفارشی", group_key="closed")
+        conn.execute("UPDATE support_tickets SET status='review_done' WHERE ticket_id=?", (custom_id,))
+        statuses.delete_status(conn, "review_done")
+
+    def navigate(route, actor=OWNER, chat_type="private"):
+        update, context = _event(route, actor=actor, chat_type=chat_type,
+                                 bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        query = update.callback_query
+        if not query.edit_message_text.called:
+            assert query.answer.called
+            return "", {}
+        call = query.edit_message_text.call_args
+        buttons = {b.callback_data: b.text for row in call.kwargs["reply_markup"].inline_keyboard
+                   for b in row if b.callback_data}
+        assert all(0 < len(key.encode("utf-8")) <= 64 for key in buttons)
+        return str(call.args), buttons
+
+    routes = {b.callback_data for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
+    _, opened = navigate(next(route for route in routes if route == "v52:tickets"))
+    assert support.ticket_status_label(open_item["status"]) in opened[f"v52:ticket:{open_item['ticket_id']}:open:1"]
+    _, first = navigate(next(route for route in opened if route == "v52:tickets:closed"))
+    _, second = navigate(next(route for route in first if route == "v52:tickets:closed:2"))
+    combined = {**first, **second}
+    custom = next(route for route in combined if route.startswith(f"v52:ticket:{custom_id}:"))
+    assert "بررسی سفارشی" in combined[custom]
+    for page_no, buttons in ((1, first), (2, second)):
+        detail = next(route for route in buttons if route.startswith("v52:ticket:"))
+        _, card = navigate(detail)
+        back = f"v52:tickets:closed:{page_no}"
+        assert back in card and "v52:tickets" not in card
+        assert detail in navigate(next(route for route in card if route == back))[1]
+        assert "fixture closed" not in navigate(detail, 102)[0]
+        assert "fixture closed" not in navigate(detail, OWNER, "group")[0]
+    assert "v52:tickets" in navigate(f"v52:ticket:{open_item['ticket_id']}")[1]

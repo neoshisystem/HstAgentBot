@@ -11,6 +11,7 @@ Provides a 100% inline keyboard-driven interface for End-Users:
 import logging
 import asyncio
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -162,14 +163,15 @@ def ensure_portal_customer_rows(user) -> None:
         logger.exception("user portal customer-row guarantee failed")
 
 
-def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMarkup:
+def build_user_portal_keyboard(base_role: str | None = None, *, enforce_readiness: bool = False) -> InlineKeyboardMarkup:
     """Build a focused consumer workspace after the v5.2 rollout."""
-    if _v52_ui_enabled():
+    if enforce_readiness or _v52_ui_enabled():
         rows = [
             [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
-             InlineKeyboardButton("🛍 فروشگاه سرویس و محصولات", callback_data="v52:shop")],
+             InlineKeyboardButton("🛍 فروشگاه کالای دیجیتال", callback_data="v52:shop:catalog")],
             [InlineKeyboardButton("👤 پروفایل‌های اشتراک", callback_data="v52:profiles"),
              InlineKeyboardButton("💳 کیف پول", callback_data="user:wallet")],
+            [InlineKeyboardButton("سفارش‌های من", callback_data="v52:orders")],
             [InlineKeyboardButton("🎫 تیکت‌های من", callback_data="v52:tickets"),
              InlineKeyboardButton("📦 محصولات خریداری‌شده من", callback_data="user:digital_goods:1")],
             [InlineKeyboardButton("🚨 گزارش تخلف", callback_data="v52:abuse")],
@@ -180,13 +182,14 @@ def build_user_portal_keyboard(base_role: str | None = None) -> InlineKeyboardMa
             [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
         ]
         rows.extend(persona_switch_rows(base_role))
-        return InlineKeyboardMarkup(available_menu_rows(rows))
+        return InlineKeyboardMarkup(available_menu_rows(rows, persona="user"))
     rows = [
         [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
          InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="user:buy_service")],
         [InlineKeyboardButton("💳 کیف پول و شارژ حساب", callback_data="user:wallet"),
          InlineKeyboardButton("🔗 اتصال اکانت به تلگرام", callback_data="user:prompt_link")],
         [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
+        [InlineKeyboardButton("📦 محصولات خریداری‌شده من", callback_data="user:digital_goods:1")],
         [InlineKeyboardButton("🎁 دعوت از دوستان (کد معرف)", callback_data="user:referral")],
     ]
     rows.extend(persona_switch_rows(base_role))
@@ -250,7 +253,7 @@ async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, e
         f"• تعداد سرویس‌های متصل: **{len(linked_accs)} سرویس**\n\n"
         "👇 لطفاً بخش مورد نظر خود را انتخاب نمایید:"
     )
-    keyboard = build_user_portal_keyboard(base_role=role)
+    keyboard = build_user_portal_keyboard(base_role=role, enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
     # The portal menu used to append one «🎫 تیکت {account_code}» button per linked
     # account. That surfaced the raw panel client identifier (e.g.
     # ``default-pane-768db29…``) directly in the main menu and duplicated the
@@ -282,16 +285,61 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             raise
 
 
+def _delivered_goods_scope(conn, update, context):
+    """Use the same buyer and tenant boundary as private order history."""
+    from checkout_ui import order_scope
+    from telegram_identity import placeholders
+
+    user, chat = update.effective_user, update.effective_chat
+    bot, merchant, actors = order_scope(conn, {
+        "actor_tg_id": user.id, "bot_id": getattr(getattr(context, "bot", None), "id", None),
+        "chat_type": chat.type, "chat_id": chat.id,
+    })
+    marks = placeholders(actors)
+    return (
+        " FROM payment_orders o "
+        "JOIN quotes q ON q.quote_id=o.quote_id "
+        "AND q.bot_id=o.bot_id AND q.merchant_key=o.merchant_key AND q.actor_tg_id=o.actor_tg_id "
+        "AND q.purpose=o.purpose AND q.amount_toman=o.amount_toman "
+        "JOIN digital_products dp ON dp.id=q.product_id "
+        "JOIN goods_fulfillments f ON f.order_id=o.order_id "
+        "LEFT JOIN digital_inventory di ON di.id=f.inventory_id "
+        "WHERE f.state='delivered' AND f.payload_cipher IS NOT NULL "
+        "AND o.purpose='digital_product_buy' AND o.status IN ('accepted','completed') "
+        f"AND o.bot_id=? AND o.merchant_key=? AND o.actor_tg_id IN ({marks}) "
+        "AND ((f.inventory_id IS NOT NULL AND di.status='sold' AND di.order_id=o.order_id "
+        "AND di.product_id=q.product_id "
+        f"AND di.sold_to_tg_id IN ({marks}) "
+        "AND COALESCE(json_extract(q.spec_json,'$.spec.delivery_type'),'auto_inventory')='auto_inventory') "
+        "OR (f.inventory_id IS NULL AND json_extract(q.spec_json,'$.spec.delivery_type') "
+        "IN ('file_document','manual_fulfill') AND EXISTS(SELECT 1 FROM delivery_outbox d "
+        "WHERE d.event_key='digital-order:'||o.order_id "
+        "AND d.purpose='digital_goods' AND d.resource_type='goods_order' "
+        "AND d.bot_id=o.bot_id AND d.chat_id=o.actor_tg_id AND d.thread_id IS NULL "
+        "AND d.state='sent' AND d.message_id>0)))",
+        (bot, merchant, *actors, *actors),
+    )
+
+
 async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Routes and handles all end-user interactive callbacks (data starting with user:)."""
     query = update.callback_query
     user = update.effective_user
     chat = update.effective_chat
 
+    # Direct portal calls must enforce the same guard before touching any draft.
+    if getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
+        from rep_bot import _v52_guard_legacy_service_purchase, _v52_guard_legacy_user_renewal
+        if await _v52_guard_legacy_service_purchase(update, context):
+            return
+        if await _v52_guard_legacy_user_renewal(update, context):
+            return
+
     # Any navigation leaves the private referral input step, including Cancel.
     context.user_data.pop("referral_pending", None)
 
-    if database.is_user_blocked(user.id):
+    from authorization_policy import allowed, onboarding
+    if (not allowed(update, context) if onboarding(update) else database.is_user_blocked(user.id)):
         await query.answer("⛔️ دسترسی شما به ربات مسدود شده است.", show_alert=True)
         return
 
@@ -862,18 +910,18 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                     await query.message.reply_photo(
                         photo=qr_bytes, caption=deliv_text,
                         parse_mode=ParseMode.MARKDOWN,
-                        reply_markup=build_user_portal_keyboard()
+                        reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
                     )
                 except Exception:
                     logger.exception("Could not deliver purchase QR for %s; sending text fallback", code)
                     await query.message.reply_text(
                         deliv_text, parse_mode=ParseMode.MARKDOWN,
-                        reply_markup=build_user_portal_keyboard()
+                        reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
                     )
             else:
                 await query.message.reply_text(
                     deliv_text, parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=build_user_portal_keyboard()
+                    reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
                 )
             await query.answer("🎉 خرید با موفقیت انجام شد!")
             # The first successful purchase of an invited user pays the referrer
@@ -1104,21 +1152,25 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer("سوابق پرداخت")
 
-    # 5. Link Account Prompt
+    # 5. Account activation and existing-access prompt
     elif action == "prompt_link":
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("این مسیر در گفت‌وگوی خصوصی فعال است.", show_alert=True)
+            return
+        from account_link_service import SUPPORT_NOTICE
+
         context.user_data["user_state"] = {
             "action": "awaiting_link_code",
             "user_id": user.id,
+            "actor_tg_id": user.id,
+            "bot_id": getattr(getattr(context, "bot", None), "id", None),
             "ts": time.time(),
             "return_callback": "user:main",
         }
-        keyboard = build_back_to_user_keyboard()
-        msg = (
-            "🔗 **اتصال اکانت به حساب کاربری تلگرام شما:**\n\n"
-            "لطفاً **کد ۴ رقمی اکانت** یا **نام ایمیل سرویس** خود را ارسال فرمایید تا این سرویس به منوی شما متصل گردد:\n\n"
-            "💡 (مثال: `1001` یا `Hst-sm-1001`)"
+        await query.edit_message_text(
+            "برای بررسی دسترسی قبلی، شناسهٔ سرویس را بفرستید.\n" + SUPPORT_NOTICE,
+            reply_markup=build_back_to_user_keyboard(),
         )
-        await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         _remember_form_prompt(context.user_data["user_state"], query)
         await query.answer()
 
@@ -1151,36 +1203,43 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
     # 6.1 Digital Purchases History
     elif action == "digital_goods":
-        page = max(1, int(parts[3])) if len(parts) > 3 else 1
+        if len(parts) != 3 or not parts[2].isascii() or not parts[2].isdigit() or len(parts[2]) > 9:
+            await query.answer("شماره صفحه معتبر نیست.", show_alert=True)
+            return
+        page = max(1, int(parts[2]))
         per_page = 10
-        offset_val = (page - 1) * per_page
-        with database.get_db() as conn:
-            total = conn.execute(
-                "SELECT COUNT(*) FROM digital_inventory WHERE sold_to_tg_id=? AND status='sold'",
-                (user.id,)).fetchone()[0]
-            items = conn.execute(
-                "SELECT di.id,di.product_id,di.secret_cipher,di.sold_at,"
-                "dp.title,dp.usage_guide "
-                "FROM digital_inventory di "
-                "JOIN digital_products dp ON dp.id=di.product_id "
-                "WHERE di.sold_to_tg_id=? AND di.status='sold' "
-                "ORDER BY di.sold_at DESC LIMIT ? OFFSET ?",
-                (user.id, per_page, offset_val)).fetchall()
+        try:
+            with database.get_db() as conn:
+                conn.execute("BEGIN")
+                scope, bindings = _delivered_goods_scope(conn, update, context)
+                total = conn.execute("SELECT COUNT(*)" + scope, bindings).fetchone()[0]
+                page = min(page, max(1, (total + per_page - 1) // per_page))
+                items = conn.execute(
+                    "SELECT di.id,o.order_id,dp.title" + scope +
+                    " ORDER BY o.created_at DESC,di.id DESC,o.order_id DESC LIMIT ? OFFSET ?",
+                    (*bindings, per_page, (page - 1) * per_page),
+                ).fetchall()
+        except (PermissionError, ValueError, sqlite3.OperationalError):
+            await query.answer("فهرست فقط در گفت‌وگوی خصوصی بات مجاز در دسترس است.", show_alert=True)
+            return
         total_pages = max(1, (total + per_page - 1) // per_page)
         lines = ["📦 **محصولات خریداری‌شده من:**\n"]
         extra_btns = []
         if not items:
-            lines.append("شما تاکنون محصول دیجیتالی از فروشگاه خریداری نکرده‌اید.")
+            lines.append("کالایی با تحویل تأییدشده برای نمایش در این بات پیدا نشد.")
         else:
             lines.append(f"تعداد کل: {total} | صفحهٔ {page} از {total_pages}\n")
             for item in items:
-                pid = int(item["id"])
                 title = str(item["title"] or "بدون نام")
-                sold_at = time.strftime("%Y-%m-%d", time.localtime(
-                    int(item["sold_at"]))) if item.get("sold_at") else "?"
-                lines.append(f"• `#{pid}` {title} ({sold_at})")
-                extra_btns.append([InlineKeyboardButton(
-                    f"🔐 {title[:30]}", callback_data=f"user:digital_goods_detail:{pid}")])
+                from telegram.helpers import escape_markdown
+                lines.append(f"• {escape_markdown(title, version=1)}")
+                if item["id"] is not None:
+                    callback = f"user:digital_goods_detail:{int(item['id'])}:{page}"
+                elif re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", item["order_id"]):
+                    callback = f"user:dg_order:{item['order_id']}:{page}"
+                else:
+                    continue
+                extra_btns.append([InlineKeyboardButton(f"🔐 {title[:30]}", callback_data=callback)])
             # Pagination
             nav = []
             if page > 1:
@@ -1189,46 +1248,90 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 nav.append(InlineKeyboardButton("بعد ▶️", callback_data=f"user:digital_goods:{page+1}"))
             if nav:
                 extra_btns.append(nav)
-        extra_btns.append([InlineKeyboardButton("🏠 منوی اصلی کاربری", callback_data="user:main")])
+        lines.append("\nبرای پیگیری کالای تحویل‌نشده یا سابقهٔ قدیمی، با پشتیبانی تماس بگیرید.")
         keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:main")
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer()
 
-    elif action == "digital_goods_detail":
-        inv_id = int(parts[3]) if len(parts) > 3 else 0
-        from crypto_store import decrypt_secret
-        with database.get_db() as conn:
-            row = conn.execute(
-                "SELECT di.*, dp.title, dp.usage_guide FROM digital_inventory di "
-                "JOIN digital_products dp ON dp.id=di.product_id "
-                "WHERE di.id=? AND di.sold_to_tg_id=? AND di.status='sold'",
-                (inv_id, user.id)).fetchone()
-        if not row:
-            await query.answer("⛔️ این کالا متعلق به شما نیست یا یافت نشد.", show_alert=True)
-            return
-        try:
-            payload = decrypt_secret(row["secret_cipher"], "hstagent/columns/v1")
-            import json
-            try:
-                data = json.loads(payload)
-            except (json.JSONDecodeError, TypeError):
-                data = {"محتوای تحویل": payload}
-        except Exception:
-            data = {"error": "رمزگشایی ممکن نشد."}
-        from goods_service import compose_delivery_text
-        if isinstance(data, dict):
-            block = "\n".join(f"{k}: {v}" for k, v in data.items())
+    elif action in {"digital_goods_detail", "dg_order", "dg_guide"}:
+        key = parts[2] if len(parts) >= 3 else ""
+        show_guide = action == "dg_guide"
+        page = parts[3] if len(parts) >= 4 else "1"
+        guide_page = parts[4] if show_guide and len(parts) == 5 else ""
+        inventory_detail = action == "digital_goods_detail"
+        if inventory_detail:
+            key_ok = re.fullmatch(r"[0-9]{1,19}", key) and int(key) <= 2**63 - 1
         else:
-            block = str(data)
-        html_text = compose_delivery_text(
-            str(row["title"] or "محصول"), block,
-            usage_guide=str(row.get("usage_guide") or ""),
-        )
-        extra_btns = [
-            [InlineKeyboardButton("🏠 منوی اصلی کاربری", callback_data="user:main"),
-             InlineKeyboardButton("↩️ بازگشت به لیست", callback_data="user:digital_goods:1")]
-        ]
-        keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:digital_goods:1")
+            key_ok = re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", key)
+        valid_route = (len(parts) == 5 and re.fullmatch(r"[0-9]{1,3}", guide_page)
+                       if show_guide else len(parts) in (3, 4))
+        if not valid_route or not key_ok or not re.fullmatch(r"[0-9]{1,9}", page):
+            await query.answer("شناسه یا صفحه معتبر نیست.", show_alert=True)
+            return
+        origin = max(1, int(page))
+        from crypto_store import decrypt_secret
+        from goods_service import compose_delivery_text, delivered_validity
+        import json
+
+        try:
+            with database.get_db() as conn:
+                conn.execute("BEGIN")
+                scope, bindings = _delivered_goods_scope(conn, update, context)
+                selector = " AND di.id=?" if inventory_detail else " AND f.inventory_id IS NULL AND o.order_id=?"
+                columns = {column["name"] for column in conn.execute("PRAGMA table_info(digital_products)")}
+                guide = "dp.usage_guide" if "usage_guide" in columns else "''"
+                row = conn.execute(
+                    f"SELECT o.order_id,o.actor_tg_id,dp.title,{guide} AS usage_guide,"
+                    "json_extract(q.spec_json,'$.spec.delivery_type') AS kind,"
+                    "CASE WHEN json_extract(q.spec_json,'$.spec.delivery_type')='file_document' "
+                    "THEN NULL ELSE f.payload_cipher END AS payload_cipher" + scope + selector,
+                    (*bindings, int(key) if inventory_detail else key),
+                ).fetchone()
+                if row is None:
+                    raise PermissionError
+                file_guide = (str(row["usage_guide"] or "").strip()
+                              if row["kind"] == "file_document" and row["actor_tg_id"] == user.id else "")
+                if show_guide and not file_guide:
+                    raise PermissionError
+                validity = delivered_validity(conn, row["order_id"], now=int(time.time()))
+                if row["kind"] == "file_document":
+                    block = "سند به حساب ثبت‌شده برای سفارش ارسال شده است. برای دسترسی به پیام تحویل، گفت‌وگو یا پشتیبانی را بررسی کنید."
+                else:
+                    payload = decrypt_secret(row["payload_cipher"], "hstagent/columns/v1")
+                    try:
+                        data = json.loads(payload)
+                    except (json.JSONDecodeError, TypeError):
+                        data = payload
+                    block = "\n".join(f"{k}: {v}" for k, v in data.items()) if isinstance(data, dict) else str(data)
+        except (PermissionError, ValueError, sqlite3.OperationalError):
+            await query.answer("تحویل قابل تأیید نیست. در صورت نیاز با پشتیبانی پیگیری کنید.", show_alert=True)
+            return
+        if show_guide:
+            pages = [file_guide[i:i + 1500] for i in range(0, len(file_guide), 1500)]
+            number = max(1, min(int(guide_page), len(pages)))
+            navigation = [
+                InlineKeyboardButton(label, callback_data=f"user:dg_guide:{key}:{origin}:{target}")
+                for target, label in ((number - 1, "قبلی"), (number + 1, "بعدی"))
+                if 1 <= target <= len(pages)
+            ]
+            keyboard = build_back_to_user_keyboard([navigation] if navigation else [],
+                                                   back_callback=f"user:dg_order:{key}:{origin}")
+            await query.edit_message_text(
+                f"راهنمای جاری محصول ({number}/{len(pages)})\n\n{pages[number - 1]}",
+                parse_mode=None, reply_markup=keyboard,
+            )
+            await query.answer()
+            return
+
+        from html import escape
+
+        heading = f"<b>{escape(str(row['title'] or 'محصول'))}</b>\n{validity}\nوضعیت سرویس خارجی: تأیید نشده"
+        html_text = heading + "\n\n" + compose_delivery_text("جزئیات تحویل", block,
+                                                             usage_guide="" if row["kind"] == "file_document" else str(row["usage_guide"] or ""))
+        if len(html_text.encode("utf-16-le")) // 2 > 4096:
+            html_text = heading + "\n\nبرای محتوای کامل، پیام تحویل را ببینید یا با پشتیبانی تماس بگیرید."
+        extra = [[InlineKeyboardButton("راهنمای کامل محصول", callback_data=f"user:dg_guide:{key}:{origin}:1")]] if file_guide else []
+        keyboard = build_back_to_user_keyboard(extra, back_callback=f"user:digital_goods:{origin}")
         await query.edit_message_text(
             html_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         await query.answer()
@@ -1365,7 +1468,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 f"• کسر از کیف پول: {price:,} تومان\n"
                 f"• موجودی باقیمانده: {new_bal:,} تومان",
                 parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_user_portal_keyboard()
+                reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
             )
             await query.answer("سرویس با موفقیت تمدید شد.")
         elif classify_xui_result(renew_res) == XUIResult.FAILURE:
@@ -1511,7 +1614,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
     if not isinstance(user_state, dict):
         context.user_data.pop("user_state", None)
         await update.message.reply_text("⛔️ وضعیت فرم معتبر نیست؛ از پورتال کاربری دوباره شروع کنید.",
-                                        reply_markup=build_user_portal_keyboard())
+                                        reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))))
         return True
 
     active_bot_id = getattr(getattr(context, "bot", None), "id", None)
@@ -1520,7 +1623,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         context.user_data.pop("user_state", None)
         await update.message.reply_text(
             "⛔️ این فرم در بات دیگری آغاز شده است؛ از پورتال همین بات دوباره شروع کنید.",
-            reply_markup=build_user_portal_keyboard(),
+            reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 
@@ -1529,7 +1632,7 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         context.user_data.pop("user_state", None)
         await update.message.reply_text(
             "⛔️ این فرم به کاربر دیگری تعلق دارد؛ از پورتال همین حساب دوباره شروع کنید.",
-            reply_markup=build_user_portal_keyboard(),
+            reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
         )
         return True
 
@@ -1553,36 +1656,23 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         return True
 
     if action == "awaiting_link_code":
-        if not msg_text:
-            return await _reply_fsm_validation_error(
-                update, context, user_state, "کد اکانت یا ایمیل سرویس نمی‌تواند خالی باشد."
-            )
-        try:
-            linked = database.link_user_to_account(
-                msg_text, user.id, user.username or "", user.full_name or ""
-            )
-        except ValueError as exc:
-            return await _reply_fsm_validation_error(update, context, user_state, f"اتصال اکانت انجام نشد: {exc}")
-        except Exception:
-            logger.exception("End-user account link failed")
-            return await _reply_fsm_validation_error(update, context, user_state, "اتصال سرویس موقتاً ممکن نشد؛ دوباره تلاش کنید.")
-        if isinstance(linked, dict) and linked.get("status") == "ambiguous":
-            import access_ui
-            page = access_ui.show_link_candidates({"actor_tg_id": user.id}, msg_text,
-                                                 persona="user", parent_callback="user:main")
-            await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
-            return True
-        if not (isinstance(linked, dict) and linked.get("status") == "ok"):
-            return await _reply_fsm_validation_error(
-                update, context, user_state, "اکانتی با این کد یا ایمیل در محدوده مجاز شما پیدا نشد؛ ورودی را اصلاح کنید."
-            )
+        from account_link_service import SUPPORT_NOTICE
+        import access_ui
+
+        chat = getattr(update, "effective_chat", None)
         context.user_data.pop("user_state", None)
-        await update.message.reply_text(
-            f"✅ اکانت {msg_text} با موفقیت به حساب تلگرام شما متصل گردید.\n"
-            "از این پس می‌توانید وضعیت مصرف این سرویس را در بخش «📱 سرویس‌های من» مشاهده و تمدید نمایید.",
-            parse_mode=ParseMode.MARKDOWN,
-            reply_markup=build_user_portal_keyboard(),
+        if (getattr(chat, "type", None) != "private" or getattr(chat, "id", None) != user.id
+                or user_state.get("actor_tg_id") != user.id
+                or not active_bot_id or user_state.get("bot_id") != active_bot_id):
+            await update.message.reply_text(
+                SUPPORT_NOTICE, reply_markup=build_back_to_user_keyboard(back_callback=parent),
+            )
+            return True
+        page = access_ui.show_link_candidates(
+            {"actor_tg_id": user.id, "bot_id": active_bot_id, "chat_type": chat.type, "chat_id": chat.id},
+            msg_text, persona="user", parent_callback=parent,
         )
+        await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
         return True
 
     # Search, deposit and sub-profile state names are not implicitly accepted here.

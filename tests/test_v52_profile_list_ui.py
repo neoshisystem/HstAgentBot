@@ -87,3 +87,10 @@ def test_default_first_and_membership_privacy(tmp_path, monkeypatch):
         assert "Secret Other Owner Profile" in target_labels
         assert "v52:home:admin" in _callbacks(with_target.reply_markup)
         assert attempts == []
+
+
+def test_root_in_customer_desk_keeps_selected_profile_parent(monkeypatch):
+    import subscription_ui
+    monkeypatch.setattr(subscription_ui, "_is_root", lambda actor: True)
+    for role in ("rep", "user", "admin"):
+        assert subscription_ui._persona({"persona": role}, 1) == role

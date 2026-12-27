@@ -7,6 +7,7 @@ import json
 import logging
 import time
 
+from panel_effects import node_application_unverified
 import database
 import paid_purchase
 from access_service import _actor, _authorize_row
@@ -274,6 +275,8 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
                 email, request["target"], op_id,
                 expected_before=approved_before, before_write=before_write,
             )
+        if node_application_unverified(effect.evidence):
+            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if effect.state == "definite_failure" and effect.evidence.get("network_call_made") is False:
             return _no_write("adapter_proved_no_renewal_write")
         if effect.state == "success":
@@ -360,6 +363,8 @@ def _load_operation(conn, op_id):
 
 
 def _reconcile(conn, row, request, *, clock):
+    if node_application_unverified(row["evidence_json"]):
+        return  # A master-only GET cannot prove the unresolved node effect.
     if row["kind"] == "vpn_buy":
         recovered = asyncio.run(paid_purchase.verify(conn, row, request))
         if recovered is not None:

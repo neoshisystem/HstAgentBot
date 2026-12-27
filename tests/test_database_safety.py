@@ -178,7 +178,8 @@ def test_account_linking_uses_exact_identifier_and_prevents_takeover(isolated_db
     assert database.get_user_owned_account(4004, "ABCD") is None
 
 
-def test_manual_wallet_adjustment_cannot_create_negative_balance(isolated_db):
+def test_manual_wallet_adjustment_cannot_create_negative_balance(isolated_db, monkeypatch):
+    monkeypatch.setattr("config.ADMIN_TELEGRAM_ID", 9000)
     database.record_user_payment(6006, 500, "initial", actor_id=9000, actor_name="test")
     with pytest.raises(ValueError, match="Insufficient"):
         database.update_user_wallet_manual(

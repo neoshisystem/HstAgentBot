@@ -190,7 +190,7 @@ def test_two_transfers_preserve_snapshots_and_financial_replay(identities, monke
     assert "منتقل شد" in chat.confirm(chat.confirmation()).text
     assert "منتقل شد" in chat.confirm(yes).text  # replay survives the next move
     assert "r102-purchase" in asyncio.run(rep_bot._v52_begin_order(
-        {"actor_tg_id": NEXT, "bot_id": BOT}, "user", purchase_quote)).text
+        {"actor_tg_id": NEXT, "bot_id": BOT, "chat_id": NEXT, "chat_type": "private"}, "user", purchase_quote)).text
 
     with database.get_db() as conn:
         assert lineage.family(conn, NEW) == (OWNER, NEW, NEXT)

@@ -122,8 +122,6 @@ def check_forum_permissions(api: Any, group_chat_id: int, *, bot_id: int | None 
         return {"allowed": False, "reason": "bot_is_not_forum_administrator"}
     if not bool(_field(member, "can_manage_topics", False)):
         return {"allowed": False, "reason": "can_manage_topics_required"}
-    if not bool(_field(member, "can_pin_messages", False)):
-        return {"allowed": False, "reason": "can_pin_messages_required"}
     # Telegram exposes can_post_messages for channels. It is not a supergroup
     # permission and therefore must not be treated as mandatory there.
     if chat_type == "channel" and not bool(_field(member, "can_post_messages", False)):

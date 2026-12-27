@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: ["main", "beta", "recovery/**"]
+    branches: ["main", "beta", "recovery/**", "hstagentbot-ui11-wizard-navigation"]
   pull_request:
     branches: ["main", "beta"]
 
@@ -27,4 +27,91 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q .
       - name: Run tests
-        run: python -m pytest -q
+        run: python -m pytest -q --junitxml="$RUNNER_TEMP/readiness-raw.xml"
+      - name: Build sanitized readiness evidence
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          
+          from readiness_evidence import CONTRACT_MODULES, load_readiness_evidence
+          
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+          
+          commit = git("rev-parse", "HEAD")
+          tree = git("rev-parse", "HEAD^{tree}")
+          if commit != os.environ["GITHUB_SHA"]:
+              raise SystemExit("CI checkout mismatch")
+          subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], check=True)
+          root = ET.parse(Path(os.environ["RUNNER_TEMP"]) / "readiness-raw.xml").getroot()
+          if root.tag not in {"testsuite", "testsuites"}:
+              raise SystemExit("Unexpected JUnit root")
+          cases = list(root.iter("testcase"))
+          if not cases:
+              raise SystemExit("Empty JUnit suite")
+          modules = {
+              Path(path).stem for path in git("ls-files").splitlines()
+              if Path(path).name.startswith("test_") and path.endswith(".py")
+          }
+          suite = ET.Element("testsuite", name="pytest", tests=str(len(cases)))
+          count = {"passed": 0, "skipped": 0, "failed": 0, "errors": 0}
+          for index, case in enumerate(cases):
+              cls, name = case.get("classname", ""), case.get("name", "")
+              if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*", cls)
+                      or not set(cls.split(".")) & modules or not name):
+                  raise SystemExit("Unrecognized JUnit testcase identity")
+              if case.find("failure") is not None or case.find("error") is not None:
+                  raise SystemExit("Unsuccessful JUnit result")
+              base = re.match(r"test_[A-Za-z0-9_]+", name)
+              # Do not publish parameter values, captured output, properties or exception messages.
+              digest = hashlib.sha256(f"{index}\0{cls}\0{name}".encode()).hexdigest()
+              clean = ET.SubElement(suite, "testcase", classname=cls,
+                                    name=f"{base.group(0) if base else 'case'}-{digest}")
+              if case.find("skipped") is not None:
+                  ET.SubElement(clean, "skipped")
+                  count["skipped"] += 1
+              else:
+                  count["passed"] += 1
+          if not count["passed"]:
+              raise SystemExit("No passed testcase")
+          suite.set("skipped", str(count["skipped"]))
+          suite.set("failures", "0")
+          suite.set("errors", "0")
+          out = Path(os.environ["RUNNER_TEMP"]) / "readiness-public"
+          out.mkdir(exist_ok=False)
+          report = out / "pytest.xml"
+          ET.ElementTree(suite).write(report, encoding="utf-8", xml_declaration=True)
+          entry = {"file": report.name, "sha256": hashlib.sha256(report.read_bytes()).hexdigest()}
+          manifest = {"commit": commit, "evidence": {"EV-01:suite": entry},
+                      "contracts": {key: entry for key in CONTRACT_MODULES}}
+          fragment = out / "manifest-fragment.json"
+          fragment.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          verified = load_readiness_evidence(fragment, commit, minimum_tests=count["passed"])
+          if (verified["errors"] or not verified["evidence"].get("EV-01:suite", {}).get("verified")
+                  or set(verified["contracts"]) != set(CONTRACT_MODULES)
+                  or not all(verified["contracts"].values())):
+              raise SystemExit("Readiness evidence did not validate")
+          provenance = {"commit": commit, "tree": tree,
+                        "run_id": int(os.environ["GITHUB_RUN_ID"]),
+                        "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                        "job": os.environ["GITHUB_JOB"], "event": os.environ["GITHUB_EVENT_NAME"],
+                        "python": sys.version.split()[0], "total_testcases": len(cases),
+                        "counts": count, "xml_sha256": entry["sha256"],
+                        "scope": "hosted synthetic CI; no live evidence"}
+          (out / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+          print("Verified sanitized readiness evidence:", len(cases), "testcases")
+          PY
+      - name: Upload verified readiness evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: readiness-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-public/
+          if-no-files-found: error
+          retention-days: 14

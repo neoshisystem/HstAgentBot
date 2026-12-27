@@ -38,6 +38,7 @@ def _db():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.executescript("""
+        CREATE TABLE bot_users (telegram_id INTEGER PRIMARY KEY, is_blocked INTEGER, registration_status TEXT, origin_bot_id INTEGER);
         CREATE TABLE coupons (
             code TEXT PRIMARY KEY, issuer_key TEXT NOT NULL,
             discount_toman INTEGER NOT NULL CHECK(discount_toman>0),
@@ -61,7 +62,8 @@ def _db():
 
 
 @pytest.fixture()
-def conn():
+def conn(monkeypatch):
+    monkeypatch.setattr("config.ADMIN_TELEGRAM_ID", 777)
     connection = _db()
     yield connection
     connection.close()
@@ -115,16 +117,16 @@ def test_the_migration_count_is_still_eighteen():
 # --------------------------------------------------------------------------- #
 
 def test_a_fixed_coupon_still_stores_its_amount(conn):
-    created = promotion_service.create_coupon(
-        conn, code="FIX10", discount_toman=10000, budget_toman=100000,
+    created = promotion_service.create_coupon(conn=conn, actor={"id": 777},
+        code="FIX10", discount_toman=10000, budget_toman=100000,
         max_uses=5, expires_at=NOW + 86400)
     assert created["discount_toman"] == 10000
     assert created["discount_percent"] == 0
 
 
 def test_a_percentage_coupon_stores_its_rate(conn):
-    created = promotion_service.create_coupon(
-        conn, code="PCT20", discount_toman=5000, budget_toman=100000,
+    created = promotion_service.create_coupon(conn=conn, actor={"id": 777},
+        code="PCT20", discount_toman=5000, budget_toman=100000,
         max_uses=5, expires_at=NOW + 86400, discount_percent=20)
     assert created["discount_percent"] == 20
     # ``discount_toman`` becomes the cap, which keeps CHECK(discount_toman>0) true.
@@ -132,16 +134,16 @@ def test_a_percentage_coupon_stores_its_rate(conn):
 
 
 def test_a_percentage_coupon_without_a_cap_opens_it(conn):
-    created = promotion_service.create_coupon(
-        conn, code="PCT15", discount_toman=None, budget_toman=100000,
+    created = promotion_service.create_coupon(conn=conn, actor={"id": 777},
+        code="PCT15", discount_toman=None, budget_toman=100000,
         max_uses=5, expires_at=NOW + 86400, discount_percent=15)
     assert created["discount_percent"] == 15
     assert created["discount_toman"] == promotion_service.MAX_COUPON_DISCOUNT_TOMAN
 
 
 def test_a_percentage_hold_is_the_rate_of_the_price(conn):
-    promotion_service.create_coupon(
-        conn, code="PCT20", discount_toman=5000, budget_toman=100000,
+    promotion_service.create_coupon(conn=conn, actor={"id": 777},
+        code="PCT20", discount_toman=5000, budget_toman=100000,
         max_uses=5, expires_at=NOW + 86400, discount_percent=20)
     _order(conn, "o1")
     held = promotion_service.hold_coupon(
@@ -150,8 +152,8 @@ def test_a_percentage_hold_is_the_rate_of_the_price(conn):
 
 
 def test_a_percentage_hold_never_exceeds_its_cap(conn):
-    promotion_service.create_coupon(
-        conn, code="PCT20", discount_toman=5000, budget_toman=100000,
+    promotion_service.create_coupon(conn=conn, actor={"id": 777},
+        code="PCT20", discount_toman=5000, budget_toman=100000,
         max_uses=5, expires_at=NOW + 86400, discount_percent=20)
     _order(conn, "o2")
     held = promotion_service.hold_coupon(
@@ -160,8 +162,8 @@ def test_a_percentage_hold_never_exceeds_its_cap(conn):
 
 
 def test_a_fixed_hold_is_still_clamped_to_the_price(conn):
-    promotion_service.create_coupon(
-        conn, code="FIX10", discount_toman=10000, budget_toman=100000,
+    promotion_service.create_coupon(conn=conn, actor={"id": 777},
+        code="FIX10", discount_toman=10000, budget_toman=100000,
         max_uses=5, expires_at=NOW + 86400)
     _order(conn, "o3")
     held = promotion_service.hold_coupon(
@@ -172,29 +174,29 @@ def test_a_fixed_hold_is_still_clamped_to_the_price(conn):
 @pytest.mark.parametrize("bad", [101, -5, "abc"])
 def test_an_out_of_range_rate_is_refused(conn, bad):
     with pytest.raises(promotion_service.PromotionError):
-        promotion_service.create_coupon(
-            conn, code="BADRATE", discount_toman=1000, budget_toman=1000,
+        promotion_service.create_coupon(conn=conn, actor={"id": 777},
+            code="BADRATE", discount_toman=1000, budget_toman=1000,
             max_uses=1, expires_at=NOW + 1, discount_percent=bad)
 
 
 def test_a_hundred_percent_rate_is_allowed(conn):
-    created = promotion_service.create_coupon(
-        conn, code="P100", discount_toman=9999, budget_toman=9999,
+    created = promotion_service.create_coupon(conn=conn, actor={"id": 777},
+        code="P100", discount_toman=9999, budget_toman=9999,
         max_uses=1, expires_at=NOW + 1, discount_percent=100)
     assert created["discount_percent"] == 100
 
 
 def test_the_reads_expose_the_rate(conn):
-    promotion_service.create_coupon(
-        conn, code="PCT20", discount_toman=5000, budget_toman=100000,
+    promotion_service.create_coupon(conn=conn, actor={"id": 777},
+        code="PCT20", discount_toman=5000, budget_toman=100000,
         max_uses=5, expires_at=NOW + 86400, discount_percent=20)
     assert promotion_service.coupon_row(conn, "PCT20")["discount_percent"] == 20
     assert promotion_service.list_coupons(conn)[0]["discount_percent"] == 20
 
 
 def test_the_rate_can_be_edited(conn):
-    promotion_service.create_coupon(
-        conn, code="PCT20", discount_toman=5000, budget_toman=100000,
+    promotion_service.create_coupon(conn=conn, actor={"id": 777},
+        code="PCT20", discount_toman=5000, budget_toman=100000,
         max_uses=5, expires_at=NOW + 86400, discount_percent=20)
     assert promotion_service.update_coupon(
         conn, "PCT20", discount_percent=35)["discount_percent"] == 35

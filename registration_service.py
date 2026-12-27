@@ -172,10 +172,12 @@ def set_requires_approval(conn, enabled, *, bot_id=None, rep_id=None):
 
 
 def resolve_mode(
-    conn: sqlite3.Connection, *, bot_id: int | None = None, rep_id: int | None = None
+    conn: sqlite3.Connection, *, bot_id: int | None = None, rep_id: int | None = None,
+    read_only: bool = False,
 ) -> str:
     """Effective registration mode: rep bot -> bot registry -> global setting."""
-    ensure_tenant_columns(conn)
+    if not read_only:
+        ensure_tenant_columns(conn)
     if rep_id is not None:
         try:
             row = conn.execute(
@@ -292,8 +294,6 @@ def _is_privileged(
     conn: sqlite3.Connection, actor: int, row: dict[str, Any], root_id: int | None = None,
 ) -> bool:
     """Root and any active representative bypass the registration policy."""
-    if str(row.get("role") or "") in ("super_admin", "rep"):
-        return True
     if root_id is None:
         try:
             import config
@@ -312,6 +312,51 @@ def _is_privileged(
     except sqlite3.OperationalError:
         return False
     return found is not None
+
+
+def removed_membership(conn, actor):
+    if _table_exists(conn, "removed_memberships"):
+        return conn.execute("SELECT * FROM removed_memberships WHERE telegram_id=?", (actor,)).fetchone()
+
+
+def admission_denied(conn, actor, *, bot_id=None, onboarding=False, global_profile=False):
+    """Read-only decision for operational entry. Only register may grant admission."""
+    row = _current(conn, actor)
+    if row and row["is_blocked"]:
+        return True
+    removed = removed_membership(conn, actor)
+    if removed and removed["is_blocked"]:
+        return True
+    if onboarding:
+        return False
+    if row and row["registration_status"] != STATUS_APPROVED:
+        return True
+    if not removed and row and row.get("registration_decided_at"):
+        return False
+    if _is_privileged(conn, actor, row or {}):
+        return False
+    if removed:
+        return True
+    origin = row and row.get("origin_bot_id")
+    source = origin or bot_id
+    rep = row.get("assigned_rep_id") if origin else None
+    try:
+        if source and _table_exists(conn, "bot_registry") and conn.execute(
+                "SELECT 1 FROM bot_registry LIMIT 1").fetchone():
+            # A global profile may use an active secondary without a seller.
+            # Keep its own admission mode and the caller's existing issuer checks.
+            secondary = global_profile and row and not origin and conn.execute(
+                "SELECT 1 FROM bot_registry WHERE bot_id=? AND status='active' "
+                "AND rep_id IS NULL AND is_primary=0", (source,),
+            ).fetchone()
+            if not secondary:
+                tenant = registration_tenant(conn, source)
+                if rep and rep != tenant:
+                    return True
+                rep = tenant
+        return resolve_mode(conn, bot_id=source, rep_id=rep, read_only=True) != "open"
+    except (RegistrationError, ValueError, TypeError):
+        return True
 
 
 def _stamp_privileged(conn: sqlite3.Connection, actor: int) -> None:
@@ -357,9 +402,28 @@ def register(
 
     # An undecided applicant cannot bypass the first tenant's policy by opening
     # another bot. Already admitted customers retain their global admission.
-    if row.get("origin_bot_id") and row.get("registration_status") != STATUS_APPROVED:
+    removed = removed_membership(conn, actor)
+    if removed:
+        if removed["is_blocked"] or row["is_blocked"]:
+            raise RegistrationError("registration is blocked")
+        # Restore restrictions and attribution only, never the old admission or role.
+        conn.execute(
+            "UPDATE bot_users SET registration_status=?,registration_decided_at=NULL,"
+            "origin_bot_id=?,assigned_rep_id=?,referred_by_user_id=?,referred_by_code=? WHERE telegram_id=?",
+            (removed["registration_status"], removed["origin_bot_id"], removed["assigned_rep_id"],
+             removed["referred_by_user_id"], removed["referred_by_code"], actor),
+        )
+        conn.execute("DELETE FROM removed_memberships WHERE telegram_id=?", (actor,))
+        row = _current(conn, actor)
+    if row.get("origin_bot_id") and (row.get("registration_status") != STATUS_APPROVED
+                                     or not row.get("registration_decided_at")):
         bot_id = int(row["origin_bot_id"])
         rep_id = row.get("assigned_rep_id")
+        if _table_exists(conn, "bot_registry") and conn.execute("SELECT 1 FROM bot_registry LIMIT 1").fetchone():
+            origin_owner = registration_tenant(conn, bot_id)
+            if rep_id and rep_id != origin_owner:
+                raise RegistrationError("registration owner changed")
+            rep_id = origin_owner
         mode = resolve_mode(conn, bot_id=bot_id, rep_id=rep_id)
 
     status = str(row.get("registration_status") or STATUS_APPROVED)

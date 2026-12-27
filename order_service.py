@@ -226,6 +226,9 @@ def create_order(
 
         amount = int(quote["amount_toman"])
         purpose = str(quote["purpose"])
+        if purpose == "digital_product_buy":
+            from runtime_workers import require_digital_admission
+            require_digital_admission(bot_id)
         if rail == "exempt" and amount != 0:
             raise OrderError("exempt rail requires a zero-priced quote")
         if rail in {"wallet", "card_to_card"} and amount <= 0:

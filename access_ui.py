@@ -256,28 +256,12 @@ def preview_revoke(
 def show_link_candidates(
     ctx, identifier: str, *, persona: str = "user", parent_callback: str | None = None,
 ):
-    """Display only candidates returned by the authorization-filtered link service."""
-    try:
-        result = account_link_service.resolve_link_candidates(ctx, identifier)
-        candidates = result.get("candidates", []) if isinstance(result, Mapping) else []
-        status = result.get("status") if isinstance(result, Mapping) else "not_found"
-        if status == "not_found" or not candidates:
-            return render_error("حساب مجاز و منطبق پیدا نشد.", persona=persona,
-                                parent_callback=parent_callback)
-        rows = []
-        lines = []
-        for candidate in candidates:
-            account_id = _positive(candidate.get("account_id"), "account_id")
-            code = str(candidate.get("account_code") or "—")
-            email = str(candidate.get("email") or "—")
-            lines.append(f"حساب {account_id}: {code} — {email}")
-            rows.append([button(f"انتخاب حساب {account_id}", f"v52:link:{account_id}")])
-        heading = "چند نتیجهٔ مجاز پیدا شد؛ انتخاب صریح لازم است." if status == "ambiguous" else "یک حساب مجاز پیدا شد."
-        return render_page("نتایج اتصال حساب", heading + "\n" + "\n".join(lines),
-                           persona=persona, page_kind="selection",
-                           parent_callback=parent_callback, rows=rows)
-    except (ValueError, TypeError) as exc:
-        return render_error(service_errors_fa.translate(exc), persona=persona, parent_callback=parent_callback)
+    """Recognize existing access or present the same support guidance."""
+    result = account_link_service.resolve_link_candidates(ctx, identifier)
+    notice = (account_link_service.EXISTING_NOTICE if result["account_ids"]
+              else account_link_service.SUPPORT_NOTICE)
+    return render_page("اتصال حساب", notice, persona=persona,
+                       parent_callback=parent_callback)
 
 
 __all__ = ["show_grants", "begin_grant", "preview_grant", "preview_revoke",
