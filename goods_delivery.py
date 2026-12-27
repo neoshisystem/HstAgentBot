@@ -75,7 +75,7 @@ def _resource(conn, claim):
     return {"text": text}
 
 
-def _record(conn, order_id, state):
+def _record(conn, order_id, state, *, delivery_id=None, now=None):
     if state == "sent":
         moved = conn.execute(
             "UPDATE payment_orders SET status='completed',revision=revision+1 WHERE order_id=? AND status IN ('accepted','completed')",
@@ -87,8 +87,13 @@ def _record(conn, order_id, state):
         )
         if moved.rowcount != 1 or fulfillment.rowcount != 1:
             raise ValueError("digital delivery acknowledgment no longer owns the order")
+        from goods_service import record_confirmed_validity
+        if delivery_id is None or now is None:
+            raise ValueError("digital delivery acknowledgment lacks its durable event")
+        record_confirmed_validity(conn, order_id, delivery_id, event_key=EVENT_PREFIX + order_id,
+                                  purpose=PURPOSE, resource_type=RESOURCE, now=now)
         from checkout_promotions import complete_delivered_promotions
-        complete_delivered_promotions(conn, order_id, now=int(time.time()))
+        complete_delivered_promotions(conn, order_id, now=now)
         _job_state(conn, order_id, "complete")
     elif state in {"delivery_unknown", "delivery_blocked"}:
         conn.execute(
@@ -115,7 +120,9 @@ def _deliver(bot_id, send, clock, limit):
                 outcome = deliver_one(
                     conn, delivery_id=row["id"], now=int(clock()), send=send, resolve_resource=_resource,
                     authorize_delivery=_allowed, lease_seconds=60, clock=clock,
-                    on_record=lambda db, claim, state: _record(db, claim["resource_id"], state),
+                    on_record=lambda db, claim, state: _record(
+                        db, claim["resource_id"], state, delivery_id=row["id"], now=int(clock()),
+                    ),
                 )
                 if outcome["state"] == "not_claimed" and row["event_key"].startswith(EVENT_PREFIX):
                     with _atomic(conn):

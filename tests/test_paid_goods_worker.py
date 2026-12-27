@@ -210,6 +210,10 @@ def test_file_is_bound_to_registered_origin_and_sent_as_document(product):
     with database.get_db() as conn:
         conn.execute("UPDATE bot_registry SET rep_id=202 WHERE bot_id=?", (OTHER_BOT,))
     assert "بات" in _preview(file_product, bot=OTHER_BOT).text
+    from goods_service import set_product_validity
+
+    with database.get_db() as conn:
+        set_product_validity(conn, file_product["id"], 0)
     now = _buy(file_product)
     _stage(now)
     calls = []
@@ -222,11 +226,25 @@ def test_file_is_bound_to_registered_origin_and_sent_as_document(product):
     assert calls == [{"chat_id": OWNER, "document": file_id}]
     assert _state() == ("completed", "delivered", "sent", "complete")
     assert file_id not in _select("SELECT spec_json FROM quotes")[0]
+    from test_v52_bridge_user import _purchase_page
+
+    _, buttons = _purchase_page("user:digital_goods:1")
+    details = next(cb for cb in buttons if cb.startswith("user:dg_order:"))
+    assert len(details.encode()) <= 64
+    text, back = _purchase_page(details)
+    assert "دائمی" in text and file_id not in text and "user:digital_goods:1" in back
+    assert "دائمی" not in _purchase_page(details, chat_type="group")[0]
+    assert "دائمی" not in _purchase_page(details, bot=OTHER_BOT)[0]
 
 
 def test_manual_delivery_requires_seller_confirmation_and_uses_same_queue(product, monkeypatch):
     monkeypatch.setattr(rep_bot, "_persona_aware_role", lambda *args: ("super_admin", None))
-    now = _buy(_product("manual_fulfill"))
+    from goods_service import set_product_validity
+
+    item = _product("manual_fulfill")
+    with database.get_db() as conn:
+        set_product_validity(conn, item["id"], 30)
+    now = _buy(item)
     _stage(now)
     assert _select("SELECT state FROM goods_fulfillments")[0] == "awaiting_manual"
     order_id = _select("SELECT order_id FROM payment_orders")[0]
@@ -249,6 +267,13 @@ def test_manual_delivery_requires_seller_confirmation_and_uses_same_queue(produc
     _deliver(send, now)
     assert len(calls) == 1 and calls[0]["chat_id"] == OWNER
     assert _state() == ("completed", "delivered", "sent", "complete")
+
+    from test_v52_bridge_user import _purchase_page
+
+    _, buttons = _purchase_page("user:digital_goods:1")
+    details = next(cb for cb in buttons if cb.startswith("user:dg_order:"))
+    text, back = _purchase_page(details)
+    assert ITEM in text and "شروع (تهران)" in text and "user:digital_goods:1" in back
 
 
 def test_restart_recovers_an_already_expired_outbox_without_sending(product):
@@ -458,3 +483,42 @@ def test_actual_callback_requires_live_sender_in_same_loop(panel):
             await workers.stop(central)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_validity_uses_frozen_term_and_definite_delivery(product, confirmed):
+    import json
+    import sqlite3
+    from goods_service import delivered_validity, set_product_validity
+
+    item = product
+    with database.get_db() as conn:
+        set_product_validity(conn, item["id"], 2)
+    now = _buy(item)
+    order_id = _select("SELECT order_id FROM payment_orders")[0]
+    terms = json.loads(_select("SELECT spec_json FROM quotes")[0])["spec"]
+    assert terms["validity_mode"] == "limited" and terms["validity_days"] == 2
+    _stage(now)
+    with database.get_db() as conn:
+        set_product_validity(conn, item["id"], 30)
+        assert "نامشخص" in delivered_validity(conn, order_id, now=now)
+    calls = []
+
+    async def send(**request):
+        calls.append(request)
+        return SimpleNamespace(message_id=42 if confirmed else None)
+
+    _deliver(send, now)
+    _deliver(send, now + 61)
+    assert len(calls) == 1
+    with database.get_db() as conn:
+        if not confirmed:
+            assert "نامشخص" in delivered_validity(conn, order_id, now=now + 61)
+            assert _state() == ("accepted", "exception", "delivery_unknown", "operator_review")
+            return
+        row = conn.execute("SELECT starts_at,ends_at,message_id FROM goods_validity_anchors").fetchone()
+        assert tuple(row) == (now, now + 2 * 86400, 42)
+        assert "اعتبار قراردادی: فعال" in delivered_validity(conn, order_id, now=row["ends_at"] - 1)
+        assert "غیرفعال" in delivered_validity(conn, order_id, now=row["ends_at"])
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE goods_validity_anchors SET starts_at=0")

@@ -11,6 +11,7 @@ Provides a 100% inline keyboard-driven interface for End-Users:
 import logging
 import asyncio
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -284,7 +285,7 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             raise
 
 
-def _delivered_inventory_scope(conn, update, context):
+def _delivered_goods_scope(conn, update, context):
     """Use the same buyer and tenant boundary as private order history."""
     from checkout_ui import order_scope
     from telegram_identity import placeholders
@@ -296,17 +297,26 @@ def _delivered_inventory_scope(conn, update, context):
     })
     marks = placeholders(actors)
     return (
-        " FROM digital_inventory di "
-        "JOIN digital_products dp ON dp.id=di.product_id "
-        "JOIN payment_orders o ON o.order_id=di.order_id "
-        "JOIN quotes q ON q.quote_id=o.quote_id AND q.product_id=di.product_id "
+        " FROM payment_orders o "
+        "JOIN quotes q ON q.quote_id=o.quote_id "
         "AND q.bot_id=o.bot_id AND q.merchant_key=o.merchant_key AND q.actor_tg_id=o.actor_tg_id "
         "AND q.purpose=o.purpose AND q.amount_toman=o.amount_toman "
-        "JOIN goods_fulfillments f ON f.order_id=o.order_id AND f.inventory_id=di.id "
-        "WHERE di.status='sold' AND f.state='delivered' AND f.payload_cipher IS NOT NULL "
+        "JOIN digital_products dp ON dp.id=q.product_id "
+        "JOIN goods_fulfillments f ON f.order_id=o.order_id "
+        "LEFT JOIN digital_inventory di ON di.id=f.inventory_id "
+        "WHERE f.state='delivered' AND f.payload_cipher IS NOT NULL "
         "AND o.purpose='digital_product_buy' AND o.status IN ('accepted','completed') "
         f"AND o.bot_id=? AND o.merchant_key=? AND o.actor_tg_id IN ({marks}) "
-        f"AND di.sold_to_tg_id IN ({marks})",
+        "AND ((f.inventory_id IS NOT NULL AND di.status='sold' AND di.order_id=o.order_id "
+        "AND di.product_id=q.product_id "
+        f"AND di.sold_to_tg_id IN ({marks}) "
+        "AND COALESCE(json_extract(q.spec_json,'$.spec.delivery_type'),'auto_inventory')='auto_inventory') "
+        "OR (f.inventory_id IS NULL AND json_extract(q.spec_json,'$.spec.delivery_type') "
+        "IN ('file_document','manual_fulfill') AND EXISTS(SELECT 1 FROM delivery_outbox d "
+        "WHERE d.resource_id=o.order_id AND d.event_key='digital-order:'||o.order_id "
+        "AND d.purpose='digital_goods' AND d.resource_type='goods_order' "
+        "AND d.bot_id=o.bot_id AND d.chat_id=o.actor_tg_id AND d.thread_id IS NULL "
+        "AND d.state='sent' AND d.message_id>0)))",
         (bot, merchant, *actors, *actors),
     )
 
@@ -1201,12 +1211,12 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         try:
             with database.get_db() as conn:
                 conn.execute("BEGIN")
-                scope, bindings = _delivered_inventory_scope(conn, update, context)
+                scope, bindings = _delivered_goods_scope(conn, update, context)
                 total = conn.execute("SELECT COUNT(*)" + scope, bindings).fetchone()[0]
                 page = min(page, max(1, (total + per_page - 1) // per_page))
                 items = conn.execute(
-                    "SELECT di.id,di.sold_at,dp.title" + scope +
-                    " ORDER BY di.sold_at DESC, di.id DESC LIMIT ? OFFSET ?",
+                    "SELECT di.id,o.order_id,dp.title" + scope +
+                    " ORDER BY o.created_at DESC,di.id DESC,o.order_id DESC LIMIT ? OFFSET ?",
                     (*bindings, per_page, (page - 1) * per_page),
                 ).fetchall()
         except (PermissionError, ValueError, sqlite3.OperationalError):
@@ -1220,14 +1230,16 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         else:
             lines.append(f"تعداد کل: {total} | صفحهٔ {page} از {total_pages}\n")
             for item in items:
-                pid = int(item["id"])
                 title = str(item["title"] or "بدون نام")
-                sold_at = time.strftime("%Y-%m-%d", time.localtime(
-                    int(item["sold_at"]))) if item["sold_at"] else "?"
                 from telegram.helpers import escape_markdown
-                lines.append(f"• `#{pid}` {escape_markdown(title, version=1)} ({sold_at})")
-                extra_btns.append([InlineKeyboardButton(
-                    f"🔐 {title[:30]}", callback_data=f"user:digital_goods_detail:{pid}:{page}")])
+                lines.append(f"• {escape_markdown(title, version=1)}")
+                if item["id"] is not None:
+                    callback = f"user:digital_goods_detail:{int(item['id'])}:{page}"
+                elif re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", item["order_id"]):
+                    callback = f"user:dg_order:{item['order_id']}:{page}"
+                else:
+                    continue
+                extra_btns.append([InlineKeyboardButton(f"🔐 {title[:30]}", callback_data=callback)])
             # Pagination
             nav = []
             if page > 1:
@@ -1241,44 +1253,56 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer()
 
-    elif action == "digital_goods_detail":
-        if (len(parts) not in (3, 4) or any(not part.isascii() or not part.isdigit()
-                                           for part in parts[2:]) or len(parts[2]) > 19
-                or int(parts[2]) > 2**63 - 1 or (len(parts) == 4 and len(parts[3]) > 9)):
+    elif action in {"digital_goods_detail", "dg_order"}:
+        key = parts[2] if len(parts) >= 3 else ""
+        page = parts[3] if len(parts) == 4 else "1"
+        inventory_detail = action == "digital_goods_detail"
+        if inventory_detail:
+            key_ok = re.fullmatch(r"[0-9]{1,19}", key) and int(key) <= 2**63 - 1
+        else:
+            key_ok = re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", key)
+        if len(parts) not in (3, 4) or not key_ok or not re.fullmatch(r"[0-9]{1,9}", page):
             await query.answer("شناسه یا صفحه معتبر نیست.", show_alert=True)
             return
-        inv_id = int(parts[2])
-        origin = max(1, int(parts[3])) if len(parts) == 4 else 1
+        origin = max(1, int(page))
         from crypto_store import decrypt_secret
+        from goods_service import compose_delivery_text, delivered_validity
         import json
 
         try:
             with database.get_db() as conn:
                 conn.execute("BEGIN")
-                scope, bindings = _delivered_inventory_scope(conn, update, context)
+                scope, bindings = _delivered_goods_scope(conn, update, context)
+                selector = " AND di.id=?" if inventory_detail else " AND f.inventory_id IS NULL AND o.order_id=?"
                 row = conn.execute(
-                    "SELECT f.payload_cipher,dp.title,dp.usage_guide" + scope + " AND di.id=?",
-                    (*bindings, inv_id),
+                    "SELECT o.order_id,dp.title,dp.usage_guide,"
+                    "json_extract(q.spec_json,'$.spec.delivery_type') AS kind,"
+                    "CASE WHEN json_extract(q.spec_json,'$.spec.delivery_type')='file_document' "
+                    "THEN NULL ELSE f.payload_cipher END AS payload_cipher" + scope + selector,
+                    (*bindings, int(key) if inventory_detail else key),
                 ).fetchone()
                 if row is None:
                     raise PermissionError
-                payload = decrypt_secret(row["payload_cipher"], "hstagent/columns/v1")
+                validity = delivered_validity(conn, row["order_id"], now=int(time.time()))
+                if row["kind"] == "file_document":
+                    block = "سند به همین حساب ارسال شده است. پیام تحویل را در گفت‌وگو پیدا کنید."
+                else:
+                    payload = decrypt_secret(row["payload_cipher"], "hstagent/columns/v1")
+                    try:
+                        data = json.loads(payload)
+                    except (json.JSONDecodeError, TypeError):
+                        data = payload
+                    block = "\n".join(f"{k}: {v}" for k, v in data.items()) if isinstance(data, dict) else str(data)
         except (PermissionError, ValueError, sqlite3.OperationalError):
             await query.answer("تحویل قابل تأیید نیست. در صورت نیاز با پشتیبانی پیگیری کنید.", show_alert=True)
             return
-        try:
-            data = json.loads(payload)
-        except (json.JSONDecodeError, TypeError):
-            data = {"محتوای تحویل": payload}
-        from goods_service import compose_delivery_text
-        if isinstance(data, dict):
-            block = "\n".join(f"{k}: {v}" for k, v in data.items())
-        else:
-            block = str(data)
-        html_text = compose_delivery_text(
-            str(row["title"] or "محصول"), block,
-            usage_guide=str(row["usage_guide"] or ""),
-        )
+        from html import escape
+
+        heading = f"<b>{escape(str(row['title'] or 'محصول'))}</b>\n{validity}\nوضعیت سرویس خارجی: تأیید نشده"
+        html_text = heading + "\n\n" + compose_delivery_text("جزئیات تحویل", block,
+                                                             usage_guide=str(row["usage_guide"] or ""))
+        if len(html_text.encode("utf-16-le")) // 2 > 4096:
+            html_text = heading + "\n\nبرای محتوای کامل، پیام تحویل را ببینید یا با پشتیبانی تماس بگیرید."
         keyboard = build_back_to_user_keyboard(back_callback=f"user:digital_goods:{origin}")
         await query.edit_message_text(
             html_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)

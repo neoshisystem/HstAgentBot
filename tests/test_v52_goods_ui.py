@@ -269,3 +269,53 @@ def test_category_management_links_existing_product_wizard(lab, monkeypatch):
         text, denied = navigate(category, actor=actor, chat_type=chat_type)
         assert "دسته موجود" not in text and wizard not in denied
     assert snapshot() == before and not attempts
+
+
+@pytest.mark.parametrize("failure", ["file_bot", "sqlite", "inactive", "ambiguous", None])
+def test_confirm_product_commits_category_and_guide_together(lab, monkeypatch, failure):
+    import time
+    import database
+    import goods_service
+    import v52_router
+    from crypto_store import encrypt_secret
+    from test_callback_confirmations import _press, BOT, ROOT, OTHER_BOT
+
+    monkeypatch.setattr(goods_ui.random, "randint", lambda *_: 1000)
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'fixture-existing')")
+        goods_service.save_product(product_code="PRD-1000", title="occupied", category_id=7,
+                                   delivery_type="auto_inventory", conn=conn)
+        database.ensure_product_usage_guide_column(conn)
+        if failure == "inactive":
+            conn.execute("INSERT INTO digital_categories(title,is_active) VALUES('fixture-inactive',0)")
+        if failure == "ambiguous":
+            conn.execute("INSERT INTO digital_categories(title,parent_id) VALUES('fixture-duplicate',NULL)")
+            conn.execute("INSERT INTO digital_categories(title,parent_id) VALUES('fixture-duplicate',7)")
+        if failure == "sqlite":
+            conn.execute("CREATE TRIGGER fixture_guide_rollback BEFORE UPDATE OF usage_guide ON digital_products "
+                         "BEGIN SELECT RAISE(ABORT,'fixture'); END")
+    guide = "راهنمای استفاده 🪪"
+    draft = {"step": "preview", "title": "fixture-new", "category_title": "fixture-new-category",
+             "delivery_type": "auto_inventory", "base_price": 100, "audience": "all",
+             "description": guide}
+    if failure in {"inactive", "ambiguous"}:
+        draft["category_title"] = "fixture-inactive" if failure == "inactive" else "fixture-duplicate"
+    if failure == "file_bot":
+        draft.update(delivery_type="file_document", file_reference=encrypt_secret(
+            '{"file_bot_id":%d,"file_telegram_id":"fixture"}' % OTHER_BOT, "hstagent/columns/v1"))
+    ctx = {"actor_tg_id": ROOT, "bot_id": BOT, "chat_id": ROOT, "chat_type": "private"}
+    v52_router.DEFAULT_FSM.set(ctx, "goods_product_draft", payload=draft,
+                               parent_callback="v52:shop", now=int(time.time()))
+    try:
+        _press("v52:shop:wiz:confirm", actor=ROOT, role="super_admin")
+        if failure is None:
+            _press("v52:shop:wiz:confirm", actor=ROOT, role="super_admin")
+        with database.get_db() as conn:
+            category_count = conn.execute("SELECT COUNT(*) FROM digital_categories WHERE title=?",
+                                          (draft["category_title"],)).fetchone()[0]
+            rows = conn.execute("SELECT product_code,usage_guide FROM digital_products WHERE title=?",
+                                (draft["title"],)).fetchall()
+            assert category_count == {None: 1, "inactive": 1, "ambiguous": 2}.get(failure, 0)
+            assert list(map(tuple, rows)) == ([] if failure else [("PRD-1001", guide)])
+    finally:
+        v52_router.DEFAULT_FSM.clear(ctx)

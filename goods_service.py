@@ -1,7 +1,7 @@
 """Offline backend services for the digital-goods catalog and inventory.
 
 The service reuses the schema introduced by migrations 012 and 017. It does not
-own Telegram handlers, perform network I/O, or alter the database schema.
+own Telegram handlers or perform network I/O. Validity uses additive side tables.
 """
 from __future__ import annotations
 
@@ -31,6 +31,113 @@ class InventoryUnavailable(GoodsError):
 
 class GoodsReturnError(GoodsError):
     """Raised when an item cannot be marked as a defective return."""
+
+
+MAX_VALIDITY_DAYS = 3650
+
+
+def parse_product_validity(value: Any) -> int:
+    text = str(value).strip()
+    if text in {"دائم", "دائمی"}:
+        return 0
+    if text.isdecimal() and len(text) <= 4 and 1 <= int(text) <= MAX_VALIDITY_DAYS:
+        return int(text)
+    raise ValueError(f"«دائمی» یا تعداد روز اعتبار از ۱ تا {MAX_VALIDITY_DAYS} را وارد کنید.")
+
+
+def validity_label(days: int | None) -> str:
+    if days is None:
+        return "مدت اعتبار ثبت نشده"
+    return "دائمی" if days == 0 else f"مدت‌دار ({days} روز از تحویل تأییدشده)"
+
+
+def _table_exists(conn, name: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def product_validity(conn, product_id: int) -> int | None:
+    if not _table_exists(conn, "goods_product_validity"):
+        return None
+    row = conn.execute("SELECT days FROM goods_product_validity WHERE product_id=?", (product_id,)).fetchone()
+    return int(row[0]) if row is not None else None
+
+
+def set_product_validity(conn, product_id: int, days: int) -> None:
+    if type(days) is not int or not 0 <= days <= MAX_VALIDITY_DAYS:
+        raise ValueError("مدت اعتبار نامعتبر است.")
+    conn.execute(
+        f"CREATE TABLE IF NOT EXISTS goods_product_validity (product_id INTEGER PRIMARY KEY "
+        f"REFERENCES digital_products(id) ON DELETE CASCADE, days INTEGER NOT NULL "
+        f"CHECK(days BETWEEN 0 AND {MAX_VALIDITY_DAYS}))"
+    )
+    conn.execute(
+        "INSERT INTO goods_product_validity(product_id,days) VALUES(?,?) "
+        "ON CONFLICT(product_id) DO UPDATE SET days=excluded.days", (product_id, days),
+    )
+
+
+def valid_quote_days(spec: Mapping[str, Any]) -> int | None:
+    days = spec.get("validity_days")
+    if type(days) is not int or not 0 <= days <= MAX_VALIDITY_DAYS:
+        return None
+    return days if spec.get("validity_mode") == ("permanent" if days == 0 else "limited") else None
+
+
+def record_confirmed_validity(conn, order_id: str, delivery_id: int, *, event_key: str,
+                              purpose: str, resource_type: str, now: int) -> None:
+    """Anchor the immutable quote only to the definite, scoped outbox acknowledgment."""
+    row = conn.execute(
+        "SELECT q.spec_json,d.message_id FROM payment_orders o "
+        "JOIN quotes q ON q.quote_id=o.quote_id AND q.bot_id=o.bot_id AND q.merchant_key=o.merchant_key "
+        "AND q.actor_tg_id=o.actor_tg_id AND q.purpose=o.purpose AND q.amount_toman=o.amount_toman "
+        "JOIN delivery_outbox d ON d.resource_id=o.order_id AND d.bot_id=o.bot_id AND d.chat_id=o.actor_tg_id "
+        "WHERE o.order_id=? AND o.purpose='digital_product_buy' AND d.id=? AND d.event_key=? "
+        "AND d.purpose=? AND d.resource_type=? AND d.thread_id IS NULL "
+        "AND d.state='sent' AND d.message_id>0",
+        (order_id, delivery_id, event_key, purpose, resource_type),
+    ).fetchone()
+    if row is None:
+        raise ValueError("digital delivery acknowledgment does not match the order")
+    days = valid_quote_days(json.loads(row["spec_json"]).get("spec", {}))
+    if days is None:
+        return
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS goods_validity_anchors (order_id TEXT PRIMARY KEY REFERENCES payment_orders(order_id), "
+        "delivery_id INTEGER NOT NULL REFERENCES delivery_outbox(id), message_id INTEGER NOT NULL CHECK(message_id>0), "
+        "starts_at INTEGER NOT NULL, ends_at INTEGER CHECK(ends_at IS NULL OR ends_at>starts_at))"
+    )
+    for action in ("UPDATE", "DELETE"):
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS goods_validity_no_{action.lower()} BEFORE {action} ON goods_validity_anchors "
+            "BEGIN SELECT RAISE(ABORT,'goods_validity_anchor_immutable'); END"
+        )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS goods_validity_no_replace BEFORE INSERT ON goods_validity_anchors "
+        "WHEN EXISTS(SELECT 1 FROM goods_validity_anchors WHERE order_id=NEW.order_id) "
+        "BEGIN SELECT RAISE(ABORT,'goods_validity_anchor_immutable'); END"
+    )
+    if conn.execute("SELECT 1 FROM goods_validity_anchors WHERE order_id=?", (order_id,)).fetchone() is None:
+        conn.execute(
+            "INSERT INTO goods_validity_anchors(order_id,delivery_id,message_id,starts_at,ends_at) VALUES(?,?,?,?,?)",
+            (order_id, delivery_id, row["message_id"], now, now + days * 86400 if days else None),
+        )
+
+
+def delivered_validity(conn, order_id: str, *, now: int) -> str:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    if _table_exists(conn, "goods_validity_anchors"):
+        row = conn.execute("SELECT starts_at,ends_at FROM goods_validity_anchors WHERE order_id=?",
+                           (order_id,)).fetchone()
+        if row is not None:
+            zone = ZoneInfo("Asia/Tehran")
+            start, end = row
+            start_text = datetime.fromtimestamp(start, zone).strftime("%Y/%m/%d %H:%M")
+            end_text = datetime.fromtimestamp(end, zone).strftime("%Y/%m/%d %H:%M") if end is not None else "دائمی"
+            state = "غیرفعال (پایان اعتبار)" if end is not None and now >= end else "فعال"
+            return f"اعتبار قراردادی: {state}\nشروع (تهران): {start_text}\nپایان: {end_text}"
+    return "شروع، پایان و وضعیت اعتبار قراردادی: نامشخص"
 
 
 def product_sales(product_id, *, page=1, page_size=10, conn=None):
