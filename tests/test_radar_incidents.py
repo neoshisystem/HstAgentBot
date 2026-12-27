@@ -130,3 +130,84 @@ class TestRadar(unittest.TestCase):
             review(9, "private", 11)
             self.assertIn(episode[0], reply.await_args.args[0])
             self.assertIn("باز", reply.await_args.args[0])
+
+
+    def test_name_error_customer_links_are_private_verified_and_separate(self):
+        import rep_bot
+
+        with self.connection() as conn:
+            conn.execute("CREATE TABLE bot_users (telegram_id INTEGER PRIMARY KEY, role TEXT)")
+            conn.execute("CREATE TABLE bot_registry (bot_id INTEGER PRIMARY KEY, status TEXT)")
+            conn.executemany("INSERT INTO bot_users VALUES(?, 'end_user')", [(501101,), (501102,), (501103,)])
+            conn.execute("INSERT INTO bot_registry VALUES(11,'active')")
+
+        def current(conn, actor_id, *, bot_id):
+            if bot_id != 11 or actor_id not in {501101, 501102}:
+                raise PermissionError
+
+        def require_root(conn, actor):
+            if actor["actor_tg_id"] != 9:
+                raise PermissionError
+
+        def emit(uid, kind="private", is_bot=False):
+            actor = SimpleNamespace(id=uid, is_bot=is_bot)
+            update = SimpleNamespace(effective_user=actor,
+                                     effective_chat=SimpleNamespace(id=uid, type=kind),
+                                     message=SimpleNamespace(text="PRIVATE-MESSAGE"))
+            context = SimpleNamespace(bot=SimpleNamespace(id=11, send_message=self.send),
+                                      error=NameError("PRIVATE-NAME"))
+            asyncio.run(rep_bot._v52_error_handler(update, context))
+
+        reply = AsyncMock()
+
+        def review(tracking, uid=9, bot=11, kind="private", action=None):
+            update = SimpleNamespace(effective_user=SimpleNamespace(id=uid),
+                                     effective_chat=SimpleNamespace(id=uid, type=kind),
+                                     effective_message=SimpleNamespace(reply_text=reply))
+            context = SimpleNamespace(args=[tracking] + ([action] if action else []), bot=SimpleNamespace(id=bot))
+            asyncio.run(rep_bot.radarreview_cmd(update, context))
+
+        fake = {"forum_manager": SimpleNamespace(resolve_topic_destination=lambda _: (-1001, 7)),
+                "authorization_policy": SimpleNamespace(require_root=require_root, current=current)}
+        with patch.dict(sys.modules, fake), patch.object(rep_bot.database, "get_db", self.connection), \
+                self.assertLogs(rep_bot.logger, level="WARNING") as logs:
+            emit(501101)
+            emit(501102)
+            emit(501102)
+            emit(501103)  # Rejected by current bot admission.
+            emit(501104)  # No durable user.
+            emit(501101, "group")
+            emit(501102, is_bot=True)
+            with self.connection() as conn:
+                tracking, status, observations = conn.execute(
+                    "SELECT tracking_id,status,occurrences FROM radar_episodes WHERE category='name_error'"
+                ).fetchone()
+                rows = conn.execute(
+                    "SELECT customer_id,occurrences FROM radar_customer_links ORDER BY customer_id"
+                ).fetchall()
+            self.assertEqual((status, observations), ("open", 7))
+            self.assertEqual(rows, [(501101, 1), (501102, 2)])
+            self.assertEqual(self.send.await_count, 1)
+            public = self.send.await_args.kwargs["text"] + "\n".join(logs.output)
+            self.assertIn("نام تعریف‌نشده", public)
+            self.assertNotIn("PRIVATE-", public)
+            for uid in (501101, 501102, 501103, 501104):
+                self.assertNotIn(str(uid), public)
+            review(tracking, kind="group")
+            review(tracking, uid=8, action="ack")
+            self.assertEqual(reply.await_count, 0)
+            review(tracking, bot=12, action="ack")
+            self.assertNotIn(str(501101), reply.await_args.args[0])
+            review(tracking, action="ack")
+            review(tracking, action="ack")
+            private = reply.await_args.args[0]
+            self.assertIn("501101 · 1", private)
+            self.assertIn("501102 · 2", private)
+            self.assertNotIn("501103", private)
+            self.assertIn("بازیابی تأیید نشده", private)
+            with self.connection() as conn:
+                self.assertEqual(conn.execute("SELECT status FROM radar_episodes").fetchone()[0], "open")
+                self.assertEqual(conn.execute("SELECT count(*) FROM radar_acknowledgements").fetchone()[0], 1)
+                self.assertEqual(conn.execute(
+                    "SELECT action FROM radar_private_audit ORDER BY id"
+                ).fetchall(), [("acknowledge",), ("review",)])

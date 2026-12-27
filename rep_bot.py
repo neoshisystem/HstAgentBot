@@ -272,7 +272,7 @@ def _onboard_v52_start(user, bot_id: int) -> tuple[str, dict | None]:
 
 _RADAR_EXCEPTION_CODES = frozenset({
     "BadRequest", "Conflict", "Forbidden", "InvalidToken", "NetworkError", "RetryAfter", "TimedOut",
-    "AttributeError", "KeyError", "OSError", "RuntimeError", "TypeError", "ValueError",
+    "AttributeError", "KeyError", "NameError", "OSError", "RuntimeError", "TypeError", "ValueError",
 })
 _RADAR_TRUSTED_MODULES = frozenset({
     "rep_bot", "database", "goods_delivery", "support_delivery", "outbox_worker",
@@ -318,6 +318,14 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if polling:
         operation = "poll"
     code, site = _radar_diagnostic(exc, frames)
+    if code == "NameError":
+        category = "name_error"
+    user = getattr(update, "effective_user", None)
+    chat = getattr(update, "effective_chat", None)
+    actor_id = getattr(user, "id", None)
+    customer_id = (actor_id if getattr(user, "is_bot", None) is False
+                   and getattr(chat, "type", None) == "private" and getattr(chat, "id", None) == actor_id else None)
+    bot_id = _bot_id_of(context)
     logger.warning("Radar diagnostic code=%s source=%s operation=%s category=%s",
                    code, site, operation, category)
     fingerprint = "polling" if polling else f"{code}:{site}"
@@ -328,9 +336,14 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     try:
         with database.get_db() as conn:
             episode, notify = radar_incidents.observe(
-                conn, _bot_id_of(context), category, operation, int(time.time()),
+                conn, bot_id, category, operation, int(time.time()),
                 fingerprint=fingerprint, destination=(int(chat_id), int(thread_id)) if chat_id and thread_id else None,
             )
+            if customer_id is not None:
+                try:
+                    radar_incidents.link_customer(conn, bot_id, episode[0], customer_id)
+                except sqlite3.Error:
+                    logger.warning("Radar customer binding unavailable")
     except Exception:
         logger.warning("Radar observation unavailable; category=%s operation=%s", category, operation)
         return
@@ -345,7 +358,7 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def radarreview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Read an open episode in the authorized Root DM for this bot."""
+    """Review and acknowledge an incident in the authorized Root DM for this bot."""
     import radar_incidents
     from authorization_policy import require_root
 
@@ -357,15 +370,42 @@ async def radarreview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     try:
         with database.get_db() as conn:
             require_root(conn, actor)
-            if len(args) != 1 or len(args[0]) != 32 or any(c not in "0123456789abcdef" for c in args[0]):
-                text = "برای بررسی رادار، شناسهٔ پیگیری را بعد از /radarreview وارد کنید."
+            action = args[1] if len(args) == 2 else ""
+            valid = (len(args) in (1, 2) and re.fullmatch(r"[a-f0-9]{32}", args[0])
+                     and (len(args) == 1 or action == "ack" or re.fullmatch(r"[0-9]{1,6}", action)))
+            if not valid:
+                text = "برای بررسی، /radarreview و شناسهٔ پیگیری را وارد کنید."
             else:
-                episode = radar_incidents.lookup(conn, actor["bot_id"], args[0])
-                text = radar_incidents.render(episode) if episode else "رخداد در این بات یافت نشد."
+                tracking_id = args[0]
+                result = radar_incidents.review(
+                    conn, actor, tracking_id, now=int(time.time()),
+                    acknowledge=action == "ack", offset=int(action) if action and action != "ack" else 0,
+                )
+                if result is None:
+                    text = "رخداد در این بات یافت نشد."
+                else:
+                    episode, acknowledged, customers, cursor, fingerprint = result
+                    text = radar_incidents.render(episode)
+                    code, _, site = fingerprint.partition(":")
+                    site_module, _, line = site.rpartition(":")
+                    if code in _RADAR_EXCEPTION_CODES:
+                        text += f"\nکد خطا: {code}"
+                    if site_module in _RADAR_TRUSTED_MODULES and re.fullmatch(r"[0-9]{1,6}", line):
+                        text += f"\nمحل ثبت‌شده: {site_module}:{line}"
+                    if customers:
+                        text += "\nمشتریان تأییدشده در همین بات (شناسه · تعداد):\n"
+                        text += "\n".join(f"{uid} · {count}" for uid, count in customers)
+                    else:
+                        text += "\nمشتری قابل نمایش در این صفحه ثبت نشده است."
+                    if cursor is not None:
+                        text += f"\nصفحهٔ بعد: /radarreview {tracking_id} {cursor}"
+                    if acknowledged:
+                        text += "\nمشاهده و تأیید مدیر ثبت شده است. وضعیت بازیابی مستقل است."
+                    else:
+                        text += f"\nثبت مشاهدهٔ مدیر: /radarreview {tracking_id} ack"
     except PermissionError:
         return
     await update.effective_message.reply_text(text, parse_mode=None)
-
 
 def _register_application_handlers(application: Application, bot_id: int | None = None):
     """Attach the exact same command/message/callback surface to each isolated bot."""
