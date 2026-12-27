@@ -2508,6 +2508,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = support_workflows.abuse_queue(ctx, page=int(params.get("page") or 1))
             elif name == "view_abuse":
                 page = _v52_abuse_page(ctx, persona, str(params["ticket_id"]))
+            elif name == "support_text":
+                import support_ui
+                page = support_ui.customer_reply_page(ctx, params["message_id"], params["page"])
             elif name == "support_attachment":
                 import support_workflows
                 file_id = support_workflows.attachment(ctx, int(params["message_id"]))
@@ -4907,7 +4910,7 @@ def _ticket_row(ticket_id: str) -> dict | None:
     try:
         with database.get_db() as conn:
             row = conn.execute(
-                "SELECT ticket_id,sender_tg_id,status,assigned_key,ticket_type FROM support_tickets "
+                "SELECT ticket_id,sender_tg_id,status,assigned_key,ticket_type,bot_id FROM support_tickets "
                 "WHERE ticket_id=?", (str(ticket_id),)).fetchone()
         return dict(row) if row is not None else None
     except Exception:
@@ -4981,11 +4984,16 @@ def _v52_ticket_page(ctx, persona: str, ticket_id: str, *,
     import support_service
     import support_ui
     from ui_v52 import button as _button, render_page
+    if ctx.get("chat_type") != "private" or ctx.get("chat_id") != ctx.get("actor_tg_id"):
+        return render_page("تیکت پشتیبانی", "پرونده را در گفت‌وگوی خصوصی بات باز کنید.",
+                           persona=persona, parent_callback=page_parent)
     ticket = _ticket_row(ticket_id)
     if ticket is None:
         raise ValueError("این تیکت دیگر در دسترس نیست.")
     if ticket.get("ticket_type") == "abuse_report":
         return _v52_abuse_page(ctx, persona, ticket_id, page_parent=page_parent)
+    if ticket["sender_tg_id"] == ctx.get("actor_tg_id") and ticket["bot_id"] != ctx.get("bot_id"):
+        raise PermissionError("این پرونده فقط در بات مبدأ در دسترس است.")
     messages = support_service.list_ticket_messages(ctx, ticket_id)
     summary = "\n".join(
         f"{item.get('visibility', 'customer')}: {str(item.get('body') or '')[:180]}"
@@ -5001,6 +5009,12 @@ def _v52_ticket_page(ctx, persona: str, ticket_id: str, *,
         sender_tg_id=int(ticket.get("sender_tg_id") or 0) or None)
     import support_workflows
     rows += support_workflows.attachment_rows(messages)
+    if is_author and int(ticket["bot_id"]) == ctx.get("bot_id"):
+        rows.extend([[_button(f"متن کامل پیام {item['id']}", f"v52:tickettext:{item['id']}:1")]
+                     for item in messages[-4:] if item["visibility"] == "customer"])
+    if is_operator and support_service.reply_waits_for_review(ctx, ticket):
+        summary += ("\n\nنتیجهٔ ارسال یکی از پاسخ‌ها نیازمند بررسی است. "
+                    "پیش از ارسال دوباره، دریافت پاسخ را با مشتری بررسی کنید.")
     if page_parent:
         label = ("🔙 بازگشت به تیکت‌ها" if page_parent.startswith("v52:tickets:")
                  else "🔙 بازگشت به پروفایل ۳۶۰ درجه")

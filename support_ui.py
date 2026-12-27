@@ -191,6 +191,46 @@ def begin_abuse(
         return render_error(service_errors_fa.translate(exc), persona=_persona(ctx), parent_callback=parent_callback)
 
 
+def split_ticket_text(text: str, limit: int = 3000) -> list[str]:
+    """Split on code points while bounding Telegram UTF-16 units."""
+    pages, start, units = [], 0, 0
+    for i, char in enumerate(text):
+        size = 2 if ord(char) > 0xFFFF else 1
+        if units + size > limit:
+            pages.append(text[start:i])
+            start, units = i, 0
+        units += size
+    pages.append(text[start:])
+    return pages
+
+
+def customer_reply_page(ctx, message_id: int, page: int):
+    import support_service
+
+    try:
+        message = support_service.customer_reply_message(ctx, message_id)
+        pages = split_ticket_text(message["body"])
+        index = min(max(page, 1), len(pages))
+        key = f"v52:tickettext:{message_id}:"
+        nav = []
+        if index > 1:
+            nav.append(button("صفحهٔ قبل", key + str(index - 1)))
+        if index < len(pages):
+            nav.append(button("صفحهٔ بعد", key + str(index + 1)))
+        back = ("v52:tickets" if message["ticket_type"] == "abuse_report"
+                else f"v52:ticket:{message['ticket_id']}")
+        return render_page(
+            "متن کامل پیام",
+            f"پرونده {support_service.ticket_code_label(message['ticket_id'])} · پیام {message_id}"
+            f" · صفحهٔ {index} از {len(pages)}\n\n"
+            + (pages[index - 1] or "این پیام فقط پیوست دارد."),
+            persona=_persona(ctx), parent_callback=back, rows=[nav],
+        )
+    except (ValueError, TypeError, PermissionError):
+        return render_error("این پیام در گفت‌وگوی فعلی در دسترس نیست.",
+                            persona=_persona(ctx), parent_callback="v52:tickets")
+
+
 def ticket_status_header(status: Any, ticket_id: Any = None) -> str:
     """One-line lifecycle header shown at the top of every ticket view."""
     import support_service

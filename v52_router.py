@@ -276,6 +276,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:abuse:list(?::([1-9][0-9]{0,5}))?$"), "list_abuse", "root", lambda m: {"page": int(m[1] or 1)}),
     (re.compile(r"^v52:abuse:view:([A-Za-z0-9_-]{1,32})$"), "view_abuse", "root", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:ticketfile:([1-9][0-9]{0,17})$"), "support_attachment", "message scope", lambda m: {"message_id": int(m[1])}),
+    (re.compile(r"^v52:tickettext:([1-9][0-9]{0,17}):([1-9][0-9]?)$"),
+     "support_text", "actor DM", lambda m: {"message_id": int(m[1]), "page": int(m[2])}),
     (re.compile(r"^v52:close:([A-Za-z0-9_-]{1,32})$"), "close_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:reopen:([A-Za-z0-9_-]{1,32})$"), "reopen_ticket", "ticket scope", lambda m: {"ticket_id": m[1]}),
     (re.compile(r"^v52:ticket:([A-Za-z0-9_-]{1,32}):(open|answered|closed|all):([1-9][0-9]{0,5})$"),

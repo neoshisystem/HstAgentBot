@@ -112,7 +112,8 @@ def test_customer_reply_delivers_text_and_only_source_bot_photo(env,photo_bot):
         if photo_bot: assert 'بارگذاری' in sent['text']
 
 
-@pytest.mark.parametrize('damage',['internal','wrong_customer','revoked_operator','blocked_customer','wrong_bot'])
+@pytest.mark.parametrize('damage',['internal','wrong_customer','revoked_operator','blocked_customer','wrong_bot',
+                                   'blocked_operator','message_changed','legacy_reference'])
 def test_reply_revocation_and_route_tampering_prevent_disclosure(env,damage):
     item=ticket(); reply=support.reply_ticket(ctx(303,rep=202),item['ticket_id'],'PRIVATE-ANSWER')
     did=reply['delivery']['delivery_id']
@@ -121,9 +122,87 @@ def test_reply_revocation_and_route_tampering_prevent_disclosure(env,damage):
         elif damage=='wrong_customer': conn.execute('UPDATE delivery_outbox SET chat_id=102 WHERE id=?',(did,))
         elif damage=='revoked_operator': conn.execute('UPDATE representatives SET is_active=0 WHERE id=202')
         elif damage=='blocked_customer': conn.execute('UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?',(OWNER,))
+        elif damage=='blocked_operator': conn.execute('UPDATE bot_users SET is_blocked=1 WHERE telegram_id=303')
+        elif damage=='message_changed':
+            conn.execute('UPDATE support_messages SET body_cipher=? WHERE id=?',
+                         (encrypt_secret('CHANGED', 'hstagent/columns/v1'), reply['message_id']))
+        elif damage=='legacy_reference':
+            conn.execute('UPDATE delivery_outbox SET resource_id=? WHERE id=?',
+                         (encrypt_secret(str(reply['message_id']), 'hstagent/columns/v1'), did))
         else: conn.execute('UPDATE delivery_outbox SET bot_id=? WHERE id=?',(OTHER_BOT,did));env.id=OTHER_BOT
     run(env)
-    assert state(reply['delivery'])=='delivery_blocked' and 'PRIVATE-ANSWER' not in str(env.sent)
+    assert state(reply['delivery'])=='delivery_blocked' and all(r['chat_id'] != OWNER for r in env.sent)
+
+
+def test_authorized_seller_reply_survives_escalation(env, monkeypatch):
+    from test_callback_confirmations import _press
+
+    forum(monkeypatch)
+    item = ticket()
+    answer = support.reply_ticket(ctx(303, rep=202), item["ticket_id"], "RECORDED-REPLY")
+    support.escalate_ticket(ctx(303, rep=202), item["ticket_id"])
+    run(env)
+    run(env)
+    assert state(answer["delivery"]) == "sent"
+    assert len([m for m in env.sent if m["chat_id"] == OWNER and "RECORDED-REPLY" in m["text"]]) == 1
+    assert all("RECORDED-REPLY" not in m["text"] for m in env.sent if m["chat_id"] != OWNER)
+    assert "RECORDED-REPLY" in _press(f"v52:ticket:{item['ticket_id']}").text
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_long_reply_has_explicit_excerpt_and_complete_private_pages(env, attached):
+    import html
+    import rep_bot
+    from test_root_admin_return import _event
+    from test_callback_confirmations import _press
+
+    item = ticket()
+    body = "پ🚀<&" * 1980 + "پایان"
+    answer = support.reply_ticket(ctx(303, rep=202), item["ticket_id"], body,
+                                  attachment_file_id="PHOTO" if attached else None,
+                                  attachment_bot_id=BOT)
+    run(env)
+    notice = next(m for m in env.sent if m["chat_id"] == OWNER)
+    excerpt = notice["caption" if attached else "text"]
+    assert "گزیده" in excerpt and len(excerpt.encode("utf-16-le")) // 2 <= (900 if attached else 3300)
+    key = notice["reply_markup"].inline_keyboard[0][0].callback_data
+    card = _press(f"v52:ticket:{item['ticket_id']}")
+    assert key in [b.callback_data for row in card.markup.inline_keyboard for b in row]
+    entry = key
+    parts = []
+    mid = answer["message_id"]
+    for expected in range(2, 10):
+        page = _press(key)
+        parts.append(html.unescape(page.text.split("\n\n", 2)[2]))
+        nxt = f"v52:tickettext:{mid}:{expected}"
+        if nxt not in [b.callback_data for row in page.markup.inline_keyboard for b in row]:
+            break
+        key = nxt
+    assert "".join(parts) == body
+
+    for actor, chat_type, bot in [(102, "private", BOT), (OWNER, "group", BOT), (OWNER, "private", OTHER_BOT)]:
+        update, context = _event(entry, actor=actor, chat_type=chat_type)
+        context.bot.id = bot
+        asyncio.run(rep_bot.handle_callback(update, context))
+        assert not any("پ🚀" in str(call) for call in update.callback_query.edit_message_text.call_args_list)
+    assert state(answer["delivery"]) == "sent"
+
+
+def test_uncertain_reply_is_not_replayed_and_operator_can_review(env):
+    from test_callback_confirmations import _press
+
+    item = ticket()
+    run(env)
+    reply = support.reply_ticket(ctx(303, rep=202), item["ticket_id"], "UNKNOWN-REPLY")
+    env.error = TimeoutError()
+    run(env)
+    env.error = None
+    run(env, 1800009999)
+    assert state(reply["delivery"]) == "delivery_unknown"
+    assert len([m for m in env.sent if m["chat_id"] == OWNER]) == 1
+    card = _press(f"v52:ticket:{item['ticket_id']}", actor=ROOT, role="super_admin")
+    assert "نتیجهٔ ارسال" in card.text
+
 
 
 @pytest.mark.parametrize('kind',['retry','forbidden','timeout','badrequest'])

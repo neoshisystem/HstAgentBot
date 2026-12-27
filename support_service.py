@@ -680,6 +680,58 @@ def export_ticket(ctx: Any, ticket_id: str) -> dict:
     return {"ticket": data, "messages": messages}
 
 
+def reply_delivery_digest(ticket, message):
+    """Bind the authenticated outbox reference to exact persisted content and routing."""
+    import hashlib
+    fields = [ticket[k] for k in ("ticket_id", "bot_id", "sender_tg_id", "ticket_type")]
+    fields.extend(message[k] for k in ("id", "actor_tg_id", "visibility", "body_cipher",
+                                        "attachment_file_id", "attachment_bot_id"))
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+def customer_reply_message(ctx, message_id):
+    """Read a customer-visible message in its original bot and private chat only."""
+    from authorization_policy import current
+    actor, bot = _actor_id(ctx), _bot_id(ctx)
+    if _value(ctx, "chat_type") != "private" or _value(ctx, "chat_id") != actor:
+        raise PermissionError("متن پرونده فقط در گفت‌وگوی خصوصی بات مبدأ در دسترس است.")
+    with database.get_db() as conn:
+        conn.execute("BEGIN")
+        _validate_bot(conn, bot)
+        current(conn, actor)
+        if not conn.execute("SELECT 1 FROM bot_users WHERE telegram_id=?", (actor,)).fetchone():
+            raise PermissionError("این پیام در دسترس نیست.")
+        message = conn.execute(
+            "SELECT m.*,t.ticket_type FROM support_messages m JOIN support_tickets t ON t.ticket_id=m.ticket_id "
+            "WHERE m.id=? AND t.bot_id=? AND t.sender_tg_id=? AND m.visibility='customer'",
+            (message_id, bot, actor),
+        ).fetchone()
+        if message is None or (message["ticket_type"] == "abuse_report" and _rep_ids_for_actor(conn, actor)):
+            raise PermissionError("این پیام در دسترس نیست.")
+        result = _decode_message(message, bot)
+        result["ticket_type"] = message["ticket_type"]
+        return result
+
+
+def reply_waits_for_review(ctx, ticket):
+    """Tell the current operator about terminal delivery issues without replay."""
+    if _value(ctx, "chat_type") != "private" or _value(ctx, "chat_id") != _actor_id(ctx):
+        return False
+    with database.get_db() as conn:
+        conn.execute("BEGIN")
+        current = conn.execute("SELECT * FROM support_tickets WHERE ticket_id=?",
+                               (ticket["ticket_id"],)).fetchone()
+        if current is None or not _operator_for_ticket(conn, ctx, current):
+            return False
+        return conn.execute(
+            "SELECT 1 FROM support_messages m JOIN delivery_outbox d "
+            "ON d.event_key='support-reply:'||m.ticket_id||':'||m.id "
+            "WHERE m.ticket_id=? AND d.purpose='support_reply' AND d.bot_id=? AND d.chat_id=? "
+            "AND d.state IN ('delivery_unknown','delivery_blocked') LIMIT 1",
+            (current["ticket_id"], current["bot_id"], current["sender_tg_id"]),
+        ).fetchone() is not None
+
+
 def reply_ticket(
     ctx: Any, ticket_id: str, body: str, *,
     visibility: str = "customer", attachment_file_id: str | None = None,
@@ -738,6 +790,13 @@ def reply_ticket(
             )
         queued = None
         if selected_visibility == "customer" and operator:
+            from authorization_policy import current
+            current(conn, actor_id)
+            assigned = "root" if root else ticket["assigned_key"]
+            message = conn.execute("SELECT * FROM support_messages WHERE id=?", (message_id,)).fetchone()
+            # The reference is encrypted and authenticated by enqueue_delivery.
+            reference = json.dumps(["r1", message_id, assigned, reply_delivery_digest(ticket, message)],
+                                   separators=(",", ":"))
             queued = enqueue_delivery(
                 conn,
                 event_key=f"support-reply:{ticket_id}:{message_id}",
@@ -746,7 +805,7 @@ def reply_ticket(
                 thread_id=None,
                 purpose="support_reply",
                 resource_type="support_message",
-                resource_id=str(message_id),
+                resource_id=reference,
             )
         elif selected_visibility == "customer" and sender:
             queued = _queue_operator_update(conn, ticket, f"support-updated:{ticket_id}:{message_id}")
