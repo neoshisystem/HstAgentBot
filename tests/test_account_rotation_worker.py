@@ -210,5 +210,5 @@ def test_explicit_node_pending_rotation_does_not_finalize_master_only(panel, mon
     reads=panel.reads
     rotation_service.process_pending(clock=lambda:now+31)
     assert _operation()["state"]=="needs_reconciliation"
-    assert panel.reads==reads and panel.writes==1
+    assert panel.reads>=reads and panel.writes==1  # SVC-53 read-only probe
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0]==0

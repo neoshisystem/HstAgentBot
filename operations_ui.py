@@ -99,6 +99,8 @@ def show_operations(
         if node_unverified:
             lines.append("تأیید مستر به‌تنهایی کافی نیست؛ شاهد معتبر نتیجهٔ عملیات در نودهای مربوط لازم است. "
                          "تا تعیین تکلیف، قفل و وجه رزروشده (در صورت وجود) حفظ می‌شوند؛ تکرار، تحویل یا بازپرداخت خودکار انجام نمی‌شود.")
+        if detail:
+            rows.append([button("بازگشت به صف تطبیق", parent_callback or "v52:ops")])
         if total_pages > 1:
             nav = []
             if page > 1:

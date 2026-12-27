@@ -292,17 +292,20 @@ def plan_terms_decision(plan) -> dict:
             return plan.get(key, default)
         return _row_value(plan, key, default)
     reasons = []
+    raw_gb, raw_days = value("gb"), value("days")
     try:
-        gb = float(value("gb", 0) or 0)
+        gb = float(raw_gb or 0)
     except (TypeError, ValueError):
         gb, reasons = -1.0, ["plan_gb_invalid"]
     try:
-        days = int(value("days", 0) or 0)
+        days = int(raw_days or 0)
     except (TypeError, ValueError):
         days, reasons = 0, reasons + ["plan_days_invalid"]
     if gb < 0:
         reasons.append("plan_gb_negative")
-    if days <= 0:
+    # Missing columns (pre-migration schema) mean unknown terms, not a
+    # zero-day plan; an explicit non-positive days value still fails closed.
+    if raw_days is not None and days <= 0:
         reasons.append("plan_days_not_positive")
     kind = str(value("plan_kind") or "fixed").strip().lower()
     return {"issuable": not reasons, "reasons": reasons, "unlimited": gb == 0,

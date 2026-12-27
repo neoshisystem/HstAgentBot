@@ -108,9 +108,12 @@ def test_rep_issuance_plans_are_single_column(monkeypatch):
         update, SimpleNamespace(user_data={}),
         {"id": 5, "name": "Rep", "scope_filter": "all"},
     ))
-    keyboard = query.edits[0][1]["reply_markup"]
-    assert [len(row) for row in keyboard.inline_keyboard] == [1, 1, 1]
-    assert keyboard.inline_keyboard[0][0].callback_data == "rep:new_plan_chosen:p1"
+    # SVC-02: new legacy issuance is fail-closed; route to v5.2 shop instead.
+    text, kwargs = query.edits[0]
+    assert "مسیر قدیمی بسته" in text
+    callbacks = [b.callback_data for row in kwargs["reply_markup"].inline_keyboard for b in row]
+    assert "v52:shop" in callbacks
+    assert not any(c.startswith("rep:new_plan_chosen:") for c in callbacks)
 
 
 def _patch_rep_callback_preflight(monkeypatch):

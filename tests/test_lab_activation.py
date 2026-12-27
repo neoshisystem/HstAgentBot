@@ -465,7 +465,7 @@ def test_user_service_and_digital_catalogues_have_independent_gates(lab, monkeyp
         assert ("v52:featurehelp:service" in after) is not finance
     catalogue_calls = []
 
-    def catalogue(ctx):
+    def catalogue(ctx, **kw):
         catalogue_calls.append(ctx)
         return [], []
 

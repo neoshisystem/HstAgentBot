@@ -356,7 +356,7 @@ def test_root_queue_shows_sanitized_node_proof_and_returns(panel):
     detail = _press("v52:reconcile:node-pending", actor=ROOT, role="super_admin")
     assert "تأیید نودها ناقص" in detail.text and "مستر" in detail.text
     assert "PRIVATE_NODE_MARKER" not in detail.text
-    assert _button(detail,"v52:ops") == "v52:ops"
+    assert "v52:ops" in {b.callback_data for row in detail.markup.inline_keyboard for b in row}
     assert not any(b.callback_data == "v52:reconcile:node-pending" for row in detail.markup.inline_keyboard for b in row)
     legacy = _press("v52:reconcile:legacy", actor=ROOT, role="super_admin")
     assert "تأیید نودها ناقص" not in legacy.text
@@ -376,7 +376,7 @@ def test_root_queue_detail_preserves_page_two_and_clamps_after_shrink(panel):
                      if b.text.startswith("جزئیات pending-00"))
     detail = _press(operation, actor=ROOT, role="super_admin")
     assert "pending-00" in detail.text
-    back = _button(detail, "v52:ops")
+    back = _button(detail, "v52:ops:")
     assert back == "v52:ops:2"
     assert "صفحهٔ 2 از 2" in _press(back, actor=ROOT, role="super_admin").text
     with database.get_db() as conn:
@@ -384,7 +384,7 @@ def test_root_queue_detail_preserves_page_two_and_clamps_after_shrink(panel):
     shrunk = _press(back, actor=ROOT, role="super_admin")
     assert "pending-00" in shrunk.text and "صفحهٔ 2 از 2" not in shrunk.text
     direct = _press("v52:reconcile:pending-00", actor=ROOT, role="super_admin")
-    assert _button(direct, "v52:ops") == "v52:ops"
+    assert "v52:ops" in {b.callback_data for row in direct.markup.inline_keyboard for b in row}
 
 
 def test_root_queue_origin_callback_bounded_and_legacy_id_unambiguous(monkeypatch):

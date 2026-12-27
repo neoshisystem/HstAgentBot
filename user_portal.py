@@ -75,8 +75,11 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
         return {"status": "failed", "state": "definite_failure", "dispatched": False,
                 "reason": f"adapter_unavailable:{type(exc).__name__}"}
     try:
-        inbounds = await adapter.list_inbounds()
-        inbound_ids = provisioning.resolve_sellable_inbound_ids(panel, inbounds)
+        if callable(getattr(adapter, "list_inbounds", None)):
+            inbounds = await adapter.list_inbounds()
+            inbound_ids = provisioning.resolve_sellable_inbound_ids(panel, inbounds)
+        else:
+            inbound_ids = provisioning.resolve_inbound_ids(panel)
         email = None
         with database.get_db() as conn:
             outcome = await provisioning.provision_account(

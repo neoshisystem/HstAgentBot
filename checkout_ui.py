@@ -793,15 +793,16 @@ def _order_seller_key(conn, order):
     import json, re
     seller = None
     try:
-        row = conn.execute("SELECT spec_json FROM quotes WHERE quote_id=?", (order["quote_id"],)).fetchone()
+        row = conn.execute("SELECT spec_json FROM quotes WHERE quote_id=?", (order["quote_id"] if "quote_id" in order.keys() else None,)).fetchone()
         if row:
             spec = json.loads(row[0] or "{}")
             if isinstance(spec, dict):
                 seller = spec.get("seller_key") or (spec.get("spec") or {}).get("seller_key") if isinstance(spec.get("spec"), dict) else spec.get("seller_key")
     except Exception:
         seller = None
-    seller = str(seller or order["merchant_key"] or "root")
-    return seller if seller == "root" or re.fullmatch(r"rep:[1-9][0-9]*", seller) else str(order["merchant_key"] or "root")
+    merchant = order["merchant_key"] if "merchant_key" in order.keys() else None
+    seller = str(seller or merchant or "root")
+    return seller if seller == "root" or re.fullmatch(r"rep:[1-9][0-9]*", seller) else str(merchant or "root")
 
 
 def _rep_identity(conn, rep_id):

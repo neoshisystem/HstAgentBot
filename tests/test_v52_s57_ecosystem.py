@@ -391,7 +391,7 @@ def test_the_end_user_guard_still_rejects_a_stale_amount(monkeypatch, tmp_path):
             intent_id, VIP_TG_ID, "buy")["status"] == "plan_changed"
 
 
-def test_a_gold_representative_is_charged_their_tier_price(monkeypatch, tmp_path):
+def test_a_gold_representative_legacy_issue_closed_routes_to_shop(monkeypatch, tmp_path):
     with _ecosystem_db(monkeypatch, tmp_path, filename="s57-gold-rep.sqlite3"):
         with database.get_db() as conn:
             _seed_gold_rep(conn)
@@ -403,31 +403,11 @@ def test_a_gold_representative_is_charged_their_tier_price(monkeypatch, tmp_path
         update, query, _message = _make_rep_update("rep:new_acc_plans")
         asyncio.run(rep_panel.handle_rep_callbacks(
             update, SimpleNamespace(user_data={}), rep))
-
         text, kwargs = query.edits[-1]
-        buttons = [button for row in kwargs["reply_markup"].inline_keyboard for button in row]
-        plan_buttons = [b for b in buttons if b.callback_data.startswith("rep:new_plan_chosen:")]
-        assert any("250,000" in b.text for b in plan_buttons)
-
-        update, query, _message = _make_rep_update("rep:new_plan_chosen:20gb_30d")
-        asyncio.run(rep_panel.handle_rep_callbacks(
-            update, SimpleNamespace(user_data={}), rep))
-        text, kwargs = query.edits[-1]
-        issue = [b for row in kwargs["reply_markup"].inline_keyboard for b in row
-                 if b.callback_data.startswith("rep:issue_acc_direct:")]
-        assert issue, "the issuance confirmation must be offered"
-        intent_id = issue[0].callback_data.split(":")[2]
-        intent = database.get_rep_action_intent(intent_id, GOLD_REP_ID, GOLD_REP_TG_ID)
-        assert int(intent["amount"]) == 250000
-        assert "250,000" in text
-
-        started = database.begin_rep_action_intent(intent_id, GOLD_REP_ID, GOLD_REP_TG_ID)
-        assert started["status"] == "started"
-
-
-# --------------------------------------------------------------------------
-# 3. Bank card, domains, pool view and panel settings
-# --------------------------------------------------------------------------
+        assert "مسیر قدیمی بسته" in text
+        callbacks = [b.callback_data for row in kwargs["reply_markup"].inline_keyboard for b in row]
+        assert "v52:shop" in callbacks
+        assert not any(c.startswith("rep:new_plan_chosen:") for c in callbacks)
 
 def test_updating_the_card_encrypts_the_number_and_the_payment_reader_sees_it(monkeypatch, tmp_path):
     with _ecosystem_db(monkeypatch, tmp_path, filename="s57-card.sqlite3"):
