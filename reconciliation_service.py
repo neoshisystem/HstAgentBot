@@ -369,7 +369,9 @@ def record_unknown_probe(conn, *, operation_id, generation, now,
         if classification == "not_applied_candidate":
             recovery["not_applied_probes"] = int(
                 recovery.get("not_applied_probes") or 0) + 1
-        elif classification != "unknown":
+        else:
+            # Any intervening non-candidate observation (including unknown)
+            # breaks a consecutive before-state sequence.
             recovery["not_applied_probes"] = 0
         if reason:
             recovery["reason"] = str(reason)[:200]
@@ -396,14 +398,16 @@ def record_unknown_probe(conn, *, operation_id, generation, now,
 
 
 def requeue_unsent(conn, *, operation_id, generation, now, reason,
-                   policy=None):
-    """Return a provably-unsent / proven-not-applied operation to prepared.
+                   policy=None, authoritative_proof=None):
+    """Return a provably-unsent operation to prepared.
 
     This is the only path that may dispatch the same intent again, and only
-    with proof: ticket never consumed, wire write proven absent, or a
-    read-back proving the before-state (caller records that evidence in
-    ``reason``/recovery first). Bounded by attempt cap and age; beyond that
-    the operation dead-letters to the operator queue instead.
+    with authoritative nonapplication/idempotency proof: ticket never
+    consumed, wire write proven absent, or the sealed purchase anchor
+    absent for this exact generation (persisted before any panel I/O).
+    Unchanged read-backs never prove nonapplication: a delayed write may
+    still land, so they keep the operation UNKNOWN. Bounded by attempt cap
+    and age; beyond that the operation dead-letters to the operator queue.
     """
     policy = policy or unknown_policy()
     now = _epoch(now)
@@ -414,8 +418,20 @@ def requeue_unsent(conn, *, operation_id, generation, now, reason,
     if recovery_probe is None:
         raise ReconciliationError("panel operation does not exist")
     recovery = recovery_state(recovery_probe["evidence_json"])
-    proven = verdict["classification"] in ("unsent", "unsent_retryable") or \
-        recovery.get("not_applied_probes", 0) >= 2
+    proven = verdict["classification"] in ("unsent", "unsent_retryable")
+    if not proven and authoritative_proof == "purchase_anchor_absent":
+        proof_row = conn.execute(
+            "SELECT kind,generation,state,request_cipher FROM panel_operations "
+            "WHERE operation_id=?", (operation_id,)).fetchone()
+        try:
+            request = json.loads(decrypt_secret(
+                proof_row["request_cipher"], "hstagent/columns/v1"))["request"]
+            proven = (proof_row["kind"] == "vpn_buy"
+                      and int(proof_row["generation"]) == generation
+                      and proof_row["state"] in ("needs_reconciliation", "dispatching")
+                      and "expires_at" not in request.get("spec", {}))
+        except Exception:
+            proven = False
     if not proven:
         raise ReconciliationError(
             "requeue requires proof the mutation was not applied")
@@ -465,9 +481,9 @@ def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
     """Recorded operator exit from escalated UNKNOWN (SVC-12/13/16).
 
     ``applied``/``not_applied`` finalize through the existing evidence-bound
-    finalizers (capture/refund happen there, once). ``compensate`` only
-    records the operator's intent for the finance workflow to wire; it
-    never moves money by itself. A reason and actor are mandatory.
+    finalizers (capture/refund happen there, once). ``compensate`` records
+    intent and creates one idempotent finance task for the refund workflow;
+    it never moves money by itself. A reason and actor are mandatory.
     """
     now = _epoch(now)
     if isinstance(actor_id, bool) or not isinstance(actor_id, int) or actor_id <= 0:
@@ -496,8 +512,23 @@ def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
             rec["classification"] = "compensation_requested"
             return True
         _merge_recovery(conn, operation_id, generation, now, mutate)
+        order_id = row["order_id"]
+        amount = None
+        if order_id:
+            order = conn.execute("SELECT amount_toman,actor_tg_id,merchant_key,status FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
+            amount = int(order[0]) if order else None
+        task_key = f"unknown-compensation:{operation_id}"
+        payload = {"operation_id": operation_id, "order_id": order_id,
+                   "amount_toman": amount, "actor_id": actor_id,
+                   "reason": str(reason)[:500], "requested_at": now,
+                   "requires_operator_review": True}
+        conn.execute(
+            "INSERT OR IGNORE INTO scheduled_jobs(job_key,kind,due_at,state,result_json) VALUES(?,?,?,?,?)",
+            (task_key, "unknown_compensation", now, "operator_review",
+             json.dumps(payload, sort_keys=True, separators=(",", ":"))))
         return {"state": "compensation_requested", "operation_id": operation_id,
-                "finance_wiring_required": True, "money_moved": False}
+                "finance_wiring_required": False, "finance_task_key": task_key,
+                "money_moved": False}
     if decision == "requeue":
         def mutate(rec, evidence, _row):
             rec.update(audit)

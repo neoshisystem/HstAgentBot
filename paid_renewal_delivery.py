@@ -12,11 +12,44 @@ from outbox_worker import DeliveryRejected, StaleDeliveryLease, deliver_one
 
 
 _PURPOSE = "panel_operation_result"
+_AUDIENCE_PURPOSE = "order_audience_notice"
 _OUTCOMES = {"succeeded": "succeeded", "definite_failure": "failed"}
 _ORDER_STATES = {
     "succeeded": {"completed"},
     "definite_failure": {"cancelled", "closed_refunded", "exception"},
 }
+
+
+def _audience_notice(conn, row):
+    """SVC-10 seller/parent/root notice; re-authorized, config-free."""
+    if row["thread_id"] is not None or row["purpose"] != _AUDIENCE_PURPOSE or row["resource_type"] != "order":
+        return None
+    order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (row["resource_id"],)).fetchone()
+    if order is None:
+        return None
+    parts = str(row["event_key"]).split(":")
+    if len(parts) != 4 or parts[0] != "order-audience" or parts[1] != str(order["order_id"]):
+        return None
+    outcome, audience = parts[2], parts[3]
+    if outcome not in {"completed", "failed", "exception"} or audience not in {"seller", "parent_stats", "root_failure"}:
+        return None
+    if outcome == "completed" and order["status"] != "completed":
+        return None
+    if outcome in {"failed", "exception"} and order["status"] not in {"cancelled", "closed_refunded", "exception"}:
+        return None
+    from checkout_ui import _actor_order_audience, _ORDER_PURPOSES_FA, _label_fa
+    ctx = {"actor_tg_id": int(row["chat_id"]), "chat_id": int(row["chat_id"]),
+           "chat_type": "private", "bot_id": int(row["bot_id"])}
+    if _actor_order_audience(conn, ctx, order) != audience:
+        return None
+    purpose = _label_fa(order["purpose"], _ORDER_PURPOSES_FA)
+    if audience == "parent_stats":
+        text = f"آمار فروش زیرمجموعه: {purpose} · سفارش {order['order_id']} · نتیجه: {'تکمیل شده' if outcome=='completed' else 'نیازمند پیگیری'}"
+    elif audience == "root_failure":
+        text = f"خطای سفارش {order['order_id']} ({purpose}) نیازمند پیگیری مدیر اصلی است."
+    else:
+        text = f"فروش شما: {purpose} · سفارش {order['order_id']} · مبلغ {int(order['amount_toman']):,} تومان · نتیجه: {'تکمیل شده' if outcome=='completed' else 'انجام نشد/نیازمند پیگیری'}"
+    return {"text": text + "\nکانفیگ و اطلاعات حساب مشتری در این اعلان ارسال نمی‌شود."}
 
 
 def _notice(conn, row):
@@ -86,11 +119,11 @@ def _notice(conn, row):
 
 
 def _allowed(conn, row):
-    return _notice(conn, row) is not None
+    return (_audience_notice(conn, row) if row["purpose"] == _AUDIENCE_PURPOSE else _notice(conn, row)) is not None
 
 
 def _resource(conn, row):
-    notice = _notice(conn, row)
+    notice = _audience_notice(conn, row) if row["purpose"] == _AUDIENCE_PURPOSE else _notice(conn, row)
     if notice is None:
         raise ValueError("panel notice route changed")
     return notice
@@ -102,9 +135,9 @@ def _deliver(bot_id, send, now, limit):
             return
         selected = int(now())
         rows = conn.execute(
-            "SELECT id FROM delivery_outbox WHERE bot_id=? AND purpose=? AND resource_type='operation' "
+            "SELECT id FROM delivery_outbox WHERE bot_id=? AND ((purpose=? AND resource_type='operation') OR (purpose=? AND resource_type='order')) "
             "AND ((state='pending' AND next_attempt_at<=?) OR (state='sending' AND lease_until<=?)) "
-            "ORDER BY next_attempt_at,id LIMIT ?", (bot_id, _PURPOSE, selected, selected, limit),
+            "ORDER BY next_attempt_at,id LIMIT ?", (bot_id, _PURPOSE, _AUDIENCE_PURPOSE, selected, selected, limit),
         ).fetchall()
         for row in rows:
             try:

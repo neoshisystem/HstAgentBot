@@ -132,26 +132,78 @@ def _effective_panel_count(conn, panel_id, visible):
     return len(visible - {row["email"].casefold() for row in inflight})
 
 
-def catalogue(ctx):
-    """List eligible plan/panel choices using this bot seller's exact price chain."""
+def catalogue(ctx, *, page=1, page_size=8, query=None):
+    """Paginated/searchable eligible plan/panel choices (SVC-35).
+
+    Ordering is category, then plan sort_order, then code. Sold-out/paused
+    plans are visible without a buy button; hidden plans never appear.
+    Root/admin sees the exclusion reason instead of a silent omission.
+    """
     from ui_v52 import button
-    lines, rows = [], []
+    page = max(1, int(page or 1)); page_size = max(1, min(int(page_size or 8), 20))
+    needle = str(query or "").strip().casefold()
+    is_admin = bool(ctx.get("is_root")) or str(ctx.get("persona") or "") == "admin"
+    entries = []  # (sort_key, line, row_or_None)
     with database.get_db() as conn:
-        for row in conn.execute("SELECT plan_code FROM pricing_plans WHERE is_active=1 ORDER BY plan_code").fetchall():
+        categories = {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_categories'").fetchone():
+            categories = {str(r[0]): (int(r[1] or 0), str(r[2] or "")) for r in conn.execute(
+                "SELECT category_key,sort_order,title_fa FROM plan_categories")}
+        plans = conn.execute("SELECT * FROM pricing_plans WHERE is_active=1").fetchall()
+        def plan_sort(plan):
+            cat = categories.get(str(plan["category_key"] or ""), (0, "")) if "category_key" in plan.keys() else (0, "")
+            return (cat[0], int(plan["sort_order"] or 0) if "sort_order" in plan.keys() else 0, str(plan["plan_code"]))
+        for plan in sorted(plans, key=plan_sort):
+            code = str(plan["plan_code"])
+            cat_title = categories.get(str(plan["category_key"] or ""), (0, ""))[1] if "category_key" in plan.keys() else ""
+            volume = "نامحدود" if not float(plan["gb"]) else f"{float(plan['gb']):g} گیگابایت"
+            base_label = f"{plan['name']} — {volume} / {int(plan['days'])} روز"
+            if cat_title:
+                base_label = f"[{cat_title}] " + base_label
+            status = str(plan["sale_status"] or "active").strip().lower() if "sale_status" in plan.keys() else "active"
+            if status == "hidden":
+                continue
+            if status in {"sold_out", "paused"}:
+                label = base_label + " — ناموجود" if status == "sold_out" else base_label + " — فروش متوقف"
+                if not needle or needle in label.casefold() or needle in code.casefold():
+                    entries.append((plan_sort(plan), label, None))
+                continue
             try:
-                bot, plan, panels, buyer, scope = _scope(conn, ctx["actor_tg_id"], ctx["bot_id"], row[0], persona=ctx.get("persona"))
-                chain = price_chain(conn, plan_code=row[0], seller_key=scope["seller_key"], now=int(time.time()), **buyer)
-            except ValueError:
+                bot, plan2, panels, buyer, scope = _scope(conn, ctx["actor_tg_id"], ctx["bot_id"], code, persona=ctx.get("persona"))
+                chain = price_chain(conn, plan_code=code, seller_key=scope["seller_key"], now=int(time.time()), **buyer)
+            except ValueError as exc:
+                if is_admin:
+                    label = f"{base_label} — حذف از کاتالوگ: {exc}"
+                    if not needle or needle in label.casefold() or needle in code.casefold():
+                        entries.append((plan_sort(plan), label, None))
                 continue
             for panel in panels:
-                volume = "نامحدود" if not float(plan["gb"]) else f"{float(plan['gb']):g} گیگابایت"
-                label = (f"{plan['name']} — {volume} / {int(plan['days'])} روز — "
-                         f"{panel['name']} — {chain['amount_toman']:,} تومان")
-                callback = f"v52:buy:{row[0]}:{panel['id']}"
-                if len(callback.encode()) > 64:
+                label = f"{base_label} — {panel['name']} — {chain['amount_toman']:,} تومان"
+                if needle and needle not in label.casefold() and needle not in code.casefold():
                     continue
-                lines.append(label)
-                rows.append([button(label, callback)])
+                callback = f"v52:buy:{code}:{panel['id']}"
+                if len(callback.encode()) > 64:
+                    if is_admin:
+                        entries.append((plan_sort(plan), label + " — حذف: callback طولانی‌تر از ۶۴ بایت", None))
+                    continue
+                entries.append((plan_sort(plan), label, [button(label, callback)]))
+    total = len(entries)
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, pages)
+    chunk = entries[(page - 1) * page_size: page * page_size]
+    lines = [label for _key, label, _row in chunk]
+    rows = [row for _key, _label, row in chunk if row]
+    if total:
+        lines.insert(0, f"صفحهٔ {page} از {pages} — {total} گزینه" + (f" — جستجو: {query}" if needle else ""))
+    nav = []
+    if page > 1:
+        nav.append(button("صفحهٔ قبل", f"v52:shop:page:{page-1}"))
+    if page < pages:
+        nav.append(button("صفحهٔ بعد", f"v52:shop:page:{page+1}"))
+    if total or needle:
+        nav.append(button("🔎 جستجو", "v52:shop:search"))
+    if nav:
+        rows.append(nav)
     return lines, rows
 
 

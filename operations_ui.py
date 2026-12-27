@@ -76,6 +76,19 @@ def show_operations(
                 uncertain = True
             if pending_node:
                 node_unverified = True
+            if detail and valid_id:
+                for key, label in (("order_id","سفارش"),("kind","نوع"),("classification","طبقه‌بندی"),
+                                   ("probes","probe"),("unknown_age_seconds","سن UNKNOWN (ثانیه)"),
+                                   ("escalated_at","escalated_at"),("dead_letter_at","dead_letter_at"),
+                                   ("escalation_reason","دلیل escalation"),("reason","دلیل")):
+                    if safe.get(key) is not None:
+                        lines.append(html.escape(f"{label}: {safe.get(key)}"))
+                if state == "needs_reconciliation":
+                    lines.append("تصمیم اپراتور فقط با دلیل ثبت‌شده انجام می‌شود؛ compensate پول را خودکار جابه‌جا نمی‌کند و پروندهٔ مالی عودت می‌سازد.")
+                    rows.append([button("✅ اعمال شده", f"v52:opsdecide:{operation_id}:applied"),
+                                 button("❌ اعمال نشده", f"v52:opsdecide:{operation_id}:not_applied")])
+                    rows.append([button("↩️ جبران مالی", f"v52:opsdecide:{operation_id}:compensate"),
+                                 button("🔁 probe دوباره", f"v52:opsdecide:{operation_id}:requeue")])
             if not detail and valid_id:
                 callback = f"v52:ops:{page}:{operation_id}" if page > 1 else f"v52:reconcile:{operation_id}"
                 rows.append([button(f"جزئیات {operation_id[:18]}", callback)])

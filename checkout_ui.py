@@ -456,6 +456,26 @@ def begin_addon(
         return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
 
 
+def addon_unavailable(ctx, account_id, *, parent_callback=None, persona=None):
+    """SVC-58: one-dimensional addon cannot revive an exhausted account.
+
+    Combined volume+days pricing basis (who pays for the dead period) is an
+    owner policy decision, so this stays fail-closed and routes to plan
+    renewal, which already restarts both dimensions from max(expiry, now).
+    """
+    aid=_positive(account_id,"account_id")
+    return render_page(
+        "افزونهٔ حساب",
+        f"حساب: {aid}\n"
+        "افزونهٔ یک‌بعدی (فقط حجم یا فقط روز) این حساب را قابل استفاده نمی‌کند، "
+        "چون بُعد دیگر هم تمام شده یا منقضی است. برای فعال‌سازی دوباره از "
+        "«تمدید سرویس» استفاده کنید؛ اگر تعرفهٔ تمدید فعالی نیست، ابتدا مدیر "
+        "باید تعرفهٔ تمدید را فعال کند.",
+        persona=persona or _persona(ctx), page_kind="form",
+        parent_callback=parent_callback,
+        rows=[[button("تمدید سرویس", f"v52:renew:{aid}")]],
+    )
+
 def choose_rail(
     ctx: Any,
     order: Mapping[str, Any],
@@ -768,6 +788,224 @@ def order_notice_recipients(order: Mapping[str, Any], *, seller_tg_id=None,
     return recipients
 
 
+def _order_seller_key(conn, order):
+    """Direct seller key frozen in the quote, falling back to merchant tenant."""
+    import json, re
+    seller = None
+    try:
+        row = conn.execute("SELECT spec_json FROM quotes WHERE quote_id=?", (order["quote_id"],)).fetchone()
+        if row:
+            spec = json.loads(row[0] or "{}")
+            if isinstance(spec, dict):
+                seller = spec.get("seller_key") or (spec.get("spec") or {}).get("seller_key") if isinstance(spec.get("spec"), dict) else spec.get("seller_key")
+    except Exception:
+        seller = None
+    seller = str(seller or order["merchant_key"] or "root")
+    return seller if seller == "root" or re.fullmatch(r"rep:[1-9][0-9]*", seller) else str(order["merchant_key"] or "root")
+
+
+def _rep_identity(conn, rep_id):
+    if rep_id is None:
+        return None
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(representatives)")}
+    parent = "parent_rep_id" if "parent_rep_id" in columns else "NULL"
+    deleted = "deleted_at" if "deleted_at" in columns else "NULL"
+    row = conn.execute(
+        f"SELECT id,telegram_id,{parent} AS parent_rep_id,is_active,{deleted} AS deleted_at "
+        "FROM representatives WHERE id=?", (int(rep_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def order_audiences(conn, order):
+    """Seller/parent identities for SVC-10; never includes config/account data."""
+    import config
+    seller_key = _order_seller_key(conn, order)
+    seller_rep_id = None if seller_key == "root" else int(seller_key.split(":", 1)[1])
+    seller = _rep_identity(conn, seller_rep_id)
+    parent_rep_id = seller.get("parent_rep_id") if seller else None
+    parent = _rep_identity(conn, parent_rep_id)
+    root_id = int(getattr(config, "ADMIN_TELEGRAM_ID", 0) or 0) or None
+    return {
+        "seller_key": seller_key,
+        "seller_rep_id": seller_rep_id,
+        "seller_tg_id": (seller or {}).get("telegram_id") if seller and seller.get("is_active") and not seller.get("deleted_at") else (root_id if seller_rep_id is None else None),
+        "parent_rep_id": parent_rep_id,
+        "parent_tg_id": (parent or {}).get("telegram_id") if parent and parent.get("is_active") and not parent.get("deleted_at") else (root_id if seller_rep_id is not None and parent_rep_id is None else None),
+        "root_tg_id": root_id,
+    }
+
+
+def _actor_order_audience(conn, ctx, order):
+    from identity_service import active_rep_membership
+    from telegram_identity import family
+    actor = _actor(ctx)
+    if int(order["actor_tg_id"]) in family(conn, actor):
+        return "buyer"
+    audiences = order_audiences(conn, order)
+    membership = active_rep_membership(conn, actor)
+    if membership:
+        if audiences["seller_rep_id"] is not None and membership["rep_id"] == audiences["seller_rep_id"]:
+            return "seller"
+        if audiences["parent_rep_id"] is not None and membership["rep_id"] == audiences["parent_rep_id"]:
+            return "parent_stats"
+    if actor == audiences.get("root_tg_id"):
+        if audiences["seller_rep_id"] is None:
+            return "seller"
+        if audiences["parent_rep_id"] is None:
+            return "parent_stats"
+        return "root_failure"
+    return None
+
+
+def _audience_bot_id(conn, rep_id):
+    if rep_id is not None:
+        row = conn.execute(
+            "SELECT bot_id FROM bot_registry WHERE rep_id=? AND status='active' ORDER BY bot_id LIMIT 1",
+            (int(rep_id),)).fetchone()
+        if row:
+            return int(row[0])
+    row = conn.execute(
+        "SELECT bot_id FROM bot_registry WHERE is_primary=1 AND status='active' ORDER BY bot_id LIMIT 1").fetchone()
+    return int(row[0]) if row else None
+
+
+def enqueue_order_audience_notices(conn, order_id, outcome):
+    """Idempotent seller/parent/root notices; buyer config path stays separate."""
+    if outcome not in {"completed", "failed", "exception"}:
+        raise ValueError("unsupported order notice outcome")
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_outbox'").fetchone():
+        return []
+    order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (str(order_id),)).fetchone()
+    if order is None:
+        return []
+    audiences = order_audiences(conn, order)
+    # Root is failure-only: a root seller/parent gets no completed-sale
+    # notice (and no duplicate seller+root_failure pair on failure).
+    recipients = []
+    if audiences["seller_rep_id"] is not None:
+        recipients.append(("seller", audiences["seller_tg_id"], audiences["seller_rep_id"]))
+    if audiences["parent_rep_id"] is not None:
+        recipients.append(("parent_stats", audiences["parent_tg_id"], audiences["parent_rep_id"]))
+    if outcome in {"failed", "exception"}:
+        recipients.append(("root_failure", audiences["root_tg_id"], None))
+    from crypto_store import encrypt_secret
+    inserted, seen = [], set()
+    for audience, tg_id, rep_id in recipients:
+        if not tg_id or (int(tg_id), audience) in seen or int(tg_id) == int(order["actor_tg_id"]):
+            continue
+        seen.add((int(tg_id), audience))
+        bot_id = _audience_bot_id(conn, rep_id)
+        if bot_id is None:
+            continue
+        event_key = f"order-audience:{order_id}:{outcome}:{audience}"
+        changed = conn.execute(
+            "INSERT INTO delivery_outbox(event_key,bot_id,chat_id,thread_id,purpose,resource_type,resource_id,state,next_attempt_at) "
+            "VALUES(?,?,?,NULL,'order_audience_notice','order',?,'pending',0) "
+            "ON CONFLICT(event_key,bot_id,chat_id,purpose) DO NOTHING",
+            (event_key, bot_id, int(tg_id), encrypt_secret(str(order_id), "hstagent/columns/v1")))
+        if changed.rowcount:
+            inserted.append({"audience": audience, "tg_id": int(tg_id), "bot_id": bot_id, "event_key": event_key})
+    return inserted
+
+
+def audience_orders_page(ctx, page=1, *, persona=None):
+    """Seller/parent order list without buyer/config/account identifiers."""
+    import database, re
+    from authorization_policy import current
+    from identity_service import active_rep_membership
+    parent_callback = "v52:orders"
+    try:
+        actor = _actor(ctx); bot = _positive(_get(ctx, "bot_id"), "bot_id")
+        if _get(ctx, "chat_type") != "private" or _get(ctx, "chat_id") != actor:
+            raise PermissionError("فروش‌ها فقط در گفت‌وگوی خصوصی قابل مشاهده‌اند.")
+        page = max(1, int(page or 1)); page_size = 10
+        with database.get_db() as conn:
+            conn.execute("BEGIN"); current(conn, actor, bot_id=bot)
+            membership = active_rep_membership(conn, actor)
+            import config
+            is_root = actor == int(getattr(config, "ADMIN_TELEGRAM_ID", 0) or 0)
+            if membership is None and not is_root:
+                raise PermissionError("عضویت فعال نمایندگی برای مشاهدهٔ فروش‌ها تأیید نشد.")
+            seller_expr = ("COALESCE(CASE WHEN json_valid(q.spec_json) THEN "
+                           "json_extract(q.spec_json,'$.seller_key'),json_extract(q.spec_json,'$.spec.seller_key')) END,o.merchant_key)")
+            if is_root:
+                where, params = "1=1", ()
+            else:
+                rep_id = int(membership["rep_id"])
+                where = (f"({seller_expr}=? OR {seller_expr} IN "
+                         "(SELECT 'rep:'||id FROM representatives WHERE parent_rep_id=?))")
+                params = (f"rep:{rep_id}", rep_id)
+            rows = conn.execute(
+                "SELECT o.*,q.spec_json FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
+                f"WHERE {where} ORDER BY o.created_at DESC,o.order_id DESC", params).fetchall()
+            visible = []
+            for order in rows:
+                audience = _actor_order_audience(conn, ctx, order)
+                if audience in {"seller", "parent_stats", "root_failure"} and int(order["actor_tg_id"]) != actor:
+                    visible.append((order, audience))
+            window = order_page_window(len(visible), page, page_size=page_size)
+            chunk = visible[window["offset"]:window["offset"] + page_size]
+        lines = [f"فروش‌های مرتبط: {window['total']} · صفحهٔ {window['page']} از {window['pages']}",
+                 "این نما کانفیگ، لینک اشتراک و شناسهٔ حساب مشتری را نشان نمی‌دهد."]
+        rows = []
+        for order, audience in chunk:
+            role = "فروشنده" if audience == "seller" else "والد/آمار" if audience == "parent_stats" else "پیگیری خطا"
+            amount = f" · {_money(order['amount_toman']):,} تومان" if audience != "parent_stats" else ""
+            line = f"{_label_fa(order['purpose'], _ORDER_PURPOSES_FA)}{amount} · {_label_fa(order['status'], _ORDER_STATES_FA)} · {role}"
+            lines.append(f"• {str(order['order_id'])[:12]} · {line}")
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,36}", str(order["order_id"])):
+                rows.append([button(f"{line} · {str(order['order_id'])[:8]}", f"v52:salesorders:{window['page']}:{order['order_id']}")])
+        if not chunk:
+            lines.append("فروش مرتبطی برای این حساب ثبت نشده است.")
+        nav = []
+        if window["page"] > 1: nav.append(button("صفحهٔ قبل", f"v52:salesorders:{window['page']-1}"))
+        if window["page"] < window["pages"]: nav.append(button("صفحهٔ بعد", f"v52:salesorders:{window['page']+1}"))
+        if nav: rows.append(nav)
+        return render_page("فروش‌ها و سفارش‌های زیرمجموعه", "\n".join(lines), persona=persona or _persona(ctx),
+                           page_kind="order", parent_callback=parent_callback, rows=rows)
+    except (TypeError, ValueError, PermissionError) as exc:
+        return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
+
+
+def audience_order_detail(ctx, order_id, page=1, *, persona=None):
+    """Redacted seller/parent detail; ACL is rechecked from current membership."""
+    import database
+    from authorization_policy import current
+    parent_callback = f"v52:salesorders:{max(1, int(page or 1))}"
+    try:
+        actor = _actor(ctx); bot = _positive(_get(ctx, "bot_id"), "bot_id")
+        if _get(ctx, "chat_type") != "private" or _get(ctx, "chat_id") != actor:
+            raise PermissionError("فروش‌ها فقط در گفت‌وگوی خصوصی قابل مشاهده‌اند.")
+        with database.get_db() as conn:
+            conn.execute("BEGIN"); current(conn, actor, bot_id=bot)
+            order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (str(order_id),)).fetchone()
+            if order is None:
+                raise PermissionError("این سفارش در محدودهٔ فروش شما پیدا نشد.")
+            audience = _actor_order_audience(conn, ctx, order)
+            if audience not in {"seller", "parent_stats", "root_failure"} or int(order["actor_tg_id"]) == actor:
+                raise PermissionError("این سفارش در محدودهٔ فروش شما پیدا نشد.")
+            payment = _order_payment_state(conn, order)
+            op = conn.execute("SELECT state FROM panel_operations WHERE order_id=? ORDER BY created_at DESC,operation_id DESC LIMIT 1", (str(order_id),)).fetchone()
+            fulfillment = conn.execute("SELECT state FROM goods_fulfillments WHERE order_id=?", (str(order_id),)).fetchone() if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goods_fulfillments'").fetchone() else None
+            operation = op[0] if op else fulfillment[0] if fulfillment else "unknown"
+            snapshot = dict(order)
+        role = "فروشندهٔ مستقیم" if audience == "seller" else "والد (فقط آمار)" if audience == "parent_stats" else "پیگیری خطای مدیر اصلی"
+        lines = [f"سفارش: {snapshot['order_id']}", f"نقش شما: {role}",
+                 f"نوع: {_label_fa(snapshot.get('purpose'), _ORDER_PURPOSES_FA)}",
+                 f"وضعیت سفارش: {_label_fa(snapshot.get('status'), _ORDER_STATES_FA)}",
+                 f"وضعیت پرداخت: {_label_fa(payment, _PAYMENT_STATES_FA)}",
+                 f"وضعیت عملیات: {_label_fa(operation, _OPERATION_STATES_FA)}"]
+        if audience != "parent_stats":
+            lines.insert(3, f"مبلغ: {_money(snapshot.get('amount_toman')):,} تومان")
+        lines.append("کانفیگ، لینک اشتراک، شناسهٔ حساب و اطلاعات مشتری در این نما نمایش داده نمی‌شود.")
+        return render_page("جزئیات فروش", "\n".join(lines), persona=persona or _persona(ctx), page_kind="order",
+                           parent_callback=parent_callback,
+                           rows=[[button("پشتیبانی دربارهٔ این سفارش", "v52:newticket")]])
+    except (TypeError, ValueError, PermissionError) as exc:
+        return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
+
+
+
 def order_page_window(total: int, page: int, *, page_size: int = 25) -> dict[str, int]:
     """Bounded pagination window (no silent 25-row truncation)."""
     total = max(0, int(total)); size = max(1, min(int(page_size), 100))
@@ -809,6 +1047,6 @@ def show_order(
 
 
 __all__ = [
-    "preview_buy", "preview_renew", "begin_addon",
-    "choose_rail", "preview_receipt", "show_order",
+    "preview_buy", "preview_renew", "begin_addon", "addon_unavailable",
+    "choose_rail", "preview_receipt", "show_order", "audience_orders_page", "audience_order_detail",
 ]

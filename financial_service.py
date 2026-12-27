@@ -784,6 +784,22 @@ def reverse_order(
             )
             debt_claims.append({"ledger_id": original_id, "amount_toman": remainder})
 
+    # Referral first-purchase reward is a root-program credit tied to this
+    # order; a full reversal claws it back (or records a debt claim) in the
+    # same transaction instead of leaving it as free money.
+    order_amount_row = conn.execute(
+        "SELECT amount_toman FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
+    if order_amount_row is not None:
+        from referral_reward_pipeline import reverse_for_order as _reverse_referral
+        referral = _reverse_referral(
+            conn, order_id=order_id, actor_id=actor_id, now=now,
+            refunded_cumulative_toman=int(order_amount_row[0]),
+            order_amount_toman=int(order_amount_row[0]),
+            source_key=f"order-reverse:{order_id}")
+        if referral.get("debt_claim_toman"):
+            debt_claims.append({"ledger_id": referral.get("ledger_id"),
+                                "amount_toman": referral["debt_claim_toman"],
+                                "referral": True})
     release_holds(conn, order_id=order_id)
     final_status = "exception" if debt_claims else "closed_refunded"
     conn.execute(

@@ -47,7 +47,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     # S62: the subscription-domain wizard step for panels.
     "panel_connection_suburl",
     "additional_payment",
-    "refund_review", "refund_reopen",
+    "refund_review", "refund_reopen", "catalogue_search", "unknown_decision",
 })
 
 #: Draft states that also accept a photo attachment.
@@ -178,6 +178,10 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
      lambda m: {"page": int(m[1] or 1)}),
     (re.compile(r"^v52:orders:([1-9][0-9]{0,7}):([A-Za-z0-9_-]{1,36})$"), "show_order_detail", "actor",
      lambda m: {"page": int(m[1]), "order_id": m[2]}),
+    (re.compile(r"^v52:salesorders(?::([1-9][0-9]{0,7}))?$"), "list_sales_orders", "actor",
+     lambda m: {"page": int(m[1] or 1)}),
+    (re.compile(r"^v52:salesorders:([1-9][0-9]{0,7}):([A-Za-z0-9_-]{1,36})$"), "show_sales_order_detail", "actor",
+     lambda m: {"page": int(m[1]), "order_id": m[2]}),
     (re.compile(r"^v52:account:([1-9][0-9]{0,17})$"), "open_account_profiles", "view_config", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:subreps:([1-9][0-9]{0,17})$"), "show_sub_reps", "root", lambda m: {"rep_id": int(m[1])}),
     (re.compile(r"^v52:repnew:([1-9][0-9]{0,17})$"), "rep_begin", "own parent/root", lambda m: {"rep_id":int(m[1])}),
@@ -202,6 +206,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:pay:([A-Za-z0-9._:-]{1,36}):(wallet|card)$"), "choose_rail", "payer", lambda m: {"order_id": m[1], "rail": m[2]}),
     (re.compile(r"^v52:receipt:(approve|reject):([A-Za-z0-9._:-]{1,36})$"), "preview_receipt", "reviewer/root", lambda m: {"decision": m[1], "receipt_id": m[2]}),
     (re.compile(r"^v52:shop$"), "show_catalog", "actor", lambda m: {}),
+    (re.compile(r"^v52:shop:page:([1-9][0-9]{0,7})$"), "show_catalog", "actor", lambda m: {"page": int(m[1])}),
+    (re.compile(r"^v52:shop:search$"), "begin_catalogue_search", "actor", lambda m: {}),
     (re.compile(r"^v52:goods:([1-9][0-9]{0,17})$"), "preview_product", "actor+seller", lambda m: {"product_id": int(m[1])}),
     (re.compile(r"^v52:goodsresend:([A-Za-z0-9._:-]{1,36})$"), "goods_resend_preview", "seller/root DM", lambda m: {"order_id":m[1]}),
     (re.compile(r"^v52:goodsresendok:([A-Za-z0-9_-]{24})$"), "goods_resend_confirm", "seller/root DM", lambda m: {"nonce":m[1]}),
@@ -260,6 +266,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:pp:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):([1-9][0-9]{0,17})$"), "toggle_plan_panel", "root", lambda m: {"plan_code": m[1], "panel_id": int(m[2])}),
     (re.compile(r"^v52:pa:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):(end_user|rep)$"), "toggle_plan_audience", "root", lambda m: {"plan_code": m[1], "audience": m[2]}),
     (re.compile(r"^v52:pk:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):(fixed|unlimited|custom)$"), "set_plan_kind", "root", lambda m: {"plan_code": m[1], "kind": m[2]}),
+    (re.compile(r"^v52:planconfirm:([A-Za-z0-9_-]{24})$"), "confirm_plan_change", "root DM", lambda m: {"nonce": m[1]}),
     (re.compile(r"^v52:tassign:([A-Za-z0-9_-]{24})$"), "confirm_tier_assignment", "root DM", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:tpl:(edit|clear):([A-Za-z0-9_-]{24})$"), "follow_tier_price_link", "root DM", lambda m: {"action":m[1],"nonce":m[2]}),
     # --- S57: tier-specific plan price matrix ------------------------------- #
@@ -297,6 +304,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:ops:([1-9][0-9]{0,8})$"), "show_operations", "root", lambda m: {"page": int(m[1])}),
     (re.compile(r"^v52:ops:([1-9][0-9]{0,8}):([A-Za-z0-9._:-]{1,36})$"), "show_operations", "root", lambda m: {"operation_id": m[2], "queue_page": int(m[1])}),
     (re.compile(r"^v52:reconcile:([A-Za-z0-9._:-]{1,36})$"), "show_operations", "root", lambda m: {"operation_id": m[1]}),
+    (re.compile(r"^v52:opsdecide:([A-Za-z0-9._:-]{1,36}):(applied|not_applied|compensate|requeue)$"), "begin_unknown_decision", "root DM", lambda m: {"operation_id": m[1], "decision": m[2]}),
     (re.compile(r"^v52:refund:([A-Za-z0-9._:-]{1,53})$"), "preview_refund", "payer/root", lambda m: {"refund_id": m[1]}),
     (re.compile(r"^v52:rf:([A-Za-z0-9_-]{16})$"), "review_refund", "root DM", lambda m: {"token":m[1]}),
     (re.compile(r"^v52:refundpage:([0-9]{1,5})$"), "refund_page", "root DM", lambda m: {"page":int(m[1])}),

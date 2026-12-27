@@ -1297,6 +1297,8 @@ def _v52_orders_page(ctx, persona: str, page=1):
     if nav:
         actions.append(nav)
     actions.extend([[button(f"ثبت تحویل {task['order_id'][:12]}", f"v52:fulfill:{task['order_id']}")] for task in tasks])
+    if persona in {"rep", "admin"}:
+        actions.append([button("فروش‌ها و سفارش‌های زیرمجموعه", "v52:salesorders")])
     return render_page("سفارش‌های من", body, persona=persona, rows=actions,
                        parent_callback="v52:home:" + persona)
 
@@ -2357,10 +2359,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     url = panel.get("raw_url") or panel.get("base_url") or "تنظیم نشده"
                     has_secret = bool(panel.get("auth_cipher") or panel.get("api_token_cipher"))
                     sub_url = str(panel.get("sub_base_url") or "").strip()
+                    from panel_admin_ui import panel_transport_warning
+                    _transport_warning = panel_transport_warning(panel)
                     body = (f"کد: {panel.get('panel_code', panel_id)}\nنام: {panel.get('name', '')}\n"
                             f"نوع: {panel.get('panel_type', '')}\nوضعیت: {panel.get('lifecycle', '')}\n"
                             f"نشانی: {url}\nاعتبارنامه: {'ثبت شده (محرمانه)' if has_secret else 'ثبت نشده'}\n"
-                            f"دامنهٔ سابسکریپشن: {sub_url if sub_url else 'ثبت نشده'}")
+                            f"دامنهٔ سابسکریپشن: {sub_url if sub_url else 'ثبت نشده'}"
+                            + (f"\n{_transport_warning}" if _transport_warning else ""))
                     page = render_page("جزئیات پنل", body, persona="admin", rows=[
                         [button("ویرایش اتصال", f"v52:panelconfig:{panel_id}")],
                         [button("⚙️ تنظیمات پیشرفته پنل (ظرفیت، نام‌گذاری، تست، افزودنی)", f"v52:paneladv:{panel_id}")],
@@ -2969,6 +2974,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "show_order_detail":
                 import checkout_ui
                 page = checkout_ui.order_detail(ctx, params["order_id"], params["page"])
+            elif name == "list_sales_orders":
+                import checkout_ui
+                page = checkout_ui.audience_orders_page(ctx, int(params.get("page", 1)), persona=persona)
+            elif name == "show_sales_order_detail":
+                import checkout_ui
+                page = checkout_ui.audience_order_detail(ctx, params["order_id"], params["page"], persona=persona)
             elif name == "show_finance":
                 page = _v52_finance_page(ctx)
             elif name == "list_panels":
@@ -2977,13 +2988,17 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     from panel_admin_ui import require_admin_read
                     conn.execute("BEGIN")
                     require_admin_read(conn, ctx)
+                    _panel_cols = {r[1] for r in conn.execute("PRAGMA table_info(panels)")}
+                    _url_col = "raw_url" if "raw_url" in _panel_cols else "base_url" if "base_url" in _panel_cols else "''"
                     panel_rows = conn.execute(
-                        "SELECT id,name,panel_type,lifecycle,is_default FROM panels "
+                        f"SELECT id,name,panel_type,lifecycle,is_default,{_url_col} AS panel_url FROM panels "
                         "ORDER BY is_default DESC,id").fetchall()
-                body = "\n".join(
-                    f"پنل {int(row['id'])}: {row['name']} · {row['panel_type']} · {row['lifecycle']}"
-                    for row in panel_rows
-                ) or "پنلی ثبت نشده است."
+                from panel_admin_ui import panel_transport_warning as _ptw
+                def _panel_line(row):
+                    line = f"پنل {int(row['id'])}: {row['name']} · {row['panel_type']} · {row['lifecycle']}"
+                    warning = _ptw({"raw_url": row["panel_url"]})
+                    return line + (f"\n   {warning}" if warning else "")
+                body = "\n".join(_panel_line(row) for row in panel_rows) or "پنلی ثبت نشده است."
                 buttons = [[button("مشاهده پنل " + str(int(row["id"])), "v52:panel:" + str(int(row["id"])))]
                            for row in panel_rows]
                 buttons.append([button("افزودن پنل", "v52:panelnew")])
@@ -3045,11 +3060,17 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 from ui_v52 import render_page
                 if persona == "admin":
                     text, rows = goods_ui.admin_shop_page(ctx)
+                    import purchase_checkout
+                    from html import escape as _escape
+                    vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx, page=params.get("page",1), query=params.get("query"))
+                    if vpn_lines:
+                        text += "\n\nکاتالوگ سرویس (دلیل حذف برای مدیر نمایش داده می‌شود):\n" + _escape("\n".join(vpn_lines))
+                        rows = [*vpn_rows, *rows]
                     page = render_page("🛍 مدیریت فروشگاه", text, persona="admin",
                                        rows=rows, parent_callback="v52:home:admin")
                 elif persona == "user":
                     import purchase_checkout
-                    vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx)
+                    vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx, page=params.get("page",1), query=params.get("query"))
                     # Only an eligible catalogue is a genuine departure into
                     # a new workflow. An empty informational result leaves
                     # the actor's still-valid draft alone.
@@ -3063,7 +3084,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts())
                     import purchase_checkout
                     vpn_lines, vpn_rows = ([], []) if _v52_feature_is_blocked(
-                        context, "corefinance") else purchase_checkout.catalogue(ctx)
+                        context, "corefinance") else purchase_checkout.catalogue(ctx, page=params.get("page",1), query=params.get("query"))
                     from html import escape
                     from ui_v52 import RenderedPage
                     body = page.text
@@ -3071,6 +3092,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         body += "\n\n" + escape("\n".join(vpn_lines))
                     page = RenderedPage(body, InlineKeyboardMarkup(
                         [*vpn_rows, *page.reply_markup.inline_keyboard]), kind="catalog")
+            elif name == "begin_catalogue_search":
+                from ui_v52 import render_page
+                v52_router.DEFAULT_FSM.set(ctx, "catalogue_search", payload={"persona": persona}, parent_callback="v52:shop", now=int(time.time()))
+                page = render_page("🔎 جستجوی سرویس", "نام تعرفه، دسته یا پنل را ارسال کنید.", persona=persona, page_kind="form", parent_callback="v52:shop")
             elif name == "view_catalog":
                 import goods_ui
                 page = goods_ui.show_catalog(
@@ -3340,11 +3365,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 labels = {"gib": "حجم (GiB)", "day": "زمان (روز)"}
                 if kind is None:
                     if not kinds:
-                        raise ValueError("برای وضعیت فعلی این حساب افزونه‌ای در دسترس نیست.")
-                    page = checkout_ui.begin_addon(
-                        ctx, aid, on_hold=client.time_mode == "on_hold", available_kinds=kinds,
-                        parent_callback=f"v52:sub:{aid}", persona=persona,
-                    )
+                        page = checkout_ui.addon_unavailable(
+                            ctx, aid, parent_callback=f"v52:sub:{aid}", persona=persona)
+                    else:
+                        page = checkout_ui.begin_addon(
+                            ctx, aid, on_hold=client.time_mode == "on_hold", available_kinds=kinds,
+                            parent_callback=f"v52:sub:{aid}", persona=persona,
+                        )
                 else:
                     if kind not in kinds:
                         raise ValueError("این نوع افزونه برای وضعیت فعلی حساب در دسترس نیست.")
@@ -3374,6 +3401,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     detail=bool(params.get("operation_id")),
                     parent_callback=(f"v52:ops:{params['queue_page']}" if params.get("queue_page", 1) > 1
                                      else "v52:ops") if params.get("operation_id") else None)
+            elif name == "begin_unknown_decision":
+                from ui_v52 import render_page
+                if persona != "admin" or not ctx.get("is_root"):
+                    raise PermissionError("تصمیم UNKNOWN فقط در اختیار root است.")
+                v52_router.DEFAULT_FSM.set(ctx, "unknown_decision", payload={"operation_id": str(params["operation_id"]), "decision": str(params["decision"])}, parent_callback=f"v52:reconcile:{params['operation_id']}", now=int(time.time()))
+                page = render_page("تصمیم عملیات نامعلوم", f"عملیات: {params['operation_id']}\nتصمیم: {params['decision']}\nدلیل مستند تصمیم را ارسال کنید. بدون دلیل هیچ تغییری ثبت نمی‌شود.", persona="admin", page_kind="form", parent_callback=f"v52:reconcile:{params['operation_id']}")
             elif name == "preview_refund":
                 import operations_ui
                 from ui_v52 import render_error
@@ -3484,8 +3517,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = finance_admin_ui.tariff_hub(ctx, page=int(params["page"]))
             elif name == "set_plan_sale_status":
                 import finance_admin_ui
-                page = finance_admin_ui.apply_plan_sale_status(
-                    ctx, str(params["plan_code"]), str(params["sale_status"]))
+                page = finance_admin_ui.preview_plan_change(
+                    ctx, "sale_status", str(params["plan_code"]), str(params["sale_status"]))
             elif name == "plan_detail":
                 import finance_admin_ui
                 page = finance_admin_ui.plan_detail(ctx, str(params["plan_code"]))
@@ -3525,20 +3558,23 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = finance_admin_ui.delete_plan_category(ctx, str(params["category_key"]))
             elif name == "toggle_plan_category":
                 import finance_admin_ui
-                page = finance_admin_ui.toggle_plan_category(
-                    ctx, str(params["plan_code"]), str(params["category_key"]))
+                page = finance_admin_ui.preview_plan_change(
+                    ctx, "category", str(params["plan_code"]), str(params["category_key"]))
             elif name == "toggle_plan_panel":
                 import finance_admin_ui
-                page = finance_admin_ui.toggle_plan_panel(
-                    ctx, str(params["plan_code"]), int(params["panel_id"]))
+                page = finance_admin_ui.preview_plan_change(
+                    ctx, "panel", str(params["plan_code"]), str(params["panel_id"]))
             elif name == "toggle_plan_audience":
                 import finance_admin_ui
-                page = finance_admin_ui.toggle_plan_audience(
-                    ctx, str(params["plan_code"]), str(params["audience"]))
+                page = finance_admin_ui.preview_plan_change(
+                    ctx, "audience", str(params["plan_code"]), str(params["audience"]))
             elif name == "set_plan_kind":
                 import finance_admin_ui
-                page = finance_admin_ui.apply_plan_kind(
-                    ctx, str(params["plan_code"]), str(params["kind"]))
+                page = finance_admin_ui.preview_plan_change(
+                    ctx, "kind", str(params["plan_code"]), str(params["kind"]))
+            elif name == "confirm_plan_change":
+                import finance_admin_ui
+                page = finance_admin_ui.confirm_plan_change(ctx, str(params["nonce"]))
             elif name == "confirm_tier_assignment":
                 import tier_assignment
                 page = tier_assignment.confirm(ctx,params["nonce"])
@@ -3763,6 +3799,29 @@ async def _route_v52_fsm_text(update, context):
             import rep_lifecycle_ui
             page=rep_lifecycle_ui.apply_text(ctx,payload,text_value)
             await message.reply_text(page.text,reply_markup=page.reply_markup,parse_mode="HTML")
+            return True
+        if route.name == "unknown_decision":
+            if persona != "admin" or not ctx.get("is_root") or chat.type != "private":
+                raise PermissionError("تصمیم UNKNOWN فقط در پیوی root مجاز است.")
+            import reconciliation_service
+            from ui_v52 import render_page, button as _button
+            with database.get_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                result = reconciliation_service.operator_decide(conn, operation_id=str(payload["operation_id"]), actor_id=ctx["actor_tg_id"], decision=str(payload["decision"]), reason=text_value, now=int(time.time()))
+                conn.commit()
+            rows = [[_button("بازگشت به صف تطبیق", "v52:ops")]]
+            if result.get("finance_task_key"):
+                rows.insert(0, [_button("↩️ کارتابل عودت و جبران", "v52:refunds")])
+            page = render_page("نتیجهٔ تصمیم UNKNOWN", f"عملیات: {payload['operation_id']}\nوضعیت: {result.get('state')}\n" + (f"پروندهٔ مالی: {result['finance_task_key']}\nپول خودکار جابه‌جا نشد؛ عودت از کارتابل مالی با تأیید جداگانه انجام می‌شود." if result.get("finance_task_key") else "تصمیم با دلیل ثبت شد."), persona="admin", page_kind="result", parent_callback="v52:ops", rows=rows)
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
+        if route.name == "catalogue_search":
+            import purchase_checkout
+            from ui_v52 import render_page
+            lines, rows = purchase_checkout.catalogue(ctx, page=1, query=text_value)
+            body = "\n".join(lines) if rows else "برای این جستجو سرویس قابل خریدی یافت نشد."
+            page = render_page("خرید سرویس جدید", body, persona=persona, rows=rows, parent_callback="v52:shop", page_kind="catalog")
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
         if route.name == "checkout_coupon":
             import checkout_coupon_ui
