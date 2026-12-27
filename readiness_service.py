@@ -144,6 +144,7 @@ def check_feature_readiness(
     unknown_operations: int = 0,
     pending_outbox: int = 0,
     entrypoint_evidence: Mapping[str, Any] | None = None,
+    entrypoint_commit: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate every feature independently and fail closed without valid evidence.
 
@@ -231,18 +232,27 @@ def check_feature_readiness(
                   else "production_database_missing")
         production_gate = {"status": "BLOCKED" if reason else "PASS", "reason": reason}
 
-    if entrypoint_evidence is None:
-        entrypoint_gate = {"status": "NOT_ASSESSED",
-                           "reason": "no_entrypoint_evidence",
-                           "scenarios": [item["id"] for item in ENTRYPOINT_SCENARIOS],
-                           "missing": [item["id"] for item in ENTRYPOINT_SCENARIOS]}
-    else:
-        missing = [item["id"] for item in ENTRYPOINT_SCENARIOS
-                   if entrypoint_evidence.get(item["id"]) is not True]
-        entrypoint_gate = {"status": "PASS" if not missing else "BLOCKED",
-                           "reason": None if not missing else "entrypoint_scenarios_missing",
-                           "scenarios": [item["id"] for item in ENTRYPOINT_SCENARIOS],
-                           "missing": missing}
+    # Missing/empty/unbound entrypoint evidence blocks certification. Each
+    # scenario must carry verified testcase evidence bound to the exact
+    # commit and a hashed artifact; bare booleans are not evidence. This
+    # gate never suppresses unrelated menus or accepted-order workers:
+    # reconciliation resume_required below stays independent of it.
+    def _entrypoint_ok(scenario_id):
+        value = (entrypoint_evidence or {}).get(scenario_id)
+        return (isinstance(value, Mapping) and value.get("verified") is True
+                and bool(entrypoint_commit)
+                and value.get("commit") == entrypoint_commit
+                and bool(_SHA256.fullmatch(str(value.get("sha256") or "").lower()))
+                and bool(str(value.get("testcase") or "").strip()))
+    missing = [item["id"] for item in ENTRYPOINT_SCENARIOS
+               if not _entrypoint_ok(item["id"])]
+    entrypoint_gate = {"status": "PASS" if not missing else "BLOCKED",
+                       "reason": None if not missing else (
+                           "no_entrypoint_evidence" if not entrypoint_evidence
+                           else "entrypoint_evidence_unbound_or_missing"),
+                       "scenarios": [item["id"] for item in ENTRYPOINT_SCENARIOS],
+                       "missing": missing,
+                       "commit": entrypoint_commit}
     payment_count = max(0, int(unknown_payments))
     unknown_count = max(0, int(unknown_operations))
     outbox_count = max(0, int(pending_outbox))
@@ -269,7 +279,7 @@ def check_feature_readiness(
         "overall_status": (
             "BLOCKED"
             if any(item["status"] == "BLOCKED" for item in feature_results.values())
-            or entrypoint_gate["status"] == "BLOCKED"
+            or entrypoint_gate["status"] != "PASS"
             else "READY"
         ),
     }
@@ -313,4 +323,5 @@ def deployment_readiness(conn, *, manifest_path, commit, targets=None):
         contract_tests=reports["contracts"], flags=dict.fromkeys(FEATURES, True),
         targets={**(targets or {}), "bot_id": primary_id},
         entrypoint_evidence=reports.get("entrypoints") or None,
+        entrypoint_commit=commit,
     )

@@ -442,7 +442,9 @@ def test_contract_evidence_requires_own_unskipped_testcases(tmp_path):
     manifest_path.write_text(json.dumps(manifest))
     result = readiness_evidence.load_readiness_evidence(str(manifest_path), "a" * 40)
     assert result["contracts"] == {"subgateway_contract": True}
-    assert result["entrypoints"] == {"root_admin_home": True}
+    # Bare boolean entrypoint claims are unbound and never certify.
+    assert result["entrypoints"] == {}
+    assert result["errors"]["entrypoints"] == "entrypoint_evidence_unbound"
 
 
 def test_readiness_entrypoint_gate_and_governance():
@@ -452,9 +454,28 @@ def test_readiness_entrypoint_gate_and_governance():
     assert blocked["entrypoint_gate"]["status"] == "BLOCKED"
     assert blocked["overall_status"] == "BLOCKED"
     assert blocked["test_count_is_not_acceptance"] is True
-    full = {item["id"]: True for item in readiness_service.ENTRYPOINT_SCENARIOS}
-    passed = readiness_service.check_feature_readiness(entrypoint_evidence=full)
+    # Missing/empty evidence blocks; bare booleans block; only commit+artifact
+    # bound testcase evidence passes.
+    assert readiness_service.check_feature_readiness()["overall_status"] == "BLOCKED"
+    assert readiness_service.check_feature_readiness(
+        entrypoint_evidence={})["entrypoint_gate"]["status"] == "BLOCKED"
+    bare = {item["id"]: True for item in readiness_service.ENTRYPOINT_SCENARIOS}
+    assert readiness_service.check_feature_readiness(
+        entrypoint_evidence=bare, entrypoint_commit="a" * 40
+    )["entrypoint_gate"]["status"] == "BLOCKED"
+    full = {item["id"]: {"verified": True, "commit": "a" * 40,
+                         "sha256": "b" * 64, "testcase": "test_x"}
+            for item in readiness_service.ENTRYPOINT_SCENARIOS}
+    assert readiness_service.check_feature_readiness(
+        entrypoint_evidence=full, entrypoint_commit="c" * 40
+    )["entrypoint_gate"]["status"] == "BLOCKED"
+    passed = readiness_service.check_feature_readiness(
+        entrypoint_evidence=full, entrypoint_commit="a" * 40,
+        unknown_operations=2, pending_outbox=1)
     assert passed["entrypoint_gate"]["status"] == "PASS"
+    # Accepted-order reconciliation stays independent of intake/readiness gates.
+    assert passed["reconciliation"]["resume_required"] is True
+    assert passed["reconciliation"]["feature_flags_may_suppress_reconciliation"] is False
     assert readiness_service.governance_status("a" * 40, "b" * 40)["status"] == "STALE"
     assert readiness_service.governance_status("a" * 40, "a" * 40)["status"] == "PASS"
 

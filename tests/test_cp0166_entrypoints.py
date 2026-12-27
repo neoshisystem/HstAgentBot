@@ -75,3 +75,54 @@ def test_image_document_file_id_validation():
     huge = SimpleNamespace(document=SimpleNamespace(
         file_id="img-2", mime_type="image/jpeg", file_size=11 * 1024 * 1024), photo=None)
     assert rep_bot._message_image_file_id(huge) is None
+
+
+def test_entrypoint_root_admin_home():
+    import v52_router
+    route = v52_router.route_callback("v52:home:admin")
+    assert route.handler == "route_home" and route.params == {"persona": "admin"}
+    assert route.scope == "persona"
+    inventory = {(i["handler"], i["scope"]) for i in v52_router.callback_inventory()}
+    assert ("route_home", "persona") in inventory
+
+
+def test_entrypoint_rep_seller_home():
+    import v52_router
+    route = v52_router.route_callback("v52:home:rep")
+    assert route.handler == "route_home" and route.params == {"persona": "rep"}
+    # New callbacks from remaining packages are registered with scopes.
+    for callback, handler in (
+            ("v52:shop:page:2", "show_catalog"),
+            ("v52:shop:search", "begin_catalogue_search"),
+            ("v52:salesorders", "list_sales_orders"),
+            ("v52:salesorders:1:order-1", "show_sales_order_detail")):
+        resolved = v52_router.route_callback(callback)
+        assert resolved.handler == handler, callback
+    assert "catalogue_search" in v52_router.TEXT_STATES
+    assert "unknown_decision" in v52_router.TEXT_STATES
+
+
+def test_callback_inventory_handlers_have_dispatch():
+    """SVC-27: every inventory handler is dispatched somewhere in rep_bot."""
+    import pathlib
+    import v52_router
+    source = pathlib.Path(rep_bot.__file__).read_text(encoding="utf-8")
+    # Handlers dispatched by callback prefix / dedicated helper, with the
+    # exact source evidence that must remain present.
+    special = {
+        "show_feature_help": "_v52_show_feature_help",
+        "goods_resend_preview": "v52:goodsresend:",
+        "goods_resend_confirm": "v52:goodsresendok:",
+        "confirm_additional_payment": "additional_payment",
+    }
+    missing = []
+    for item in v52_router.callback_inventory():
+        handler = item["handler"]
+        if handler.startswith("wizard_"):
+            continue  # shared wizard engine dispatch
+        if handler in special:
+            if special[handler] not in source:
+                missing.append(handler)
+        elif f'"{handler}"' not in source and f"'{handler}'" not in source:
+            missing.append(handler)
+    assert missing == []

@@ -455,4 +455,8 @@ def test_legacy_customer_resolution_and_corefinance_gate(db, monkeypatch):
     monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: True)
     assert legacy_rep_issuance.legacy_issuance_allowed() is False
     monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: False)
-    assert legacy_rep_issuance.legacy_issuance_allowed() is True
+    assert legacy_rep_issuance.legacy_issuance_allowed() is False
+    def _boom(feature=None):
+        raise RuntimeError("readiness unavailable")
+    monkeypatch.setattr(database, "v52_feature_available", _boom)
+    assert legacy_rep_issuance.legacy_issuance_allowed() is False

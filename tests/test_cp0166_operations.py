@@ -302,7 +302,15 @@ def test_operator_compensate_records_intent_only():
                              decision="compensate", reason="panel confirmed loss",
                              now=5001)
     assert result["money_moved"] is False
-    assert result["finance_wiring_required"] is True
+    assert result["finance_wiring_required"] is False
+    assert result["finance_task_key"] == "unknown-compensation:op-1"
+    jobs = conn.execute("SELECT kind,state FROM scheduled_jobs").fetchall()
+    assert [(j[0], j[1]) for j in jobs] == [("unknown_compensation", "operator_review")]
+    replay = operator_decide(conn, operation_id="op-1", actor_id=999,
+                             decision="compensate", reason="panel confirmed loss",
+                             now=5002)
+    assert replay["finance_task_key"] == result["finance_task_key"]
+    assert conn.execute("SELECT COUNT(*) FROM scheduled_jobs").fetchone()[0] == 1
     assert _row(conn)["state"] == "needs_reconciliation"
 
 

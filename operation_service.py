@@ -520,6 +520,9 @@ def finalize_success(
             conn, operation_id=operation_id, bot_id=int(row["bot_id"]),
             recipient_tg_id=int(row["actor_tg_id"]), outcome="succeeded",
         )
+        if order_id:
+            from checkout_ui import enqueue_order_audience_notices
+            enqueue_order_audience_notices(conn, order_id, "completed")
         evidence_json = _canonical(safe_evidence)
         changed = conn.execute(
             "UPDATE panel_operations SET state='succeeded',evidence_json=?,lease_until=NULL,"
@@ -640,6 +643,9 @@ def finalize_failure(
             conn, operation_id=operation_id, bot_id=int(row["bot_id"]),
             recipient_tg_id=int(row["actor_tg_id"]), outcome="failed",
         )
+        if order_id:
+            from checkout_ui import enqueue_order_audience_notices
+            enqueue_order_audience_notices(conn, order_id, "failed")
         if release_resources:
             from order_service import release_order_resources
             release_order_resources(conn, order_id=order_id, now=now)
@@ -735,9 +741,11 @@ def directional_effect_match(before, target, observed, *, now=None):
 
     Exact intended quota/expiry/modes are the proof of application.
     ``used_bytes`` is directional only: legitimate traffic increase never
-    blocks a proven effect, and a reset is proven by a decrease (or by the
-    exact quota/expiry when traffic after reset already exceeds the old
-    counter). Enablement is exact, with two recorded exceptions:
+    blocks an effect proven by exact quota/expiry/mode changes. A reset-only
+    effect is different: unchanged, increased or missing ``used_bytes``
+    cannot prove the reset (a delayed write may still land), so it stays
+    ambiguous unless an authoritative decrease is observed. Enablement is
+    exact, with two recorded exceptions:
     a manual disable after application is preserved (applied, disabled),
     and re-enabling a depleted/expired client is accepted; re-enabling a
     manually suspended client is a conflict, never silently accepted.
@@ -804,6 +812,15 @@ def directional_effect_match(before, target, observed, *, now=None):
             else:
                 enabled_ok, enabled_conflict = False, True
                 notes.append("reenabled_without_depletion_evidence")
+    reset_only = reset and proving == ["used_bytes"]
+    reset_proven = (type(obs_used) is int and type(before_used) is int
+                    and obs_used < before_used)
+    if reset_only and not reset_proven:
+        diff.setdefault("used_bytes", {"before": before_used,
+                                       "target": val(target, "used_bytes"),
+                                       "observed": obs_used})
+        return {"matched": False, "classification": "ambiguous",
+                "diff": diff, "notes": notes + ["reset_unproven"]}
     if target_exact and proving and enabled_ok:
         return {"matched": True, "classification": "applied",
                 "diff": diff, "notes": notes}

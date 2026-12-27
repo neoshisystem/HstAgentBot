@@ -165,7 +165,7 @@ def test_scoped_service_catalog_has_no_wallet_intent(lab, monkeypatch):
 
     monkeypatch.setattr(database, "v52_feature_available", lambda *args: True)
     monkeypatch.setattr(database, "create_user_action_intent", lambda **kw: (_ for _ in ()).throw(AssertionError()))
-    monkeypatch.setattr(purchase_checkout, "catalogue", lambda ctx: ([], []))
+    monkeypatch.setattr(purchase_checkout, "catalogue", lambda ctx, **kw: ([], []))
     def menu():
         return {button.callback_data: button.text
                 for row in user_portal.build_user_portal_keyboard().inline_keyboard for button in row}
@@ -199,7 +199,7 @@ def test_service_four_states_preserve_draft_until_eligible(lab, monkeypatch):
     monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: ready["finance"] if feature == "corefinance" else True)
     calls = []
     offers = {"available": False}
-    def catalogue(ctx):
+    def catalogue(ctx, **kw):
         calls.append(ctx["actor_tg_id"])
         return (["Synthetic offer"], [[button("Synthetic offer", "v52:buy:fixture:801")]]) if offers["available"] else ([], [])
     monkeypatch.setattr(purchase_checkout, "catalogue", catalogue)

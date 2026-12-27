@@ -23,9 +23,10 @@ this package exposes the APIs below for that wiring.
 `operation_service.directional_effect_match(before, target, observed, now=…)`
 
 - Quota, expiry, quota/time modes: **exact intended values** are the proof.
-- `used_bytes` is directional: legitimate traffic increase never blocks a
-  proven effect; a reset is proven by a decrease or by exact quota/expiry
-  when post-reset traffic already exceeds the old counter.
+- `used_bytes` is directional: legitimate traffic increase never blocks an
+  effect proven by exact quota/expiry/mode changes. A **reset-only** effect
+  is proven only by an authoritative decrease; unchanged, increased or
+  missing `used_bytes` stays `ambiguous` (`reset_unproven`).
 - Manual disable after application is preserved (`manual_disable_preserved`,
   applied with `enabled_after=False`).
 - Re-enabling a manually suspended client is a **conflict**, never silent
@@ -34,9 +35,12 @@ this package exposes the APIs below for that wiring.
   (`manual|suspended|…` vs `depleted|expired`) wins when present.
 - Partial application (quota moved, expiry not) is `conflict` → probes →
   operator, with a recorded diff.
-- `not_applied` requires the observed state to still equal `before` on
-  every proving field; renewal requeue additionally requires **two**
-  independent before-state read-backs.
+- `not_applied` (before-state read-back) never authorizes redispatch: two
+  unchanged read-backs do not exclude an outstanding delayed write.
+  Redispatch requires authoritative nonapplication/idempotency proof
+  (ticket never consumed, wire write proven absent, or sealed purchase
+  anchor absent for the exact generation). Intervening unknown
+  observations reset the candidate sequence; stale generations are inert.
 - Concurrent subscription-link/credential rotation and inbound/invariant
   drift are recorded as diff, not allowed to strand a proven effect.
   Rotation candidate equality is authoritative proof.
@@ -51,11 +55,11 @@ this package exposes the APIs below for that wiring.
   expected node reports `applied` and no foreign node appears;
   `not_applied` only on explicit per-node `not_applied/verified_absent`;
   pending/failed/missing/foreign/unknown-expected-set stay UNKNOWN.
-- Probe hook for the adapter worker to implement:
-  `adapter.probe_node_application(email)` → list of node results or
-  `{"node_results": [...]}` (sync or async). Until it exists, probes are
-  recorded as `node_probe_unavailable`, back off, and escalate on SLA.
-  A master-only GET never resolves node application.
+- `adapter.probe_node_application(email)` is implemented for 3x-ui: it
+  maps client inboundIds to nodeIds and node health, reporting only
+  `pending`/`unknown`. v3.13.0 has no per-client node-application GET
+  (`nodeResults` exist only on mutation responses), so a master-only read
+  never proves `applied`; operations stay UNKNOWN/escalated.
 - On escalation the customer gets one «در حال بررسی» outbox notice
   (`panel-operation:{id}:unknown`); no success/failure claim.
 
@@ -108,8 +112,10 @@ paid work cannot starve (SVC-15).
   requires escalation/SLA expiry, actor and recorded reason.
   `applied`/`not_applied` finalize through the existing evidence-bound
   finalizers (capture/refund exactly once, audit fields in evidence).
-  `compensate` records intent only (`money_moved=False`,
-  `finance_wiring_required=True`) for the finance workflow.
+  `compensate` records intent plus one idempotent
+  `unknown_compensation` finance task (`money_moved=False`,
+  `finance_wiring_required=False`, `finance_task_key=...`); money moves
+  only through the refund workflow.
   `requeue` resets probe budget/SLA for another probe cycle.
 - `paid_renewal.operator_requeue(conn, order_id=…, actor_id=…,
   reason=…, now=…)` — recorded exit from `operator_review` jobs.

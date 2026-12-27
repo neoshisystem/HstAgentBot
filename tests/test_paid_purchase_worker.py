@@ -244,7 +244,7 @@ def test_no_write_refund_and_capacity_release_retry_together(purchase_panel):
     assert tuple(_select("SELECT COUNT(*),SUM(amount) FROM financial_ledger")) == (
         1, _select("SELECT received_toman FROM payment_orders")[0],
     )
-    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 1
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 2  # buyer + root-failure (SVC-10)
     assert purchase_panel.writes == 0 and len(purchase_panel.calls) == calls
 
 
@@ -297,5 +297,5 @@ def test_explicit_node_pending_purchase_keeps_capacity_and_never_delivers_master
     calls=len(purchase_panel.calls)
     paid_renewal.process_pending(clock=lambda: now + 31)
     _assert_pending()
-    assert len(purchase_panel.calls)==calls
+    assert all(m == "GET" for m, _u in purchase_panel.calls[calls:])  # SVC-53 read-only probe
     assert purchase_panel.writes==1

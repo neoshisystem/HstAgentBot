@@ -613,11 +613,9 @@ def _reconcile(conn, row, request, *, clock, owner=None):
             record_unknown_probe(conn, operation_id=op_id, generation=generation,
                                  now=now, classification="not_applied_candidate",
                                  reason="purchase_anchor_absent")
-            record_unknown_probe(conn, operation_id=op_id, generation=generation,
-                                 now=now, classification="not_applied_candidate",
-                                 reason="purchase_anchor_absent")
             requeue_unsent(conn, operation_id=op_id, generation=generation,
-                           now=now, reason="purchase_anchor_absent_unsent")
+                           now=now, reason="purchase_anchor_absent_unsent",
+                           authoritative_proof="purchase_anchor_absent")
             _schedule_job(conn, row, owner, now)
             return
         recovered = asyncio.run(paid_purchase.verify(conn, row, request))
@@ -652,16 +650,15 @@ def _reconcile(conn, row, request, *, clock, owner=None):
                 owner=owner)
         return
     if verdict["classification"] == "not_applied":
-        # Two independent before-state read-backs prove non-application;
-        # only then may the same paid intent dispatch again (no blind retry,
-        # no duplicate capture: the order was never finalized).
-        recovery = record_unknown_probe(
+        # Before-state read-backs do NOT exclude an outstanding delayed
+        # write. Record the observation and stay UNKNOWN/escalated; never
+        # redispatch, capture or refund without authoritative
+        # nonapplication or idempotency proof.
+        record_unknown_probe(
             conn, operation_id=op_id, generation=generation, now=now,
             classification="not_applied_candidate",
-            reason="before_state_readback", diff=verdict["diff"])
-        if recovery and int(recovery.get("not_applied_probes") or 0) >= 2:
-            requeue_unsent(conn, operation_id=op_id, generation=generation,
-                           now=now, reason="not_applied_proven_by_readback")
+            reason="before_state_readback_delayed_write_possible",
+            diff=verdict["diff"])
         _schedule_job(conn, row, owner, now)
         return
     record_unknown_probe(conn, operation_id=op_id, generation=generation,

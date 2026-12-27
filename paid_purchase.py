@@ -139,8 +139,13 @@ async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment)
         if not may_write():
             return not_written("purchase_scope_changed_before_write")
         spec["expires_at"] = int(clock()) + spec["duration_seconds"]
-        conn.execute("UPDATE panel_operations SET request_cipher=? WHERE operation_id=?",
-                     (encrypt_secret(_canonical({"request": request}), DOMAIN), row["operation_id"]))
+        changed = conn.execute(
+            "UPDATE panel_operations SET request_cipher=? WHERE operation_id=? "
+            "AND state='dispatching' AND generation=?",
+            (encrypt_secret(_canonical({"request": request}), DOMAIN),
+             row["operation_id"], claim["generation"])).rowcount
+        if changed != 1:
+            return not_written("purchase_generation_changed_before_write")
     adapter = database._get_panel_adapter(row["panel_id"], operation_preflight=preflight)
     if not adapter.capabilities.supports("create_client"):
         return definite("purchase_capability_unavailable")

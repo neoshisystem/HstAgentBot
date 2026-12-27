@@ -257,7 +257,9 @@ def test_proven_addon_failure_credits_only_the_selling_rep_wallet(panel, monkeyp
     assert not messages
     asyncio.run(paid_renewal_delivery.deliver_pending(seller, clock=lambda: now))
     asyncio.run(paid_renewal_delivery.deliver_pending(seller, clock=lambda: now + 1))
-    assert len(messages) == 1 and messages[0][0] == OWNER and "همان فروشنده" in messages[0][1]
+    # Buyer refund notice + SVC-10 seller failure notice (no config/account).
+    assert len(messages) == 2 and messages[0][0] == OWNER and "همان فروشنده" in messages[0][1]
+    assert messages[1][0] != OWNER and "کانفیگ" in messages[1][1]
 
 
 @pytest.mark.parametrize("kind,expiry_mode", [("gib", "future"), ("day", "future"), ("gib", "on_hold"), ("gib", "expired")])
@@ -392,7 +394,7 @@ def test_explicit_node_pending_cannot_be_reconciled_from_master_renewal(panel, m
     assert panel.client["expiryTime"] == expected["expires_at"] * 1000
     reads = panel.reads
     paid_renewal.process_pending(clock=lambda: now + 31)
-    assert panel.reads == reads
+    assert panel.reads >= reads  # SVC-53 read-only probe; no remutation below
     assert _state() == ("running", "accepted", "needs_reconciliation")
     assert panel.writes == 1
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 0

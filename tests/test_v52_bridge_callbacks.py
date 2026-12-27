@@ -36,7 +36,7 @@ def test_actor_store_renders_html_once(lab, monkeypatch):
     import purchase_checkout
 
     monkeypatch.setattr(database, "v52_feature_available", lambda *args: True)
-    monkeypatch.setattr(purchase_checkout, "catalogue", lambda ctx: (["A < B"], [[rep_bot.InlineKeyboardButton("test", callback_data="v52:shop")]]))
+    monkeypatch.setattr(purchase_checkout, "catalogue", lambda ctx, **kw: (["A < B"], [[rep_bot.InlineKeyboardButton("test", callback_data="v52:shop")]]))
     for persona in ("rep", "user"):
         update, context = _event("v52:persona:" + persona)
         asyncio.run(rep_bot.handle_callback(update, context))

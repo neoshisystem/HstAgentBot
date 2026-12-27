@@ -20,12 +20,13 @@ handoff is **NOT VERIFIED**.
    discounted final price below upstream also fails closed.
 3. **Addon (SVC-58)** one-dimensional sale fails closed in
    `available_kinds`: GiB requires usable time, days require usable quota.
-   Both exhausted needs a combined renewal (not implemented here).
-4. **Legacy issuance (SVC-02)** closes for *new* intents once
-   `corefinance` readiness is available; already-started intents drain
-   (15-minute TTL). Before readiness it remains the migration path with its
-   legacy tier-price debit — that window is a known, bounded bypass that
-   ends at readiness, not a permanent second workflow.
+   Both exhausted routes to plan renewal (both dimensions restart). A
+   combined volume+days addon remains deferred: who pays for the dead
+   period (shift vs restart pricing basis) is an owner policy decision.
+4. **Legacy issuance (SVC-02)** is permanently closed for *new* intents,
+   fail-closed: readiness False/unavailable/raising never reopens it.
+   Already-accepted pre-cutover intents drain; canonical/manual-pool sales
+   use authorized quote/order paths independent of the legacy gate.
 5. **Card upstream debt (SVC-01/45)** is reserved as edge holds at order
    creation (credit/prepaid checked before the customer pays) and captured
    on receipt approval. In-flight pre-CP0166 card orders without holds are
@@ -86,6 +87,7 @@ handoff is **NOT VERIFIED**.
 - Live panel/3x-ui (any version), live bot tenants, WHM/hosting, real
   cards/receipts, concurrency under real load, and migration of a
   production database with in-flight legacy intents/orders.
-- Combined volume+days renewal for doubly-exhausted accounts.
-- Referral reward reversal when a first purchase is refunded after payout
-  (refund path is outside worker A ownership).
+- Combined volume+days addon pricing basis (owner policy, SVC-58).
+- Hashed multi-platform lockfile (SVC-24): exact-version locks ship;
+  `--require-hashes` needs package-index enumeration of every supported
+  Python/platform artifact and must not be fabricated locally.

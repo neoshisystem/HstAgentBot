@@ -29,6 +29,18 @@ CONTRACT_MODULES = {
 # Required testcase name fragments per contract module (SVC-44). Empty means
 # "at least one unskipped testcase in exactly this module".
 CONTRACT_TESTCASES = {module: () for module in CONTRACT_MODULES.values()}
+#: Entrypoint readiness is bound to exact passed testcases in a hashed JUnit
+#: artifact for the exact manifest commit. Bare booleans never certify.
+ENTRYPOINT_TESTCASES = {
+    "root_admin_home": ("test_cp0166_entrypoints", "test_entrypoint_root_admin_home"),
+    "rep_seller_home": ("test_cp0166_entrypoints", "test_entrypoint_rep_seller_home"),
+    "end_user_buy_preview": ("test_v52_bridge_user", "test_scoped_service_catalog_has_no_wallet_intent"),
+    "end_user_order_detail": ("test_v52_bridge_user", "test_order_history_from_actual_portal_when_intake_is_closed"),
+    "disabled_menu_help": ("test_v52_bridge_user", "test_service_four_states_preserve_draft_until_eligible"),
+    "gateway_health": ("test_cp0166_runtime_ui", "test_gateway_health_and_ready_endpoints"),
+    "gateway_partial_failure": ("test_cp0166_runtime_ui", "test_gateway_partial_failure_is_retryable_503"),
+    "support_photo_root": ("test_cp0166_runtime_ui", "test_support_photo_decision_root_and_document"),
+}
 _SHA = re.compile(r"[0-9a-f]{64}")
 _SENSITIVE_KEY = re.compile(
     r"(secret|token|password|credential|sub_?id|uuid|api_?key|private|cookie|authorization)",
@@ -177,9 +189,34 @@ def load_readiness_evidence(path, commit, *, minimum_tests=1):
                            "report_build_or_scope_mismatch", "incomplete_observations"}
                 errors[name] = reason if reason in allowed else "invalid_artifact"
 
-    entrypoints = manifest.get("entrypoints", {})
-    if isinstance(entrypoints, dict):
-        result["entrypoints"] = {str(k): v is True for k, v in entrypoints.items()}
+    entrypoints = manifest.get("entrypoints")
+    if entrypoints is not None:
+        try:
+            if not isinstance(entrypoints, dict) or entrypoints.get("commit") != commit:
+                raise ValueError("entrypoint_evidence_unbound")
+            data = _read_report(file.parent, entrypoints)
+            tree = ElementTree.fromstring(data)
+            if tree.tag not in {"testsuite", "testsuites"}:
+                raise ValueError("entrypoint_artifact_invalid")
+            cases = list(tree.iter("testcase"))
+            if any(c.find("failure") is not None or c.find("error") is not None for c in cases):
+                raise ValueError("entrypoint_artifact_failed")
+            for scenario, (module, testcase) in ENTRYPOINT_TESTCASES.items():
+                matches = [c for c in cases
+                           if c.get("classname", "").split(".")[-1] == module
+                           and (str(c.get("name") or "").split("[")[0] == testcase
+                                or str(c.get("name") or "").startswith(testcase + "-"))]
+                if matches and all(c.find("skipped") is None for c in matches):
+                    result["entrypoints"][scenario] = {
+                        "verified": True, "commit": commit,
+                        "sha256": entrypoints["sha256"],
+                        "testcase": f"{module}::{testcase}"}
+            if len(result["entrypoints"]) != len(ENTRYPOINT_TESTCASES):
+                errors["entrypoints"] = "entrypoint_testcases_missing"
+        except (OSError, ValueError, AttributeError, ElementTree.ParseError) as exc:
+            reason = str(exc)
+            errors["entrypoints"] = reason if reason.startswith("entrypoint_") or reason in {
+                "artifact_digest_mismatch", "missing_artifact"} else "entrypoint_artifact_invalid"
     for name, module in CONTRACT_MODULES.items():
         entry = contracts.get(name)
         if entry is None:
