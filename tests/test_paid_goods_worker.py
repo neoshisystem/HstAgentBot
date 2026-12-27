@@ -520,5 +520,10 @@ def test_validity_uses_frozen_term_and_definite_delivery(product, confirmed):
         assert tuple(row) == (now, now + 2 * 86400, 42)
         assert "اعتبار قراردادی: فعال" in delivered_validity(conn, order_id, now=row["ends_at"] - 1)
         assert "غیرفعال" in delivered_validity(conn, order_id, now=row["ends_at"])
+        from goods_service import record_confirmed_validity
+
+        with pytest.raises(ValueError, match="does not match the order"):
+            record_confirmed_validity(conn, order_id, 1, event_key="digital-order:foreign",
+                                      purpose="digital_goods", resource_type="goods_order", now=now)
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE goods_validity_anchors SET starts_at=0")

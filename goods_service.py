@@ -87,16 +87,16 @@ def record_confirmed_validity(conn, order_id: str, delivery_id: int, *, event_ke
                               purpose: str, resource_type: str, now: int) -> None:
     """Anchor the immutable quote only to the definite, scoped outbox acknowledgment."""
     row = conn.execute(
-        "SELECT q.spec_json,d.message_id FROM payment_orders o "
+        "SELECT q.spec_json,d.message_id,d.resource_id FROM payment_orders o "
         "JOIN quotes q ON q.quote_id=o.quote_id AND q.bot_id=o.bot_id AND q.merchant_key=o.merchant_key "
         "AND q.actor_tg_id=o.actor_tg_id AND q.purpose=o.purpose AND q.amount_toman=o.amount_toman "
-        "JOIN delivery_outbox d ON d.resource_id=o.order_id AND d.bot_id=o.bot_id AND d.chat_id=o.actor_tg_id "
+        "JOIN delivery_outbox d ON d.bot_id=o.bot_id AND d.chat_id=o.actor_tg_id "
         "WHERE o.order_id=? AND o.purpose='digital_product_buy' AND d.id=? AND d.event_key=? "
         "AND d.purpose=? AND d.resource_type=? AND d.thread_id IS NULL "
         "AND d.state='sent' AND d.message_id>0",
         (order_id, delivery_id, event_key, purpose, resource_type),
     ).fetchone()
-    if row is None:
+    if row is None or decrypt_secret(row["resource_id"], _COLUMNS_LABEL) != order_id:
         raise ValueError("digital delivery acknowledgment does not match the order")
     days = valid_quote_days(json.loads(row["spec_json"]).get("spec", {}))
     if days is None:

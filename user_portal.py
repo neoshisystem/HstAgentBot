@@ -313,7 +313,7 @@ def _delivered_goods_scope(conn, update, context):
         "AND COALESCE(json_extract(q.spec_json,'$.spec.delivery_type'),'auto_inventory')='auto_inventory') "
         "OR (f.inventory_id IS NULL AND json_extract(q.spec_json,'$.spec.delivery_type') "
         "IN ('file_document','manual_fulfill') AND EXISTS(SELECT 1 FROM delivery_outbox d "
-        "WHERE d.resource_id=o.order_id AND d.event_key='digital-order:'||o.order_id "
+        "WHERE d.event_key='digital-order:'||o.order_id "
         "AND d.purpose='digital_goods' AND d.resource_type='goods_order' "
         "AND d.bot_id=o.bot_id AND d.chat_id=o.actor_tg_id AND d.thread_id IS NULL "
         "AND d.state='sent' AND d.message_id>0)))",
@@ -1285,7 +1285,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                     raise PermissionError
                 validity = delivered_validity(conn, row["order_id"], now=int(time.time()))
                 if row["kind"] == "file_document":
-                    block = "سند به همین حساب ارسال شده است. پیام تحویل را در گفت‌وگو پیدا کنید."
+                    block = "سند به حساب ثبت‌شده برای سفارش ارسال شده است. برای دسترسی به پیام تحویل، گفت‌وگو یا پشتیبانی را بررسی کنید."
                 else:
                     payload = decrypt_secret(row["payload_cipher"], "hstagent/columns/v1")
                     try:
