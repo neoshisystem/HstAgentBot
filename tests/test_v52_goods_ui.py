@@ -342,17 +342,29 @@ def test_managed_stock_actual_menu_edit_archive_and_stale_reservation(lab):
     card = press(listing)
     assert "ORIGINAL-PRIVATE" not in card.text
     edit = f"v52:shop:si:e:{pid}:{item}:1"
-    assert edit in _callbacks(card)
+    assert _button(card, edit) == edit
     press(edit)
+    def snapshot(*tables):
+        with database.get_db() as conn:
+            return tuple([tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+                         for table in tables)
+
+    stock = ("digital_inventory", "digital_inventory_identity", "audit_logs")
+    finance = ("payment_orders", "financial_ledger")
+    before_finance = snapshot(*finance)
+    before_duplicate = snapshot(*stock)
     duplicate = _type_as_root("DUPLICATE-PRIVATE")
     press(_button(duplicate, "v52:shop:sc:"))
+    assert snapshot(*stock) == before_duplicate
     press(edit)
     draft = _type_as_root("REPLACEMENT-PRIVATE")
     assert "REPLACEMENT-PRIVATE" not in draft.text
     code = _button(draft, "v52:shop:sc:")
     assert len(code.encode()) <= 64
     press(code)
+    after_edit = snapshot(*stock)
     press(code)
+    assert snapshot(*stock) == after_edit
     with database.get_db() as conn:
         assert conn.execute("SELECT status FROM digital_inventory WHERE id=?", (item,)).fetchone()[0] == "defective"
         replacement = conn.execute("SELECT MAX(id) FROM digital_inventory").fetchone()[0]
@@ -367,8 +379,72 @@ def test_managed_stock_actual_menu_edit_archive_and_stale_reservation(lab):
     with database.get_db() as conn:
         assert conn.execute("SELECT status FROM digital_inventory WHERE id=?", (replacement,)).fetchone()[0] == "reserved"
     assert goods_service.import_inventory(pid, ["ORIGINAL-PRIVATE"]) == []
+    with database.get_db() as conn:
+        digest_before = tuple(conn.execute(
+            "SELECT digest,inventory_id FROM digital_inventory_identity WHERE inventory_id=?", (other,),
+        ).fetchone())
+    retire = press(f"v52:shop:si:r:{pid}:{other}:1")
+    press(_button(retire, "v52:shop:sc:"))
+    from crypto_store import decrypt_secret
+    import json
+
+    with database.get_db() as conn:
+        assert conn.execute("SELECT status FROM digital_inventory WHERE id=?", (other,)).fetchone()[0] == "defective"
+        assert tuple(conn.execute(
+            "SELECT digest,inventory_id FROM digital_inventory_identity WHERE inventory_id=?", (other,),
+        ).fetchone()) == digest_before
+        audit = conn.execute(
+            "SELECT details_cipher FROM audit_logs WHERE action='goods_stock_retired' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()[0]
+        assert json.loads(decrypt_secret(audit, "hstagent/columns/v1")) == {
+            "product_id": pid, "inventory_id": other, "replacement_id": None,
+        }
+    assert snapshot(*finance) == before_finance
     with pytest.raises(PermissionError):
         goods_service.archive_managed_stock(
             {"bot_id": BOT, "actor_tg_id": OWNER, "chat_id": OWNER, "chat_type": "private"},
             pid, other,
         )
+
+
+
+@pytest.mark.parametrize("case", ["group", "bot", "product", "sold", "exposed", "linked", "reserved"])
+def test_managed_stock_denials_preserve_stock_and_history(lab, case):
+    import database
+    import goods_service
+    from test_callback_confirmations import BOT, OTHER_BOT, ROOT
+    from test_v52_bridge_user import _sold_goods
+
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(94,'Synthetic')")
+    adjust = goods_service.save_product(product_code="guard-source", title="Fixture", category_id=94,
+                                        delivery_type="auto_inventory")["id"]
+    foreign = goods_service.save_product(product_code="guard-other", title="Other", category_id=94,
+                                         delivery_type="auto_inventory")["id"]
+    inventory_id = goods_service.import_inventory(adjust, ["SYNTHETIC-PRIVATE"])[0]
+    ctx = {"bot_id": BOT, "actor_tg_id": ROOT, "chat_id": ROOT, "chat_type": "private"}
+    if case == "group":
+        ctx.update(chat_id=-1234, chat_type="group")
+    if case == "bot":
+        ctx["bot_id"] = OTHER_BOT
+    with database.get_db() as conn:
+        if case in {"sold", "reserved"}:
+            conn.execute("UPDATE digital_inventory SET status=? WHERE id=?", (case, inventory_id))
+        elif case == "exposed":
+            conn.execute("UPDATE digital_inventory SET exposed_at=100 WHERE id=?", (inventory_id,))
+        elif case == "linked":
+            _sold_goods(conn, adjust, "synthetic-linked-order")
+            conn.execute("UPDATE goods_fulfillments SET inventory_id=? WHERE order_id='synthetic-linked-order'",
+                         (inventory_id,))
+
+    def snapshot():
+        with database.get_db() as conn:
+            return tuple([tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+                         for table in ("digital_inventory", "digital_inventory_identity", "payment_orders",
+                                       "goods_fulfillments", "financial_ledger", "audit_logs"))
+
+    before = snapshot()
+    exception = PermissionError if case in {"group", "bot"} else goods_service.GoodsValidationError
+    with pytest.raises(exception):
+        goods_service.archive_managed_stock(ctx, foreign if case == "product" else adjust, inventory_id)
+    assert snapshot() == before
