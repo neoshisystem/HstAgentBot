@@ -93,7 +93,7 @@ def test_feature_help_registry_has_exact_allowed_affordances():
 
     expected = {"panels", "bots", "domains", "cards", "plans", "shop",
                 "tickets", "ticketsettings", "abuse_admin", "tiers", "forums",
-                "coupons", "profiles", "catalog", "abuse_user", "service", "unavailable"}
+                "coupons", "profiles", "catalog", "abuse_user", "service", "salesorders", "unavailable"}
     assert set(_FEATURE_HELP) == expected
     for key in expected:
         raw = f"v52:featurehelp:{key}"
