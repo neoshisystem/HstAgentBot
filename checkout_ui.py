@@ -666,6 +666,40 @@ def _order_payment_state(conn, order):
     return "unknown"
 
 
+def _delivered_service_account(conn, order, bot, actors):
+    from telegram_identity import placeholders
+
+    if order["purpose"] not in {"vpn_buy", "vpn_renew", "vpn_addon"} or order["status"] != "completed":
+        return None
+    row = conn.execute(
+        "SELECT a.id FROM panel_operations op JOIN accounts a ON a.id=op.account_id AND a.panel_id=op.panel_id "
+        "WHERE op.order_id=? AND op.bot_id=? AND op.state='succeeded' "
+        f"AND op.actor_tg_id IN ({placeholders(actors)}) AND a.owner_tg_id IN ({placeholders(actors)}) "
+        "ORDER BY op.created_at DESC,op.operation_id DESC LIMIT 1",
+        (order["order_id"], bot, *actors, *actors),
+    ).fetchone()
+    return int(row[0]) if row else None
+
+
+def delivered_account_for_order(ctx, order_id):
+    """Resolve an order's delivered account under the current buyer scope."""
+    import database
+    from telegram_identity import placeholders
+
+    with database.get_db() as conn:
+        conn.execute("BEGIN")
+        bot, merchant, actors = order_scope(conn, ctx)
+        order = conn.execute(
+            "SELECT * FROM payment_orders WHERE order_id=? AND bot_id=? AND merchant_key=? "
+            f"AND actor_tg_id IN ({placeholders(actors)})",
+            (order_id, bot, merchant, *actors),
+        ).fetchone()
+        account = _delivered_service_account(conn, order, bot, actors) if order else None
+        if account is None:
+            raise PermissionError("سرویس تحویل‌شده در محدودهٔ این سفارش یافت نشد.")
+        return account
+
+
 def order_detail(ctx, order_id, page=1, *, snapshot=None):
     import database
     from telegram_identity import placeholders
@@ -722,12 +756,22 @@ def order_detail(ctx, order_id, page=1, *, snapshot=None):
                         if delivery == "sent":
                             delivery = ("notice_sent" if resource == "operation" else "delivered") if notice["message_id"] else "unknown"
             snapshot = dict(order)
-        return _render_order(ctx, snapshot, payment, operation, delivery, parent, _persona(ctx))
+            asset = None
+            if order["purpose"] == "digital_product_buy" and delivery == "delivered" and order["status"] in {"accepted", "completed"}:
+                from uuid import UUID
+                try:
+                    if str(UUID(str(order_id))) == order_id:
+                        asset = ("کالای تحویل‌شده", f"user:dga:{order_id}:{page}")
+                except ValueError:
+                    pass
+            elif _delivered_service_account(conn, order, bot, actors):
+                asset = ("سرویس تحویل‌شده", f"v52:oa:{page}:{order_id}")
+        return _render_order(ctx, snapshot, payment, operation, delivery, parent, _persona(ctx), asset=asset)
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(service_errors_fa.translate(exc), persona=_persona(ctx), parent_callback=parent)
 
 
-def _render_order(ctx, order, payment_state, operation_state, delivery_state, parent_callback, persona):
+def _render_order(ctx, order, payment_state, operation_state, delivery_state, parent_callback, persona, *, asset=None):
     lines = [
         f"سفارش: {order['order_id']}",
         f"نوع: {_label_fa(order.get('purpose'), _ORDER_PURPOSES_FA)}",
@@ -752,8 +796,8 @@ def _render_order(ctx, order, payment_state, operation_state, delivery_state, pa
     if (payment_state in {"awaiting_payment", "rejected", "pending"}
             or status == "awaiting_payment") and quote_id:
         rows.append([button("ادامهٔ پرداخت / ارسال رسید", f"v52:order:{quote_id}")])
-    if delivery_state in {"delivered", "notice_sent"} or status == "completed":
-        rows.append([button("مشاهدهٔ سرویس و کانفیگ", "v52:profiles")])
+    if asset is not None and len(asset[1].encode()) <= 64:
+        rows.append([button(*asset)])
     rows.append([button(f"پشتیبانی دربارهٔ این سفارش ({order['order_id']})", "v52:newticket")])
     return render_page("وضعیت سفارش", "\n".join(lines), persona=persona, page_kind="order",
                        parent_callback=parent_callback or "v52:orders", rows=rows)

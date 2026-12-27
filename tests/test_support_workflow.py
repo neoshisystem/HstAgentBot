@@ -331,7 +331,8 @@ def test_ticket_portal_keeps_status_catalog_filter_and_page(db, monkeypatch):
         return str(call.args), buttons
 
     routes = {b.callback_data for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
-    _, opened = navigate(next(route for route in routes if route == "v52:tickets"))
+    _, support_menu = navigate(next(route for route in routes if route == "user:support_hub"))
+    _, opened = navigate(next(route for route in support_menu if route == "v52:tickets"))
     assert support.ticket_status_label(open_item["status"]) in opened[f"v52:ticket:{open_item['ticket_id']}:open:1"]
     _, first = navigate(next(route for route in opened if route == "v52:tickets:closed"))
     _, second = navigate(next(route for route in first if route == "v52:tickets:closed:2"))

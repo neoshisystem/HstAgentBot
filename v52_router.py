@@ -77,7 +77,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     # The bridge handles this read-only route before action/readiness dispatch;
     # only the known affordance identifiers are registered. Actual actor and
     # per-key persona admission are rechecked by _v52_show_feature_help.
-    (re.compile(r"^v52:featurehelp:(panels|bots|domains|cards|plans|shop|tickets|ticketsettings|abuse_admin|tiers|forums|coupons|profiles|catalog|abuse_user|service|unavailable)$"), "show_feature_help", "actor", lambda m: {"key": m[1]}),
+    (re.compile(r"^v52:featurehelp:(panels|bots|domains|cards|plans|shop|tickets|ticketsettings|abuse_admin|tiers|forums|coupons|profiles|catalog|abuse_user|service|salesorders|unavailable)$"), "show_feature_help", "actor", lambda m: {"key": m[1]}),
     (re.compile(r"^v52:ri:([a-f0-9]{32})$"), "radar_incident", "root DM", lambda m: {"tracking_id": m[1]}),
     (re.compile(r"^v52:rp:([a-f0-9]{32}):([1-9][0-9]{0,17})$"), "radar_customer_profile", "root DM", lambda m: {"tracking_id": m[1], "customer_id": int(m[2])}),
     (re.compile(r"^v52:home:(admin|rep|user)$"), "route_home", "persona", lambda m: {"persona": m[1]}),
@@ -181,6 +181,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:extraok:([A-Za-z0-9_-]{24})$"), "confirm_additional_payment", "root DM", lambda m: {"nonce":m[1]}),
     (re.compile(r"^v52:orders(?::([1-9][0-9]{0,7}))?$"), "list_orders", "actor",
      lambda m: {"page": int(m[1] or 1)}),
+    (re.compile(r"^v52:oa:([1-9][0-9]{0,7}):([A-Za-z0-9_-]{1,36})$"), "open_order_account", "actor",
+     lambda m: {"page": int(m[1]), "order_id": m[2]}),
     (re.compile(r"^v52:orders:([1-9][0-9]{0,7}):([A-Za-z0-9_-]{1,36})$"), "show_order_detail", "actor",
      lambda m: {"page": int(m[1]), "order_id": m[2]}),
     (re.compile(r"^v52:salesorders(?::([1-9][0-9]{0,7}))?$"), "list_sales_orders", "actor",
@@ -212,7 +214,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:receipt:(approve|reject):([A-Za-z0-9._:-]{1,36})$"), "preview_receipt", "reviewer/root", lambda m: {"decision": m[1], "receipt_id": m[2]}),
     (re.compile(r"^v52:service$"), "show_service_catalogue", "actor", lambda m: {}),
     (re.compile(r"^v52:shop$"), "show_catalog", "actor", lambda m: {}),
-    (re.compile(r"^v52:(?:service|shop):page:([1-9][0-9]{0,7})$"), "show_service_catalogue", "actor", lambda m: {"page": int(m[1])}),
+    (re.compile(r"^v52:service:page:([1-9][0-9]{0,7})$"), "show_service_catalogue", "actor", lambda m: {"page": int(m[1])}),
+    (re.compile(r"^v52:shop:page:([1-9][0-9]{0,7})$"), "show_service_catalogue", "actor", lambda m: {"page": int(m[1])}),
     (re.compile(r"^v52:(?:service|shop):search$"), "begin_catalogue_search", "actor", lambda m: {}),
     (re.compile(r"^v52:goods:([1-9][0-9]{0,17})$"), "preview_product", "actor+seller", lambda m: {"product_id": int(m[1])}),
     (re.compile(r"^v52:goodsresend:([A-Za-z0-9._:-]{1,36})$"), "goods_resend_preview", "seller/root DM", lambda m: {"order_id":m[1]}),

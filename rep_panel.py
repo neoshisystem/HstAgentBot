@@ -104,7 +104,8 @@ def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: 
              InlineKeyboardButton("صدور سرویس", callback_data="v52:service")],
             [InlineKeyboardButton("👤 پروفایل‌ها", callback_data="v52:profiles"),
              InlineKeyboardButton("فروشگاه کالا", callback_data="v52:shop")],
-            [InlineKeyboardButton("پشتیبانی", callback_data="v52:tickets")],
+            [InlineKeyboardButton("سفارش‌های فروش", callback_data="v52:salesorders"),
+             InlineKeyboardButton("پشتیبانی", callback_data="v52:tickets")],
             [InlineKeyboardButton("دامنه‌ها", callback_data="v52:domains")],
             # --- بخش‌های عملیاتی: ادغام‌شده با منوی قدیمی (نه حذف‌شده) ---
             [InlineKeyboardButton("🔍 جستجو و استعلام اکانت", callback_data="rep:prompt_search"),

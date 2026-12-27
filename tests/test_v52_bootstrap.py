@@ -733,11 +733,11 @@ def test_panel_setup_and_service_visibility_without_default(install_db, monkeypa
     menu = buttons(user_portal.build_user_portal_keyboard())
     assert "v52:shop" not in menu
     assert "غیرفعال" in menu["v52:featurehelp:service"]
-    assert "v52:shop:catalog" in menu
+    assert "user:goods_hub" in menu
     with db.get_db() as conn:
         conn.execute("INSERT INTO panels(panel_code,name,panel_type,lifecycle,is_default,raw_url,auth_cipher,host,created_at) "
                      "VALUES('fixture','Fixture','3x-ui','active',0,'https://panel.example.invalid','synthetic','panel.example.invalid',1)")
-    assert "غیرفعال" not in buttons(user_portal.build_user_portal_keyboard())["v52:shop"]
+    assert "غیرفعال" not in buttons(user_portal.build_user_portal_keyboard())["v52:service"]
     contracts["finance_acceptance"] = False
     menu = buttons(user_portal.build_user_portal_keyboard())
     assert "v52:shop" not in menu

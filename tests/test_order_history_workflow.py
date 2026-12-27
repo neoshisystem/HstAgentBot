@@ -73,6 +73,7 @@ def test_checkout_and_history_distinguish_hold_capture_and_delivery(product):
     queued = _press(detail)
     assert "وضعیت پرداخت: پرداخت‌شده" in queued.text
     assert "وضعیت تحویل: در انتظار" in queued.text
+    assert not any(b.callback_data.startswith("user:dga:") for row in queued.markup.inline_keyboard for b in row)
     assert before == snapshot()
 
     async def send(**kwargs):
@@ -81,5 +82,12 @@ def test_checkout_and_history_distinguish_hold_capture_and_delivery(product):
 
     _deliver(send, now + 2)
     before = snapshot()
-    assert "وضعیت تحویل: تحویل شده" in _press(detail).text
+    delivered = _press(detail)
+    assert "وضعیت تحویل: تحویل شده" in delivered.text
+    asset = _button(delivered, "user:dga:")
+    from test_v52_bridge_user import _purchase_page
+
+    _, routes = _purchase_page(asset)
+    assert detail in routes
+    assert not _purchase_page(asset, bot=OTHER_BOT)[1]
     assert before == snapshot()

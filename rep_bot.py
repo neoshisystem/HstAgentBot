@@ -2074,6 +2074,8 @@ async def _v52_show_feature_help(update, context, key, *, legacy_purchase=False)
                 persona = "user"
             else:
                 raise PermissionError
+        if legacy_purchase and persona != "user":
+            raise PermissionError
         guide = feature_help(key, persona)
         if guide is None:
             raise PermissionError
@@ -3009,6 +3011,16 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "show_order_detail":
                 import checkout_ui
                 page = checkout_ui.order_detail(ctx, params["order_id"], params["page"])
+            elif name == "open_order_account":
+                import account_card_service
+                import checkout_ui
+
+                aid = checkout_ui.delivered_account_for_order(ctx, params["order_id"])
+                card = await account_card_service.build_account_card(
+                    ctx, aid, adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+                    parent_callback=f"v52:orders:{params['page']}:{params['order_id']}",
+                )
+                page = type("V52Page", (), {"text": card.text, "reply_markup": card.reply_markup})()
             elif name == "list_sales_orders":
                 import checkout_ui
                 page = checkout_ui.audience_orders_page(ctx, int(params.get("page", 1)), persona=persona)
@@ -3096,7 +3108,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx, page=params.get("page", 1),
                                                                   query=params.get("query"))
                 if persona == "admin":
-                    vpn_rows = [[item for item in row if str(item.callback_data).startswith("v52:service:")]
+                    vpn_rows = [[item for item in row if str(item.callback_data).split(":")[:2] == ["v52", "service"]]
                                 for row in vpn_rows]
                     vpn_rows = [row for row in vpn_rows if row]
                 elif vpn_rows and getattr(context, "bot_data", {}).get("enforce_v52_readiness"):

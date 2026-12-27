@@ -126,8 +126,8 @@ def test_r016_real_user_buy_button(purchase_panel,monkeypatch):
     import user_portal
     monkeypatch.setattr(user_portal,'_v52_ui_enabled',lambda:True)
     keyboard=user_portal.build_user_portal_keyboard()
-    buy=next(b for row in keyboard.inline_keyboard for b in row if b.text=='🛒 خرید سرویس جدید')
-    assert buy.callback_data=='v52:shop'
+    buy=next(b for row in keyboard.inline_keyboard for b in row if b.callback_data=='v52:service')
+    assert buy.text=='خرید سرویس'
     menu=_press(buy.callback_data)
     page=_press(_button(menu,'v52:buy:20gb_30d:9'))
     assert _button(page,'v52:order:')

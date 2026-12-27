@@ -138,6 +138,17 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
     assert messages[0]["reply_markup"].inline_keyboard[0][0].callback_data == f"v52:account:{account['id']}"
     assert purchase_panel.created["subId"] not in messages[0]["text"]
 
+    order_id = op["order_id"]
+    from checkout_ui import delivered_account_for_order
+    ctx = {"actor_tg_id": OWNER, "bot_id": BOT, "chat_id": OWNER, "chat_type": "private"}
+    assert delivered_account_for_order(ctx, order_id) == account["id"]
+    with pytest.raises(PermissionError):
+        delivered_account_for_order({**ctx, "chat_type": "group"}, order_id)
+    with pytest.raises(PermissionError):
+        delivered_account_for_order({**ctx, "actor_tg_id": OWNER+1, "chat_id": OWNER+1}, order_id)
+    order_card = _press(f"v52:orders:1:{order_id}")
+    assert _button(order_card, "v52:oa:") == f"v52:oa:1:{order_id}"
+
     # The new account is visible on the panel; its allocated reservation must not count twice.
     assert "انتخاب روش پرداخت" in _press(_checkout()).text
     assert tuple(_select("SELECT COUNT(*),SUM(state='active') FROM capacity_reservations")) == (2, 1)

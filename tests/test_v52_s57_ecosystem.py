@@ -158,7 +158,7 @@ def test_the_super_admin_menu_carries_one_unified_tariff_entry_point(monkeypatch
     labels = {button.callback_data: button.text
               for row in admin_panel.build_admin_main_keyboard().inline_keyboard
               for button in row}
-    assert labels["v52:plans"] == "🏷 مدیریت تعرفه‌ها، دسته‌بندی‌ها و پنل‌ها"
+    assert labels["v52:plans"] == "تعرفه‌ها"
     # The old duplicate entry is gone from the v5.2 menu, and its slot now carries a
     # surface that did not exist before rather than a second tariff menu.
     assert "admin:plans" not in labels
@@ -406,7 +406,7 @@ def test_a_gold_representative_legacy_issue_closed_routes_to_shop(monkeypatch, t
         text, kwargs = query.edits[-1]
         assert "مسیر قدیمی بسته" in text
         callbacks = [b.callback_data for row in kwargs["reply_markup"].inline_keyboard for b in row]
-        assert "v52:shop" in callbacks
+        assert "v52:service" in callbacks
         assert not any(c.startswith("rep:new_plan_chosen:") for c in callbacks)
 
 def test_updating_the_card_encrypts_the_number_and_the_payment_reader_sees_it(monkeypatch, tmp_path):

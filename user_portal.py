@@ -1286,9 +1286,10 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer()
 
-    elif action in {"digital_goods_detail", "dg_order", "dg_guide"}:
+    elif action in {"digital_goods_detail", "dg_order", "dg_guide", "dga", "dgg"}:
+        from_order = action in {"dga", "dgg"}
         key = parts[2] if len(parts) >= 3 else ""
-        show_guide = action == "dg_guide"
+        show_guide = action in {"dg_guide", "dgg"}
         page = parts[3] if len(parts) >= 4 else "1"
         guide_page = parts[4] if show_guide and len(parts) == 5 else ""
         inventory_detail = action == "digital_goods_detail"
@@ -1310,7 +1311,8 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             with database.get_db() as conn:
                 conn.execute("BEGIN")
                 scope, bindings = _delivered_goods_scope(conn, update, context)
-                selector = " AND di.id=?" if inventory_detail else " AND f.inventory_id IS NULL AND o.order_id=?"
+                selector = (" AND di.id=?" if inventory_detail else " AND o.order_id=?" if from_order
+                            else " AND f.inventory_id IS NULL AND o.order_id=?")
                 columns = {column["name"] for column in conn.execute("PRAGMA table_info(digital_products)")}
                 guide = "dp.usage_guide" if "usage_guide" in columns else "''"
                 row = conn.execute(
@@ -1339,16 +1341,18 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         except (PermissionError, ValueError, sqlite3.OperationalError):
             await query.answer("تحویل قابل تأیید نیست. در صورت نیاز با پشتیبانی پیگیری کنید.", show_alert=True)
             return
+        guide_route = "dgg" if from_order else "dg_guide"
+        detail_route = "dga" if from_order else "dg_order"
         if show_guide:
             pages = [file_guide[i:i + 1500] for i in range(0, len(file_guide), 1500)]
             number = max(1, min(int(guide_page), len(pages)))
             navigation = [
-                InlineKeyboardButton(label, callback_data=f"user:dg_guide:{key}:{origin}:{target}")
+                InlineKeyboardButton(label, callback_data=f"user:{guide_route}:{key}:{origin}:{target}")
                 for target, label in ((number - 1, "قبلی"), (number + 1, "بعدی"))
                 if 1 <= target <= len(pages)
             ]
             keyboard = build_back_to_user_keyboard([navigation] if navigation else [],
-                                                   back_callback=f"user:dg_order:{key}:{origin}")
+                                                   back_callback=f"user:{detail_route}:{key}:{origin}")
             await query.edit_message_text(
                 f"راهنمای جاری محصول ({number}/{len(pages)})\n\n{pages[number - 1]}",
                 parse_mode=None, reply_markup=keyboard,
@@ -1363,8 +1367,9 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                                                              usage_guide="" if row["kind"] == "file_document" else str(row["usage_guide"] or ""))
         if len(html_text.encode("utf-16-le")) // 2 > 4096:
             html_text = heading + "\n\nبرای محتوای کامل، پیام تحویل را ببینید یا با پشتیبانی تماس بگیرید."
-        extra = [[InlineKeyboardButton("راهنمای کامل محصول", callback_data=f"user:dg_guide:{key}:{origin}:1")]] if file_guide else []
-        keyboard = build_back_to_user_keyboard(extra, back_callback=f"user:digital_goods:{origin}")
+        extra = [[InlineKeyboardButton("راهنمای کامل محصول", callback_data=f"user:{guide_route}:{key}:{origin}:1")]] if file_guide else []
+        parent = f"v52:orders:{origin}:{key}" if from_order else f"user:digital_goods:{origin}"
+        keyboard = build_back_to_user_keyboard(extra, back_callback=parent)
         await query.edit_message_text(
             html_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         await query.answer()

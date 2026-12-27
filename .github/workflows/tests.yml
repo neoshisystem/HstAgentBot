@@ -26,6 +26,27 @@ jobs:
           python -m pip install -r requirements.txt pytest
       - name: Compile Python sources
         run: python -m compileall -q .
+      - name: Check scoped service navigation regressions
+        if: github.ref == 'refs/heads/cp0166-service-lifecycle'
+        run: >
+          python -m pytest -q
+          tests/test_account_card_ui.py::test_rep_issuance_plans_are_single_column
+          tests/test_cp0166_entrypoints.py::test_entrypoint_rep_seller_home
+          tests/test_paid_goods_worker.py::test_user_digital_catalogue_preview_back_does_not_order
+          tests/test_session44_checkout.py::test_r016_real_user_buy_button
+          tests/test_support_workflow.py::test_ticket_portal_keeps_status_catalog_filter_and_page
+          tests/test_v52_bootstrap.py::test_panel_setup_and_service_visibility_without_default
+          tests/test_v52_bridge_user.py::test_legacy_buy_guard_rechecks_actor_scope
+          tests/test_v52_bugfix_s48.py::test_every_v52_callback_literal_in_the_product_is_reachable
+          tests/test_v52_bugfix_s54.py::test_portal_main_menu_has_no_per_account_ticket_buttons
+          tests/test_v52_bugfix_s56_phase_c.py::test_the_two_plan_buttons_are_unambiguous
+          tests/test_v52_s57_ecosystem.py
+          tests/test_v52_bridge_callbacks.py::test_service_navigation_and_goods_are_separate_for_each_persona
+          tests/test_order_history_workflow.py
+          tests/test_paid_purchase_worker.py::test_service_catalogue_distinguishes_pool_maintenance_and_mint_without_dispatch
+          tests/test_paid_purchase_worker.py::test_approved_purchase_allocates_once_and_delivers_the_bound_account
+          tests/test_lab_activation.py::test_c02_three_menus_offer_ready_actions_or_readonly_guidance
+          tests/test_lab_activation.py::test_enforced_all_closed_primary_capabilities_remain_visible
       - name: Run tests
         run: python -m pytest -q --junitxml="$RUNNER_TEMP/readiness-raw.xml"
       - name: Build sanitized readiness evidence

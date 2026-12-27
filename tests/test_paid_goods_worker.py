@@ -430,7 +430,10 @@ def test_user_digital_catalogue_preview_back_does_not_order(panel, monkeypatch):
                                   "financial_ledger", "delivery_outbox")}
 
     menu = {b.callback_data for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
-    entry = next(route for route in menu if route == "v52:shop:catalog")
+    hub = next(route for route in menu if route == "user:goods_hub")
+    _, goods = navigate(hub)
+    entry = next(route for route in goods if route == "v52:shop:catalog")
+    assert "user:digital_goods:1" in goods
     assert not any(route.startswith("v52:goods:") for route in navigate(entry)[1])
     with database.get_db() as conn:
         conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")

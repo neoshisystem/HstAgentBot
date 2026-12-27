@@ -26,7 +26,7 @@ def route_feature(route, *, persona=None):
         return "uuid_disconnect"
     if key == "rotate":
         return "multipanel"
-    if key in {"account", "profile", "profiles", "sub", "cfg", "qr", "allcfg", "grants",
+    if key in {"account", "oa", "profile", "profiles", "sub", "cfg", "qr", "allcfg", "grants",
                "back", "home", "persona", "expiry", "subreps"}:
         return "preview"
     return "corefinance"
@@ -58,6 +58,8 @@ _FEATURE_HELP = {
         "ابتدا راه‌اندازی و تأیید امور مالی را تکمیل کنید."),
     "forums": ("v52:forums:root", "forums", ("admin",), "همگام‌سازی فروم",
         "گروه اصلی، هویت بات، مجوز مدیریت تاپیک و آمادگی فروم باید تأیید شود."),
+    "salesorders": ("v52:salesorders", "corefinance", ("rep",), "سفارش‌های فروش",
+        "آمادگی مالی را بررسی کنید. دسترسی به سفارش‌ها بر اساس رابطهٔ فروش تعیین می‌شود."),
     "coupons": ("v52:coupons", "corefinance", ("admin",), "کدهای تخفیف و کوپن",
         "ابتدا راه‌اندازی و تأیید امور مالی را تکمیل و بودجهٔ فروشنده را بررسی کنید."),
     "profiles": ("v52:profiles", "preview", ("rep", "user"), "پروفایل‌های اشتراک",

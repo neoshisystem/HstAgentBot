@@ -93,7 +93,8 @@ def test_entrypoint_rep_seller_home():
     assert route.handler == "route_home" and route.params == {"persona": "rep"}
     # New callbacks from remaining packages are registered with scopes.
     for callback, handler in (
-            ("v52:shop:page:2", "show_catalog"),
+            ("v52:shop:page:2", "show_service_catalogue"),
+            ("v52:service:page:2", "show_service_catalogue"),
             ("v52:shop:search", "begin_catalogue_search"),
             ("v52:salesorders", "list_sales_orders"),
             ("v52:salesorders:1:order-1", "show_sales_order_detail")):
