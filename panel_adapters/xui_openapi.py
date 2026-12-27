@@ -18,8 +18,9 @@ from .base import (
 )
 from .credentials import BEARER, PASSWORD, classify_panel_credential
 from .models import (
-    CanonicalClient, ClientCreateSpec, NodeConfig, expiry_seconds_to_panel_ms,
-    normalize_expiry, normalize_volume,
+    SUPPORTED_PANEL_VERSION, CanonicalClient, ClientCreateSpec, NodeConfig,
+    expiry_seconds_to_panel_ms, normalize_expiry, normalize_volume,
+    panel_version_support,
 )
 from .url_parser import parse_panel_url
 
@@ -62,6 +63,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
     """
 
     ADAPTER_REVISION = "xui-openapi-v1"
+    #: Bound upstream contract (SVC-41); see models.panel_version_support.
+    SUPPORTED_PANEL_VERSION = SUPPORTED_PANEL_VERSION
     # Client update is replacement, not PATCH. Keep every documented mutable
     # Client field from the read snapshot, including security and newer fields.
     # Read-only telemetry (traffic, created_at, updated_at, inboundIds) is not
@@ -138,6 +141,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         self._username = credential.username
         self._password = credential.password
         self._session_cookie: str | None = None
+        self._login_lock = asyncio.Lock()
 
         self.panel_id = int(panel.get("id") or panel.get("panel_id") or 0)
         if self.panel_id <= 0:
@@ -177,28 +181,43 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return {"Cookie": self._session_cookie}
         return {"Authorization": f"Bearer {self._bearer}"}
 
-    async def _login(self) -> None:
+    async def _login(self, *, force: bool = False, stale_cookie: str | None = None) -> None:
         """Exchange ``username:password`` for a panel session cookie.
 
-        The panel's interactive login lives at ``<base_path>/login``, outside the
-        ``/panel/api`` namespace, so it is addressed from the endpoint origin. A
-        rejected login or a response without a session cookie fails closed: the
-        adapter never falls back to an unauthenticated call.
+        Login is serialized so concurrent requests share one handshake
+        (SVC-54).  ``force`` re-logs-in after an auth failure even when a
+        (stale) cookie is cached.  A panel demanding a two-factor code is
+        an explicit, actionable failure, never a silent retry loop.
         """
-        if self._auth_type != PASSWORD or self._session_cookie:
+        if self._auth_type != PASSWORD:
             return
-        result = await self._send(
-            "POST", f"{self.endpoint.normalized_url}/login",
-            headers={"Accept": "application/json", "Content-Type": "application/json"},
-            json_body={"username": self._username, "password": self._password},
-        )
-        payload = result.payload if isinstance(result.payload, Mapping) else {}
-        if not 200 <= result.status_code < 300 or payload.get("success") is not True:
-            raise AdapterUnavailable("panel login was rejected")
-        cookie = _session_cookie_from(result.headers)
-        if not cookie:
-            raise AdapterUnavailable("panel login returned no session cookie")
-        self._session_cookie = cookie
+        if self._session_cookie and not force:
+            return
+        async with self._login_lock:
+            if self._session_cookie and not force:
+                return
+            if force and stale_cookie is not None and self._session_cookie not in (None, stale_cookie):
+                return  # a concurrent refresh already installed a fresh cookie
+            if force:
+                self._session_cookie = None
+            result = await self._send(
+                "POST", f"{self.endpoint.normalized_url}/login",
+                headers={"Accept": "application/json", "Content-Type": "application/json"},
+                json_body={"username": self._username, "password": self._password},
+            )
+            payload = result.payload if isinstance(result.payload, Mapping) else {}
+            if not 200 <= result.status_code < 300 or payload.get("success") is not True:
+                message = str(payload.get("msg") or "").lower()
+                if any(marker in message for marker in
+                       ("two", "2fa", "totp", "otp", "verification code")):
+                    raise AdapterUnavailable(
+                        "panel login requires a two-factor code (2FA), which password "
+                        "auth does not support; use a Bearer API token for this panel")
+                raise AdapterUnavailable("panel login was rejected")
+            cookie = _session_cookie_from(result.headers)
+            if not cookie:
+                raise AdapterUnavailable("panel login returned no session cookie")
+            self._session_cookie = cookie
 
     async def _send(
         self,
@@ -251,6 +270,18 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             # headers or other credentials depending on the HTTP implementation.
             raise AdapterUnavailable("panel transport failed or timed out") from None
 
+    @staticmethod
+    def _is_auth_failure(result: _HttpResult) -> bool:
+        if result.status_code in (401, 403):
+            return True
+        payload = result.payload
+        if isinstance(payload, Mapping) and payload.get("success") is False:
+            message = str(payload.get("msg") or "").lower()
+            return any(marker in message for marker in (
+                "unauthorized", "unauthenticated", "not logged in",
+                "session expired", "login required", "invalid session"))
+        return False
+
     async def _request(
         self,
         method: str,
@@ -259,13 +290,33 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         params: Mapping[str, Any] | None = None,
         json_body: Any = None,
     ) -> _HttpResult:
-        """Send exactly one authenticated API request against the panel API base."""
+        """Send one authenticated API request; refresh a stale session safely.
+
+        On an auth failure with password auth the cached cookie is dropped
+        and one re-login happens.  The request itself is retried exactly
+        once only for safe methods (GET/HEAD): a mutation whose outcome is
+        uncertain is never blindly resent (SVC-54) — its auth-failure
+        response is returned for the caller to classify as UNKNOWN, and the
+        next call starts from the refreshed session.
+        """
         if not isinstance(api_path, str) or not api_path or api_path.startswith("/"):
             raise ValueError("API path must be relative to panel API base")
         if "?" in api_path or "#" in api_path or ".." in api_path.split("/"):
             raise ValueError("API path is invalid")
         if self._auth_type == PASSWORD:
             await self._login()
+        cookie_used = self._session_cookie
+        headers = {"Accept": "application/json", **self._auth_headers()}
+        result = await self._send(method, self.endpoint.url_for(api_path), headers=headers,
+                                  params=params, json_body=json_body)
+        if self._auth_type != PASSWORD or not self._is_auth_failure(result):
+            return result
+        # Only clear the cookie this request actually used; a concurrent
+        # refresh may already have installed a fresh one.
+        if self._session_cookie == cookie_used:
+            await self._login(force=True, stale_cookie=cookie_used)
+        if method.upper() not in {"GET", "HEAD"}:
+            return result
         headers = {"Accept": "application/json", **self._auth_headers()}
         return await self._send(method, self.endpoint.url_for(api_path), headers=headers,
                                 params=params, json_body=json_body)
@@ -279,16 +330,22 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         )
 
     @staticmethod
-    def _node_apply_unverified(result: _HttpResult) -> bool:
+    def _node_apply_unverified(result: _HttpResult, expected_node_ids=None) -> bool:
         """A successful master HTTP response is not proof of node application.
 
         3X-UI v3.13.0 reports applied/pending/failed with optional node and
-        deletion outcomes. Older responses without these fields retain the
-        existing read-back contract. Never expose raw node reasons.
+        deletion outcomes; when no node is involved the fields are omitted,
+        so absence alone never proves multi-node coverage.  When
+        ``expected_node_ids`` is known (from the target inbounds' nodeId
+        metadata), every expected node must report ``applied`` exactly.
+        Older responses without these fields retain the read-back contract
+        for independent panels.  Never expose raw node reasons.
         """
         obj = result.payload.get("obj") if isinstance(result.payload, Mapping) else None
+        expected = {int(n) for n in (expected_node_ids or ())
+                    if type(n) is int and n > 0}
         if not isinstance(obj, Mapping):
-            return False
+            return bool(expected)
         if "nodePending" in obj and obj["nodePending"] is not False:
             return True
         if "nodeResults" in obj:
@@ -304,6 +361,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                         or node.get("status") != "applied"):
                     return True
                 seen_node_ids.add(node_id)
+            if expected and seen_node_ids != expected:
+                return True
+        elif expected:
+            return True
         if "deleteOutcome" in obj and obj["deleteOutcome"] not in ("applied", "verified_absent"):
             return True
         if obj.get("deletePendingReason"):
@@ -478,9 +539,12 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             ram_total = mem.get("total") if isinstance(mem.get("total"), int) and not isinstance(mem.get("total"), bool) and mem.get("total") >= 0 else None
             xray = obj.get("xray") if isinstance(obj.get("xray"), Mapping) else {}
             state = xray.get("state")
+            version = obj.get("panelVersion") if isinstance(obj.get("panelVersion"), str) else None
             return CanonicalServerStatus(
                 reachable=True,
-                panel_version=(obj.get("panelVersion") if isinstance(obj.get("panelVersion"), str) else None),
+                panel_version=version,
+                version_support=panel_version_support(version)["support"],
+                transport_security=self.endpoint.transport_security,
                 core_running=(state == "running") if isinstance(state, str) else None,
                 cpu_percent=cpu_value,
                 ram_used_bytes=ram_used,
@@ -1149,11 +1213,12 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         }
 
     async def list_inbounds(self) -> list[dict[str, Any]]:
-        """Return the panel's inbounds with the fields the account wizard needs.
+        """Return inbounds with the metadata selection and node scope need.
 
-        Read-only. The caller uses it to discover which inbound a new client
-        should be created on when the panel has no configured default, and the
-        admin panel uses it to let an operator pick one explicitly.
+        Read-only.  Each row carries remark, port, protocol, transport,
+        node identity and whether a fresh client can be sold on it, so
+        same-named inbounds on different nodes are distinguishable and the
+        expected node-ack set can be derived (SVC-32/SVC-41).
         """
         result = await self._request("GET", "inbounds/list")
         rows = self._obj(result)
@@ -1167,12 +1232,33 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if isinstance(inbound_id, bool) or not isinstance(inbound_id, int) or inbound_id <= 0:
                 continue
             port = row.get("port")
+            protocol = str(row.get("protocol") or "").strip().lower()
+            node_id = row.get("nodeId", row.get("node_id"))
+            node_id = node_id if type(node_id) is int and node_id > 0 else None
+            stream = row.get("streamSettings")
+            if isinstance(stream, str):
+                try:
+                    stream = json.loads(stream)
+                except (TypeError, ValueError):
+                    stream = None
+            transport = security = None
+            if isinstance(stream, Mapping):
+                transport = str(stream.get("network") or "").strip().lower() or None
+                security = str(stream.get("security") or "").strip().lower() or None
+            enabled = row.get("enable") is True
             inbounds.append({
                 "id": inbound_id,
                 "remark": str(row.get("remark") or ""),
-                "protocol": str(row.get("protocol") or ""),
-                "port": port if isinstance(port, int) and not isinstance(port, bool) else None,
-                "enable": bool(row.get("enable", True)),
+                "protocol": protocol,
+                "port": port if type(port) is int and 1 <= port <= 65535 else None,
+                "enable": enabled,
+                "node_id": node_id,
+                "nodeId": node_id,
+                "node_name": str(row.get("nodeName") or row.get("node_name") or "") or None,
+                "transport": transport,
+                "security": security,
+                "listen": str(row.get("listen") or "") or None,
+                "sellable": enabled and protocol in {"vless", "vmess"},
             })
         return sorted(inbounds, key=lambda item: item["id"])
 
@@ -1211,9 +1297,12 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 # deliver V bytes beyond U. Otherwise this reduces to Q + V.
                 target_quota = max(before.quota_bytes, before.used_bytes) + add_bytes
                 quota_delta = target_quota - before.quota_bytes
+            # bulkAdjust *shifts* the current expiry by addDays; it does not
+            # restart from now (SVC-55).  An already-expired client therefore
+            # gains days from its old expiry, which callers must price/show.
             expected_expiry = before.expires_at
             if before.time_mode == "dated" and add_days:
-                expected_expiry = max(int(self._clock()), before.expires_at or 0) + add_days * 86400
+                expected_expiry = (before.expires_at or 0) + add_days * 86400
 
             if expected_target is not None and (
                 (target_quota, expected_expiry) != (expected_target["quota_bytes"], expected_target["expires_at"])
@@ -1247,15 +1336,34 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             expiry_ok = (
                 after.time_mode == before.time_mode and after.expires_at == expected_expiry
             )
-            reconciled = (usage_ok and quota_ok and expiry_ok
-                          and after.enabled == before.enabled
+            # Upstream auto re-enables a client that was auto-disabled by
+            # depletion once the adjustment lifts the depletion; a manually
+            # disabled (not depleted) client must stay disabled (SVC-55).
+            now_s = int(self._clock())
+            depleted_before = bool(
+                (before.quota_mode == "finite" and before.quota_bytes is not None
+                 and before.used_bytes is not None and before.used_bytes >= before.quota_bytes)
+                or (before.time_mode == "dated" and (before.expires_at or 0) <= now_s))
+            depleted_after = bool(
+                (after.quota_mode == "finite" and after.quota_bytes is not None
+                 and after.used_bytes is not None and after.used_bytes >= after.quota_bytes)
+                or (after.time_mode == "dated" and (after.expires_at or 0) <= now_s))
+            expected_enabled = before.enabled
+            if before.enabled is False and depleted_before and not depleted_after:
+                expected_enabled = True
+            enable_ok = after.enabled == expected_enabled
+            reconciled = (usage_ok and quota_ok and expiry_ok and enable_ok
                           and after.subscription_id == before.subscription_id
                           and after.credential_revision == before.credential_revision
                           and after.on_hold_expiry_ms == before.on_hold_expiry_ms)
             return MutationResult(
                 "success" if reconciled else "unknown",
                 {"stage": "readback", "quota_adjusted": quota_ok, "expiry_adjusted": expiry_ok,
-                 "usage_preserved": usage_ok, "http_status": read.status_code if read else None},
+                 "usage_preserved": usage_ok, "enable_matches": enable_ok,
+                 "auto_reenabled_after_depletion": bool(
+                     before.enabled is False and expected_enabled is True),
+                 "expiry_shift_basis": "current_expiry",
+                 "http_status": read.status_code if read else None},
                 {"add_bytes": add_bytes, "add_days": add_days,
                  "quota_bytes": target_quota, "expires_at": expected_expiry},
             )
@@ -1382,7 +1490,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             )
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "create_write", "external_identifier": email})
-        if self._node_apply_unverified(sent):
+        if self._node_apply_unverified(sent, spec.get("expected_node_ids")):
             return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if not self._api_ok(sent):
             return MutationResult("unknown", {

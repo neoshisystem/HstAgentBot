@@ -10,7 +10,7 @@ from panel_effects import node_application_unverified
 import database
 import config
 from crypto_store import decrypt_secret, encrypt_secret
-from operation_service import _atomic
+from operation_service import _atomic, sanitize_node_results
 from operation_worker import _expire_dispatch, claim_prepared, dispatch_claimed
 from panel_effects import account_binding, account_projection, client_effect, exact_effect
 from runtime_workers import run_in_thread
@@ -88,17 +88,38 @@ def _dispatch(ticket, binding, target, send, clock):
                 reservation=conn.execute('SELECT * FROM reserved_packages WHERE id=?',(ticket['reservation_id'],)).fetchone()
                 owned=owned and authorize_manual(conn,ticket['requester'],reservation,account)
             if not owned or panel is None or panel[0]!='active' or panel['revision']!=binding.get('panel_revision',panel['revision']):
-                return MutationResult('definite_failure',{'not_applied_proven':True})
+                return MutationResult('definite_failure',{
+                    'not_applied_proven':True,
+                    'proof':'reservation_scope_changed_before_send',
+                    'classification':'failed_not_applied',
+                    'wire_write_started':False})
             result=send(binding['email'],payload['request']['params'],op_id)
             if node_application_unverified(getattr(result, 'evidence', None)):
-                return MutationResult('unknown', {'reason':'node_apply_unverified','node_apply_unverified':True})
+                evidence={'reason':'node_apply_unverified',
+                          'node_apply_unverified':True,
+                          'classification':'unknown'}
+                nodes=sanitize_node_results(
+                    (getattr(result,'evidence',None) or {}).get('node_results')
+                    or (getattr(result,'evidence',None) or {}).get('nodeResults'))
+                if nodes:
+                    evidence['node_results']=nodes
+                    evidence['expected_nodes']=[n['node_id'] for n in nodes]
+                return MutationResult('unknown', evidence)
             state=getattr(result,'state','unknown')
             actual=getattr(result,'expected_effect',None)
             if state=='success':
                 # Older adapter receipts attest the numeric fields; the recovery
                 # lookup also verifies the explicit canonical modes.
+                # Exact quota/expiry; used_bytes directional (traffic
+                # increase is legitimate, SVC-53).
                 matched = exact_effect({key: expected[key] for key in
-                                        ("quota_bytes", "expires_at", "used_bytes")}, actual)
+                                        ("quota_bytes", "expires_at")}, actual)
+                if matched is not None:
+                    used = actual.get("used_bytes") if isinstance(actual, dict) else None
+                    if type(used) is not int or used < expected["used_bytes"]:
+                        matched = None
+                    else:
+                        matched["used_bytes"] = expected["used_bytes"]
                 if matched is not None:
                     modes = {key: expected[key] for key in ("quota_mode", "time_mode")}
                     for key, value in modes.items():
@@ -108,7 +129,8 @@ def _dispatch(ticket, binding, target, send, clock):
                 if matched is None: return MutationResult('unknown',{'reason':'reservation_effect_unverified'})
                 return MutationResult('success',{},matched)
             return MutationResult(state if state in {'unknown','definite_failure'} else 'unknown',{})
-        result=dispatch_claimed(conn,claim=claim,dispatch=dispatch,clock=clock)
+        result=dispatch_claimed(conn,claim=claim,dispatch=dispatch,clock=clock,
+                               heartbeat_factory=lambda: database.get_db())
         return result['dispatch_outcome']
 
 

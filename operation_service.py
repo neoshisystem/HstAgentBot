@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import os
+from dataclasses import dataclass
 import sqlite3
 import uuid
 from collections.abc import Mapping
@@ -489,13 +491,18 @@ def finalize_success(
             order_state = str(order[0])
             purchase = order["purpose"] == "vpn_buy"
             if order_state == "accepted":
-                hold_count = int(conn.execute(
-                    "SELECT COUNT(*) FROM financial_holds WHERE order_id=? "
+                holds = conn.execute(
+                    "SELECT source_key,state FROM financial_holds WHERE order_id=? "
                     "AND state IN ('active','captured')", (order_id,)
-                ).fetchone()[0])
+                ).fetchall()
+                hold_count = len(holds)
                 if order["payment_rail"] == "wallet" and not hold_count:
                     raise OperationConflict("wallet success requires its financial reservations")
-                if order["payment_rail"] == "card_to_card" and hold_count:
+                if order["payment_rail"] == "card_to_card" and any(
+                        not str(h["source_key"]).startswith("edge:") for h in holds):
+                    # CP0166/SVC-01: card orders legitimately carry captured
+                    # upstream edge holds; a wallet hold on a card order is
+                    # still a rail conflict.
                     raise OperationConflict("card success conflicts with wallet reservations")
                 if hold_count:
                     from financial_service import capture_holds
@@ -641,3 +648,204 @@ def finalize_failure(
 
 
 __all__ = list(__all__) + ["finalize_success", "finalize_failure"]
+
+
+# ---------------------------------------------------------------------------
+# CP0166 WP-05: UNKNOWN recovery policy + directional effect matching.
+# Shared by operation_worker / paid_renewal / rotation / reconciliation.
+# No schema change: recovery state is persisted inside evidence_json under
+# the "unknown_recovery" key (see reconciliation_service).
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class UnknownPolicy:
+    """Bounded, configurable UNKNOWN handling. Escalation never compensates.
+
+    Defaults: first read-only probe after 30s, exponential backoff capped at
+    15min, operator escalation after 1h or 12 probes (whichever first),
+    pre-dispatch (provably unsent) retries capped at 8 attempts / 24h before
+    dead-letter, prepared rotation intent TTL 15min.
+    """
+    probe_initial_seconds: int = 30
+    probe_max_seconds: int = 900
+    escalate_after_seconds: int = 3600
+    max_probes: int = 12
+    pre_dispatch_max_attempts: int = 8
+    pre_dispatch_max_age_seconds: int = 86400
+    prepared_ttl_seconds: int = 900
+
+    @classmethod
+    def from_env(cls, env=None):
+        env = os.environ if env is None else env
+        bounds = {
+            "probe_initial_seconds": ("CP0166_UNKNOWN_PROBE_INITIAL_SECONDS", 5, 3600),
+            "probe_max_seconds": ("CP0166_UNKNOWN_PROBE_MAX_SECONDS", 30, 86400),
+            "escalate_after_seconds": ("CP0166_UNKNOWN_ESCALATE_AFTER_SECONDS", 60, 604800),
+            "max_probes": ("CP0166_UNKNOWN_MAX_PROBES", 1, 100),
+            "pre_dispatch_max_attempts": ("CP0166_PRE_DISPATCH_MAX_ATTEMPTS", 1, 50),
+            "pre_dispatch_max_age_seconds": ("CP0166_PRE_DISPATCH_MAX_AGE_SECONDS", 60, 2592000),
+            "prepared_ttl_seconds": ("CP0166_PREPARED_TTL_SECONDS", 60, 86400),
+        }
+        values = {}
+        for field, (name, low, high) in bounds.items():
+            raw = env.get(name)
+            if raw is None or str(raw).strip() == "":
+                continue
+            try:
+                values[field] = max(low, min(high, int(str(raw).strip())))
+            except (TypeError, ValueError):
+                continue  # malformed config falls back to the safe default
+        policy = cls(**values)
+        if policy.probe_max_seconds < policy.probe_initial_seconds:
+            policy = cls(**{**policy.__dict__,
+                            "probe_max_seconds": policy.probe_initial_seconds})
+        return policy
+
+
+def unknown_policy():
+    return UnknownPolicy.from_env()
+
+
+def backoff_seconds(attempt, policy=None, *, seed=""):
+    """Exponential backoff with deterministic jitter (stable per operation)."""
+    policy = policy or unknown_policy()
+    attempt = max(0, int(attempt))
+    base = min(policy.probe_max_seconds,
+               policy.probe_initial_seconds * (2 ** min(attempt, 20)))
+    if seed and attempt >= 2:
+        jitter = int(hashlib.sha256(f"{seed}:{attempt}".encode()).hexdigest()[:8], 16)
+        base += jitter % max(1, policy.probe_initial_seconds // 2)
+    return min(base, policy.probe_max_seconds)
+
+
+_EXACT_EFFECT_FIELDS = ("quota_mode", "quota_bytes", "time_mode",
+                        "expires_at", "on_hold_expiry_ms")
+_MANUAL_DISABLE_REASONS = {"manual", "suspended", "admin", "operator", "abuse", "debt"}
+_AUTO_DISABLE_REASONS = {"depleted", "expired", "quota_exhausted"}
+
+
+def _effect_value(source, key):
+    if isinstance(source, Mapping):
+        return source.get(key)
+    return getattr(source, key, None)
+
+
+def directional_effect_match(before, target, observed, *, now=None):
+    """Authoritative directional match of an intended panel effect (SVC-16/53/17).
+
+    Exact intended quota/expiry/modes are the proof of application.
+    ``used_bytes`` is directional only: legitimate traffic increase never
+    blocks a proven effect, and a reset is proven by a decrease (or by the
+    exact quota/expiry when traffic after reset already exceeds the old
+    counter). Enablement is exact, with two recorded exceptions:
+    a manual disable after application is preserved (applied, disabled),
+    and re-enabling a depleted/expired client is accepted; re-enabling a
+    manually suspended client is a conflict, never silently accepted.
+
+    Returns dict(matched, classification, diff, notes) where classification
+    is applied | not_applied | conflict | ambiguous. ``not_applied`` is only
+    returned when the observed state still equals ``before`` on every
+    proving field that the target was supposed to change.
+    """
+    diff, notes = {}, []
+    def val(src, key):
+        return _effect_value(src, key)
+    proving = [k for k in _EXACT_EFFECT_FIELDS
+               if k in (target if isinstance(target, Mapping) else {})
+               and val(before, k) != val(target, k)]
+    reset = (type(val(target, "used_bytes")) is int
+             and type(val(before, "used_bytes")) is int
+             and val(target, "used_bytes") < val(before, "used_bytes"))
+    if reset:
+        proving.append("used_bytes")
+    target_exact = True
+    for key in _EXACT_EFFECT_FIELDS:
+        if isinstance(target, Mapping) and key not in target:
+            continue
+        if val(observed, key) != val(target, key):
+            target_exact = False
+            diff[key] = {"before": val(before, key), "target": val(target, key),
+                         "observed": val(observed, key)}
+    before_exact = all(val(observed, k) == val(before, k) for k in proving
+                       if k != "used_bytes")
+    obs_used, before_used = val(observed, "used_bytes"), val(before, "used_bytes")
+    if type(obs_used) is int and type(before_used) is int:
+        if reset and obs_used < before_used:
+            notes.append("used_reset_proven")
+        elif obs_used > before_used:
+            notes.append("legitimate_traffic_increase")
+        elif obs_used < before_used:
+            notes.append("used_decreased_concurrently")
+        if obs_used != val(target, "used_bytes"):
+            diff["used_bytes"] = {"before": before_used,
+                                  "target": val(target, "used_bytes"),
+                                  "observed": obs_used}
+    # Enablement (SVC-17).
+    enabled_ok, enabled_conflict = True, False
+    t_en, o_en, b_en = val(target, "enabled"), val(observed, "enabled"), val(before, "enabled")
+    if type(t_en) is bool and type(o_en) is bool and o_en != t_en:
+        diff["enabled"] = {"before": b_en, "target": t_en, "observed": o_en}
+        if t_en and not o_en:
+            # Applied then manually disabled: preserve the disable.
+            notes.append("manual_disable_preserved")
+        else:
+            reason = str(val(before, "disable_reason")
+                         or val(target, "disable_reason") or "").casefold()
+            depleted = (type(before_used) is int
+                        and type(val(before, "quota_bytes")) is int
+                        and before_used >= val(before, "quota_bytes"))
+            expired = (type(val(before, "expires_at")) is int and type(now) is int
+                       and val(before, "expires_at") <= now)
+            if reason in _MANUAL_DISABLE_REASONS:
+                enabled_ok, enabled_conflict = False, True
+                notes.append("manual_suspension_reenabled")
+            elif reason in _AUTO_DISABLE_REASONS or depleted or expired:
+                notes.append("reenabled_after_depletion_or_expiry")
+            else:
+                enabled_ok, enabled_conflict = False, True
+                notes.append("reenabled_without_depletion_evidence")
+    if target_exact and proving and enabled_ok:
+        return {"matched": True, "classification": "applied",
+                "diff": diff, "notes": notes}
+    if enabled_conflict and target_exact:
+        return {"matched": False, "classification": "conflict",
+                "diff": diff, "notes": notes}
+    if proving and before_exact and not (reset and type(obs_used) is int
+                                         and type(before_used) is int
+                                         and obs_used < before_used):
+        if type(o_en) is bool and type(b_en) is bool and o_en != b_en:
+            return {"matched": False, "classification": "ambiguous",
+                    "diff": diff, "notes": notes + ["enablement_changed_without_effect"]}
+        return {"matched": False, "classification": "not_applied",
+                "diff": diff, "notes": notes}
+    if not proving:
+        return {"matched": False, "classification": "ambiguous",
+                "diff": diff, "notes": notes + ["no_proving_field_changed"]}
+    return {"matched": False, "classification": "conflict",
+            "diff": diff, "notes": notes}
+
+
+def sanitize_node_results(value):
+    """Keep only authoritative per-node id/status pairs from adapter evidence."""
+    if not isinstance(value, (list, tuple)) or len(value) > 256:
+        return []
+    result, seen = [], set()
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        node_id = item.get("nodeId", item.get("node_id"))
+        status = item.get("status")
+        if type(node_id) is not int or node_id <= 0 or node_id in seen:
+            continue
+        if status not in ("applied", "pending", "failed", "not_applied",
+                          "verified_absent", "unknown"):
+            status = "unknown"
+        seen.add(node_id)
+        result.append({"node_id": node_id, "status": status})
+    return sorted(result, key=lambda row: row["node_id"])
+
+
+__all__ = list(__all__) + [
+    "UnknownPolicy", "unknown_policy", "backoff_seconds",
+    "directional_effect_match", "sanitize_node_results",
+]

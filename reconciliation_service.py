@@ -8,8 +8,11 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from panel_effects import node_application_unverified
-from crypto_store import decrypt_secret
-from operation_service import finalize_failure, finalize_success
+from crypto_store import decrypt_secret, encrypt_secret
+from operation_service import (
+    backoff_seconds, directional_effect_match, finalize_failure,
+    finalize_success, sanitize_node_results, unknown_policy,
+)
 from operation_worker import claim_prepared
 from panel_adapters.base import LookupResult as AdapterLookup, ReconcileResult as AdapterReconcile
 from panel_adapters.models import CanonicalClient
@@ -202,6 +205,13 @@ def reconcile_operation(
             return unknown("client_binding_unavailable")
         observation = client_effect(observation, account_id=account_id, panel_id=panel_id, identifier=identifier)
     matched = exact_effect(target, observation) if proof is None else None
+    if proof is None and matched is None and isinstance(observation, Mapping):
+        # Directional operation-side matching (SVC-16/53): exact intended
+        # quota/expiry with legitimate used_bytes increase is applied.
+        before = snapshot if isinstance(snapshot, Mapping) else {}
+        verdict = directional_effect_match(before, target, observation, now=now)
+        if verdict["matched"]:
+            matched = {key: target[key] for key in target}
     if proof is None and matched is None:
         return unknown("client_effect_conflict")
     with _atomic(conn):
@@ -233,4 +243,313 @@ def reconcile_operation(
         )
 
 
-__all__ = ["ReconciliationError", "mark_unknown", "reconcile_operation"]
+__all__ = ["ReconciliationError", "mark_unknown", "reconcile_operation",
+           "recovery_state", "record_unknown_probe", "requeue_unsent",
+           "operator_decide", "unknown_queue", "attempt_classification"]
+
+
+# ---------------------------------------------------------------------------
+# CP0166 WP-05: durable UNKNOWN recovery state (evidence_json.unknown_recovery)
+# ---------------------------------------------------------------------------
+
+def _evidence_dict(raw):
+    try:
+        value = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def recovery_state(evidence):
+    """Parse the unknown_recovery sub-object from evidence (dict or JSON)."""
+    data = evidence if isinstance(evidence, Mapping) else _evidence_dict(evidence)
+    state = data.get("unknown_recovery")
+    return dict(state) if isinstance(state, Mapping) else {}
+
+
+def attempt_classification(conn, operation_id, generation):
+    """Classify the latest attempt: unsent / failed / unknown / applied.
+
+    ``unsent`` is provable only when the dispatch ticket was never consumed
+    (crash after claim, decryption failure) or the dispatcher proved no
+    wire write happened. Everything else after ticket consumption is
+    UNKNOWN and must never be blindly resent.
+    """
+    row = conn.execute(
+        "SELECT outcome,evidence_json,finished_at FROM operation_attempts "
+        "WHERE operation_id=? AND attempt_no=?", (operation_id, generation),
+    ).fetchone()
+    if row is None:
+        return {"classification": "unsent", "reason": "no_attempt_recorded",
+                "dispatch_started": False}
+    evidence = _evidence_dict(row["evidence_json"])
+    started = evidence.get("dispatch_started") is True
+    if evidence.get("classification") == "unsent_operator" or \
+            evidence.get("reason") == "request_decryption_failed":
+        return {"classification": "unsent_operator", "dispatch_started": False,
+                "reason": evidence.get("reason"), "evidence": evidence}
+    if not started:
+        return {"classification": "unsent", "dispatch_started": False,
+                "reason": "dispatch_ticket_never_consumed", "evidence": evidence}
+    if evidence.get("wire_write_started") is False and \
+            evidence.get("not_applied_proven") is True:
+        return {"classification": "unsent_retryable", "dispatch_started": True,
+                "reason": evidence.get("reason") or evidence.get("proof"),
+                "evidence": evidence}
+    outcome = row["outcome"]
+    if outcome == "success":
+        return {"classification": "applied", "dispatch_started": True,
+                "evidence": evidence}
+    if outcome == "definite_failure" and evidence.get("not_applied_proven") is True:
+        return {"classification": "failed_not_applied", "dispatch_started": True,
+                "evidence": evidence}
+    return {"classification": "unknown", "dispatch_started": True,
+            "reason": evidence.get("reason"), "evidence": evidence}
+
+
+def _merge_recovery(conn, operation_id, generation, now, mutate):
+    with _atomic(conn):
+        row = conn.execute(
+            "SELECT state,generation,evidence_json,created_at FROM panel_operations "
+            "WHERE operation_id=?", (operation_id,)).fetchone()
+        if row is None or int(row["generation"]) != generation:
+            return None
+        evidence = _evidence_dict(row["evidence_json"])
+        recovery = recovery_state(evidence)
+        recovery.setdefault("first_unknown_at", int(row["created_at"]))
+        recovery.setdefault("probes", 0)
+        result = mutate(recovery, evidence, row)
+        if result is False:
+            return recovery
+        evidence["unknown_recovery"] = recovery
+        if recovery.get("escalated_at") and not recovery.get("notice_enqueued"):
+            # Customer-visible "under review" notice, exactly once. No
+            # success/failure claim while UNKNOWN (SVC-12).
+            recovery["notice_enqueued"] = True
+            evidence["unknown_recovery"] = recovery
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE "
+                            "name='delivery_outbox'").fetchone():
+                op = conn.execute(
+                    "SELECT bot_id,actor_tg_id FROM panel_operations "
+                    "WHERE operation_id=?", (operation_id,)).fetchone()
+                if op is not None:
+                    conn.execute(
+                        "INSERT INTO delivery_outbox(event_key,bot_id,chat_id,"
+                        "thread_id,purpose,resource_type,resource_id,state,"
+                        "next_attempt_at) VALUES(?,?,?,NULL,"
+                        "'panel_operation_result','operation',?,'pending',0) "
+                        "ON CONFLICT(event_key,bot_id,chat_id,purpose) DO NOTHING",
+                        (f"panel-operation:{operation_id}:unknown",
+                         op[0], op[1],
+                         encrypt_secret(operation_id, "hstagent/columns/v1")))
+        changed = conn.execute(
+            "UPDATE panel_operations SET evidence_json=?,updated_at=? "
+            "WHERE operation_id=? AND generation=? AND state=?",
+            (json.dumps(evidence, ensure_ascii=False, sort_keys=True,
+                        separators=(",", ":")), now, operation_id, generation,
+             row["state"])).rowcount
+        return recovery if changed == 1 else None
+
+
+def record_unknown_probe(conn, *, operation_id, generation, now,
+                         classification="unknown", reason=None, diff=None,
+                         node_results=None, policy=None):
+    """Record one read-only probe; schedule next with backoff; escalate on SLA.
+
+    Escalation only moves the operation to the operator queue. It never
+    captures, refunds, compensates or resends a mutation.
+    """
+    policy = policy or unknown_policy()
+    now = _epoch(now)
+
+    def mutate(recovery, evidence, row):
+        recovery["probes"] = int(recovery.get("probes") or 0) + 1
+        recovery["last_probe_at"] = now
+        recovery["classification"] = classification
+        if classification == "not_applied_candidate":
+            recovery["not_applied_probes"] = int(
+                recovery.get("not_applied_probes") or 0) + 1
+        elif classification != "unknown":
+            recovery["not_applied_probes"] = 0
+        if reason:
+            recovery["reason"] = str(reason)[:200]
+        if diff:
+            recovery["diff"] = _safe_evidence(
+                {k: (v if not isinstance(v, Mapping) else
+                     {kk: vv for kk, vv in v.items() if vv is not None})
+                 for k, v in diff.items()})
+        if node_results is not None:
+            evidence["node_results"] = sanitize_node_results(node_results)
+        age = now - int(recovery["first_unknown_at"])
+        if not recovery.get("escalated_at") and (
+                age >= policy.escalate_after_seconds
+                or recovery["probes"] >= policy.max_probes):
+            recovery["escalated_at"] = now
+            recovery["escalation_reason"] = (
+                "unknown_sla_exceeded" if age >= policy.escalate_after_seconds
+                else "unknown_probe_budget_exhausted")
+        recovery["next_probe_at"] = now + backoff_seconds(
+            recovery["probes"] - 1, policy, seed=operation_id)
+        return True
+
+    return _merge_recovery(conn, operation_id, generation, now, mutate)
+
+
+def requeue_unsent(conn, *, operation_id, generation, now, reason,
+                   policy=None):
+    """Return a provably-unsent / proven-not-applied operation to prepared.
+
+    This is the only path that may dispatch the same intent again, and only
+    with proof: ticket never consumed, wire write proven absent, or a
+    read-back proving the before-state (caller records that evidence in
+    ``reason``/recovery first). Bounded by attempt cap and age; beyond that
+    the operation dead-letters to the operator queue instead.
+    """
+    policy = policy or unknown_policy()
+    now = _epoch(now)
+    verdict = attempt_classification(conn, operation_id, generation)
+    recovery_probe = conn.execute(
+        "SELECT evidence_json,created_at,state FROM panel_operations "
+        "WHERE operation_id=?", (operation_id,)).fetchone()
+    if recovery_probe is None:
+        raise ReconciliationError("panel operation does not exist")
+    recovery = recovery_state(recovery_probe["evidence_json"])
+    proven = verdict["classification"] in ("unsent", "unsent_retryable") or \
+        recovery.get("not_applied_probes", 0) >= 2
+    if not proven:
+        raise ReconciliationError(
+            "requeue requires proof the mutation was not applied")
+    attempts = int(recovery.get("pre_dispatch_attempts") or 0) + 1
+    first = int(recovery.get("first_unknown_at")
+                or recovery_probe["created_at"])
+    dead = attempts > policy.pre_dispatch_max_attempts or \
+        now - first > policy.pre_dispatch_max_age_seconds
+    with _atomic(conn):
+        row = conn.execute(
+            "SELECT state,generation,evidence_json FROM panel_operations "
+            "WHERE operation_id=?", (operation_id,)).fetchone()
+        if row is None or int(row["generation"]) != generation or \
+                row["state"] not in ("needs_reconciliation", "dispatching"):
+            return {"state": "stale", "operation_id": operation_id}
+        evidence = _evidence_dict(row["evidence_json"])
+        rec = recovery_state(evidence)
+        rec.update({"pre_dispatch_attempts": attempts,
+                    "classification": "unsent_dead_letter" if dead
+                    else "unsent_requeued",
+                    "reason": str(reason)[:200],
+                    "next_attempt_at": now + backoff_seconds(
+                        attempts - 1, policy, seed=operation_id)})
+        if dead:
+            rec["dead_letter_at"] = now
+            rec.setdefault("escalated_at", now)
+            rec["escalation_reason"] = "pre_dispatch_budget_exhausted"
+        evidence["unknown_recovery"] = rec
+        evidence["classification"] = rec["classification"]
+        new_state = "needs_reconciliation" if dead else "prepared"
+        changed = conn.execute(
+            "UPDATE panel_operations SET state=?,lease_until=NULL,"
+            "evidence_json=?,updated_at=? WHERE operation_id=? AND generation=? "
+            "AND state IN ('needs_reconciliation','dispatching')",
+            (new_state, json.dumps(evidence, ensure_ascii=False, sort_keys=True,
+                                   separators=(",", ":")),
+             now, operation_id, generation)).rowcount
+        if changed != 1:
+            return {"state": "stale", "operation_id": operation_id}
+    return {"state": "dead_letter" if dead else "prepared",
+            "operation_id": operation_id, "attempts": attempts,
+            "next_attempt_at": rec["next_attempt_at"]}
+
+
+def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
+                    account_mapping=None):
+    """Recorded operator exit from escalated UNKNOWN (SVC-12/13/16).
+
+    ``applied``/``not_applied`` finalize through the existing evidence-bound
+    finalizers (capture/refund happen there, once). ``compensate`` only
+    records the operator's intent for the finance workflow to wire; it
+    never moves money by itself. A reason and actor are mandatory.
+    """
+    now = _epoch(now)
+    if isinstance(actor_id, bool) or not isinstance(actor_id, int) or actor_id <= 0:
+        raise ReconciliationError("operator actor_id is required")
+    if decision not in ("applied", "not_applied", "compensate", "requeue"):
+        raise ReconciliationError("unknown operator decision")
+    if not str(reason or "").strip():
+        raise ReconciliationError("operator decision requires a recorded reason")
+    row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?",
+                       (operation_id,)).fetchone()
+    if row is None or row["state"] != "needs_reconciliation":
+        raise ReconciliationError("operation is not awaiting an operator decision")
+    recovery = recovery_state(row["evidence_json"])
+    policy = unknown_policy()
+    age = now - int(recovery.get("first_unknown_at") or row["created_at"])
+    if not (recovery.get("escalated_at") or recovery.get("dead_letter_at")
+            or age >= policy.escalate_after_seconds):
+        raise ReconciliationError(
+            "operator decision requires escalation or SLA expiry first")
+    generation = int(row["generation"])
+    audit = {"operator_actor_id": actor_id, "operator_decision": decision,
+             "operator_reason": str(reason)[:500], "operator_decided_at": now}
+    if decision == "compensate":
+        def mutate(rec, evidence, _row):
+            rec.update(audit)
+            rec["classification"] = "compensation_requested"
+            return True
+        _merge_recovery(conn, operation_id, generation, now, mutate)
+        return {"state": "compensation_requested", "operation_id": operation_id,
+                "finance_wiring_required": True, "money_moved": False}
+    if decision == "requeue":
+        def mutate(rec, evidence, _row):
+            rec.update(audit)
+            rec.pop("escalated_at", None)
+            rec.pop("dead_letter_at", None)
+            rec["probes"] = 0
+            rec["first_unknown_at"] = now
+            rec["next_probe_at"] = now
+            rec["classification"] = "operator_requeued"
+            return True
+        _merge_recovery(conn, operation_id, generation, now, mutate)
+        return {"state": "needs_reconciliation", "operation_id": operation_id,
+                "requeued": True}
+    if decision == "applied":
+        expected = _evidence_dict(row["expected_effect_json"])
+        target = expected.get("target") if isinstance(expected, Mapping) else {}
+        evidence = {"outcome": "success", "reconciliation_state": "applied",
+                    "expected_effect": target if isinstance(target, Mapping) else {},
+                    **audit}
+        return finalize_success(conn, operation_id=operation_id,
+                                generation=generation, evidence=evidence,
+                                account_mapping=account_mapping, now=now)
+    evidence = {"not_applied_proven": True,
+                "proof": "operator_attested_not_applied",
+                "reconciliation_state": "not_applied_proven", **audit}
+    return finalize_failure(conn, operation_id=operation_id,
+                            generation=generation, evidence=evidence, now=now)
+
+
+def unknown_queue(conn, *, now, limit=50):
+    """Escalated / dead-letter UNKNOWN operations for the operator queue."""
+    now = _epoch(now)
+    rows = conn.execute(
+        "SELECT operation_id,order_id,account_id,panel_id,kind,state,generation,"
+        "created_at,updated_at,evidence_json FROM panel_operations "
+        "WHERE state='needs_reconciliation' ORDER BY updated_at,operation_id "
+        "LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
+    queue = []
+    for row in rows:
+        recovery = recovery_state(row["evidence_json"])
+        if not (recovery.get("escalated_at") or recovery.get("dead_letter_at")):
+            continue
+        queue.append({
+            "operation_id": row["operation_id"], "order_id": row["order_id"],
+            "account_id": row["account_id"], "panel_id": row["panel_id"],
+            "kind": row["kind"], "generation": row["generation"],
+            "age_seconds": now - int(recovery.get("first_unknown_at")
+                                     or row["created_at"]),
+            "probes": recovery.get("probes", 0),
+            "classification": recovery.get("classification"),
+            "reason": recovery.get("reason"),
+            "escalation_reason": recovery.get("escalation_reason"),
+            "diff": recovery.get("diff"),
+        })
+    return queue

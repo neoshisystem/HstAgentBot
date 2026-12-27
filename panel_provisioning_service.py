@@ -86,17 +86,27 @@ def _parse_inbound_ids(raw: Any) -> tuple[int, ...]:
 
 def eligible_panels(
     conn: sqlite3.Connection, *, for_role: str = "end_user", rep_id: int | None = None,
-    plan_code: str | None = None,
+    plan_code: str | None = None, mintable_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Active panels this actor may be provisioned on, most specific first.
 
     A plan binding (``plan_panels``) wins when it exists; otherwise every active
-    panel that is published to the actor's role is a candidate.
+    panel that is published to the actor's role is a candidate.  Unsupported
+    driver types are never candidates.  ``mintable_only`` additionally
+    requires a panel that can mint a fresh client at sale time (3X-UI with an
+    automatic naming strategy) — the catalogue-sale contract (SVC-08);
+    manual/pool panels remain eligible for the pre-allocated flow.
     """
-    from eligibility_service import can_sell_new
+    from eligibility_service import can_sell_new, panel_type_support
     role_column = "for_reps" if for_role == "rep" else "for_end_users"
     rows = [_row(r) for r in conn.execute(
         f"SELECT * FROM panels WHERE lifecycle='active' AND is_hidden=0 AND {role_column}=1 ORDER BY is_default DESC,id")]
+    rows = [p for p in rows
+            if panel_type_support(p.get("panel_type"), p.get("username_strategy"))["mode"] != "unsupported"
+            or p.get("panel_type") is None]
+    if mintable_only:
+        rows = [p for p in rows
+                if panel_type_support(p.get("panel_type"), p.get("username_strategy"))["supported"]]
     if plan_code is not None:
         rows = [p for p in rows if can_sell_new(conn, panel_id=p['id'], plan_code=plan_code,
                                                actor_type=for_role, rep_id=rep_id)]
@@ -112,9 +122,11 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 def select_panel(
     conn: sqlite3.Connection, *, for_role: str = "end_user", rep_id: int | None = None,
     plan_code: str | None = None, panel_id: int | None = None,
+    mintable_only: bool = False,
 ) -> dict[str, Any]:
     """Pick the panel a new client should be created on, or raise."""
-    candidates = eligible_panels(conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code)
+    candidates = eligible_panels(conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code,
+                                 mintable_only=mintable_only)
     if panel_id is not None:
         candidates = [p for p in candidates if p['id'] == int(panel_id)]
     if not candidates:
@@ -127,8 +139,48 @@ def resolve_inbound_ids(panel: Mapping[str, Any]) -> tuple[int, ...]:
     return _parse_inbound_ids(panel.get("default_inbound_ids_json"))
 
 
+def sellable_inbound_ids(inbounds: Any) -> tuple[int, ...]:
+    """Enabled inbound ids a new UUID client can be sold on, sorted by id.
+
+    Only VLESS/VMess are sellable for a fresh client (SVC-08/SVC-32); an
+    enabled inbound of any other protocol is for existing clients and must
+    never be picked silently for a new sale.
+    """
+    from eligibility_service import SELLABLE_PROTOCOLS
+    result = []
+    for item in inbounds or ():
+        if not isinstance(item, Mapping):
+            continue
+        ident = item.get("id")
+        protocol = str(item.get("protocol") or "").strip().lower()
+        if (item.get("enable") is True and isinstance(ident, int)
+                and not isinstance(ident, bool) and ident > 0
+                and protocol in SELLABLE_PROTOCOLS and ident not in result):
+            result.append(ident)
+    return tuple(sorted(result))
+
+
+def resolve_sellable_inbound_ids(panel: Mapping[str, Any], inbounds: Any) -> tuple[int, ...]:
+    """Configured inbound set validated against the live sellable set.
+
+    An empty configuration means the deterministic first sellable inbound;
+    a configured set that is not a subset of the live sellable inbounds is
+    an explicit error, never a silent panel skip.
+    """
+    configured = resolve_inbound_ids(panel)
+    sellable = sellable_inbound_ids(inbounds)
+    if not configured:
+        if not sellable:
+            raise InboundUnavailable("panel has no enabled sellable (vless/vmess) inbound")
+        return (sellable[0],)
+    if not set(configured) <= set(sellable):
+        raise InboundUnavailable(
+            "configured default inbounds are not all enabled sellable (vless/vmess) inbounds")
+    return configured
+
+
 async def discover_inbound_ids(adapter: Any) -> tuple[int, ...]:
-    """First enabled inbound of the panel, used when no default is configured."""
+    """First enabled sellable inbound, used when no default is configured."""
     lister = getattr(adapter, "list_inbounds", None)
     if not callable(lister):
         raise InboundUnavailable("adapter cannot enumerate inbounds")
@@ -136,12 +188,10 @@ async def discover_inbound_ids(adapter: Any) -> tuple[int, ...]:
         inbounds = await lister()
     except Exception as exc:
         raise InboundUnavailable(f"inbound enumeration failed: {type(exc).__name__}") from exc
-    enabled = [item for item in inbounds
-               if isinstance(item, Mapping) and item.get("enable") is not False
-               and isinstance(item.get("id"), int) and item["id"] > 0]
-    if not enabled:
-        raise InboundUnavailable("panel has no enabled inbound")
-    return (int(enabled[0]["id"]),)
+    sellable = sellable_inbound_ids(inbounds)
+    if not sellable:
+        raise InboundUnavailable("panel has no enabled sellable (vless/vmess) inbound")
+    return (sellable[0],)
 
 
 def build_client_email(panel: Mapping[str, Any], *, prefix: str | None = None, conn=None, rep_id=None) -> str:
@@ -388,9 +438,12 @@ async def provision_account(
                 or panel['revision'] != kwargs['panel']['revision']
                 or allocation_version() != version or int(time.time()) - observed_at > 300):
             raise ProvisioningError('panel no longer accepts sales')
-        pending = conn.execute("SELECT a.email FROM panel_operations p JOIN accounts a ON a.id=p.account_id WHERE p.panel_id=? AND p.kind='create_client' AND p.state IN ('prepared','dispatching','needs_reconciliation')", (panel['id'],)).fetchall()
+        pending = conn.execute("SELECT a.email,p.order_id FROM panel_operations p JOIN accounts a ON a.id=p.account_id WHERE p.panel_id=? AND p.kind='create_client' AND p.state IN ('prepared','dispatching','needs_reconciliation')", (panel['id'],)).fetchall()
         inflight = len({r['email'].casefold() for r in pending} - visible)
-        inflight += conn.execute("SELECT COUNT(*) FROM capacity_reservations WHERE panel_id=? AND state='active' AND account_id IS NULL", (panel['id'],)).fetchone()[0]
+        pending_orders = {str(r['order_id']) for r in pending if r['order_id'] is not None}
+        inflight += sum(1 for r in conn.execute(
+            "SELECT order_id FROM capacity_reservations WHERE panel_id=? AND state='active' AND account_id IS NULL",
+            (panel['id'],)) if str(r['order_id']) not in pending_orders)
         if panel['max_clients'] and len(visible) + inflight >= panel['max_clients']:
             raise ProvisioningError('panel capacity is full')
         if not kwargs.get('email'):
@@ -461,6 +514,7 @@ async def provision_account(
 __all__ = [
     "ProvisioningError", "NoEligiblePanel", "InboundUnavailable", "CREATE_KIND",
     "eligible_panels", "select_panel", "resolve_inbound_ids", "discover_inbound_ids",
+    "sellable_inbound_ids", "resolve_sellable_inbound_ids",
     "build_client_email", "build_candidate_credentials", "prepare_provisioning",
     "build_create_spec", "finalize_provisioning", "provision_account",
 ]

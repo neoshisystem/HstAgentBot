@@ -59,6 +59,8 @@ class CanonicalServerStatus:
     ram_used_bytes: int | None = None
     ram_total_bytes: int | None = None
     observed_at: int = 0
+    version_support: str | None = None
+    transport_security: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

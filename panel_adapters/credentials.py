@@ -22,6 +22,9 @@ PASSWORD = "password"
 
 # Characters that never appear in a panel username or password.
 _FORBIDDEN = re.compile(r"[\s\x00-\x1f\x7f]")
+# Passwords may contain spaces and colons; control characters may not.
+_FORBIDDEN_PASSWORD = re.compile(r"[\x00-\x1f\x7f]")
+_TWO_FACTOR_KEYS = ("twoFactorCode", "two_factor_code", "totp", "otp", "twoFactor")
 # A JSON document is only treated as structured when it starts with a brace.
 _JSON_PREFIX = "{"
 
@@ -70,18 +73,31 @@ def _from_json(raw: str) -> PanelCredential:
         raise CredentialFormatError(
             "JSON اعتبارنامه باید یک شیء باشد، نه آرایه یا مقدار ساده."
         )
-    def value(*keys):
+    if any(parsed.get(key) for key in _TWO_FACTOR_KEYS):
+        raise CredentialFormatError(
+            "ورود با رمز عبور و کد تأیید دومرحله‌ای (2FA) پشتیبانی نمی‌شود؛ "
+            "برای این پنل توکن API (Bearer) ارسال کنید یا 2FA کاربر API را غیرفعال کنید."
+        )
+    def value(*keys, password=False):
         raw = next((parsed[k] for k in keys if parsed.get(k)), "")
-        if not isinstance(raw, str) or _FORBIDDEN.search(raw):
-            raise CredentialFormatError("مقدار اعتبارنامه باید متن بدون فاصله یا نویسه کنترلی باشد.")
+        forbidden = _FORBIDDEN_PASSWORD if password else _FORBIDDEN
+        if not isinstance(raw, str) or forbidden.search(raw):
+            raise CredentialFormatError(
+                "رمز عبور می‌تواند فاصله و دونقطه داشته باشد، اما نویسهٔ کنترلی نه."
+                if password else
+                "مقدار اعتبارنامه باید متن بدون فاصله یا نویسه کنترلی باشد.")
         return raw
-    token = value("token", "api_token")
+    token = value("token", "api_token", "bearer_token")
     if token:
         return PanelCredential(BEARER, token)
-    username = value("username", "user")
-    password = value("password", "pass")
-    if username and password:
-        return PanelCredential(PASSWORD, f"{username}:{password}", username, password)
+    # Username/password stay separate and are stored as canonical JSON, never
+    # re-joined with a colon that a later classify would mis-split (SVC-65).
+    username = value("username", "user", password=True)
+    password = value("password", "pass", password=True)
+    if username.strip() and password:
+        secret = json.dumps({"username": username, "password": password},
+                            ensure_ascii=False, separators=(",", ":"))
+        return PanelCredential(PASSWORD, secret, username, password)
     raise CredentialFormatError(
         "JSON اعتبارنامه باید کلید token یا هر دو کلید username و password را داشته باشد."
     )
@@ -90,26 +106,31 @@ def _from_json(raw: str) -> PanelCredential:
 def classify_panel_credential(raw) -> PanelCredential:
     """Classify a submitted panel credential, or raise ``CredentialFormatError``.
 
-    A single colon with non-empty sides is read as ``username:password``; every
-    other non-empty value is an opaque API token. JSON structural whitespace is allowed; whitespace or control characters
-    inside credential values are rejected. Legacy outer whitespace is stripped.
+    The first colon splits ``username:password`` (the password may contain
+    further colons and spaces); a value without a colon is an opaque API
+    token.  JSON username/password values may contain colons/spaces and are
+    stored canonically.  Control characters are always rejected and a
+    two-factor login is explicitly unsupported.  Outer whitespace is stripped.
     """
     text = _clean(raw)
     if not text:
         raise CredentialFormatError("اعتبارنامه خالی است؛ توکن یا نام کاربری:رمز عبور را ارسال کنید.")
     if text.startswith(_JSON_PREFIX):
         return _from_json(text)
+    if _FORBIDDEN_PASSWORD.search(text):
+        raise CredentialFormatError("اعتبارنامه نباید خط جدید یا نویسه کنترلی داشته باشد.")
+    if ":" in text:
+        username, password = text.split(":", 1)
+        if username and password and not _FORBIDDEN.search(username):
+            return PanelCredential(PASSWORD, text, username, password)
+        raise CredentialFormatError(
+            "قالب نام کاربری:رمز عبور نامعتبر است؛ اگر نام کاربری فاصله یا دونقطه دارد "
+            "از قالب JSON استفاده کنید."
+        )
     if _FORBIDDEN.search(text):
         raise CredentialFormatError(
-            "اعتبارنامه نباید فاصله، خط جدید یا نویسه کنترلی داشته باشد."
-        )
-    if text.count(":") == 1:
-        username, password = text.split(":", 1)
-        if username and password:
-            return PanelCredential(PASSWORD, text, username, password)
-    if ":" in text:
-        raise CredentialFormatError(
-            "قالب نام کاربری:رمز عبور باید دقیقاً یک دونقطه داشته باشد."
+            "توکن نباید فاصله داشته باشد؛ برای رمز عبور دارای فاصله از قالب "
+            "نام کاربری:رمز عبور یا JSON استفاده کنید."
         )
     return PanelCredential(BEARER, text)
 
@@ -123,6 +144,9 @@ def credential_help_text() -> str:
         "• ورود کاربری: `admin:MyPassw0rd` — بات ابتدا از مسیر `/login` نشست می‌گیرد و\n"
         "  سپس همان کوکی نشست را برای فراخوانی‌های API استفاده می‌کند.\n"
         "• قالب JSON: `{\"token\": \"...\"}` یا `{\"username\": \"admin\", \"password\": \"...\"}`\n\n"
+        "اگر رمز عبور دونقطه یا فاصله دارد، قالب JSON مطمئن‌ترین راه است.\n"
+        "پنلی که ورودش کد تأیید دومرحله‌ای (2FA) می‌خواهد با رمز عبور پشتیبانی نمی‌شود؛ "
+        "برای آن توکن API ارسال کنید.\n"
         "پیام حاوی اعتبارنامه بلافاصله پس از ذخیره از گفت‌وگو حذف می‌شود."
     )
 

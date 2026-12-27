@@ -2357,20 +2357,47 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         if not u_info:
             await query.answer("کاربر یافت نشد.", show_alert=True)
             return
+        # SVC-59: one-shot nonce bound to this admin session + target, and the
+        # open obligations are shown before the destructive step.
+        import secrets as _secrets
+        del_nonce = _secrets.token_urlsafe(12)
+        context.user_data["del_user_nonce"] = {
+            "nonce": del_nonce, "target": target_user_id, "ts": time.time()}
+        try:
+            with database.get_db() as _conn:
+                _obligations = database.user_deletion_obligations(_conn, target_user_id)
+        except Exception:
+            _obligations = {}
+        _obligation_text = "؛ ".join(
+            f"{_label}: {_obligations.get(_key, 0)}" for _key, _label in (
+                ("owned_accounts", "اکانت متصل"), ("open_orders", "سفارش باز"),
+                ("open_support_tickets", "تیکت باز"), ("active_grants", "دسترسی فعال"),
+                ("active_profiles", "پروفایل اشتراک فعال")))
         keyboard = build_back_to_admin_keyboard([
-            [InlineKeyboardButton("🗑 بله، حذف دسترسی کاربر", callback_data=f"admin:do_del_user:{target_user_id}")],
+            [InlineKeyboardButton("🗑 بله، حذف دسترسی کاربر",
+                                  callback_data=f"admin:do_del_user:{target_user_id}:{del_nonce}")],
             [InlineKeyboardButton("❌ انصراف",
                                   callback_data=build_profile_callback(target_user_id, del_origin, del_ref))]
         ], parent_cb="admin:users:1")
         await query.edit_message_text(
             f"⚠️ **حذف پروفایل کاربر `{target_user_id}`؟**\n"
-            "اکانت‌های متصل از مالکیت او جدا می‌شوند؛ کیف پول، فیش‌ها و سوابق مالی برای حسابرسی حفظ خواهند شد.",
+            "اکانت‌های متصل قرنطینه می‌شوند (بدون مالک، غیرفعال و غیرقابل claim تا تعیین تکلیف root)؛ "
+            "کیف پول، فیش‌ها و سوابق مالی برای حسابرسی حفظ خواهند شد.\n"
+            f"تعهدهای باز: {_obligation_text}",
             parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard
         )
         await query.answer()
 
     elif action == "do_del_user":
         target_user_id = int(sub_action)
+        _pending = context.user_data.pop("del_user_nonce", None) or {}
+        _nonce = parts[3] if len(parts) > 3 else ""
+        if (_pending.get("target") != target_user_id or not _nonce
+                or _pending.get("nonce") != _nonce
+                or time.time() - float(_pending.get("ts") or 0) > 900):
+            await query.answer("این تأیید حذف کهنه یا نامعتبر است؛ از کارت کاربر دوباره شروع کنید.",
+                               show_alert=True)
+            return
         removed = database.delete_bot_user(target_user_id)
         await query.answer("پروفایل کاربر حذف شد." if removed else "کاربر یافت نشد.", show_alert=True)
         await query.edit_message_text(

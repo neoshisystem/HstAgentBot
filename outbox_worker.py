@@ -73,6 +73,13 @@ def _notify_backlog(
     callback: Callable[[int, int, Mapping[str, Any]], Any] | None,
     *, bot_id: int, delivery_id: int, state: str, attempts: int,
 ) -> None:
+    # SVC-61/23: a terminal delivery always alarms (structured, secret-free),
+    # even when the production caller passes no backlog callback.
+    if state in {"delivery_unknown", "delivery_blocked"}:
+        import logging
+        logging.getLogger(__name__).warning(
+            "outbox terminal delivery_id=%s bot_id=%s state=%s attempts=%s",
+            delivery_id, bot_id, state, attempts)
     if callback is None:
         return
     try:

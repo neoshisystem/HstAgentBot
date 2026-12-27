@@ -75,3 +75,37 @@ def expiry_seconds_to_panel_ms(expires_at: int | None) -> int:
     if isinstance(expires_at, bool) or not isinstance(expires_at, int) or expires_at <= 0:
         raise ValueError("expires_at must be a positive UTC epoch-second integer or None")
     return expires_at * 1000
+
+
+#: The 3x-ui version this adapter's contract is bound to (SVC-41).  Older
+#: versions are never claimed universally compatible: 3.11.x is demonstrably
+#: compatible only for independent (non-node) panels, where the missing
+#: node-ack fields are compensated by exact read-back.
+SUPPORTED_PANEL_VERSION = "3.13.0"
+LEGACY_LIMITED_PANEL_VERSIONS = frozenset({"3.11.0"})
+
+
+def panel_version_support(version, *, multi_node: bool = False) -> dict:
+    """Classify a reported panel version against the bound contract."""
+    import re as _re
+    text = str(version or "").strip().lstrip("vV")
+    match = _re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", text)
+    if not match:
+        return {"version": text or None, "support": "unknown_needs_review",
+                "mutations_allowed": False,
+                "reason": "panel version is unknown or unparseable"}
+    normalized = ".".join(match.groups())
+    if normalized == SUPPORTED_PANEL_VERSION:
+        return {"version": normalized, "support": "supported",
+                "mutations_allowed": True, "reason": ""}
+    if normalized in LEGACY_LIMITED_PANEL_VERSIONS and not multi_node:
+        return {"version": normalized, "support": "legacy_limited_independent_only",
+                "mutations_allowed": True,
+                "reason": "3.11.0 has no node ack; independent panels only, exact read-back required"}
+    if normalized in LEGACY_LIMITED_PANEL_VERSIONS:
+        return {"version": normalized, "support": "unsupported_multi_node",
+                "mutations_allowed": False,
+                "reason": "3.11.0 cannot acknowledge node application; upgrade to 3.13.0"}
+    return {"version": normalized, "support": "unsupported_needs_review",
+            "mutations_allowed": False,
+            "reason": f"only {SUPPORTED_PANEL_VERSION} is bound; this version is not verified"}

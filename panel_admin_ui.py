@@ -10,7 +10,7 @@ import json
 from collections.abc import Mapping, Sequence
 
 import config
-from panel_adapters.url_parser import parse_panel_url
+from panel_adapters.url_parser import http_panel_warning, parse_panel_url
 from ui_v52 import button, render_error, render_page
 
 
@@ -23,10 +23,15 @@ PANEL_LIFECYCLES = ("active", "sold_out", "hidden", "drain", "maintenance")
 # pool adapter) but is no longer offered by the wizard.
 PANEL_CORE_TYPES = (
     ("3x-ui", "🟢 3X-UI (Sanaei / Alireza)"),
+    ("manual", "🗄 دستی / استخر پیش‌تخصیص"),
     ("marzban", "🔵 Marzban"),
     ("hiddify", "🟣 Hiddify"),
     ("rebecca", "🟠 Rebecca / X-UI"),
 )
+#: Types that can actually be registered and used in this release (SVC-29).
+#: The rest stay visible but disabled, with the reason and the way forward,
+#: instead of offering test/activate buttons whose handlers refuse them.
+PANEL_SELECTABLE_TYPES = frozenset({"3x-ui", "manual"})
 PANEL_CORE_TYPE_SLUGS = tuple(slug for slug, _label in PANEL_CORE_TYPES)
 PANEL_TYPE_LABELS = dict(PANEL_CORE_TYPES)
 _PANEL_WIZARD_HOME = "v52:home:admin"
@@ -145,20 +150,33 @@ def render_panel_type_step(ctx, *, panel_id=None, parent_callback: str = "v52:pa
     if not _is_root(ctx):
         return render_error("افزودن/ویرایش پنل فقط در اختیار root است.", persona="admin",
                             parent_callback=parent_callback)
+    from eligibility_service import panel_type_support
     rows = []
+    unsupported_lines = []
     for slug, label in PANEL_CORE_TYPES:
-        if panel_id is None:
-            callback = f"v52:panelnew:type:{slug}"
+        if slug in PANEL_SELECTABLE_TYPES:
+            if panel_id is None:
+                callback = f"v52:panelnew:type:{slug}"
+            else:
+                callback = f"v52:panelsettype:{int(panel_id)}:{slug}"
+            rows.append([button(label, callback)])
         else:
-            callback = f"v52:panelsettype:{int(panel_id)}:{slug}"
-        rows.append([button(label, callback)])
+            support = panel_type_support(slug)
+            unsupported_lines.append(
+                f"⛔ {label}: {support['reason_fa']} {support['how_fa']}")
+            # Visible but disabled: tapping only re-renders this step, it can
+            # never create or convert a panel of an unsupported type.
+            rows.append([button(f"⛔ {label} — پشتیبانی نمی‌شود",
+                                "v52:panelnew" if panel_id is None
+                                else f"v52:panel:{int(panel_id)}")])
     back = f"v52:panel:{int(panel_id)}" if panel_id is not None else "v52:panels"
     rows.extend(_wizard_nav(back))
     body = (
-        "نوع هستهٔ پنل را انتخاب کنید. نوع انتخابی روی رکورد پنل ذخیره می‌شود و مشخص "
-        "می‌کند کدام درایور برای آزمون ورود استفاده شود. پنل جدید به‌صورت پیش‌فرض "
-        "فروشی نیست و به هیچ تعرفه‌ای متصل نمی‌شود.\n"
-        "مرحله ۱ از ۴: نوع هسته"
+        "نوع هستهٔ پنل را انتخاب کنید. پنل 3X-UI باید نسخهٔ 3.13.0 باشد؛ "
+        "پنل دستی از استخر حساب‌های ازپیش‌ساخته تخصیص می‌دهد. پنل جدید "
+        "به‌صورت پیش‌فرض فروشی نیست و به هیچ تعرفه‌ای متصل نمی‌شود.\n"
+        + ("\n".join(unsupported_lines) + "\n" if unsupported_lines else "")
+        + "مرحله ۱ از ۴: نوع هسته"
     )
     return render_page("افزودن/ویرایش پنل", body, persona="admin", page_kind="wizard",
                        root=True, rows=rows)
@@ -247,6 +265,8 @@ def render_panel_connection_result(ctx, panel_id, *, panel_type: str, reachable:
         return render_error("افزودن/ویرایش پنل فقط در اختیار root است.", persona="admin",
                             parent_callback="v52:panels")
     pid = int(panel_id)
+    if str(panel_type or "").strip().lower() not in {"3x-ui", "3xui", "xui"}:
+        return render_panel_connection_saved(ctx, panel_id, panel_type=panel_type)
     if reachable:
         body = (f"✅ اتصال پنل {pid} ذخیره شد و آزمون ورود موفق بود. "
                 "اکنون inbound پیش‌فرض ساخت اکانت را از فهرست واقعی پنل انتخاب کنید.")
@@ -285,12 +305,17 @@ def render_panel_connection_saved(ctx, panel_id, *, panel_type: str,
                             parent_callback=parent_callback)
     pid = int(panel_id)
     label = _core_type_label(panel_type)
-    body = (f"✅ اتصال پنل {pid} ({label}) ذخیره شد. آزمون زندهٔ ورود در این نسخه فقط برای "
-            "پنل 3X-UI پیاده‌سازی شده است؛ پس از تأیید درایور این نوع پنل، اتصال را آزمایش کنید.")
+    from eligibility_service import panel_type_support
+    support = panel_type_support(panel_type)
+    if support["mode"] == "manual_pool":
+        body = (f"✅ پنل دستی {pid} ({label}) ذخیره شد. {support['reason_fa']} "
+                f"{support['how_fa']}")
+    else:
+        body = (f"⛔ پنل {pid} ({label}) ذخیره شد اما قابل فعال‌سازی نیست. "
+                f"{support['reason_fa']} {support['how_fa']}")
+    # No test/auto-activate/activate buttons: their handlers would refuse
+    # this type, so offering them would be a dead end (SVC-29).
     rows = [
-        [button("🧪 آزمایش اتصال پنل", f"v52:paneltest:{pid}")],
-        [button("⚡ تست اتصال و فعال‌سازی خودکار", f"v52:panelauto:{pid}")],
-        [button("🟢 فعال‌سازی پس از آزمایش", f"v52:life:{pid}:active")],
         [button("🖥 مشاهده کارت پنل", f"v52:panel:{pid}")],
         [button("🔙 بازگشت به مرحله قبل", f"v52:panelcred:{pid}")],
         [button("🏠 بازگشت به منوی اصلی", _PANEL_WIZARD_HOME)],
@@ -318,13 +343,23 @@ def preview_panel_config(
     if not _is_root(ctx):
         return render_error("پیش‌نمایش پیکربندی پنل فقط در اختیار root است.",
                             persona="admin", parent_callback=parent_callback)
-    selected_type = str(panel_type or "").strip().lower()
+    selected_type = str(panel_type or "").strip().lower().replace("_", "-")
     if selected_type in {"3x-ui", "3xui", "xui"}:
         selected_type = "3x-ui"
     elif selected_type in {"manual", "manual-pool", "pool"}:
         selected_type = "manual"
+    elif selected_type in PANEL_CORE_TYPE_SLUGS:
+        from eligibility_service import panel_type_support
+        support = panel_type_support(selected_type)
+        return render_page(
+            "پیش‌نمایش پیکربندی پنل",
+            f"⛔ نوع {_core_type_label(selected_type)} در این نسخه پشتیبانی نمی‌شود.\n"
+            f"{support['reason_fa']}\n{support['how_fa']}",
+            persona="admin", page_kind="preview", parent_callback=parent_callback,
+            rows=[[button("بازگشت به انتخاب نوع پنل", "v52:panelnew")]],
+        )
     else:
-        return render_error("نوع پنل باید 3x-ui یا manual باشد.",
+        return render_error("نوع پنل شناخته‌شده نیست.",
                             persona="admin", parent_callback=parent_callback)
     title = str(name or "").strip()
     if not title or len(title) > 100:
@@ -346,7 +381,14 @@ def preview_panel_config(
         "پنل پیش‌فرض: خیر",
         "اتصال به پلن‌ها: هیچ‌کدام",
         "آزمون اتصال باید جدا از تراکنش DB اجرا شود؛ این پیش‌نمایش شبکه را لمس نمی‌کند.",
+        f"transport_security: {endpoint.transport_security}",
     ]
+    warning = http_panel_warning(url)
+    if warning.get("requires_confirmation"):
+        # SVC-63: the confirm button below is the explicit confirmation;
+        # the warning stays visible on the preview and panel card.
+        lines.append("⚠️ " + str(warning["warning_fa"]))
+        lines.append("با زدن «ذخیره با تأیید» ارسال plaintext اعتبارنامه و کانفیگ را صریحاً می‌پذیرید.")
     return render_page(
         "پیش‌نمایش پیکربندی پنل",
         "\n".join(lines),
@@ -356,18 +398,31 @@ def preview_panel_config(
     )
 
 
-def lifecycle_flags(lifecycle: str, *, stored_lifecycle: str | None = None) -> dict[str, bool]:
-    """Derive every display flag from the single canonical lifecycle enum."""
+def lifecycle_flags(lifecycle: str, *, stored_lifecycle: str | None = None,
+                    is_hidden: bool = False) -> dict[str, bool]:
+    """Derive every display flag from the canonical lifecycle policy.
+
+    Accepts stored (``capacity``) and display (``sold_out``/``hidden``)
+    spellings; sold-out/hidden keep renewals open, drain/maintenance close
+    them (SVC-30).  ``stored_lifecycle`` is the underlying state when the
+    display state is ``hidden``.
+    """
+    from eligibility_service import lifecycle_policy
     state = str(lifecycle or "").strip().lower()
-    if state not in PANEL_LIFECYCLES:
+    if state == "hidden" and stored_lifecycle:
+        policy = lifecycle_policy(stored_lifecycle, is_hidden=True)
+    else:
+        policy = lifecycle_policy(state, is_hidden=is_hidden)
+    if not policy["known"]:
         raise ValueError("unknown panel lifecycle")
-    effective = stored_lifecycle if state == "hidden" and stored_lifecycle else state
     return {
-        "new_sales": state == "active",
-        "renewals": effective in {"active", "capacity", "sold_out"},
-        "draining": state == "drain",
-        "maintenance": state == "maintenance",
-        "sellable": state == "active",
+        "new_sales": policy["new_sales"],
+        "renewals": policy["renewals"],
+        "draining": policy["draining"],
+        "maintenance": policy["maintenance"],
+        "sellable": policy["new_sales"],
+        "visible_in_catalogue": policy["visible_in_catalogue"],
+        "state": policy["state"],
     }
 
 
@@ -503,10 +558,10 @@ ADVANCED_FORMATS: dict[str, str] = {
     ),
     "addons": (
         "قالب:\n"
-        "اجازه افزودن حجم/روز (۰/۱) | قیمت هر گیگ اضافه برای کاربر (تومان) | "
-        "قیمت هر روز اضافه برای کاربر (تومان)\n"
+        "اجازه افزودن حجم/روز (۰/۱) | قیمت هر گیگ برای کاربر | قیمت هر روز برای کاربر | "
+        "قیمت هر گیگ برای نماینده | قیمت هر روز برای نماینده (تومان)\n"
         "مثال:\n"
-        "1 | 18000 | 8000\n\n"
+        "1 | 18000 | 8000 | 12000 | 5000\n\n"
         "• هر بخش را می‌توانید خالی بگذارید تا تغییر نکند."
     ),
 }
@@ -597,8 +652,10 @@ def panel_advanced_settings(ctx, panel_id, *, parent_callback: str | None = None
             f"{int(panel.get('test_volume_mib') or 0)} مگابایت",
             f"• افزودن حجم/روز: "
             f"{'مجاز' if int(panel.get('allow_addons') or 0) else 'غیرمجاز'} · "
-            f"هر گیگ {int(panel.get('extra_gib_user_price') or 0):,} تومان · "
-            f"هر روز {int(panel.get('extra_day_user_price') or 0):,} تومان",
+            f"کاربر: هر گیگ {int(panel.get('extra_gib_user_price') or 0):,} · "
+            f"هر روز {int(panel.get('extra_day_user_price') or 0):,} تومان · "
+            f"نماینده: هر گیگ {int(panel.get('extra_gib_rep_price') or 0):,} · "
+            f"هر روز {int(panel.get('extra_day_rep_price') or 0):,} تومان",
             "",
             "برای تغییر هر گروه روی همان دکمه بزنید. هر تغییر با کنترل هم‌زمانی روی شمارهٔ "
             "نسخهٔ پنل ثبت می‌شود، بنابراین ویرایش هم‌زمان دو اپراتور مقدار یکی را پاک نمی‌کند.",
@@ -701,9 +758,9 @@ def apply_panel_advanced(ctx, payload, value, *, parent_callback: str | None = N
                 assignments.append("test_volume_mib=?")
                 params.append(volume_value)
         else:
-            while len(parts) < 3:
+            while len(parts) < 5:
                 parts.append("")
-            allow, gib_price, day_price = parts[:3]
+            allow, gib_price, day_price, gib_rep_price, day_rep_price = parts[:5]
             if allow:
                 parsed = _advanced_int(allow, "اجازهٔ افزودن حجم/روز", maximum=1)
                 assignments.append("allow_addons=?")
@@ -716,6 +773,14 @@ def apply_panel_advanced(ctx, payload, value, *, parent_callback: str | None = N
             if day_value is not None:
                 assignments.append("extra_day_user_price=?")
                 params.append(day_value)
+            gib_rep_value = _advanced_int(gib_rep_price, "قیمت هر گیگ اضافه برای نماینده")
+            if gib_rep_value is not None:
+                assignments.append("extra_gib_rep_price=?")
+                params.append(gib_rep_value)
+            day_rep_value = _advanced_int(day_rep_price, "قیمت هر روز اضافه برای نماینده")
+            if day_rep_value is not None:
+                assignments.append("extra_day_rep_price=?")
+                params.append(day_rep_value)
         if not assignments:
             raise ValueError("هیچ تغییری ارسال نشد.")
         import database
@@ -840,6 +905,7 @@ def edit_panel_policy(
 
 __all__ = ["ADVANCED_FIELDS", "ADVANCED_FIELD_FA", "ADVANCED_FORMATS",
            "PANEL_TYPES", "PANEL_LIFECYCLES", "PANEL_CORE_TYPES", "PANEL_CORE_TYPE_SLUGS",
+           "PANEL_SELECTABLE_TYPES",
            "PANEL_TYPE_LABELS", "STRATEGY_FA", "apply_panel_advanced",
            "begin_add_panel", "begin_panel_advanced", "render_panel_type_step",
            "render_panel_name_step", "render_panel_url_step", "render_panel_credential_step",

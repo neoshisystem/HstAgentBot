@@ -14,6 +14,15 @@ class PanelEndpoint:
     base_path: str
 
     @property
+    def transport_security(self) -> str:
+        """Metadata flag only; HTTP transport policy belongs to WP-08."""
+        return "https" if self.scheme == "https" else "http_insecure"
+
+    @property
+    def is_http(self) -> bool:
+        return self.scheme == "http"
+
+    @property
     def authority(self) -> str:
         host = f"[{self.host}]" if ":" in self.host else self.host
         default = 443 if self.scheme == "https" else 80
@@ -30,6 +39,35 @@ class PanelEndpoint:
     @property
     def api_base_url(self) -> str:
         return f"{self.normalized_url.rstrip('/')}/panel/api"
+
+    @property
+    def is_loopback(self) -> bool:
+        if self.host in {"localhost"} or self.host.endswith(".localhost"):
+            return True
+        try:
+            return ipaddress.ip_address(self.host).is_loopback
+        except ValueError:
+            return False
+
+    @property
+    def requires_http_confirmation(self) -> bool:
+        """SVC-63: plaintext HTTP off-loopback needs explicit confirmation."""
+        return self.scheme == "http" and not self.is_loopback
+
+    def http_warning_fa(self) -> str | None:
+        """Persistent warning shown wherever this panel is displayed."""
+        if self.scheme != "http":
+            return None
+        if self.is_loopback:
+            return "اتصال HTTP محلی (loopback) است؛ فقط روی همین میزبان امن فرض می‌شود."
+        return ("⚠️ پنل با HTTP ناامن متصل است: نام کاربری/توکن و کانفیگ مشتری "
+                "در مسیر شبکه به‌صورت متن ساده عبور می‌کند. HTTPS یا محدودیت "
+                "شبکه (VPN/allowlist) به‌شدت توصیه می‌شود.")
+
+    def require_http_confirmation(self, confirmed: bool) -> None:
+        if self.requires_http_confirmation and confirmed is not True:
+            raise ValueError(
+                "HTTP panel confirmation required: " + str(self.http_warning_fa()))
 
     def url_for(self, api_path: str) -> str:
         path = str(api_path).lstrip("/")
@@ -104,3 +142,12 @@ def parse_panel_url(raw: str) -> PanelEndpoint:
         path = "/" + path
 
     return PanelEndpoint(scheme=scheme, host=host, port=port, base_path=path)
+
+
+def http_panel_warning(raw: str) -> dict:
+    """Wizard-facing contract: parse + warning + confirmation requirement."""
+    endpoint = parse_panel_url(raw)
+    return {"scheme": endpoint.scheme, "host": endpoint.host,
+            "is_loopback": endpoint.is_loopback,
+            "requires_confirmation": endpoint.requires_http_confirmation,
+            "warning_fa": endpoint.http_warning_fa()}
