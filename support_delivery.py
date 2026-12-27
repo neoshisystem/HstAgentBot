@@ -5,6 +5,7 @@ import asyncio
 import hmac
 import json
 import time
+from datetime import datetime, timezone
 
 import database
 import forum_manager
@@ -15,6 +16,63 @@ from outbox_worker import DeliveryRejected, StaleDeliveryLease, deliver_one
 from runtime_workers import run_in_thread
 
 PURPOSES = ('support_ticket_created', 'support_root_forum', 'support_root_dm', 'abuse_report', 'support_reply')
+
+ALERT_PURPOSE = 'support_terminal_alert'
+TERMINAL = ('delivery_unknown', 'delivery_blocked')
+ALERT_REASONS = {
+    'lease_expired': 'مهلت ارسال پایان یافته است',
+    'send_timeout_effect_unknown': 'پاسخ قطعی از تلگرام دریافت نشد',
+    'send_result_missing_message_id': 'شناسه پیام تأیید نشد',
+    'acl_revoked': 'مجوز مسیر ارسال تأیید نشد',
+    'telegram_forbidden': 'تلگرام اجازه ارسال نداد',
+    'telegram_delivery_rejected': 'تلگرام ارسال را رد کرد',
+}
+
+
+def _stage_terminal_alerts(conn, bot_id, now, limit):
+    # Scan durable terminal records, including claim-time failures and work
+    # committed by a prior process. Alerts are never themselves incident sources.
+    with _atomic(conn):
+        root = support._root_id()
+        if not root or _primary(conn) != bot_id:
+            return
+        rows = conn.execute(
+            "SELECT d.id,d.bot_id,d.state FROM delivery_outbox d "
+            "WHERE d.purpose IN (?,?,?,?,?) AND d.state IN (?,?) "
+            "AND NOT EXISTS (SELECT 1 FROM delivery_outbox a WHERE a.purpose=? "
+            "AND a.event_key='support-terminal:'||d.bot_id||':'||d.id||':'||d.state) "
+            "ORDER BY d.id LIMIT ?",
+            (*PURPOSES, *TERMINAL, ALERT_PURPOSE, limit),
+        ).fetchall()
+        for row in rows:
+            key = f"support-terminal:{row['bot_id']}:{row['id']}:{row['state']}"
+            enqueue_delivery(conn, event_key=key, bot_id=bot_id, chat_id=root,
+                             thread_id=None, purpose=ALERT_PURPOSE, resource_type=ALERT_PURPOSE,
+                             resource_id=f"{key}:{now}")
+
+
+def _terminal_alert_resource(conn, row):
+    if (row['resource_type'] != ALERT_PURPOSE or row['thread_id'] is not None
+            or int(row['bot_id']) != _primary(conn) or int(row['chat_id']) != support._root_id()):
+        return None
+    parts = str(row['resource_id']).split(':')
+    if len(parts) != 5 or parts[0] != 'support-terminal' or ':'.join(parts[:4]) != row['event_key']:
+        return None
+    _, origin_bot, delivery_id, state, observed = parts
+    if (state not in TERMINAL or any(not value.isascii() or not value.isdecimal() or len(value) > 18
+                                    for value in (origin_bot, delivery_id, observed))
+            or int(observed) > 253402300799):
+        return None
+    source = conn.execute(
+        'SELECT last_error_code FROM delivery_outbox WHERE id=? AND bot_id=? AND state=? '
+        'AND purpose IN (?,?,?,?,?)', (int(delivery_id), int(origin_bot), state, *PURPOSES),
+    ).fetchone()
+    if source is None:
+        return None
+    reason = ALERT_REASONS.get(source['last_error_code'], 'ارسال نیازمند بررسی اپراتور است')
+    state_label = 'نتیجه نامعلوم' if state == 'delivery_unknown' else 'ارسال مسدود'
+    timestamp = datetime.fromtimestamp(int(observed), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+    return {'text': f'هشدار تحویل پشتیبانی #{delivery_id}\nوضعیت: {state_label}\nعلت: {reason}\nزمان مشاهده: {timestamp}'}
 
 
 def _setting(conn, key):
@@ -78,6 +136,8 @@ def _prepare_root_routes(conn, limit, now):
 
 def _resource(conn, row):
     purpose = row['purpose']
+    if purpose == ALERT_PURPOSE:
+        return _terminal_alert_resource(conn, row)
     if purpose not in PURPOSES:
         return None
     if purpose == 'support_reply':
@@ -197,8 +257,9 @@ def _deliver(bot_id, send, clock, limit):
             return
         _prepare_root_routes(conn, limit, int(clock()))
         now = int(clock())
-        rows = conn.execute("SELECT id FROM delivery_outbox WHERE bot_id=? AND purpose IN (?,?,?,?,?) AND ((state='pending' AND next_attempt_at<=?) OR (state='sending' AND lease_until<=?)) ORDER BY next_attempt_at,id LIMIT ?",
-                            (bot_id, *PURPOSES, now, now, limit)).fetchall()
+        _stage_terminal_alerts(conn, bot_id, now, limit)
+        rows = conn.execute("SELECT id FROM delivery_outbox WHERE bot_id=? AND purpose IN (?,?,?,?,?,?) AND ((state='pending' AND next_attempt_at<=?) OR (state='sending' AND lease_until<=?)) ORDER BY next_attempt_at,id LIMIT ?",
+                            (bot_id, *PURPOSES, ALERT_PURPOSE, now, now, limit)).fetchall()
         for row in rows:
             # A Root creation awaiting forum configuration must remain retryable.
             pending = conn.execute('SELECT purpose,resource_id FROM delivery_outbox WHERE id=?', (row[0],)).fetchone()

@@ -214,8 +214,9 @@ def test_transport_outcomes_do_not_duplicate_or_leak_errors(env,kind):
     expected={'retry':'pending','forbidden':'delivery_blocked','timeout':'delivery_unknown','badrequest':'delivery_blocked'}[kind]
     assert state(item['delivery'])==expected
     env.error=None;run(env,1800000001)
-    assert len(env.sent)==1
+    assert len([msg for msg in env.sent if msg['chat_id'] != ROOT]) == 1
     if kind=='retry': run(env,1800000018);assert len(env.sent)==2 and state(item['delivery'])=='sent'
+    else: assert len([msg for msg in env.sent if msg['chat_id'] == ROOT]) == 1
     assert 'PRIVATE' not in str(tuple(_select('SELECT last_error_code FROM delivery_outbox WHERE id=?',(item['delivery']['delivery_id'],))))
 
 
@@ -332,3 +333,43 @@ def test_real_forum_registry_routes_root_notice(env):
     item=ticket(rep=False);run(env)
     assert state(item['delivery'])=='sent'
     assert env.sent[0]['chat_id']==-100123 and env.sent[0]['message_thread_id']==55
+
+
+@pytest.mark.parametrize("source", ["expired", "bad_reference", "preexisting"])
+def test_terminal_support_alert_is_durable_private_and_deduplicated(env, source):
+    item = ticket("PRIVATE-CUSTOMER-BODY")
+    delivery_id = item["delivery"]["delivery_id"]
+    with database.get_db() as conn:
+        if source == "expired":
+            conn.execute("UPDATE delivery_outbox SET state='sending',lease_until=1,lease_token='expired' WHERE id=?",
+                         (delivery_id,))
+        elif source == "bad_reference":
+            conn.execute("UPDATE delivery_outbox SET resource_id='PRIVATE-CORRUPT' WHERE id=?", (delivery_id,))
+        else:
+            conn.execute("UPDATE delivery_outbox SET state='delivery_blocked',last_error_code='PRIVATE-FREE-TEXT' WHERE id=?",
+                         (delivery_id,))
+    run(env)
+    assert state(item["delivery"]) == ("delivery_unknown" if source == "expired" else "delivery_blocked")
+    restarted = FakeBot()
+    run(restarted, 1800000001)
+    run(restarted, 1800000002)
+    notices = env.sent + restarted.sent
+    assert len(notices) == 1
+    assert notices[0]["chat_id"] == ROOT and "message_thread_id" not in notices[0]
+    assert f"#{delivery_id}" in notices[0]["text"] and "زمان مشاهده:" in notices[0]["text"]
+    assert "PRIVATE" not in str(notices[0])
+    assert _select("SELECT count(*) FROM delivery_outbox WHERE purpose='support_terminal_alert'")[0] == 1
+
+
+def test_uncertain_support_alert_never_replays_or_creates_another_alert(env):
+    item = ticket()
+    with database.get_db() as conn:
+        conn.execute("UPDATE delivery_outbox SET state='delivery_blocked' WHERE id=?",
+                     (item["delivery"]["delivery_id"],))
+    env.error = TimeoutError("PRIVATE")
+    run(env)
+    env.error = None
+    run(env, 1800000120)
+    assert len(env.sent) == 1 and env.sent[0]["chat_id"] == ROOT
+    assert _select("SELECT state FROM delivery_outbox WHERE purpose='support_terminal_alert'")[0] == "delivery_unknown"
+    assert _select("SELECT count(*) FROM delivery_outbox WHERE purpose='support_terminal_alert'")[0] == 1
