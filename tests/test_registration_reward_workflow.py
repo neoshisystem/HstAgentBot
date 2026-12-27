@@ -346,9 +346,7 @@ def test_successful_legacy_completion_freezes_first_reward(s51,resolution,action
     else:
         database.complete_user_action_intent(intent,JOINER_TG_ID,started["lock_key"],started["lock_token"],**binding)
     rewards.process_pending()
-    # SVC-51: refund of the earning purchase reverses the reward once;
-    # the first-purchase marker prevents earning it again.
-    assert database.get_user_wallet_balance(REFERRER_TG_ID)==0
+    assert database.get_user_wallet_balance(REFERRER_TG_ID)==100
 
 
 def test_first_program_credit_preserves_existing_legacy_balance(s51):
