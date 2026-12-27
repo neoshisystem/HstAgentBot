@@ -3119,7 +3119,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "begin_catalogue_search":
                 from ui_v52 import render_page
                 v52_router.DEFAULT_FSM.set(ctx, "catalogue_search", payload={"persona": persona}, parent_callback="v52:service", now=int(time.time()))
-                page = render_page("🔎 جستجوی سرویس", "نام تعرفه، دسته یا پنل را ارسال کنید.", persona=persona, page_kind="form", parent_callback="v52:service"):
+                page = render_page("🔎 جستجوی سرویس", "نام تعرفه، دسته یا پنل را ارسال کنید.", persona=persona, page_kind="form", parent_callback="v52:service")
+            elif name == "view_catalog":
                 import goods_ui
                 page = goods_ui.show_catalog(
                     ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts(),
