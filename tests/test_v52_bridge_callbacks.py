@@ -41,7 +41,7 @@ def test_actor_store_renders_html_once(lab, monkeypatch):
         update, context = _event("v52:persona:" + persona)
         asyncio.run(rep_bot.handle_callback(update, context))
         query = update.callback_query
-        query.data = "v52:shop"
+        query.data = "v52:service"
         query.edit_message_text.reset_mock()
         asyncio.run(rep_bot.handle_callback(update, context))
         result = query.edit_message_text.call_args
@@ -178,3 +178,50 @@ def test_private_smoke_dispatcher(lab, monkeypatch):
 
     asyncio.run(scenario())
 
+
+
+
+def test_service_navigation_and_goods_are_separate_for_each_persona(lab, monkeypatch):
+    import asyncio
+    import database
+    import purchase_checkout
+    import rep_bot
+
+    monkeypatch.setattr(database, "v52_feature_available", lambda *_: True)
+    monkeypatch.setattr("v52_ui_policy.service_panel_configured", lambda: True)
+    seen = []
+
+    def catalogue(ctx, **kwargs):
+        seen.append(ctx["persona"])
+        return ["SERVICE-ONLY"], [[rep_bot.InlineKeyboardButton("تعرفه", callback_data="v52:buy:synthetic:1")]]
+
+    monkeypatch.setattr(purchase_checkout, "catalogue", catalogue)
+
+    def press(update, context, data):
+        query = update.callback_query
+        query.data = data
+        query.edit_message_text.reset_mock()
+        asyncio.run(rep_bot.handle_callback(update, context))
+        result = query.edit_message_text.call_args
+        assert result is not None
+        keys = [b.callback_data for row in result.kwargs["reply_markup"].inline_keyboard for b in row]
+        assert all(len(key.encode()) <= 64 for key in keys if key)
+        return str(result), keys
+
+    for persona in ("user", "rep", "admin"):
+        update, context = _event("v52:home:" + persona)
+        _, home = press(update, context, "v52:home:" + persona)
+        assert "v52:service" in home
+        if persona == "user":
+            body, actions = press(update, context, "user:services")
+            assert "v52:service" in actions and "user:buy_service" not in actions
+            _, hub = press(update, context, "user:goods_hub")
+            assert {"v52:shop:catalog", "user:digital_goods:1"} <= set(hub)
+        body, actions = press(update, context, "v52:service")
+        assert "SERVICE-ONLY" in body and "v52:home:" + persona in actions
+        assert ("v52:buy:synthetic:1" in actions) is (persona != "admin")
+        if persona != "user":
+            before = list(seen)
+            body, _ = press(update, context, "v52:shop")
+            assert "SERVICE-ONLY" not in body and seen == before
+    assert seen == ["user", "rep", "admin"]

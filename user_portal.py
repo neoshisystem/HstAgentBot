@@ -184,19 +184,13 @@ def build_user_portal_keyboard(base_role: str | None = None, *, enforce_readines
     """Build a focused consumer workspace after the v5.2 rollout."""
     if enforce_readiness or _v52_ui_enabled():
         rows = [
-            [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
-             InlineKeyboardButton("🛍 فروشگاه کالای دیجیتال", callback_data="v52:shop:catalog")],
-            [InlineKeyboardButton("👤 پروفایل‌های اشتراک", callback_data="v52:profiles"),
-             InlineKeyboardButton("💳 کیف پول", callback_data="user:wallet")],
-            [InlineKeyboardButton("سفارش‌های من", callback_data="v52:orders")],
-            [InlineKeyboardButton("🎫 تیکت‌های من", callback_data="v52:tickets"),
-             InlineKeyboardButton("📦 محصولات خریداری‌شده من", callback_data="user:digital_goods:1")],
-            [InlineKeyboardButton("🚨 گزارش تخلف", callback_data="v52:abuse")],
-            [InlineKeyboardButton("🎁 دعوت از دوستان (کد معرف)", callback_data="user:referral")],
-            # --- بخش‌های عملیاتی: ادغام‌شده با منوی قدیمی (نه حذف‌شده) ---
-            [InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="v52:shop"),
-             InlineKeyboardButton("🔗 اتصال اکانت به تلگرام", callback_data="user:prompt_link")],
-            [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
+            [InlineKeyboardButton("سرویس‌های من", callback_data="user:services"),
+             InlineKeyboardButton("خرید سرویس", callback_data="v52:service")],
+            [InlineKeyboardButton("سفارش‌های من", callback_data="v52:orders"),
+             InlineKeyboardButton("فروشگاه کالا", callback_data="user:goods_hub")],
+            [InlineKeyboardButton("کیف پول", callback_data="user:wallet"),
+             InlineKeyboardButton("پشتیبانی", callback_data="user:support_hub")],
+            [InlineKeyboardButton("معرفی", callback_data="user:referral")],
         ]
         rows.extend(persona_switch_rows(base_role))
         return InlineKeyboardMarkup(available_menu_rows(rows, persona="user"))
@@ -444,8 +438,31 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         return
 
     # 2. My Services List
+    elif action in {"goods_hub", "support_hub"}:
+        if action == "goods_hub":
+            title = "فروشگاه کالای دیجیتال"
+            buttons = [("کاتالوگ کالا", "v52:shop:catalog"), ("کالاهای من", "user:digital_goods:1")]
+        else:
+            title = "پشتیبانی"
+            buttons = [("تیکت‌های من", "v52:tickets"), ("گزارش تخلف", "v52:abuse")]
+        rows = available_menu_rows(
+            [[InlineKeyboardButton(label, callback_data=route)] for label, route in buttons], persona="user",
+        )
+        await query.edit_message_text(title, reply_markup=build_back_to_user_keyboard(rows))
+        await query.answer()
+
     elif action == "services":
+        canonical = bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")) or _v52_ui_enabled()
+        purchase_path = "v52:service" if canonical else "user:buy_service"
         accs = database.get_user_linked_accounts(user.id)
+        service_tools = [
+            [InlineKeyboardButton("اتصال حساب", callback_data="user:prompt_link"),
+             InlineKeyboardButton("تعرفه‌ها", callback_data="user:pricing")],
+        ]
+        if canonical:
+            service_tools += available_menu_rows(
+                [[InlineKeyboardButton("پروفایل اشتراک", callback_data="v52:profiles")]], persona="user",
+            )
         if not accs:
             lines = [
                 "📱 **سرویس‌های من:**\n",
@@ -455,17 +472,16 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             ]
             extra_btns = [
                 [
-                    InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="user:buy_service"),
-                    InlineKeyboardButton("🔗 اتصال اکانت به تلگرام", callback_data="user:prompt_link")
+                    InlineKeyboardButton("خرید سرویس", callback_data=purchase_path)
                 ]
             ]
-            keyboard = build_back_to_user_keyboard(extra_btns)
+            keyboard = build_back_to_user_keyboard(extra_btns + service_tools)
             await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
             await query.answer()
             return
 
         lines = [
-            f"📱 **سرویس‌های فعال شما ({len(accs)} سرویس):**\n",
+            f"📱 **سرویس‌های شما ({len(accs)} سرویس):**\n",
             "جهت مشاهده وضعیت، تمدید، دریافت لینک یا QR، روی سرویس مورد نظر کلیک فرمایید:\n"
         ]
         extra_btns = []
@@ -480,7 +496,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         if row:
             extra_btns.append(row)
 
-        keyboard = build_back_to_user_keyboard(extra_btns)
+        keyboard = build_back_to_user_keyboard(extra_btns + service_tools)
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer("لیست سرویس‌ها")
 
@@ -1266,7 +1282,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             if nav:
                 extra_btns.append(nav)
         lines.append("\nبرای پیگیری کالای تحویل‌نشده یا سابقهٔ قدیمی، با پشتیبانی تماس بگیرید.")
-        keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:main")
+        keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:goods_hub" if _v52_ui_enabled() or getattr(context, "bot_data", {}).get("enforce_v52_readiness") else "user:main")
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer()
 

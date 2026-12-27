@@ -299,3 +299,25 @@ def test_explicit_node_pending_purchase_keeps_capacity_and_never_delivers_master
     _assert_pending()
     assert all(m == "GET" for m, _u in purchase_panel.calls[calls:])  # SVC-53 read-only probe
     assert purchase_panel.writes==1
+
+
+
+def test_service_catalogue_distinguishes_pool_maintenance_and_mint_without_dispatch(purchase_panel):
+    ctx = {"actor_tg_id": OWNER, "bot_id": BOT, "persona": "user"}
+    import purchase_checkout
+
+    for lifecycle, strategy, show_pool, show_buy in (
+        ("active", "pool_preallocated", True, False),
+        ("maintenance", "numeric_id_random", False, False),
+        ("active", "numeric_id_random", False, True),
+    ):
+        with database.get_db() as conn:
+            conn.execute("UPDATE panels SET lifecycle=?,username_strategy=? WHERE id=9",
+                         (lifecycle, strategy))
+        lines, rows = purchase_checkout.catalogue(ctx, query="20gb_30d")
+        callbacks = [button.callback_data for row in rows for button in row]
+        assert any("موجودی پیش‌تخصیص‌یافته" in line for line in lines) is show_pool
+        assert any(key.startswith("v52:buy:20gb_30d:9") for key in callbacks) is show_buy
+        assert all(len(key.encode()) <= 64 for key in callbacks)
+    assert purchase_panel.calls == []
+    assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0

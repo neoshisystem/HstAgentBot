@@ -1099,8 +1099,8 @@ async def _v52_quote_page(ctx, persona: str, *, plan_code: str, panel_id=None):
         quote = await purchase_checkout.quote(ctx, plan_code, panel_id=panel_id)
     except Exception as exc:
         return render_error(f"ساخت پیشنهاد قیمت ممکن نشد: {exc}", persona=persona,
-                            parent_callback="v52:shop")
-    return checkout_ui.preview_buy(ctx, plan_code, quote=quote, parent_callback="v52:shop")
+                            parent_callback="v52:service")
+    return checkout_ui.preview_buy(ctx, plan_code, quote=quote, parent_callback="v52:service")
 
 
 def _v52_show_renewal_menu(ctx, persona: str, account_id: int, *, show_all=False, page=1):
@@ -2084,8 +2084,9 @@ async def _v52_show_feature_help(update, context, key, *, legacy_purchase=False)
     if legacy_purchase:
         body = "این دکمه مربوط به مسیر قدیمی خرید است؛ با این درخواست هیچ خرید یا برداشتی انجام نشد.\n\n" + body
     home = "v52:home:" + persona
-    page = render_page(title, body, persona=persona, parent_callback=home,
-                       rows=[[button("↩ بازگشت به منوی اصلی", home)]])
+    rows = [[button("خرید سرویس", "v52:service")]] if legacy_purchase and persona == "user" else []
+    rows.append([button("بازگشت به منوی اصلی", home)])
+    page = render_page(title, body, persona=persona, parent_callback=home, rows=rows)
     await _send_v52_page(query, page)
     return True
 
@@ -2191,7 +2192,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         return True
     # A stale service-menu action must not pretend configuration exists. The
     # read-only help route rechecks the caller and never creates orders.
-    if (data == "v52:shop" and role == "end_user"
+    if (data in {"v52:shop", "v52:service"} and role == "end_user"
             and getattr(context, "bot_data", {}).get("enforce_v52_readiness")):
         from v52_ui_policy import service_panel_configured
         if not service_panel_configured():
@@ -3089,51 +3090,40 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "show_profile":
                 import subscription_ui
                 page = subscription_ui.show_profile(ctx, params["profile_id"])
+            elif name == "show_service_catalogue" or (name == "show_catalog" and persona == "user"):
+                import purchase_checkout
+                from ui_v52 import render_page
+                vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx, page=params.get("page", 1),
+                                                                  query=params.get("query"))
+                if persona == "admin":
+                    vpn_rows = [[item for item in row if str(item.callback_data).startswith("v52:service:")]
+                                for row in vpn_rows]
+                    vpn_rows = [row for row in vpn_rows if row]
+                elif vpn_rows and getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
+                    _reset_all_conversation_states(user.id, _bot_id_of(context), context)
+                body = "\n".join(vpn_lines) or "برای این حساب در حال حاضر سرویس قابل خریدی وجود ندارد."
+                title = {"user": "خرید سرویس", "rep": "صدور سرویس", "admin": "وضعیت فروش سرویس"}[persona]
+                page = render_page(title, body, persona=persona, rows=vpn_rows,
+                                   parent_callback=f"v52:home:{persona}", page_kind="catalog")
             elif name == "show_catalog":
                 import goods_ui
                 from ui_v52 import render_page
                 if persona == "admin":
                     text, rows = goods_ui.admin_shop_page(ctx)
-                    import purchase_checkout
-                    from html import escape as _escape
-                    vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx, page=params.get("page",1), query=params.get("query"))
-                    if vpn_lines:
-                        text += "\n\nکاتالوگ سرویس (دلیل حذف برای مدیر نمایش داده می‌شود):\n" + _escape("\n".join(vpn_lines))
-                        rows = [*vpn_rows, *rows]
-                    page = render_page("🛍 مدیریت فروشگاه", text, persona="admin",
+                    page = render_page("مدیریت فروشگاه کالا", text, persona="admin",
                                        rows=rows, parent_callback="v52:home:admin")
-                elif persona == "user":
-                    import purchase_checkout
-                    vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx, page=params.get("page",1), query=params.get("query"))
-                    # Only an eligible catalogue is a genuine departure into
-                    # a new workflow. An empty informational result leaves
-                    # the actor's still-valid draft alone.
-                    if vpn_rows and getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
-                        _reset_all_conversation_states(user.id, _bot_id_of(context), context)
-                    body = "\n".join(vpn_lines) if vpn_rows else "برای این حساب در حال حاضر سرویس قابل خریدی وجود ندارد."
-                    page = render_page("خرید سرویس جدید", body, persona=persona, rows=vpn_rows,
-                                       parent_callback="v52:home:user", page_kind="catalog")
                 else:
                     page = goods_ui.show_catalog(
-                        ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts())
-                    import purchase_checkout
-                    vpn_lines, vpn_rows = ([], []) if _v52_feature_is_blocked(
-                        context, "corefinance") else purchase_checkout.catalogue(ctx, page=params.get("page",1), query=params.get("query"))
-                    from html import escape
-                    from ui_v52 import RenderedPage
-                    body = page.text
-                    if vpn_lines:
-                        body += "\n\n" + escape("\n".join(vpn_lines))
-                    page = RenderedPage(body, InlineKeyboardMarkup(
-                        [*vpn_rows, *page.reply_markup.inline_keyboard]), kind="catalog")
+                        ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts(),
+                        parent_callback=f"v52:home:{persona}")
             elif name == "begin_catalogue_search":
                 from ui_v52 import render_page
-                v52_router.DEFAULT_FSM.set(ctx, "catalogue_search", payload={"persona": persona}, parent_callback="v52:shop", now=int(time.time()))
-                page = render_page("🔎 جستجوی سرویس", "نام تعرفه، دسته یا پنل را ارسال کنید.", persona=persona, page_kind="form", parent_callback="v52:shop")
-            elif name == "view_catalog":
+                v52_router.DEFAULT_FSM.set(ctx, "catalogue_search", payload={"persona": persona}, parent_callback="v52:service", now=int(time.time()))
+                page = render_page("🔎 جستجوی سرویس", "نام تعرفه، دسته یا پنل را ارسال کنید.", persona=persona, page_kind="form", parent_callback="v52:service"):
                 import goods_ui
                 page = goods_ui.show_catalog(
-                    ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts())
+                    ctx, _load_digital_products(), stock_counts=_load_digital_stock_counts(),
+                    parent_callback="user:goods_hub" if persona == "user" else f"v52:home:{persona}")
             elif name == "begin_product_wizard":
                 import goods_ui
                 from ui_v52 import render_page
@@ -3854,7 +3844,7 @@ async def _route_v52_fsm_text(update, context):
             from ui_v52 import render_page
             lines, rows = purchase_checkout.catalogue(ctx, page=1, query=text_value)
             body = "\n".join(lines) if rows else "برای این جستجو سرویس قابل خریدی یافت نشد."
-            page = render_page("خرید سرویس جدید", body, persona=persona, rows=rows, parent_callback="v52:shop", page_kind="catalog")
+            page = render_page("خرید سرویس جدید", body, persona=persona, rows=rows, parent_callback="v52:service", page_kind="catalog")
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
         if route.name == "checkout_coupon":

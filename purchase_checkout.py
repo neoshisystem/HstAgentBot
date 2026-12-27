@@ -18,6 +18,10 @@ XUI_TYPES = {"3x-ui", "3xui", "xui"}
 UUID_PROTOCOLS = {"vless", "vmess"}
 
 
+class StockFulfilmentOnly(ValueError):
+    """A sale requires its existing stock/manual workflow."""
+
+
 def eligible_inbounds(inbounds):
     return {row["id"] for row in inbounds if row["enable"] and row["protocol"] in UUID_PROTOCOLS}
 
@@ -81,6 +85,7 @@ def _scope(conn, actor_id, bot_id, plan_code, panel_id=None, *, persona=None, ow
         "ORDER BY is_default DESC,id", (panel_id, panel_id),
     )
     choices = []
+    stock_only = False
     for panel in panels:
         decision = sale_decision(
             conn, panel_id=panel["id"], plan_code=plan_code,
@@ -89,8 +94,13 @@ def _scope(conn, actor_id, bot_id, plan_code, panel_id=None, *, persona=None, ow
             is_root=actor_id == database.ADMIN_TELEGRAM_ID)
         # Checkout mints a fresh client; manual/pool stock sells through
         # its own preserved flow and is not mintable here (SVC-29/35).
-        if decision["sellable"] and decision.get("mintable"):
-            choices.append(dict(panel))
+        if decision["sellable"]:
+            if decision.get("mintable"):
+                choices.append(dict(panel))
+            else:
+                stock_only = True
+    if not choices and stock_only:
+        raise StockFulfilmentOnly("این تعرفه به موجودی پیش‌تخصیص‌یافته یا تحویل دستی نیاز دارد. برای تهیه از پشتیبانی پیگیری کنید.")
     if not choices:
         raise ValueError("برای این تعرفه پنل فروش فعالی وجود ندارد.")
     scope = {"is_rep": is_rep, "seller_key": seller_key,
@@ -142,7 +152,7 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
     from ui_v52 import button
     page = max(1, int(page or 1)); page_size = max(1, min(int(page_size or 8), 20))
     needle = str(query or "").strip().casefold()
-    is_admin = bool(ctx.get("is_root")) or str(ctx.get("persona") or "") == "admin"
+    is_admin = str(ctx.get("persona") or "") == "admin"
     entries = []  # (sort_key, line, row_or_None)
     with database.get_db() as conn:
         categories = {}
@@ -172,8 +182,8 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
                 bot, plan2, panels, buyer, scope = _scope(conn, ctx["actor_tg_id"], ctx["bot_id"], code, persona=ctx.get("persona"))
                 chain = price_chain(conn, plan_code=code, seller_key=scope["seller_key"], now=int(time.time()), **buyer)
             except ValueError as exc:
-                if is_admin:
-                    label = f"{base_label} — حذف از کاتالوگ: {exc}"
+                if is_admin or isinstance(exc, StockFulfilmentOnly):
+                    label = f"{base_label} — {exc}"
                     if not needle or needle in label.casefold() or needle in code.casefold():
                         entries.append((plan_sort(plan), label, None))
                 continue
@@ -197,11 +207,11 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
         lines.insert(0, f"صفحهٔ {page} از {pages} — {total} گزینه" + (f" — جستجو: {query}" if needle else ""))
     nav = []
     if page > 1:
-        nav.append(button("صفحهٔ قبل", f"v52:shop:page:{page-1}"))
+        nav.append(button("صفحهٔ قبل", f"v52:service:page:{page-1}"))
     if page < pages:
-        nav.append(button("صفحهٔ بعد", f"v52:shop:page:{page+1}"))
+        nav.append(button("صفحهٔ بعد", f"v52:service:page:{page+1}"))
     if total or needle:
-        nav.append(button("🔎 جستجو", "v52:shop:search"))
+        nav.append(button("🔎 جستجو", "v52:service:search"))
     if nav:
         rows.append(nav)
     return lines, rows

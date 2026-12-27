@@ -164,16 +164,31 @@ def test_c01_caller_supplied_representative_never_authorizes_navigation(lab, cas
 
 _PRIMARY_AFFORDANCES = {
     "admin": {"panels": "v52:panels", "bots": "v52:bots", "domains": "v52:domains",
-              "cards": "v52:cards", "plans": "v52:plans", "shop": "v52:shop",
+              "cards": "v52:cards", "plans": "v52:plans", "shop": "v52:shop", "service": "v52:service",
               "tickets": "v52:tickets", "ticketsettings": "v52:ticketsettings",
               "abuse_admin": "v52:abuse:list", "tiers": "v52:tiers",
               "forums": "v52:forums:root", "coupons": "v52:coupons"},
-    "rep": {"profiles": "v52:profiles", "shop": "v52:shop",
+    "rep": {"profiles": "v52:profiles", "shop": "v52:shop", "service": "v52:service",
             "tickets": "v52:tickets", "domains": "v52:domains"},
     "user": {"orders": "v52:orders", "catalog": "v52:shop:catalog", "profiles": "v52:profiles",
              "tickets": "v52:tickets", "abuse_user": "v52:abuse",
-             "service": "v52:shop"},
+             "service": "v52:service"},
 }
+
+
+def _observed_primary_buttons(persona, keyboard, *, enforce=True):
+    buttons = {b.callback_data: b.text for row in keyboard.inline_keyboard for b in row}
+    if persona == "user":
+        # The gated affordances moved under the corresponding menu headings.
+        gated = set(_PRIMARY_AFFORDANCES["user"].values()) - {"v52:service"}
+        gated |= {"v52:featurehelp:" + k for k in _PRIMARY_AFFORDANCES["user"] if k != "service"}
+        for route in ("user:goods_hub", "user:support_hub", "user:services"):
+            update, context = _event(route, actor=OWNER, bot_data={"enforce_v52_readiness": enforce})
+            asyncio.run(rep_bot.handle_callback(update, context))
+            markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+            buttons.update({b.callback_data: b.text for row in markup.inline_keyboard for b in row
+                            if b.callback_data in gated})
+    return buttons
 
 
 @pytest.mark.parametrize("ready", ["corefinance", "multipanel", "multibot", "subgateway", "digital", "support", "forums", "uuid_disconnect", "four", "all"])
@@ -187,12 +202,12 @@ def test_c02_three_menus_offer_ready_actions_or_readonly_guidance(lab, monkeypat
         ("rep", rep_panel.build_rep_main_keyboard()),
         ("user", user_portal.build_user_portal_keyboard()),
     ):
-        buttons = {b.callback_data: b.text for row in keyboard.inline_keyboard for b in row}
+        buttons = _observed_primary_buttons(persona, keyboard)
         assert all(len(route.encode()) <= 64 for route in buttons)
         expected = set()
         for key, route in _PRIMARY_AFFORDANCES[persona].items():
             gate = rep_bot._v52_route_feature(route, persona=persona)
-            ready_action = (gate in {None, "preview"} or gate in gates) and key != "service"
+            ready_action = (gate in {None, "preview"} or gate in gates) and not (persona == "user" and key == "service")
             help_route = "v52:featurehelp:" + key
             assert (route in buttons) is ready_action
             assert (help_route in buttons) is not ready_action
@@ -455,13 +470,12 @@ def test_user_service_and_digital_catalogues_have_independent_gates(lab, monkeyp
     else:
         # Legacy presentation is separately selected when all v5.2 gates are off.
         assert "user:buy_service" in buttons and "v52:shop" not in buttons
-    assert ("v52:shop:catalog" in buttons) is digital
-    assert ("v52:featurehelp:catalog" in buttons) is (finance and not digital)
+    assert ("user:goods_hub" in buttons) is bool(finance or digital)
     with database.get_db() as conn:
         conn.execute("UPDATE panels SET auth_cipher='synthetic-only',for_end_users=1 WHERE id=801")
     if finance or digital:
         after = menu()
-        assert ("v52:shop" in after) is finance
+        assert ("v52:service" in after) is finance
         assert ("v52:featurehelp:service" in after) is not finance
     catalogue_calls = []
 
@@ -559,7 +573,7 @@ def test_enforced_all_closed_primary_capabilities_remain_visible(lab, monkeypatc
     update, context = _event("v52:persona:" + persona, bot_data={"enforce_v52_readiness": True})
     asyncio.run(rep_bot.handle_callback(update, context))
     markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
-    buttons = {b.callback_data: b.text for row in markup.inline_keyboard for b in row}
+    buttons = _observed_primary_buttons(persona, markup)
     gated = {key: route for key, route in _PRIMARY_AFFORDANCES[persona].items() if key != "orders"}
     expected = {"v52:featurehelp:" + key for key in gated}
     assert {route for route in buttons if route.startswith("v52:featurehelp:")} == expected

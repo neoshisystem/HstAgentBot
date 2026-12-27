@@ -382,6 +382,24 @@ PLAN_SALE_STATUS_FA = {
 TARIFF_PAGE_SIZE = 12
 
 
+def _plan_checkout_channels(conn, code, bindings, audience):
+    """Count each panel once, using the same eligibility as service checkout."""
+    from eligibility_service import sale_decision
+
+    direct = allocation = 0
+    for binding in bindings:
+        decisions = [
+            sale_decision(conn, panel_id=binding["panel_id"], plan_code=code, actor_type=role, is_root=True)
+            for role, flag in (("end_user", "for_end_users"), ("rep", "for_reps")) if audience.get(flag)
+        ]
+        eligible = [decision for decision in decisions if decision["sellable"]]
+        if any(decision.get("mintable") for decision in eligible):
+            direct += 1
+        elif eligible:
+            allocation += 1
+    return direct, allocation
+
+
 def _plan_blockers(plan, bindings, audience) -> list[str]:
     """Why this plan cannot sell right now, in operator language (SVC-33)."""
     blockers = []
@@ -574,6 +592,7 @@ def plan_detail(ctx, plan_code, *, parent_callback: str | None = None):
             links = catalog.plan_category_links(conn, code)
             bindings = catalog.plan_panel_bindings(conn, code)
             audience = catalog.plan_audience(conn, code)
+            direct, allocation = _plan_checkout_channels(conn, code, bindings, audience)
         kind = str(plan.get("plan_kind") or "fixed")
         kind_fa = catalog.PLAN_KIND_FA.get(kind, kind)
         allowed_panels = [b for b in bindings if int(b["allowed"])]
@@ -591,7 +610,9 @@ def plan_detail(ctx, plan_code, *, parent_callback: str | None = None):
             f"• دامنهٔ پنل: {plan.get('panel_scope') or 'selected'}"
             + (f" · نسخهٔ رکورد: {plan.get('revision')}" if plan.get('revision') is not None else ""),
             "• موانع فروش: " + ("؛ ".join(_plan_blockers(plan, bindings, audience))
-                                   or "ندارد — قابل فروش است"),
+                                   or "در تنظیمات تعرفه مانعی ثبت نشده است"),
+            f"• مسیر کاتالوگ صدور تازه: {direct} پنل واجد شرایط تنظیماتی",
+            f"• مسیر استخر/تخصیص دستی: {allocation} پنل؛ موجودی باید جداگانه بررسی شود",
             f"• نمایش سریع در منو: {'⚡️ بله' if int(plan.get('is_quick') or 0) else '📦 خیر'}",
             f"• مخاطب مجاز: 👤 کاربران نهایی "
             f"{CHECKBOX_ON if audience['for_end_users'] else CHECKBOX_OFF} | 🧑‍💼 نمایندگان "

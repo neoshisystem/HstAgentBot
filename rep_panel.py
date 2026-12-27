@@ -3,10 +3,10 @@ rep_panel.py - Representative Interactive Dashboard for HstAgentBot
 Provides a 100% inline keyboard-driven interface for Representatives:
 1. [🆕 صدور اکانت جدید]
 2. [📋 لیست اکانت‌های من (صفحه‌بندی)]
-3. [🔍 جستجو و استعلام اکانت]
-4. [💰 کیف پول و صورت‌حساب مالی]
-5. [⏳ صف بسته‌های رزرو من]
-6. [🏷 تعرفه‌های همکاری] & [📊 آمار کلی]
+3. [جستجوی سرویس]
+4. [کیف پول مالی]
+5. [رزروهای من]
+6. [تعرفهٔ همکاری] & [📊 آمار کلی]
 """
 
 import logging
@@ -100,18 +100,18 @@ def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: 
     """Build the representative workspace with v5.2 sales, profiles and support."""
     if enforce_readiness or _v52_ui_enabled():
         rows = [
-            [InlineKeyboardButton("📋 سرویس‌های من", callback_data="rep:acc_list:all:1"),
-             InlineKeyboardButton("🆕 صدور سرویس", callback_data="rep:new_acc_plans")],
+            [InlineKeyboardButton("سرویس‌های من", callback_data="rep:acc_list:all:1"),
+             InlineKeyboardButton("صدور سرویس", callback_data="v52:service")],
             [InlineKeyboardButton("👤 پروفایل‌ها", callback_data="v52:profiles"),
-             InlineKeyboardButton("🛍 فروشگاه محصولات دیجیتال", callback_data="v52:shop")],
-            [InlineKeyboardButton("🎫 تیکت‌های پشتیبانی", callback_data="v52:tickets")],
-            [InlineKeyboardButton("🌐 مدیریت دامنه‌ها", callback_data="v52:domains")],
+             InlineKeyboardButton("فروشگاه کالا", callback_data="v52:shop")],
+            [InlineKeyboardButton("پشتیبانی", callback_data="v52:tickets")],
+            [InlineKeyboardButton("دامنه‌ها", callback_data="v52:domains")],
             # --- بخش‌های عملیاتی: ادغام‌شده با منوی قدیمی (نه حذف‌شده) ---
             [InlineKeyboardButton("🔍 جستجو و استعلام اکانت", callback_data="rep:prompt_search"),
              InlineKeyboardButton("💰 کیف پول و صورت‌حساب", callback_data="rep:wallet")],
             [InlineKeyboardButton("⏳ صف بسته‌های رزرو من", callback_data="rep:reserves"),
-             InlineKeyboardButton("📊 آمار کلی اکانت‌ها", callback_data="rep:stats")],
-            [InlineKeyboardButton("👥 کاربران و زیرنماینده‌های من", callback_data="rep:my_network")],
+             InlineKeyboardButton("آمار سرویس", callback_data="rep:stats")],
+            [InlineKeyboardButton("شبکهٔ من", callback_data="rep:my_network")],
             [InlineKeyboardButton("🏷 تعرفه‌های همکاری", callback_data="rep:pricing")],
         ]
         rows.extend(_persona_switch_rows(base_role))
@@ -294,14 +294,14 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
     # 2. New Account: Plan Selection
     elif action == "new_acc_plans":
         import pricing_service
-        if len(parts) > 2 and parts[2].isdigit():
-            context.user_data["rep_issue_customer_tg_id"] = int(parts[2])
         if _legacy_issue_closed():
             keyboard = build_back_to_rep_keyboard([[InlineKeyboardButton(
-                "🛒 فروشگاه v5.2", callback_data="v52:shop")]])
+                "صدور سرویس", callback_data="v52:service")]])
             await query.edit_message_text(_LEGACY_ISSUE_CLOSED, reply_markup=keyboard)
             await query.answer("مسیر قدیمی بسته است", show_alert=True)
             return
+        if len(parts) > 2 and parts[2].isdigit():
+            context.user_data["rep_issue_customer_tg_id"] = int(parts[2])
         show_all = len(parts) > 2 and parts[2] == "all"
         # The plan list still comes from this module's own accessor; the v5.2 layer
         # only adds the category grouping and the representative's own wholesale

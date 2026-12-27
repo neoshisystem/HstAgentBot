@@ -4,7 +4,7 @@ Menu visibility is an affordance; callback and service authorization remain
 mandatory. Exact workspace navigation is authorized separately by the router.
 """
 def route_feature(route, *, persona=None):
-    if route == "v52:shop" and persona == "user":
+    if route in {"v52:service", "v52:service:search", "v52:shop:search"} or route.startswith(("v52:service:page:", "v52:shop:page:")) or (route == "v52:shop" and persona == "user"):
         return "corefinance"
     key = route.removeprefix("v52:").split(":", 1)[0]
     if key in {"ops", "reconcile", "refund", "refunds", "refundstart", "refund_destination",
@@ -66,7 +66,7 @@ _FEATURE_HELP = {
         "راه‌اندازی فروشگاه و کاتالوگ کالا باید تأیید شود."),
     "abuse_user": ("v52:abuse", "support", ("user",), "گزارش تخلف",
         "راه‌اندازی و آمادگی رسیدگی به گزارش‌ها باید بررسی شود."),
-    "service": ("v52:shop", "corefinance", ("user",), "خرید سرویس جدید",
+    "service": ("v52:service", "corefinance", ("user", "rep", "admin"), "خرید سرویس",
         "امور مالی و حداقل یک پنل فعالِ قابل فروش با اتصال تنظیم‌شده لازم است."),
     # CP0166 SVC-38: an unclassified affordance stays visible-but-disabled with
     # a why/how page instead of silently disappearing from the menu.
@@ -186,7 +186,7 @@ def available_menu_rows(rows, *, persona=None):
                 available[feature] = database.v52_feature_available(
                     None if feature == "preview" else feature)
             ready = available[feature]
-            if persona == "user" and route == "v52:shop":
+            if persona == "user" and route in {"v52:shop", "v52:service"}:
                 ready = bool(ready and service_panel_configured())
             if ready:
                 selected.append(button)

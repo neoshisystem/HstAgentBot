@@ -16,7 +16,7 @@ def test_rep_without_bot_legacy_issue_closed_routes_to_shop(monkeypatch):
     text, kwargs = q.edits[0]
     assert "مسیر قدیمی بسته" in text
     callbacks = [b.callback_data for row in kwargs["reply_markup"].inline_keyboard for b in row]
-    assert "v52:shop" in callbacks
+    assert "v52:service" in callbacks
     assert not any(c.startswith("rep:new_plan_chosen:") for c in callbacks)
 
 

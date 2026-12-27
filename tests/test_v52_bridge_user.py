@@ -109,6 +109,8 @@ def test_owned_goods_require_delivered_tenant_link_and_preserve_page(lab):
 
     before = inventory()
     _, buttons = _purchase_page("v52:home:user")
+    hub = next(cb for cb in buttons if cb == "user:goods_hub")
+    _, buttons = _purchase_page(hub)
     entry = next(cb for cb in buttons if cb == "user:digital_goods:1")
     _, first = _purchase_page(entry)
     assert "user:digital_goods:2" in first
@@ -170,9 +172,9 @@ def test_scoped_service_catalog_has_no_wallet_intent(lab, monkeypatch):
         return {button.callback_data: button.text
                 for row in user_portal.build_user_portal_keyboard().inline_keyboard for button in row}
 
-    assert menu()["v52:featurehelp:service"] == "🛒 خرید سرویس جدید (غیرفعال)"
+    assert menu()["v52:featurehelp:service"] == "خرید سرویس (غیرفعال)"
     assert "v52:shop" not in menu()
-    assert menu()["v52:shop:catalog"] == "🛍 فروشگاه کالای دیجیتال"
+    assert menu()["user:goods_hub"] == "فروشگاه کالا"
     text, buttons = _purchase_page("v52:featurehelp:service")
     assert "با مدیر سامانه تماس بگیرید" in text and "v52:home:user" in buttons
     # Stale original callback explains missing configuration rather than
@@ -182,7 +184,7 @@ def test_scoped_service_catalog_has_no_wallet_intent(lab, monkeypatch):
     assert "v52:home:user" in buttons
     with database.get_db() as conn:
         conn.execute("UPDATE panels SET auth_cipher='synthetic-only',for_end_users=1 WHERE id=801")
-    assert menu()["v52:shop"] == "🛒 خرید سرویس جدید"
+    assert menu()["v52:service"] == "خرید سرویس"
     text, buttons = _purchase_page("v52:shop")
     assert "قابل خریدی وجود ندارد" in text and "v52:home:user" in buttons
 
