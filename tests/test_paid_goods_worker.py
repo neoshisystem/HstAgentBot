@@ -276,11 +276,22 @@ def test_manual_delivery_requires_seller_confirmation_and_uses_same_queue(produc
 
     _, buttons = _purchase_page("user:digital_goods:1")
     details = next(cb for cb in buttons if cb.startswith("user:dg_order:"))
-    text, back = _purchase_page(details)
     from html import escape
+    from telegram.constants import ParseMode
+    from test_lab_activation import _event
 
+    update, context = _event(details, actor=OWNER, chat_type="private",
+                             bot_data={"enforce_v52_readiness": True})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    result = update.callback_query.edit_message_text.call_args
+    assert result is not None
+    text = result.args[0]
+    back = [button.callback_data
+            for row in result.kwargs["reply_markup"].inline_keyboard
+            for button in row]
+    assert all(1 <= len(route.encode("utf-8")) <= 64 for route in back)
     assert escape(ITEM) in text and "شروع (تهران)" in text and "user:digital_goods:1" in back
-    assert "parse_mode=<ParseMode.HTML: 'HTML'>" in text or "parse_mode='HTML'" in text
+    assert result.kwargs["parse_mode"] == ParseMode.HTML
 
 
 def test_restart_recovers_an_already_expired_outbox_without_sending(product):
