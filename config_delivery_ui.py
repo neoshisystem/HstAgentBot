@@ -208,7 +208,7 @@ async def show_configs(
         rows.append([button(f"QR · {_label(item, index)}", f"v52:qr:{account_id}:{index}")])
     if items:
         rows.append([button("دریافت همه کانفیگ‌ها", f"v52:allcfg:{account_id}")])
-    if next_cursor:
+    if next_cursor and re.fullmatch(r"[A-Za-z0-9._~-]{1,40}", str(next_cursor)):
         rows.append([button("صفحه بعد", f"v52:cfg:{account_id}:{next_cursor}")])
     body_html = "\n\n".join(
         f"{escape(_label(item, index), quote=True)}\n{render_uri(_uri(item))}"

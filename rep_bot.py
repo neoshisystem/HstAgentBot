@@ -2224,11 +2224,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         import rep_admin_ui
         page = rep_admin_ui.show_sub_reps(ctx, int(match.group(1)), persona=persona)
     else:
-        match = re.fullmatch(r"v52:cfg:([1-9][0-9]{0,17})", data)
+        match = re.fullmatch(r"v52:cfg:([1-9][0-9]{0,17})(?::([A-Za-z0-9._~-]{1,40}))?", data)
         if match:
             import config_delivery_ui
             try:
-                page = await config_delivery_ui.show_configs(ctx, int(match.group(1)),
+                page = await config_delivery_ui.show_configs(ctx, int(match.group(1)), cursor=match.group(2),
                             adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
             except (PermissionError, config_delivery_ui.ConfigDeliveryError):
                 from ui_v52 import render_error
@@ -3860,7 +3860,7 @@ async def _route_v52_fsm_text(update, context):
             page = checkout_ui.preview_addon(ctx, aid, quote=quote)
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
-        if route.name in {"panel_connection_name", "panel_connection_url", "panel_connection_token"}:
+        if route.name in {"panel_connection_name", "panel_connection_url", "panel_connection_token", "panel_connection_http_confirm"}:
             if persona != "admin" or not ctx.get("is_root") or chat.type != "private":
                 raise PermissionError("تنظیم اتصال پنل فقط در پیوی root مجاز است.")
         if route.name == "bot_register_token":
@@ -3936,11 +3936,35 @@ async def _route_v52_fsm_text(update, context):
                     error="نشانی نامعتبر است؛ یک نشانی کامل http یا https بدون query/نام کاربری بفرستید.")
                 await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
                 return True
+            if endpoint.requires_http_confirmation:
+                v52_router.DEFAULT_FSM.set(
+                    ctx, "panel_connection_http_confirm",
+                    payload={"panel_id": pid, "normalized_url": endpoint.normalized_url},
+                    parent_callback=f"v52:panelurl:{pid}", now=int(time.time()),
+                )
+                from ui_v52 import render_page
+                page = render_page("هشدار HTTP ناامن", endpoint.http_warning_fa() + "\n\nبرای ادامه دقیقاً بنویسید: تأیید HTTP\nبرای لغو /cancel را بفرستید.", persona="admin", page_kind="form", parent_callback=f"v52:panelurl:{pid}")
+                await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+                return True
             v52_router.DEFAULT_FSM.set(
                 ctx, "panel_connection_token",
-                payload={"panel_id": pid, "normalized_url": endpoint.normalized_url},
+                payload={"panel_id": pid, "normalized_url": endpoint.normalized_url, "http_confirmed": True},
                 parent_callback=f"v52:panelurl:{pid}", now=int(time.time()),
             )
+            page = panel_admin_ui.render_panel_credential_step(ctx, pid)
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
+        if route.name == "panel_connection_http_confirm":
+            import panel_admin_ui
+            pid = int(payload["panel_id"])
+            normalized_url = str(payload.get("normalized_url") or "")
+            if text_value.strip() != "تأیید HTTP":
+                v52_router.DEFAULT_FSM.set(ctx, "panel_connection_http_confirm", payload={"panel_id": pid, "normalized_url": normalized_url}, parent_callback=f"v52:panelurl:{pid}", now=int(time.time()))
+                from ui_v52 import render_page
+                page = render_page("هشدار HTTP ناامن", "برای ادامه دقیقاً بنویسید: تأیید HTTP\nبرای لغو /cancel را بفرستید.", persona="admin", page_kind="form", parent_callback=f"v52:panelurl:{pid}")
+                await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+                return True
+            v52_router.DEFAULT_FSM.set(ctx, "panel_connection_token", payload={"panel_id": pid, "normalized_url": normalized_url, "http_confirmed": True}, parent_callback=f"v52:panelurl:{pid}", now=int(time.time()))
             page = panel_admin_ui.render_panel_credential_step(ctx, pid)
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
@@ -3953,7 +3977,7 @@ async def _route_v52_fsm_text(update, context):
             pid = int(payload["panel_id"])
             normalized_url = str(payload.get("normalized_url") or "")
             try:
-                database.update_panel_connection(pid, normalized_url, text_value)
+                database.update_panel_connection(pid, normalized_url, text_value, http_confirmed=payload.get("http_confirmed") is True)
             except ValueError as exc:
                 # A malformed credential is a correctable step, not a dead end:
                 # re-render step 4 with the concrete reason and keep the flow armed.

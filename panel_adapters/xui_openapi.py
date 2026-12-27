@@ -752,7 +752,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             and current.quota_bytes == old.quota_bytes
             and current.time_mode == old.time_mode
             and current.expires_at == old.expires_at
-            and current.used_bytes == old.used_bytes
+            and type(current.used_bytes) is int and type(old.used_bytes) is int and current.used_bytes >= old.used_bytes
         )
         return MutationResult(
             "success" if matches else "unknown",
@@ -925,7 +925,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             and after_canonical.quota_bytes == before_canonical.quota_bytes
             and after_canonical.time_mode == before_canonical.time_mode
             and after_canonical.expires_at == before_canonical.expires_at
-            and after_canonical.used_bytes == before_canonical.used_bytes
+            and type(after_canonical.used_bytes) is int and type(before_canonical.used_bytes) is int and after_canonical.used_bytes >= before_canonical.used_bytes
             and same_inbounds
         )
         if not central_match or not unrelated_preserved:
@@ -982,14 +982,14 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 expected_mode, expected_bytes = normalize_volume(0 if value is None else value, zero_is_unlimited=True)
                 matches = (
                     after.quota_mode == expected_mode and after.quota_bytes == expected_bytes
-                    and after.used_bytes == before.used_bytes
+                    and type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes
                     and after.time_mode == before.time_mode and after.expires_at == before.expires_at
                     and after.enabled == before.enabled
                     and after.subscription_id == before.subscription_id
                 )
                 return MutationResult("success" if matches else "unknown",
                                       {"stage": "readback", "quota_matches": after.quota_mode == expected_mode and after.quota_bytes == expected_bytes,
-                                       "usage_preserved": after.used_bytes == before.used_bytes,
+                                       "usage_preserved": type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes,
                                        "expiry_preserved": after.time_mode == before.time_mode and after.expires_at == before.expires_at},
                                       {"quota_bytes": value, "usage_reset": False})
 
@@ -1057,7 +1057,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             matches = (
                 after.time_mode == expected_mode and after.expires_at == expected_seconds
                 and after.quota_mode == before.quota_mode and after.quota_bytes == before.quota_bytes
-                and after.used_bytes == before.used_bytes
+                and type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes
                 and after.enabled == before.enabled
                 and after.subscription_id == before.subscription_id
             )
@@ -1065,7 +1065,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 "success" if matches else "unknown",
                 {"stage": "readback", "expiry_matches": after.time_mode == expected_mode and after.expires_at == expected_seconds,
                  "quota_preserved": after.quota_mode == before.quota_mode and after.quota_bytes == before.quota_bytes,
-                 "usage_preserved": after.used_bytes == before.used_bytes},
+                 "usage_preserved": type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes},
                 {"expires_at_utc_seconds": expires_at, "quota_preserved": True},
             )
         except AdapterUnavailable:
@@ -1215,14 +1215,14 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 and after.expires_at == expected_expiry
                 and after.enabled == expected_enabled
                 and after.subscription_id == before.subscription_id
-                and actual_used == target_used
+                and actual_used >= target_used and (actual_used < before.used_bytes if target_used == 0 and type(before.used_bytes) is int and before.used_bytes > 0 else True)
             )
             return MutationResult(
                 "success" if matches else "unknown",
                 {"stage": "readback", "renewal_matches": matches,
                  "quota_matches": after.quota_mode == expected_quota_mode and after.quota_bytes == expected_quota,
                  "expiry_matches": after.time_mode == expected_time_mode and after.expires_at == expected_expiry,
-                 "usage_matches": actual_used == target_used,
+                 "usage_matches": actual_used >= target_used,
                  "enable_preserved_or_panel_reset_effect": after.enabled == expected_enabled,
                  "http_status": read.status_code if read else None},
                 {"quota_bytes": expected_quota, "expires_at": expected_expiry,
@@ -1375,7 +1375,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if read_state != "found" or read_wire is None:
                 return MutationResult("unknown", {"stage": "readback", "lookup": read_state})
             after = self._canonical(read_wire)
-            usage_ok = before.used_bytes is not None and after.used_bytes == before.used_bytes
+            usage_ok = before.used_bytes is not None and type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes
             quota_ok = (
                 (before.quota_mode == "unlimited" and after.quota_mode == "unlimited")
                 or (before.quota_mode == "finite" and after.quota_mode == "finite"

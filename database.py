@@ -1435,7 +1435,7 @@ def bootstrap_v52_installation(*, bot_id: int, username: str, token: str, offlin
     }
 
 
-def update_panel_connection(panel_id: int, raw_url: str, api_token: str) -> dict:
+def update_panel_connection(panel_id: int, raw_url: str, api_token: str, *, http_confirmed: bool = False) -> dict:
     """Store a normalized panel URL and its encrypted credential.
 
     The credential is classified first (API token, ``username:password`` or a
@@ -1452,6 +1452,7 @@ def update_panel_connection(panel_id: int, raw_url: str, api_token: str) -> dict
         raise ValueError("panel API token is required")
     credential = classify_panel_credential(api_token)
     endpoint = parse_panel_url(raw_url)
+    endpoint.require_http_confirmation(http_confirmed)
     cipher = encrypt_secret(credential.secret, "hstagent/columns/v1")
     with get_db() as conn:
         row = conn.execute("SELECT id FROM panels WHERE id=?", (panel_id,)).fetchone()
@@ -1484,7 +1485,8 @@ def update_panel_connection(panel_id: int, raw_url: str, api_token: str) -> dict
         lifecycle = conn.execute("SELECT lifecycle FROM panels WHERE id=?", (panel_id,)).fetchone()
     return {"panel_id": panel_id, "url": endpoint.normalized_url,
             "lifecycle": str(lifecycle["lifecycle"]), "credential_saved": True,
-            "auth_type": credential.kind}
+            "auth_type": credential.kind, "transport_security": endpoint.transport_security,
+            "http_warning_fa": endpoint.http_warning_fa()}
 
 
 def set_panel_lifecycle(panel_id: int, lifecycle: str, *, expected_revision: int | None = None) -> dict:

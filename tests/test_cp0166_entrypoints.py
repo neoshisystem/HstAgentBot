@@ -114,6 +114,10 @@ def test_callback_inventory_handlers_have_dispatch():
         "goods_resend_preview": "v52:goodsresend:",
         "goods_resend_confirm": "v52:goodsresendok:",
         "confirm_additional_payment": "additional_payment",
+        "edit_bank_card": "v52:card:",
+        "show_configs": "v52:cfg:",
+        "deliver_config_qr": "v52:qr:",
+        "deliver_all_configs": "v52:allcfg:",
     }
     missing = []
     for item in v52_router.callback_inventory():

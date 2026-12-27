@@ -45,7 +45,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     # operator's token fell through to the ordinary text handlers.
     "bot_register_token",
     # S62: the subscription-domain wizard step for panels.
-    "panel_connection_suburl",
+    "panel_connection_suburl", "panel_connection_http_confirm",
     "additional_payment",
     "refund_review", "refund_reopen", "catalogue_search", "unknown_decision",
 })
@@ -166,6 +166,11 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:domaindelok:([1-9][0-9]{0,17})$"), "confirm_domain_delete", "owner/root", lambda m: {"domain_id": int(m[1])}),
     (re.compile(r"^v52:cards$"), "list_cards", "root", lambda m: {}),
     (re.compile(r"^v52:card:new$"), "begin_bank_card_new", "root DM", lambda m: {}),
+    (re.compile(r"^v52:card:([1-9][0-9]{0,17})$"), "edit_bank_card", "root DM", lambda m: {"card_id": int(m[1])}),
+    (re.compile(r"^v52:cfg:([1-9][0-9]{0,17})$"), "show_configs", "view_config", lambda m: {"account_id": int(m[1])}),
+    (re.compile(r"^v52:cfg:([1-9][0-9]{0,17}):([A-Za-z0-9._~-]{1,40})$"), "show_configs", "view_config", lambda m: {"account_id": int(m[1]), "cursor": m[2]}),
+    (re.compile(r"^v52:qr:([1-9][0-9]{0,17}):([0-9]{1,4})$"), "deliver_config_qr", "view_config", lambda m: {"account_id": int(m[1]), "index": int(m[2])}),
+    (re.compile(r"^v52:allcfg:([1-9][0-9]{0,17})$"), "deliver_all_configs", "view_config", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:plans$"), "plan_hub", "root", lambda m: {}),
     (re.compile(r"^v52:plans:page:([0-9]{1,7})$"), "plan_hub_page", "root", lambda m: {"page": int(m[1])}),
     (re.compile(r"^v52:ps:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):(active|paused|hidden|sold_out)$"), "set_plan_sale_status", "root", lambda m: {"plan_code": m[1], "sale_status": m[2]}),
