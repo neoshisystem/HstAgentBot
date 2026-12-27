@@ -31,10 +31,14 @@ def _notice(conn, row):
         "WHERE p.operation_id=? AND p.bot_id=? AND p.actor_tg_id=?",
         (row["resource_id"], row["bot_id"], row["chat_id"]),
     ).fetchone()
-    if operation is None or operation["state"] not in _OUTCOMES:
+    if operation is None:
         return None
     state = operation["state"]
-    if row["event_key"] != f"panel-operation:{operation['operation_id']}:{_OUTCOMES[state]}":
+    unknown = state == "needs_reconciliation"
+    if not unknown and state not in _OUTCOMES:
+        return None
+    suffix = "unknown" if unknown else _OUTCOMES[state]
+    if row["event_key"] != f"panel-operation:{operation['operation_id']}:{suffix}":
         return None
     rep_id = operation["bot_rep_id"]
     if bool(operation["is_primary"]) != (rep_id is None):
@@ -49,6 +53,8 @@ def _notice(conn, row):
         actor = _actor({"actor_tg_id": row["chat_id"], "rep_id": operation["actor_rep_id"]})
         if not _authorize_row(conn, actor, account, "view_config"):
             return None
+        if unknown:
+            return {"text": "عملیات حساب در حال بررسی است؛ نتیجهٔ قطعی پس از تطبیق اعلام می‌شود."}
         return {"text": "عملیات حساب با موفقیت انجام شد." if state == "succeeded" else "عملیات حساب انجام نشد."}
 
     order = conn.execute(
@@ -59,7 +65,13 @@ def _notice(conn, row):
         "AND o.purpose IN ('vpn_renew','vpn_addon','vpn_buy')",
         (operation["account_id"], operation["order_id"], row["bot_id"], row["chat_id"], merchant),
     ).fetchone()
-    if order is None or order["status"] not in _ORDER_STATES[state]:
+    if order is None:
+        return None
+    if unknown:
+        if order["status"] != "accepted":
+            return None
+        return {"text": f"سفارش {order['order_id']} در حال بررسی است؛ نتیجهٔ قطعی پس از تطبیق با پنل اعلام می‌شود."}
+    if order["status"] not in _ORDER_STATES[state]:
         return None
     if order["status"] == "closed_refunded":
         return {"text": f"مبلغ سفارش {order['order_id']} به کیف پول شما نزد همان فروشنده برگشت."}

@@ -193,21 +193,59 @@ def _quote_values(quote: Mapping[str, Any]) -> tuple[int, str, list, Mapping]:
     return amount, purpose, edges, snapshot
 
 
+def _clean_spec_text(value: Any) -> str:
+    text = " ".join(str(value or "").split())[:80]
+    return text or _UNKNOWN_FA
+
+
+def service_spec_lines(spec: Mapping[str, Any]) -> list[str]:
+    """Buyer-visible service facts from the frozen spec; never internal pricing.
+
+    Missing facts are shown as unknown rather than silently omitted, so a
+    buyer can tell an incomplete catalog snapshot from a complete one.
+    """
+    if not isinstance(spec, Mapping):
+        spec = {}
+    days = _digits(spec.get("days", spec.get("duration_days")))
+    volume = _UNKNOWN_FA
+    if str(spec.get("quota_mode") or "").lower() == "unlimited":
+        volume = _UNLIMITED_FA
+    elif _digits(spec.get("quota_bytes")) is not None:
+        volume = _volume_fa(spec)
+    elif spec.get("gb") is not None:
+        volume = f"{_clean_spec_text(spec.get('gb'))} گیگابایت"
+    inbound = spec.get("inbound_name") or spec.get("inbound") or spec.get("protocol")
+    location = spec.get("location") or spec.get("node_name") or spec.get("node")
+    delivery = spec.get("delivery_method") or spec.get("delivery") or "لینک اشتراک و کانفیگ پس از تحویل موفق"
+    expiry_basis = spec.get("expiry_basis") or "از زمان تحویل موفق سرویس"
+    return [
+        f"مدت سرویس: {days + ' روز' if days else _UNKNOWN_FA}",
+        f"حجم سرویس: {volume}",
+        f"این‌باند/پروتکل: {_clean_spec_text(inbound)}",
+        f"لوکیشن/نود: {_clean_spec_text(location)}",
+        f"مبنای انقضا: {_clean_spec_text(expiry_basis)}",
+        f"روش تحویل: {_clean_spec_text(delivery)}",
+    ]
+
+
 def _quote_lines(amount: int, quote: Mapping[str, Any], edges: list) -> list[str]:
-    lines = [f"مبلغ نهاییِ quote قفل‌شده: {amount:,} تومان"]
-    lines.append(f"شناسهٔ quote: {quote.get('quote_id') or 'شناسه در جریان تسویه'}")
-    if edges:
-        lines.append("زنجیرهٔ قیمت:")
-        for edge in edges:
-            lines.append(
-                f"{edge.get('seller_key', '—')} ← {edge.get('buyer_key', '—')}: "
-                f"{_money(edge.get('price_toman', 0)):,} تومان"
-            )
+    # CP0166 SVC-34: the internal price chain (upstream edges, seller/buyer
+    # keys, margins) is never rendered to the buyer. Only the frozen final
+    # amount and the buyer's own coupon are buyer-visible.
+    lines = [f"مبلغ نهایی: {amount:,} تومان"]
+    lines.append(f"شناسهٔ پیش‌فاکتور: {quote.get('quote_id') or 'شناسه در جریان تسویه'}")
     spec = quote.get("spec") or (quote.get("snapshot") or {}).get("spec", {})
     coupon = quote.get("coupon") or spec.get("coupon")
     if isinstance(coupon, Mapping):
-        # The frozen quote amount already includes the issuer-funded coupon edge.
-        lines.append(f"کد تخفیف: {coupon.get('code', '—')}؛ تخفیف: {coupon.get('discount_toman', 0):,} تومان")
+        percent = coupon.get("discount_percent") or coupon.get("percent")
+        cap = coupon.get("cap_toman")
+        applied = coupon.get("applied_discount_toman", coupon.get("discount_toman", 0))
+        if percent:
+            cap_text = f"؛ سقف تخفیف: {_money(cap):,} تومان" if cap is not None else ""
+            lines.append(f"کد تخفیف: {coupon.get('code', '—')}؛ {percent}٪{cap_text}؛ "
+                         f"تخفیف اعمال‌شده: {_money(applied):,} تومان")
+        else:
+            lines.append(f"کد تخفیف: {coupon.get('code', '—')}؛ تخفیف: {_money(applied):,} تومان")
     if spec.get("cashback"):
         lines.append(f"پاداش پس از تکمیل خرید: {spec['cashback']['amount_toman']:,} تومان")
     return lines
@@ -266,10 +304,10 @@ def preview_buy(
             raise ValueError("quote purpose is not a purchase")
         if amount <= 0 and purpose != "personal_use":
             raise ValueError("paid purchase quote must be positive")
-        lines = [f"پلن: {code}", *_quote_lines(amount, quote, edges)]
         spec = snapshot.get("spec", {})
+        lines = [f"پلن: {code}", *service_spec_lines(spec), *_quote_lines(amount, quote, edges)]
         if spec.get("panel_name"):
-            lines.insert(1, f"پنل: {spec['panel_name']}")
+            lines.insert(1, f"پنل: {_clean_spec_text(spec['panel_name'])}")
         rows = [[button("ادامه به انتخاب روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
         if wallet := wallet_option(ctx, quote):
             rows.append(wallet)
@@ -683,9 +721,60 @@ def _render_order(ctx, order, payment_state, operation_state, delivery_state, pa
            for state in (payment_state, operation_state, delivery_state)):
         lines.append("برای پیگیری وضعیت نامشخص، شناسهٔ سفارش را به پشتیبانی بدهید.")
     if payment_state == "rejected":
-        lines.append("رسید رد شده است؛ اصلاح یا ارسال مجدد باید از مسیر مجاز انجام شود.")
+        lines.append("رسید رد شده است؛ از دکمهٔ «ادامهٔ پرداخت / ارسال رسید» زیر همین صفحه دوباره اقدام کنید.")
+    # CP0166 SVC-36: order detail is not a dead end. Every emitted callback is
+    # already registered in v52_router and re-authorizes the actor/object in
+    # its handler; no cancel/refund button is emitted until a nonce-bound
+    # handler exists (those requests go through support with the order id).
+    rows = []
+    quote_id = str(order.get("quote_id") or "")
+    status = str(order.get("status") or "")
+    if (payment_state in {"awaiting_payment", "rejected", "pending"}
+            or status == "awaiting_payment") and quote_id:
+        rows.append([button("ادامهٔ پرداخت / ارسال رسید", f"v52:order:{quote_id}")])
+    if delivery_state in {"delivered", "notice_sent"} or status == "completed":
+        rows.append([button("مشاهدهٔ سرویس و کانفیگ", "v52:profiles")])
+    rows.append([button(f"پشتیبانی دربارهٔ این سفارش ({order['order_id']})", "v52:newticket")])
     return render_page("وضعیت سفارش", "\n".join(lines), persona=persona, page_kind="order",
-                       parent_callback=parent_callback or "v52:orders")
+                       parent_callback=parent_callback or "v52:orders", rows=rows)
+
+
+def order_notice_recipients(order: Mapping[str, Any], *, seller_tg_id=None,
+                            parent_tg_id=None, root_tg_id=None) -> list[dict[str, Any]]:
+    """CP0166 SVC-10 contract: who learns about a sale/delivery outcome.
+
+    Buyer, direct seller, parent (statistics only) and root (failure only)
+    are distinct audiences; config/subscription secrets are never part of a
+    seller/parent notice. The caller enqueues one outbox row per recipient
+    with its own bot/chat scope and an idempotent event key.
+    """
+    recipients, seen = [], set()
+    def add(tg_id, audience, include_config=False):
+        try:
+            tg_id = int(tg_id)
+        except (TypeError, ValueError):
+            return
+        if tg_id <= 0 or (tg_id, audience) in seen:
+            return
+        seen.add((tg_id, audience))
+        recipients.append({"tg_id": tg_id, "audience": audience,
+                           "include_config": bool(include_config),
+                           "order_id": str(order.get("order_id") or "")})
+    add(order.get("actor_tg_id"), "buyer", include_config=True)
+    add(seller_tg_id, "seller")
+    add(parent_tg_id, "parent_stats")
+    if str(order.get("status") or "") in {"exception", "failed"}:
+        add(root_tg_id, "root_failure")
+    return recipients
+
+
+def order_page_window(total: int, page: int, *, page_size: int = 25) -> dict[str, int]:
+    """Bounded pagination window (no silent 25-row truncation)."""
+    total = max(0, int(total)); size = max(1, min(int(page_size), 100))
+    pages = max(1, (total + size - 1) // size)
+    current = max(1, min(int(page), pages))
+    return {"page": current, "pages": pages, "offset": (current - 1) * size,
+            "limit": size, "total": total}
 
 def show_order(
     ctx: Any,

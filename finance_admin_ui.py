@@ -372,7 +372,65 @@ def _optional_int(chunk: str, label: str):
         raise ValueError(f"{label} باید یک عدد صحیح باشد.") from exc
 
 
-def tariff_hub(ctx, *, parent_callback: str | None = None):
+PLAN_SALE_STATUSES = ("active", "paused", "hidden", "sold_out")
+PLAN_SALE_STATUS_FA = {
+    "active": "🟢 در فروش", "paused": "⏸ متوقف", "hidden": "🙈 پنهان",
+    "sold_out": "🚫 ظرفیت تکمیل",
+}
+TARIFF_PAGE_SIZE = 12
+
+
+def _plan_blockers(plan, bindings, audience) -> list[str]:
+    """Why this plan cannot sell right now, in operator language (SVC-33)."""
+    blockers = []
+    if not int(plan.get("is_active", 1) or 0):
+        blockers.append("تعرفه غیرفعال است")
+    status = str(plan.get("sale_status") or "active").strip().lower()
+    if status != "active":
+        blockers.append(f"وضعیت فروش «{PLAN_SALE_STATUS_FA.get(status, status)}» است")
+    if not audience.get("for_end_users") and not audience.get("for_reps"):
+        blockers.append("هیچ مخاطبی (کاربر/نماینده) مجاز نیست")
+    scope = str(plan.get("panel_scope") or "selected").strip().lower()
+    if scope not in {"all", "all_explicit"} and not any(int(b["allowed"]) for b in bindings):
+        blockers.append("هیچ پنلی برای این تعرفه مجاز نشده است")
+    return blockers
+
+
+def apply_plan_sale_status(ctx, plan_code, sale_status, *, parent_callback=None):
+    """Versioned writer for sale_status (SVC-33); CAS on plan revision."""
+    try:
+        _require_root(ctx)
+        status = str(sale_status or "").strip().lower()
+        if status not in PLAN_SALE_STATUSES:
+            raise ValueError("وضعیت فروش نامعتبر است.")
+        with _db() as conn:
+            columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(pricing_plans)")}
+            if "sale_status" not in columns:
+                raise ValueError("ستون وضعیت فروش در این نسخه وجود ندارد.")
+            row = conn.execute(
+                "SELECT revision FROM pricing_plans WHERE plan_code=?", (str(plan_code),)
+            ).fetchone()
+            if row is None:
+                raise ValueError("تعرفه یافت نشد.")
+            revision = int(row["revision"]) if "revision" in columns else None
+            if revision is not None:
+                changed = conn.execute(
+                    "UPDATE pricing_plans SET sale_status=?,revision=revision+1 "
+                    "WHERE plan_code=? AND revision=?",
+                    (status, str(plan_code), revision)).rowcount
+            else:
+                changed = conn.execute(
+                    "UPDATE pricing_plans SET sale_status=? WHERE plan_code=?",
+                    (status, str(plan_code))).rowcount
+            if changed != 1:
+                raise ValueError("تعرفه هم‌زمان تغییر کرده است؛ صفحه را دوباره باز کنید.")
+            conn.commit()
+        return plan_detail(ctx, plan_code, parent_callback=parent_callback)
+    except (TypeError, ValueError, PermissionError) as exc:
+        return render_error(str(exc), persona="admin", parent_callback=parent_callback)
+
+
+def tariff_hub(ctx, *, parent_callback: str | None = None, page: int = 0):
     """The single tariff, category and panel centre both entry points render."""
     try:
         _require_root(ctx)
@@ -405,18 +463,38 @@ def tariff_hub(ctx, *, parent_callback: str | None = None):
         if read_only:
             lines = lines[:4] + ["", "ویرایش تعرفه‌ها تا آماده‌شدن خرید و امور مالی در دسترس نیست.", ""]
             rows = []
-        for plan in plans:
+        # Deterministic commercial order (category, sort_order, code) and
+        # pagination instead of one button per plan without bound (SVC-33).
+        plans = sorted(plans, key=lambda plan: (
+            int(plan.get("category_sort_order") or 0),
+            int(plan.get("sort_order") or 0), str(plan.get("plan_code") or "")))
+        page_count = max(1, (len(plans) + TARIFF_PAGE_SIZE - 1) // TARIFF_PAGE_SIZE)
+        current = min(max(int(page or 0), 0), page_count - 1)
+        if page_count > 1:
+            lines.append(f"صفحهٔ {current + 1} از {page_count}")
+        for plan in plans[current * TARIFF_PAGE_SIZE:(current + 1) * TARIFF_PAGE_SIZE]:
             dot = "🟢" if int(plan.get("is_active", 1) or 0) else "🔴"
             emoji = str(plan.get("category_emoji") or "")
+            gb = float(plan['gb'])
+            status = str(plan.get("sale_status") or "active").strip().lower()
             label = (
                 f"{dot} {emoji} {plan['name']} · "
-                f"{float(plan['gb']):g} گیگ/{int(plan['days'])} روز · "
+                f"{'نامحدود' if gb == 0 else f'{gb:g} گیگ'}/{int(plan['days'])} روز · "
                 f"کاربر {_money(plan['user_price'])} ت"
+                + ("" if status == "active" else f" · {PLAN_SALE_STATUS_FA.get(status, status)}")
             )
             if read_only:
                 lines.append(label)
             else:
                 rows.append([button(label[:60], f"v52:plan:{plan['plan_code']}")])
+        if page_count > 1 and not read_only:
+            nav = []
+            if current:
+                nav.append(button("صفحه قبل", f"v52:plans:page:{current - 1}"))
+            if current + 1 < page_count:
+                nav.append(button("صفحه بعد", f"v52:plans:page:{current + 1}"))
+            if nav:
+                rows.append(nav)
         if not read_only:
             rows.append([button("➕ تعریف تعرفهٔ جدید", "admin:prompt_add_plan")])
         return render_page(
@@ -469,6 +547,12 @@ def plan_control_rows(ctx, plan_code) -> list[list]:
             _checkbox_callback("v52:pp:", code, str(int(binding["panel_id"]))),
         )])
     rows.append([button("🖥 مدیریت پنل‌ها", "v52:panels")])
+    current_status = str(plan.get("sale_status") or "active").strip().lower()
+    rows.append([
+        button(_checkbox_label(PLAN_SALE_STATUS_FA[status], status == current_status),
+               _checkbox_callback("v52:ps:", code, status))
+        for status in PLAN_SALE_STATUSES
+    ])
     return rows
 
 
@@ -495,12 +579,17 @@ def plan_detail(ctx, plan_code, *, parent_callback: str | None = None):
         tier_fa = _get_tier_fa(current_tier) if current_tier else "🌐 عمومی (همه)"
         lines = [
             f"• کد تعرفه: {code}",
-            f"• حجم و مدت: {float(plan['gb']):g} گیگابایت / {int(plan['days'])} روز",
+            '• حجم و مدت: ' + ('نامحدود' if float(plan['gb']) == 0 else str(float(plan['gb'])) + ' گیگابایت') + f" / {int(plan['days'])} روز",
             f"• قیمت خرید نمایندگی: {_money(plan['rep_price'])} تومان",
             f"• قیمت فروش به کاربر: {_money(plan['user_price'])} تومان",
             f"• نوع تعرفه: {kind_fa}",
             f"• سطح کاربری: {tier_fa}",
-            f"• وضعیت فروش: {'🟢 فعال' if int(plan.get('is_active', 1) or 0) else '🔴 غیرفعال'}",
+            f"• وضعیت فعال بودن: {'🟢 فعال' if int(plan.get('is_active', 1) or 0) else '🔴 غیرفعال'}",
+            f"• وضعیت فروش: {PLAN_SALE_STATUS_FA.get(str(plan.get('sale_status') or 'active').strip().lower(), plan.get('sale_status'))}",
+            f"• دامنهٔ پنل: {plan.get('panel_scope') or 'selected'}"
+            + (f" · نسخهٔ رکورد: {plan.get('revision')}" if plan.get('revision') is not None else ""),
+            "• موانع فروش: " + ("؛ ".join(_plan_blockers(plan, bindings, audience))
+                                   or "ندارد — قابل فروش است"),
             f"• نمایش سریع در منو: {'⚡️ بله' if int(plan.get('is_quick') or 0) else '📦 خیر'}",
             f"• مخاطب مجاز: 👤 کاربران نهایی "
             f"{CHECKBOX_ON if audience['for_end_users'] else CHECKBOX_OFF} | 🧑‍💼 نمایندگان "
@@ -1499,6 +1588,7 @@ __all__ = [
     "begin_plan_category_edit", "begin_plan_category_new", "begin_refund_destination",
     "coupons_page", "delete_coupon", "delete_plan_category", "edit_bank_card",
     "edit_plan", "plan_categories_page", "plan_detail", "preview_order_refund",
+    "apply_plan_sale_status", "PLAN_SALE_STATUSES",
     "preview_settlement", "refunds_page", "tariff_hub", "toggle_coupon",
     "toggle_plan_audience", "toggle_plan_category", "toggle_plan_panel",
 ]

@@ -6,8 +6,8 @@ import time
 from decimal import Decimal
 
 from goods_service import GoodsValidationError, InventoryUnavailable, product_validity, reserve_inventory
-from order_payment import wallet_edge
-from pricing_service import _tier_discount, round_toman
+from identity_service import active_rep_membership
+from pricing_service import PricingError, amount_chain
 from quote_service import _bot_context, create_quote
 from crypto_store import encrypt_secret, decrypt_secret
 import json
@@ -43,16 +43,36 @@ def make_quote(conn, ctx, product):
     terms = product_terms(product, validity_days=product_validity(conn, product["id"]))
     if terms.get("file_bot_id", bot["bot_id"]) != bot["bot_id"]:
         raise GoodsValidationError("فایل فقط از بات ثبت‌کننده قابل خرید و تحویل است.")
-    is_rep = user["role"] in _REP_ROLES
-    price = product["rep_price" if is_rep else "user_price"]
-    price = round_toman(Decimal(price) * (10000 - _tier_discount(
-        conn, "rep" if is_rep else "end_user", user["tier"] or "normal")) / 10000)
+    # CP0166 SVC-06/45/64: rep buyer from active membership; seller is the
+    # direct parent for a rep purchase and the bot merchant for a customer.
+    # amount_chain is the single pricing function shared with the catalogue.
+    membership = active_rep_membership(conn, actor)
+    persona = str(ctx.get("persona") or "").strip().lower()
+    is_rep = bool(membership) and persona not in {"user", "end_user", "customer"} and (
+        persona in {"rep", "representative", "reseller"}
+        or bot["merchant_key"] in {"root", membership["seller_key"],
+                                   f"rep:{membership['rep_id']}"})
+    try:
+        if is_rep:
+            chain = amount_chain(
+                conn, seller_key=membership["seller_key"],
+                buyer_rep_id=membership["rep_id"],
+                rep_base_toman=product["rep_price"], user_base_toman=product["user_price"])
+        else:
+            chain = amount_chain(
+                conn, seller_key=bot["merchant_key"], buyer_tg_id=actor,
+                rep_base_toman=product["rep_price"], user_base_toman=product["user_price"])
+    except PricingError as exc:
+        raise GoodsValidationError(f"قیمت خرید این کالا برای نقش فعلی تنظیم نشده است: {exc}") from exc
+    price = chain["amount_toman"]
     if price <= 0:
         raise GoodsValidationError("قیمت خرید این کالا برای نقش فعلی تنظیم نشده است.")
+    terms = {**terms, "seller_key": chain["seller_key"],
+             "buyer_rep_id": membership["rep_id"] if is_rep else None}
     quote = create_quote(
         conn, actor_tg_id=actor, bot_id=bot["bot_id"], merchant_key=bot["merchant_key"],
         purpose="digital_product_buy", amount_toman=price, product_id=product["id"],
-        price_edges=[wallet_edge(bot["merchant_key"], actor, price)],
+        price_edges=chain["price_edges"],
         spec=terms, now=int(time.time()),
     )
     if terms["delivery_type"] == "file_document":

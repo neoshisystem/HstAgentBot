@@ -5,10 +5,11 @@ import time
 
 import database
 from capacity_service import CapacityFull, CapacityUnavailable
-from eligibility_service import can_sell_new
+from eligibility_service import can_sell_new, sale_decision
 from operation_service import _atomic
 from order_service import create_order
 from panel_provisioning_service import GIB, resolve_inbound_ids
+from identity_service import active_rep_membership
 from pricing_service import price_chain
 from quote_service import _bot_context, create_quote, load_quote_for_actor
 
@@ -21,7 +22,18 @@ def eligible_inbounds(inbounds):
     return {row["id"] for row in inbounds if row["enable"] and row["protocol"] in UUID_PROTOCOLS}
 
 
-def _scope(conn, actor_id, bot_id, plan_code, panel_id=None):
+def _scope(conn, actor_id, bot_id, plan_code, panel_id=None, *, persona=None, owner_tg_id=None):
+    """Resolve buyer/seller for a new sale (CP0166 SVC-03/04/06/07).
+
+    A representative buyer is established only by the unique active
+    ``representatives.telegram_id`` membership; ``bot_users.role/rep_id/tier``
+    projections never grant rep pricing.  The seller of a rep purchase is
+    the buyer's direct parent (root or parent rep), not the bot merchant, so
+    level-2/3 reps can buy in the primary bot and in their own dedicated bot.
+    A customer purchase keeps the bot merchant as seller.  ``owner_tg_id``
+    may name an assigned customer of the buying rep; the account owner is
+    then the customer while the payer/seller chain stays the rep's.
+    """
     bot = _bot_context(conn, bot_id)
     user = conn.execute("SELECT role,rep_id,tier,is_blocked FROM bot_users WHERE telegram_id=?",
                         (actor_id,)).fetchone()
@@ -29,24 +41,62 @@ def _scope(conn, actor_id, bot_id, plan_code, panel_id=None):
                         (plan_code,)).fetchone()
     if user is None or user["is_blocked"] or plan is None:
         raise ValueError("این تعرفه برای کاربر در دسترس نیست.")
-    is_rep = user["role"] in {"rep", "representative", "reseller"}
+    membership = active_rep_membership(conn, actor_id)
+    persona = str(persona or "").strip().lower()
+    if owner_tg_id is not None and int(owner_tg_id) != int(actor_id):
+        if membership is None:
+            raise ValueError("صدور برای مشتری فقط برای نمایندهٔ فعال ممکن است.")
+        owner = conn.execute(
+            "SELECT telegram_id,is_blocked,registration_status,assigned_rep_id,full_name "
+            "FROM bot_users WHERE telegram_id=?", (int(owner_tg_id),)).fetchone()
+        if (owner is None or owner["is_blocked"]
+                or owner["registration_status"] != "approved"
+                or owner["assigned_rep_id"] != membership["rep_id"]):
+            raise ValueError("مشتری منتسب و تأییدشدهٔ این نماینده نیست.")
+        is_rep = True
+    elif persona in {"rep", "representative", "reseller"}:
+        if membership is None:
+            raise ValueError("عضویت فعال نمایندگی برای این حساب تأیید نشد.")
+        is_rep = True
+    elif persona in {"user", "end_user", "customer"}:
+        is_rep = False
+    else:
+        # Legacy callers without a persona: a rep buying in the primary bot,
+        # their parent's bot, or their own dedicated bot is a rep purchase;
+        # in any other seller bot they are that seller's customer.
+        is_rep = bool(membership) and bot["merchant_key"] in {
+            "root", membership["seller_key"], f"rep:{membership['rep_id']}"}
     if not plan["for_reps" if is_rep else "for_end_users"]:
         raise ValueError("این تعرفه برای نقش کاربر در دسترس نیست.")
+    if is_rep:
+        buyer = {"buyer_rep_id": membership["rep_id"]}
+        seller_key = membership["seller_key"]
+        eligibility_rep_id, actor_tier = membership["rep_id"], membership["tier"]
+    else:
+        buyer = {"buyer_tg_id": actor_id}
+        seller_key = bot["merchant_key"]
+        eligibility_rep_id, actor_tier = user["rep_id"], user["tier"]
     panels = conn.execute(
         "SELECT * FROM panels WHERE is_hidden=0 AND (? IS NULL OR id=?) "
         "ORDER BY is_default DESC,id", (panel_id, panel_id),
     )
-    choices = [dict(panel) for panel in panels
-               if panel["panel_type"].lower().replace("_", "-") in XUI_TYPES
-               and panel["username_strategy"] not in {"pool_preallocated", "custom_username"}
-               and can_sell_new(conn, panel_id=panel["id"], plan_code=plan_code,
-                                actor_type="rep" if is_rep else "end_user",
-                                rep_id=user["rep_id"], actor_tier=user["tier"],
-                                is_root=actor_id == database.ADMIN_TELEGRAM_ID)]
+    choices = []
+    for panel in panels:
+        decision = sale_decision(
+            conn, panel_id=panel["id"], plan_code=plan_code,
+            actor_type="rep" if is_rep else "end_user",
+            rep_id=eligibility_rep_id, actor_tier=actor_tier,
+            is_root=actor_id == database.ADMIN_TELEGRAM_ID)
+        # Checkout mints a fresh client; manual/pool stock sells through
+        # its own preserved flow and is not mintable here (SVC-29/35).
+        if decision["sellable"] and decision.get("mintable"):
+            choices.append(dict(panel))
     if not choices:
         raise ValueError("برای این تعرفه پنل فروش فعالی وجود ندارد.")
-    buyer = {"buyer_rep_id": user["rep_id"]} if is_rep else {"buyer_tg_id": actor_id}
-    return bot, plan, choices, buyer
+    scope = {"is_rep": is_rep, "seller_key": seller_key,
+             "buyer_rep_id": membership["rep_id"] if is_rep else None,
+             "owner_tg_id": int(owner_tg_id) if owner_tg_id is not None else int(actor_id)}
+    return bot, plan, choices, buyer, scope
 
 
 def _allocated_count(conn, panel_id):
@@ -89,12 +139,14 @@ def catalogue(ctx):
     with database.get_db() as conn:
         for row in conn.execute("SELECT plan_code FROM pricing_plans WHERE is_active=1 ORDER BY plan_code").fetchall():
             try:
-                bot, plan, panels, buyer = _scope(conn, ctx["actor_tg_id"], ctx["bot_id"], row[0])
-                chain = price_chain(conn, plan_code=row[0], seller_key=bot["merchant_key"], now=int(time.time()), **buyer)
+                bot, plan, panels, buyer, scope = _scope(conn, ctx["actor_tg_id"], ctx["bot_id"], row[0], persona=ctx.get("persona"))
+                chain = price_chain(conn, plan_code=row[0], seller_key=scope["seller_key"], now=int(time.time()), **buyer)
             except ValueError:
                 continue
             for panel in panels:
-                label = f"{plan['name']} — {panel['name']} — {chain['amount_toman']:,} تومان"
+                volume = "نامحدود" if not float(plan["gb"]) else f"{float(plan['gb']):g} گیگابایت"
+                label = (f"{plan['name']} — {volume} / {int(plan['days'])} روز — "
+                         f"{panel['name']} — {chain['amount_toman']:,} تومان")
                 callback = f"v52:buy:{row[0]}:{panel['id']}"
                 if len(callback.encode()) > 64:
                     continue
@@ -103,10 +155,10 @@ def catalogue(ctx):
     return lines, rows
 
 
-async def quote(ctx, plan_code, *, panel_id=None):
+async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
     actor_id, bot_id = ctx["actor_tg_id"], ctx["bot_id"]
     with database.get_db() as conn:
-        _, _, choices, _ = _scope(conn, actor_id, bot_id, plan_code, panel_id)
+        _, _, choices, _, _ = _scope(conn, actor_id, bot_id, plan_code, panel_id, persona=ctx.get("persona"), owner_tg_id=owner_tg_id)
     for panel in choices:
         panel_id = panel["id"]
         try:
@@ -117,7 +169,7 @@ async def quote(ctx, plan_code, *, panel_id=None):
         if not inbound_ids or not set(inbound_ids) <= enabled:
             continue
         with database.get_db() as conn, _atomic(conn):
-            bot, plan, (current,), buyer = _scope(conn, actor_id, bot_id, plan_code, panel_id)
+            bot, plan, (current,), buyer, scope = _scope(conn, actor_id, bot_id, plan_code, panel_id, persona=ctx.get("persona"), owner_tg_id=owner_tg_id)
             if current["revision"] != panel["revision"]:
                 continue
             inflight = conn.execute(
@@ -130,13 +182,14 @@ async def quote(ctx, plan_code, *, panel_id=None):
             quota_bytes, duration = int(plan["gb"] * GIB), plan["days"] * 86400
             if not 0 <= quota_bytes <= 2**63 - 1 or not 0 < duration <= 253402300799 - now:
                 raise ValueError("حجم یا مدت تعرفه معتبر نیست.")
-            chain = price_chain(conn, plan_code=plan_code, seller_key=bot["merchant_key"], now=now, **buyer)
+            chain = price_chain(conn, plan_code=plan_code, seller_key=scope["seller_key"], now=now, **buyer)
             return create_quote(
                 conn, actor_tg_id=actor_id, bot_id=bot_id, merchant_key=bot["merchant_key"],
                 purpose="vpn_buy", amount_toman=chain["amount_toman"], price_edges=chain["price_edges"],
                 plan_code=plan_code, panel_id=panel_id, now=now,
                 spec={"plan_code": plan_code, "panel_id": panel_id, "panel_revision": panel["revision"],
-                      "panel_name": panel["name"],
+                      "panel_name": panel["name"], "seller_key": scope["seller_key"],
+                      "buyer_rep_id": scope["buyer_rep_id"], "owner_tg_id": scope["owner_tg_id"],
                       "quota_bytes": quota_bytes, "duration_seconds": duration, "inbound_ids": list(inbound_ids)},
             )
     raise CapacityUnavailable("ظرفیت یا ورودی قابل فروش برای این تعرفه تأیید نشد.")
@@ -154,7 +207,7 @@ async def create_sale_order(ctx, quote_id, *, payment_rail="card_to_card", final
     visible, observed_at, enabled = await _observe(panel_id)
     with database.get_db() as conn, _atomic(conn):
         now = int(time.time())
-        _, _, (panel,), _ = _scope(conn, actor_id, bot_id, plan_code, panel_id)
+        _, _, (panel,), _, _ = _scope(conn, actor_id, bot_id, plan_code, panel_id, persona=ctx.get("persona"), owner_tg_id=frozen["spec"].get("owner_tg_id"))
         if (panel["revision"] != frozen["spec"].get("panel_revision")
                 or not set(frozen["spec"]["inbound_ids"]) <= enabled):
             raise CapacityUnavailable("پنل یا ورودی خرید تغییر کرده است. دوباره پیش‌نمایش بگیرید.")

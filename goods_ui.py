@@ -128,30 +128,50 @@ def _stock(product: Mapping[str, Any], stock_count: int | None = None) -> int | 
 
 
 def _price(product: Mapping[str, Any], persona: str, *, ctx: Any = None) -> int:
+    """Catalogue price from the same chain as the quote (CP0166 SVC-64).
+
+    Falls back to the tier-discounted base (HALF_UP, matching the quote)
+    only when no database context is available, e.g. synthetic rendering.
+    """
     field = "user_price" if persona == "user" else "rep_price"
     base = _money(product.get(field, product.get("price_toman", 0)), field)
-    if ctx is not None and persona in ("rep", "representative"):
-        return _apply_tier_discount(ctx, base)
-    return base
-
-
-def _apply_tier_discount(ctx: Any, price_toman: int) -> int:
-    """Apply the actor's tier discount (discount_bps) to the given price."""
+    if ctx is None or persona in ("admin", "root"):
+        return base
     try:
-        import tier_service, database
-        tg_id = _actor(ctx)
+        from identity_service import active_rep_membership
+        from pricing_service import amount_chain
+        actor = _actor(ctx)
         with database.get_db() as conn:
-            actor_type, tier_code = tier_service._actor_tier(conn, tg_id)
-            tier = tier_service.get_tier(conn, actor_type, tier_code)
-            if tier is None:
-                return price_toman
-            discount_bps = int(tier.get("discount_bps") or 0)
-            if discount_bps <= 0:
-                return price_toman
-            discounted = price_toman - (price_toman * discount_bps // 10000)
-            return max(discounted, 0)
+            try:
+                registered = conn.execute(
+                    "SELECT 1 FROM bot_users WHERE telegram_id=?", (actor,)).fetchone()
+            except sqlite3.Error:
+                return base  # no database context (synthetic rendering)
+            if registered is None:
+                return base  # synthetic/unregistered actor: base price
+            if persona in ("rep", "representative"):
+                membership = active_rep_membership(conn, actor)
+                if membership is None:
+                    return 0
+                chain = amount_chain(
+                    conn, seller_key=membership["seller_key"],
+                    buyer_rep_id=membership["rep_id"],
+                    rep_base_toman=product.get("rep_price", 0),
+                    user_base_toman=product.get("user_price", 0))
+            else:
+                seller = str(product.get("seller_key") or product.get("merchant_key")
+                             or _merchant(ctx) or "root")
+                if seller == "unknown":
+                    seller = "root"
+                chain = amount_chain(
+                    conn, seller_key=seller, buyer_tg_id=actor,
+                    rep_base_toman=product.get("rep_price", 0),
+                    user_base_toman=product.get("user_price", 0))
+        return int(chain["amount_toman"])
     except Exception:
-        return price_toman
+        # Unpriceable for this actor (e.g. rep base unset): hide rather
+        # than show a price the quote would not honour.
+        return 0
 
 
 def show_catalog(

@@ -271,4 +271,39 @@ def preview_rep_change(
                             parent_callback=parent_callback)
 
 
-__all__ = ["show_sub_reps", "begin_sub_rep", "preview_rep_change"]
+def preview_pricing_change(ctx, *, seller_key, buyer_rep_id=None, plan_code=None,
+                           price_toman=None, markup_bps=None, parent_callback=None):
+    """Preview a custom-price/markup write (SVC-09); dispatch is parent-owned."""
+    actor, _ = _actor(ctx)
+    if actor is None:
+        return render_error("هویت مدیر معتبر نیست.", persona="admin", parent_callback=parent_callback)
+    if markup_bps is not None:
+        body = f"فروشنده: {seller_key}\nMarkup جدید: {markup_bps} bps\nفقط quoteهای تازه اثر می‌گیرند."
+    else:
+        body = (f"فروشنده: {seller_key}\nخریدار نماینده: {buyer_rep_id}\nپلن: {plan_code}\n"
+                f"قیمت سفارشی: {'حذف' if price_toman is None else f'{price_toman:,} تومان'}\n"
+                "فقط quoteهای تازه اثر می‌گیرند؛ quote قفل‌شده تغییر نمی‌کند.")
+    return render_page("پیش‌نمایش قیمت‌گذاری نماینده", body,
+                       persona="admin" if _is_root(ctx) else "rep",
+                       page_kind="preview", parent_callback=parent_callback,
+                       rows=[[button("بازگشت", parent_callback or "v52:home:rep")]])
+
+
+def apply_pricing_change(ctx, *, seller_key, buyer_rep_id=None, plan_code=None,
+                         price_toman=None, markup_bps=None):
+    """Apply after the caller's confirmation; authorization lives in pricing_service."""
+    from pricing_service import set_rep_custom_price, set_rep_markup
+    actor, _ = _actor(ctx)
+    if actor is None:
+        raise PermissionError("هویت مدیر معتبر نیست.")
+    with database.get_db() as conn:
+        if markup_bps is not None:
+            rep_id = int(str(seller_key).split(":", 1)[1])
+            return set_rep_markup(conn, actor_tg_id=actor, rep_id=rep_id, markup_bps=markup_bps)
+        return set_rep_custom_price(
+            conn, actor_tg_id=actor, seller_key=seller_key,
+            buyer_rep_id=buyer_rep_id, plan_code=plan_code, price_toman=price_toman)
+
+
+__all__ = ["show_sub_reps", "begin_sub_rep", "preview_rep_change",
+           "preview_pricing_change", "apply_pricing_change"]

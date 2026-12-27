@@ -23,12 +23,42 @@ def valid_payment(conn, order, source, receipt_id, *, hold_state="active", funda
             or order["payment_rail"] != source):
         return False
     if source == "card_to_card":
-        if type(receipt_id) is not int or order["received_toman"] != order["amount_toman"] or conn.execute(
-            "SELECT 1 FROM financial_holds WHERE order_id=? AND state IN ('active','captured')", (order["order_id"],),
-        ).fetchone():
+        if type(receipt_id) is not int or order["received_toman"] != order["amount_toman"]:
             return False
         receipts = approved_card_receipts(conn, order)
-        return len(receipts) == 1 and receipts[0][0] == receipt_id
+        if len(receipts) != 1 or receipts[0][0] != receipt_id:
+            return False
+        try:
+            quote = load_quote_for_actor(conn, order["quote_id"], order["actor_tg_id"],
+                                         order["bot_id"], now=order["created_at"])
+            expected = {key: value for key, value in _quote_holds(quote).items()
+                        if key.startswith("edge:")}
+        except ValueError:
+            return False
+        if quote["purpose"] in {"vpn_renew", "vpn_addon"} and any(
+                type(quote["spec"].get(key)) is not int
+                for key in ("account_revision", "acl_revision", "panel_revision")):
+            return False
+        holds = conn.execute(
+            "SELECT h.source_key,h.amount_toman,h.state,h.captured_ledger_id,l.business_key,"
+            "l.amount,l.transaction_type,l.order_id AS ledger_order "
+            "FROM financial_holds h LEFT JOIN financial_ledger l ON l.id=h.captured_ledger_id "
+            "WHERE h.order_id=?", (order["order_id"],),
+        ).fetchall()
+        if not holds and expected:
+            # Migration window: card orders approved before CP0166 have no
+            # upstream holds.  New orders reserve them at creation and
+            # approval backfills/captures, so this branch only drains
+            # already-accepted legacy orders.  Remove after drain.
+            return True
+        if {row["source_key"]: row["amount_toman"] for row in holds} != expected:
+            return False
+        return all(
+            row["state"] == "captured"
+            and (row["business_key"], row["amount"], row["transaction_type"], row["ledger_order"])
+            == (f"order:{order['order_id']}:capture:{row['source_key']}",
+                row["amount_toman"], "debit", order["order_id"])
+            for row in holds)
     if source != "wallet" or receipt_id is not None or order["received_toman"] != 0:
         return False
     try:
@@ -40,6 +70,10 @@ def valid_payment(conn, order, source, receipt_id, *, hold_state="active", funda
     if (not expected or quote["amount_toman"] != order["amount_toman"]
             or quote["merchant_key"] != order["merchant_key"] or quote["purpose"] != order["purpose"]
             or quote["spec"].get("payer_tg_id") != order["actor_tg_id"]):
+        return False
+    if quote["purpose"] in {"vpn_renew", "vpn_addon"} and any(
+            type(quote["spec"].get(key)) is not int
+            for key in ("account_revision", "acl_revision", "panel_revision")):
         return False
     holds = conn.execute(
         "SELECT h.source_key,h.amount_toman,h.state,h.captured_ledger_id,l.business_key,"

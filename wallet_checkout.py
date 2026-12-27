@@ -7,6 +7,7 @@ import time
 import database
 from confirmation_service import consume_confirmation, create_confirmation
 from financial_service import available_balance
+from identity_service import active_rep_membership
 from order_payment import WALLET_PURPOSES, valid_payment
 from order_service import _atomic, _quote_holds, create_order
 from quote_service import load_quote_for_actor
@@ -28,12 +29,19 @@ def _quote(conn, quote_id, actor_id, bot_id, now):
     edge = quote["price_edges"][-1]
     source = edge.get("source_key")
     if source != f"wallet:{merchant}:{actor_id}":
-        rep_id, edge_id = user["rep_id"], edge.get("edge_id")
-        if (user["role"] not in _REP_ROLES or rep_id is None or type(edge_id) is not int
+        # CP0166 SVC-03/06: a rep buyer pays on their own active edge to
+        # their direct parent.  Membership comes from representatives, not
+        # bot_users, and the parent need not be the bot merchant (a level-2
+        # rep buying in the primary or their own bot pays rep:<parent>).
+        membership = active_rep_membership(conn, actor_id)
+        rep_id = membership["rep_id"] if membership else None
+        edge_id = edge.get("edge_id")
+        if (rep_id is None or type(edge_id) is not int
                 or source != f"edge:{edge_id}" or edge.get("buyer_key") != f"rep:{rep_id}"
+                or edge.get("seller_key") != membership["seller_key"]
                 or not conn.execute(
                     "SELECT 1 FROM rep_edges WHERE id=? AND child_rep_id=? AND parent_key=? AND active=1",
-                    (edge_id, rep_id, merchant),
+                    (edge_id, rep_id, membership["seller_key"]),
                 ).fetchone()):
             raise PermissionError("منبع مالی پیش‌فاکتور به درخواست‌کننده تعلق ندارد.")
     if edge.get("price_toman") != quote["amount_toman"]:

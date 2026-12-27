@@ -100,14 +100,29 @@ def _validate_account(
     if row is None or row["deleted_at"] is not None or not bool(row["enable"]):
         raise OrderError("quoted account is not active")
     import access_service
+    from identity_service import active_rep_membership
     member = conn.execute("SELECT is_blocked,rep_id FROM bot_users WHERE telegram_id=?", (actor_tg_id,)).fetchone()
+    membership = active_rep_membership(conn, actor_tg_id)
     actor = access_service._actor({"actor_tg_id": actor_tg_id,
                                    "is_blocked": member is None or bool(member["is_blocked"]),
-                                   "rep_id": member["rep_id"] if member else None})
+                                   "rep_id": membership["rep_id"] if membership else None})
     if not access_service._authorize_row(conn, actor, row, "renew"):
         raise OrderError("actor does not have access to the quoted account")
     if str(row["seller_key"] or "root") != merchant_key:
         raise OrderError("quoted account merchant changed")
+    if purpose in {"vpn_renew", "vpn_addon"}:
+        # CP0166 SVC-19: missing/stale binding revisions fail closed at
+        # order creation instead of defaulting to the current revision.
+        spec = quote.get("spec") or {}
+        panel = conn.execute("SELECT revision FROM panels WHERE id=?",
+                             (row["panel_id"],)).fetchone()
+        if (type(spec.get("account_revision")) is not int
+                or spec["account_revision"] != row["revision"]
+                or type(spec.get("acl_revision")) is not int
+                or spec["acl_revision"] != row["acl_revision"]
+                or type(spec.get("panel_revision")) is not int
+                or panel is None or spec["panel_revision"] != panel[0]):
+            raise OrderError("quoted account binding revision changed; take a fresh quote")
 
 
 def _quote_holds(quote: Mapping[str, object]) -> dict[str, int]:
@@ -234,9 +249,18 @@ def create_order(
         if rail in {"wallet", "card_to_card"} and amount <= 0:
             raise OrderError("paid rails require a positive quote amount")
 
-        # A card/payment order is not a wallet debit. Wallet rails reserve every
-        # source in the immutable price-edge chain under this same BEGIN IMMEDIATE.
-        holds = _quote_holds(quote) if rail == "wallet" else {}
+        # CP0166 SVC-01/45: a card order is not a customer-wallet debit, but
+        # every upstream edge obligation is reserved now (credit/prepaid
+        # checked before the customer pays) and captured on receipt
+        # approval.  Wallet rails reserve every source in the chain.
+        all_holds = _quote_holds(quote)
+        if rail == "wallet":
+            holds = all_holds
+        elif rail == "card_to_card":
+            holds = {source: value for source, value in all_holds.items()
+                     if source.startswith("edge:")}
+        else:
+            holds = {}
         if rail == "wallet" and amount > 0 and not holds:
             raise OrderError("wallet quote has no immutable financial hold sources")
 

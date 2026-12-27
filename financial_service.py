@@ -459,12 +459,14 @@ def _available_excluding_own_hold(
         return _wallet_balance(conn, merchant_key, user_tg_id) - other_holds - refund_holds
 
     edge_id = parsed[1]
+    # Historical edge: a hold reserved while the edge was active must stay
+    # capturable after the edge is replaced/deactivated.
     edge = conn.execute(
-        "SELECT billing_mode,credit_limit_toman FROM rep_edges WHERE id=? AND active=1",
+        "SELECT billing_mode,credit_limit_toman FROM rep_edges WHERE id=?",
         (edge_id,),
     ).fetchone()
     if edge is None:
-        raise FinancialSourceError("active representative edge does not exist")
+        raise FinancialSourceError("representative edge does not exist")
     mode, limit = str(edge[0]), int(edge[1])
     debt = _edge_debt(conn, edge_id)
     if mode == "credit":
@@ -540,11 +542,11 @@ def capture_holds(
         else:
             edge_id = parsed[1]
             edge = conn.execute(
-                "SELECT child_rep_id,parent_key FROM rep_edges WHERE id=? AND active=1",
+                "SELECT child_rep_id,parent_key FROM rep_edges WHERE id=?",
                 (edge_id,),
             ).fetchone()
             if edge is None:
-                raise FinancialSourceError("active representative edge does not exist")
+                raise FinancialSourceError("representative edge does not exist")
             prepared.append((
                 hold_id, source_key, amount, state, None,
                 {

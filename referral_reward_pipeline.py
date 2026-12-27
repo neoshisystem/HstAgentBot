@@ -27,15 +27,54 @@ def ensure_schema(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_referral_reward_due ON referral_reward_intents(state,next_attempt_at)")
 
 
+def reward_budget(conn):
+    """Finite referral budget/caps from settings (CP0166 SVC-51).
+
+    Safe default: rewards are disabled unless BOTH a finite total budget
+    (``referral_budget_toman``) and a per-reward cap
+    (``referral_reward_cap_toman``) are configured.  An optional
+    per-referrer cap (``referral_referrer_cap_toman``) further bounds one
+    referrer.  Budget is total program spend (paid + pending reservations).
+    """
+    import registration_service as reg
+    budget = reg._int_setting(conn, "referral_budget_toman", 0)
+    cap = reg._int_setting(conn, "referral_reward_cap_toman", 0)
+    referrer_cap = reg._int_setting(conn, "referral_referrer_cap_toman", 0)
+    return {"budget_toman": max(budget, 0), "cap_toman": max(cap, 0),
+            "referrer_cap_toman": max(referrer_cap, 0),
+            "enabled": budget > 0 and cap > 0}
+
+
+def _budget_spent(conn, *, referrer=None, states=("paid", "pending")):
+    ensure_schema(conn)
+    marks = ",".join("?" for _ in states)
+    query = (f"SELECT COALESCE(SUM(amount_toman),0) FROM referral_reward_intents "
+             f"WHERE state IN ({marks})")
+    params = list(states)
+    if referrer is not None:
+        query += " AND referrer_user_id=?"
+        params.append(referrer)
+    return int(conn.execute(query, params).fetchone()[0])
+
+
 def _stage(conn,user_id,kind,amount,order_id,actor_id):
     import registration_service as reg
     user_id = current(conn, user_id)
     referrer = current(conn, reg.referral_of(conn, user_id))
     if not referrer or referrer==user_id:
         return None
+    policy = reward_budget(conn)
+    amount = min(int(amount), policy["cap_toman"]) if policy["enabled"] else int(amount)
+    state = "disabled"
+    if amount > 0 and policy["enabled"]:
+        if _budget_spent(conn) + amount <= policy["budget_toman"] and (
+                not policy["referrer_cap_toman"]
+                or _budget_spent(conn, referrer=referrer) + amount
+                <= policy["referrer_cap_toman"]):
+            state = "pending"
     conn.execute("INSERT INTO referral_reward_intents(referred_user_id,reward_type,referrer_user_id,amount_toman,order_id,actor_id,state) "
                  "VALUES(?,?,?,?,?,?,?) ON CONFLICT(referred_user_id,reward_type) DO NOTHING",
-                 (user_id,kind,referrer,amount,order_id,actor_id or user_id,"pending" if amount>0 else "disabled"))
+                 (user_id,kind,referrer,amount,order_id,actor_id or user_id,state))
     return conn.execute("SELECT * FROM referral_reward_intents WHERE referred_user_id=? AND reward_type=?",(user_id,kind)).fetchone()
 
 
@@ -144,6 +183,15 @@ def pay(user_id,kind,*,actor_id=0,order_id=None,order_amount=None,conn=None):
             return {"status":"no_referrer"}
         if intent["state"]=="disabled":
             return {"status":"disabled","referrer_user_id":intent["referrer_user_id"]}
+        policy = reward_budget(db)
+        if not policy["enabled"] or intent["amount_toman"] > policy["cap_toman"] or (
+                _budget_spent(db, states=("paid",)) + intent["amount_toman"]
+                > policy["budget_toman"]):
+            db.execute("UPDATE referral_reward_intents SET state='disabled' "
+                       "WHERE referred_user_id=? AND reward_type=? AND state='pending'",
+                       (user_id,kind))
+            return {"status":"disabled","reason":"referral_budget_or_cap",
+                    "referrer_user_id":intent["referrer_user_id"]}
         result=database.credit_referral_reward(intent["referrer_user_id"],user_id,kind,intent["amount_toman"],
             "Referral program reward",order_id=intent["order_id"],actor_id=intent["actor_id"],conn=db)
         db.execute("UPDATE referral_reward_intents SET state='paid' WHERE referred_user_id=? AND reward_type=?",(user_id,kind))

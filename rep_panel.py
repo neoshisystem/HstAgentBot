@@ -39,6 +39,17 @@ def _v52_ui_enabled() -> bool:
     return database.v52_feature_available()
 
 
+_LEGACY_ISSUE_CLOSED = (
+    "صدور از مسیر قدیمی بسته شده است؛ خرید نماینده اکنون از فروشگاه v5.2 با "
+    "قیمت زنجیره‌ای و بدهی هر لبه انجام می‌شود. هیچ برداشتی انجام نشد."
+)
+
+
+def _legacy_issue_closed() -> bool:
+    from legacy_rep_issuance import legacy_issuance_allowed
+    return not legacy_issuance_allowed()
+
+
 
 async def _dispatch_v52_from_rep(update, context, rep):
     from rep_bot import _dispatch_v52_callback
@@ -283,6 +294,14 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
     # 2. New Account: Plan Selection
     elif action == "new_acc_plans":
         import pricing_service
+        if len(parts) > 2 and parts[2].isdigit():
+            context.user_data["rep_issue_customer_tg_id"] = int(parts[2])
+        if _legacy_issue_closed():
+            keyboard = build_back_to_rep_keyboard([[InlineKeyboardButton(
+                "🛒 فروشگاه v5.2", callback_data="v52:shop")]])
+            await query.edit_message_text(_LEGACY_ISSUE_CLOSED, reply_markup=keyboard)
+            await query.answer("مسیر قدیمی بسته است", show_alert=True)
+            return
         show_all = len(parts) > 2 and parts[2] == "all"
         # The plan list still comes from this module's own accessor; the v5.2 layer
         # only adds the category grouping and the representative's own wholesale
@@ -337,6 +356,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
     # 2.1 Plan chosen: Ask customer name
     elif action == "new_plan_chosen":
         import pricing_service
+        if _legacy_issue_closed():
+            await query.answer(_LEGACY_ISSUE_CLOSED, show_alert=True)
+            return
         plan_code = parts[2] if len(parts) > 2 else "20gb_30d"
         plan = database.get_plan(plan_code)
         if not plan or not plan.get("is_active", 1):
@@ -350,6 +372,16 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 plan_code=plan["plan_code"], plan_name=plan["name"],
                 gb=plan["gb"], days=plan["days"], amount=resolved["effective_price"],
             )
+            customer_tg_id = context.user_data.get("rep_issue_customer_tg_id")
+            if customer_tg_id:
+                from legacy_rep_issuance import resolve_customer, set_intent_customer
+                with database.get_db() as conn:
+                    resolved_customer, customer_name = resolve_customer(
+                        conn, rep["id"], str(customer_tg_id))
+                    set_intent_customer(conn, intent_id, rep["id"], user.id, resolved_customer)
+                if customer_name:
+                    database.set_rep_action_intent_customer_name(
+                        intent_id, rep["id"], user.id, customer_name)
         except ValueError as exc:
             await query.answer(f"⛔️ ایجاد درخواست صدور ممکن نشد: {exc}", show_alert=True)
             return
@@ -375,7 +407,7 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         msg = (
             f"👤 **ثبت نام مشتری برای پلن {plan['name']}:**\n\n"
             f"{price_note}\n\n"
-            "لطفاً **نام مشتری** را ارسال فرمایید یا دکمه «بدون نام / رد کردن» را بزنید:\n"
+            "لطفاً **نام مشتری**، یا «نام | شناسه تلگرام» مشتری منتسب، یا @username او را ارسال کنید؛ یا دکمه «بدون نام / رد کردن» را بزنید:\n"
             "این درخواست تا ۱۵ دقیقه معتبر است و فقط یک بار قابل اجراست."
         )
         await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
@@ -414,6 +446,7 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 "expired": "⌛️ درخواست صدور منقضی شده است؛ منوی صدور را دوباره باز کنید.",
                 "plan_changed": "⚠️ تعرفه از زمان نمایش منو تغییر کرده است؛ منوی صدور را تازه کنید.",
                 "busy": "⏳ این درخواست در حال پردازش است؛ از اجرای مجدد خودداری کنید.",
+                "rep_inactive": "⛔️ نمایندگی فعال نیست یا حذف شده است؛ هیچ برداشتی انجام نشد.",
             }
             await query.answer(messages.get(started["status"], "❌ درخواست صدور قابل اجرا نیست."), show_alert=True)
             return
@@ -467,7 +500,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                     database.upsert_account_record(
                     rep_id=rep["id"], email=email, account_code=code,
                     customer_name=cust_name, sub_id=sub_id, enable=1,
-                    total_gb=gb, expiry_time=alloc_res.get("data", {}).get("expiry_time", 0)
+                    total_gb=gb, expiry_time=alloc_res.get("data", {}).get("expiry_time", 0),
+                    owner_tg_id=intent.get("customer_tg_id") or user.id,
+                    panel_id=alloc_res.get("panel_id"),
                 )
             except Exception:
                 logger.exception("X-UI allocated %s but local persistence failed", email)
@@ -507,6 +542,31 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             if alloc_res.get('account_id'):
                 from telegram.helpers import escape_markdown
                 deliv_text = escape_markdown(deliv_text, version=1)
+            customer_tg_id = intent.get("customer_tg_id")
+            if customer_tg_id and int(customer_tg_id) != user.id:
+                # SVC-04: config goes to the customer owner; the rep gets a
+                # receipt without the customer's private config.
+                delivered = True
+                try:
+                    await context.bot.send_message(
+                        chat_id=int(customer_tg_id), text=deliv_text,
+                        parse_mode=ParseMode.MARKDOWN)
+                except Exception:
+                    delivered = False
+                    logger.exception("Customer delivery failed for intent %s", intent_id)
+                receipt_text = (
+                    f"✅ اکانت برای مشتری صادر شد و مالک آن مشتری است.\n"
+                    f"🧾 **فاکتور:** `{amount:,} تومان` | **مانده بدهی جدید:** `{new_bal:,} تومان`\n"
+                    + ("کانفیگ برای مشتری ارسال شد." if delivered else
+                       "ارسال مستقیم کانفیگ ناموفق بود؛ مشتری از بخش سرویس‌های من به آن دسترسی دارد.")
+                )
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except BadRequest:
+                    pass
+                await query.message.reply_text(receipt_text, parse_mode=ParseMode.MARKDOWN)
+                await query.answer("✅ اکانت جدید با موفقیت صادر شد.")
+                return
             deliv_text += (
                 f"\n\n🧾 **فاکتور:** `{amount:,} تومان`"
                 f" | **مانده بدهی جدید:** `{new_bal:,} تومان`"
@@ -851,9 +911,16 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 else:
                     tier_note = f"تخفیف سطح شما: {resolved['discount_percent']:g}%"
                 price_line += f" (قیمت پایه {resolved['base_price']:,} ت — {tier_note})"
+            try:
+                with database.get_db() as conn:
+                    selling = pricing_service.rep_selling_price(
+                        conn, rep_id=rep["id"], plan_code=p["plan_code"])
+                selling_line = f"نرخ فروش شما: `{selling:,} تومان`"
+            except Exception:
+                selling_line = f"فروش مصوب کاربر: `{p['user_price']:,} تومان`"
             lines.append(
                 f"{quick_tag} **{p['name']}**:\n"
-                f"   • {price_line} | فروش مصوب کاربر: `{p['user_price']:,} تومان`"
+                f"   • {price_line} | {selling_line}"
             )
         keyboard = build_back_to_rep_keyboard()
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
@@ -1001,7 +1068,7 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
         )
         return True
 
-    if time.time() - float(rep_state.get("ts", 0) or 0) > 60:
+    if time.time() - float(rep_state.get("ts", 0) or 0) > 900:
         context.user_data.pop("rep_state", None)
         await update.message.reply_text(
             "⏱ مهلت زمانی تکمیل این فرم به پایان رسیده است. برای شروع دوباره، فرم را از منو باز کنید.",
@@ -1040,8 +1107,14 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
             )
             return True
         try:
+            from legacy_rep_issuance import resolve_customer, set_intent_customer
+            with database.get_db() as conn:
+                customer_tg_id, customer_name = resolve_customer(conn, rep["id"], msg_text)
+                if customer_tg_id:
+                    set_intent_customer(conn, intent_id, rep["id"],
+                                        update.effective_user.id, customer_tg_id)
             saved = database.set_rep_action_intent_customer_name(
-                intent_id, rep["id"], update.effective_user.id, msg_text
+                intent_id, rep["id"], update.effective_user.id, customer_name or msg_text
             )
         except (TypeError, ValueError) as exc:
             return await _reply_fsm_validation_error(update, context, rep_state, f"ثبت نام مشتری انجام نشد: {exc}")

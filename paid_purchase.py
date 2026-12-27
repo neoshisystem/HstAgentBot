@@ -6,7 +6,9 @@ import uuid
 from panel_effects import node_application_unverified
 import database
 from crypto_store import encrypt_secret
-from operation_service import OperationConflict, _atomic, _canonical
+from operation_service import (
+    OperationConflict, _atomic, _canonical, sanitize_node_results,
+)
 from panel_provisioning_service import GIB, build_candidate_credentials, build_client_email
 from purchase_checkout import XUI_TYPES, eligible_inbounds
 from quote_service import QuoteError, _bot_context
@@ -45,11 +47,11 @@ def prepare(conn, order, quote, source, receipt_id, now):
             or len(set(inbounds)) != len(inbounds)):
         raise OperationConflict("purchase has no valid bound panel, terms or capacity reservation")
     op_id = str(uuid.uuid4())
-    buyer = conn.execute('SELECT rep_id FROM bot_users WHERE telegram_id=?', (order['actor_tg_id'],)).fetchone()
-    email = build_client_email(dict(panel), conn=conn, rep_id=buyer['rep_id'] if buyer else None)
+    seller_key = str(terms.get("seller_key") or order["merchant_key"])
+    email = build_client_email(dict(panel), conn=conn, rep_id=terms.get("buyer_rep_id"))
     account_id = conn.execute(
         "INSERT INTO accounts(account_code,email,enable,panel_id,seller_key) VALUES(?,?,0,?,?)",
-        (email, email, panel_id, order["merchant_key"]),
+        (email, email, panel_id, seller_key),
     ).lastrowid
     request = {
         "source": source, "receipt_id": receipt_id, "panel_revision": terms["panel_revision"],
@@ -116,8 +118,20 @@ async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment)
         expected.update(quota_bytes=spec["quota_bytes"] or 0, credentials=spec["candidate_credentials"])
         return kind == "client_create" and operation_id == row["operation_id"] and candidate == expected and may_write()
 
+    def definite(reason):
+        # Proven not applied and permanent for the bound terms (inbound set
+        # / capability / adapter definite failure): finalize + refund +
+        # capacity release instead of blindly retrying a paid purchase.
+        return MutationResult("definite_failure", {
+            "not_applied_proven": True, "proof": reason,
+            "classification": "failed_not_applied", "wire_write_started": False})
+
     def not_written(reason):
-        return MutationResult("definite_failure", {"not_applied_proven": True, "proof": reason})
+        # Provably unsent but transient/operator-bound (SVC-14): requeue
+        # with backoff and cap instead of auto-refunding a paid purchase.
+        return MutationResult("unknown", {
+            "reason": reason, "classification": "unsent_retryable",
+            "not_applied_proven": True, "wire_write_started": False})
 
     # Anchor the purchased duration to the first dispatch, even if a prepared
     # operation spent time offline. Persist the exact expiry before panel I/O.
@@ -129,14 +143,25 @@ async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment)
                      (encrypt_secret(_canonical({"request": request}), DOMAIN), row["operation_id"]))
     adapter = database._get_panel_adapter(row["panel_id"], operation_preflight=preflight)
     if not adapter.capabilities.supports("create_client"):
-        return not_written("purchase_capability_unavailable")
+        return definite("purchase_capability_unavailable")
     if not set(spec["inbound_ids"]) <= eligible_inbounds(await adapter.list_inbounds()):
-        return not_written("purchase_inbound_changed_before_write")
+        return definite("purchase_inbound_changed_before_write")
     effect = await adapter.create_client(spec)
     if node_application_unverified(effect.evidence):
-        return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
-    if effect.state == "definite_failure":
-        return not_written("adapter_proved_no_purchase_write")
+        evidence = {"reason": "node_apply_unverified",
+                    "node_apply_unverified": True, "classification": "unknown"}
+        nodes = sanitize_node_results(effect.evidence.get("node_results")
+                                      or effect.evidence.get("nodeResults"))
+        if nodes:
+            evidence["node_results"] = nodes
+            evidence["expected_nodes"] = [n["node_id"] for n in nodes]
+        return MutationResult("unknown", evidence)
+    if effect.state == "definite_failure" and \
+            effect.evidence.get("network_call_made") is False:
+        if effect.evidence.get("retryable") is True or \
+                effect.evidence.get("transient") is True:
+            return not_written("adapter_proved_no_purchase_write")
+        return definite("adapter_proved_no_purchase_write")
     if effect.state == "success" and effect.expected_effect.get("client_created") is True:
         return MutationResult("success", {}, {"client_created": True})
     return MutationResult("unknown", {"reason": "purchase_effect_unverified"})
@@ -148,9 +173,20 @@ async def verify(conn, row, request):
     panel_id = row["panel_id"]
     adapter = database._get_panel_adapter(panel_id)
     client = await adapter.read_created_client(request["spec"])
-    if client and client.ref == (row["account_id"], panel_id, request["spec"]["email"]) and client.subscription_id:
-        return client
-    return None
+    if not client or client.ref != (row["account_id"], panel_id,
+                                    request["spec"]["email"]) \
+            or not client.subscription_id:
+        return None
+    spec = request["spec"]
+    # Exact intended quota/expiry/enablement; used_bytes may already have
+    # legitimate traffic on a freshly created client (SVC-53).
+    if client.quota_mode != spec["quota_mode"] \
+            or (spec["quota_bytes"] is not None
+                and client.quota_bytes != spec["quota_bytes"]) \
+            or client.expires_at != spec["expires_at"] \
+            or client.enabled is not True:
+        return None
+    return client
 
 
 def success_mapping(conn, row, request, order, client):
@@ -161,10 +197,26 @@ def success_mapping(conn, row, request, order, client):
 
 
 def assign_account(conn, row, order):
-    seller = order["merchant_key"]
-    rep_id = int(seller.removeprefix("rep:")) if seller != "root" else None
-    conn.execute("UPDATE accounts SET owner_tg_id=?,rep_id=? WHERE id=?",
-                 (order["actor_tg_id"], rep_id, row["account_id"]))
+    # CP0166/SVC-04: owner/seller come from the frozen quote spec, so a rep
+    # issuing for an assigned customer delivers ownership to that customer
+    # while the selling rep remains the account's rep.
+    spec = {}
+    quote_row = conn.execute(
+        "SELECT spec_json FROM quotes WHERE quote_id=?", (order["quote_id"],)).fetchone() \
+        if "quote_id" in order.keys() else None
+    if quote_row is not None:
+        import json
+        try:
+            spec = json.loads(quote_row[0] or "{}")
+        except (ValueError, TypeError):
+            spec = {}
+    seller = str(spec.get("seller_key") or order["merchant_key"])
+    owner = spec.get("owner_tg_id") or order["actor_tg_id"]
+    rep_id = spec.get("buyer_rep_id")
+    if rep_id is None and seller.startswith("rep:"):
+        rep_id = int(seller.removeprefix("rep:"))
+    conn.execute("UPDATE accounts SET owner_tg_id=?,rep_id=?,seller_key=? WHERE id=?",
+                 (int(owner), rep_id, seller, row["account_id"]))
 
 
 def retire_account(conn, row, now):

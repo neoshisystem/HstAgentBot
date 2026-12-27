@@ -7,6 +7,7 @@ import asyncio
 import time
 import re
 import html
+from functools import wraps
 from traceback import walk_tb
 from types import SimpleNamespace
 from datetime import datetime, timezone
@@ -456,6 +457,28 @@ async def _radar_followup_callback(update, context, *, tracking_id, customer_id=
     await query.answer()
     return True
 
+def _command_gate(handler, *, root=False):
+    """CP0166/SVC-31: commands use the same central authorization as callbacks.
+
+    /start remains the onboarding entrypoint and /cancel only clears the
+    actor's own draft state. Every other command is checked against the
+    current bot registry, tenant, registration and blocked state before its
+    handler can read or mutate anything. Root commands additionally require
+    root in the primary bot private chat (enforced by authorization_policy).
+    """
+    @wraps(handler)
+    async def gated(update, context):
+        if not authz.allowed(update, context, root=root):
+            message = getattr(update, "message", None) or getattr(update, "effective_message", None)
+            chat = getattr(update, "effective_chat", None)
+            if message is not None and getattr(chat, "type", None) == "private":
+                await message.reply_text(authz.DENIED)
+            return None
+        return await handler(update, context)
+    gated.__cp0166_root_gate__ = bool(root)
+    return gated
+
+
 def _register_application_handlers(application: Application, bot_id: int | None = None):
     """Attach the exact same command/message/callback surface to each isolated bot."""
     application.bot_data["enforce_v52_readiness"] = True
@@ -464,30 +487,27 @@ def _register_application_handlers(application: Application, bot_id: int | None 
     application.add_handler(CommandHandler("panel", start_cmd))
     application.add_handler(CommandHandler("menu", start_cmd))
     application.add_handler(CommandHandler("cancel", cancel_cmd))
-    application.add_handler(CommandHandler("link", link_cmd))
-    application.add_handler(CommandHandler("pricing", pricing_cmd))
-    application.add_handler(CommandHandler("setprice", setprice_cmd))
-    application.add_handler(CommandHandler("billing", billing_cmd))
-    application.add_handler(CommandHandler("balance", billing_cmd))
-    application.add_handler(CommandHandler("factor", billing_cmd))
-    application.add_handler(CommandHandler("wallet", wallet_cmd))
-    application.add_handler(CommandHandler("deposit", deposit_cmd))
-    application.add_handler(CommandHandler("card", card_cmd))
-    application.add_handler(CommandHandler("pay", pay_cmd))
-    application.add_handler(CommandHandler("sync", sync_cmd))
-    application.add_handler(CommandHandler("operations", operations_cmd))
-    application.add_handler(CommandHandler("unlock", unlock_operation_cmd))
-    application.add_handler(CommandHandler("resolveintent", resolve_user_intent_cmd))
-    application.add_handler(CommandHandler("resolverepintent", resolve_rep_intent_cmd))
-    application.add_handler(CommandHandler("resolvereprenewal", resolve_rep_renewal_cmd))
-    application.add_handler(CommandHandler("resolvereservation", resolve_reservation_cmd))
-    application.add_handler(CommandHandler("resolveadminrenewal", resolve_admin_renewal_cmd))
-    application.add_handler(CommandHandler("stats", stats_cmd))
+    for name, handler in (
+        ("link", link_cmd), ("pricing", pricing_cmd), ("billing", billing_cmd),
+        ("balance", billing_cmd), ("factor", billing_cmd), ("wallet", wallet_cmd),
+        ("deposit", deposit_cmd), ("stats", stats_cmd),
+    ):
+        application.add_handler(CommandHandler(name, _command_gate(handler)))
+    for name, handler in (
+        ("setprice", setprice_cmd), ("card", card_cmd), ("pay", pay_cmd),
+        ("sync", sync_cmd), ("operations", operations_cmd),
+        ("unlock", unlock_operation_cmd), ("resolveintent", resolve_user_intent_cmd),
+        ("resolverepintent", resolve_rep_intent_cmd),
+        ("resolvereprenewal", resolve_rep_renewal_cmd),
+        ("resolvereservation", resolve_reservation_cmd),
+        ("resolveadminrenewal", resolve_admin_renewal_cmd),
+        ("radarreview", radarreview_cmd),
+    ):
+        application.add_handler(CommandHandler(name, _command_gate(handler, root=True)))
     application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
     application.add_handler(MessageHandler(filters.Document.ALL & ~filters.Document.IMAGE, handle_goods_document))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(CallbackQueryHandler(handle_callback))
-    application.add_handler(CommandHandler("radarreview", radarreview_cmd))
     application.add_error_handler(_v52_error_handler)
 
 
@@ -3459,6 +3479,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "plan_hub":
                 import finance_admin_ui
                 page = finance_admin_ui.tariff_hub(ctx)
+            elif name == "plan_hub_page":
+                import finance_admin_ui
+                page = finance_admin_ui.tariff_hub(ctx, page=int(params["page"]))
+            elif name == "set_plan_sale_status":
+                import finance_admin_ui
+                page = finance_admin_ui.apply_plan_sale_status(
+                    ctx, str(params["plan_code"]), str(params["sale_status"]))
             elif name == "plan_detail":
                 import finance_admin_ui
                 page = finance_admin_ui.plan_detail(ctx, str(params["plan_code"]))
@@ -3610,7 +3637,9 @@ async def _show_legacy_reset_preview(update, context, role, rep=None):
 async def _submit_v52_order_receipt(update, context, role):
     state, message, user = getattr(context, "user_data", {}) or {}, update.message, update.effective_user
     attempt_id = state.get("v52_payment_attempt_id")
-    if not attempt_id or not state.get("v52_payment_pending") or message is None or not message.photo:
+    # CP0166/SVC-62: an image Document is the same receipt as a Photo.
+    image = _message_image_object(message)
+    if not attempt_id or not state.get("v52_payment_pending") or image is None:
         return False
     if _legacy_only_runtime(context):
         await message.reply_text(
@@ -3634,12 +3663,11 @@ async def _submit_v52_order_receipt(update, context, role):
     try:
         import payment_service
         from receipt_file_evidence import fingerprint_photo
-        photo = message.photo[-1]
-        fingerprint = None if message.media_group_id else await fingerprint_photo(context.bot, photo)
+        fingerprint = None if message.media_group_id else await fingerprint_photo(context.bot, image)
         with database.get_db() as conn:
             result = payment_service.submit_receipt(conn, attempt_id=str(attempt_id),
                 actor_tg_id=int(user.id), bot_id=int(context.bot.id), amount_toman=int(amount),
-                receipt_photo_id=str(photo.file_id), now=int(time.time()),
+                receipt_photo_id=str(image.file_id), now=int(time.time()),
                 media_group_id=message.media_group_id, photo_fingerprint=fingerprint)
     except Exception:
         logger.exception("Order-bound v5.2 receipt submission failed")
@@ -4171,18 +4199,49 @@ async def _route_v52_fsm_text(update, context):
         )
     return True
 
+def _message_image_file_id(message):
+    """Return a validated Telegram image file id for Photo or image Document.
+
+    CP0166/SVC-62: support replies and receipts must not depend on whether
+    Telegram delivered the same image as a compressed photo or a document.
+    Non-image documents and oversized files are refused here; workflow ACLs
+    still run in the owning service.
+    """
+    image = _message_image_object(message)
+    return str(image.file_id) if image is not None else None
+
+
+def _message_image_object(message):
+    """The PhotoSize or image Document carrying the receipt/support image."""
+    if message is None:
+        return None
+    photo = getattr(message, "photo", None)
+    if photo:
+        return photo[-1]
+    document = getattr(message, "document", None)
+    mime = str(getattr(document, "mime_type", "") or "").lower()
+    size = getattr(document, "file_size", None)
+    try:
+        oversized = size is not None and int(size) > 10 * 1024 * 1024
+    except (TypeError, ValueError):
+        oversized = True
+    if document is not None and mime.startswith("image/") and not oversized:
+        return document
+    return None
+
+
 async def _route_v52_fsm_photo(update, context):
     if _legacy_only_runtime(context):
         return False
     user, chat, bot, message = update.effective_user, update.effective_chat, getattr(context, "bot", None), update.message
-    if not all((user, chat, getattr(bot, "id", None), message, getattr(message, "photo", None))):
+    image_file_id = _message_image_file_id(message)
+    if not all((user, chat, getattr(bot, "id", None), message, image_file_id)):
         return False
     if int(chat.id) <= 0:
         return False
     identity = {"bot_id": int(bot.id), "actor_tg_id": int(user.id), "chat_id": int(chat.id)}
     support_draft = v52_router.DEFAULT_FSM.peek(identity, now=int(time.time()))
-    route = v52_router.route_photo(identity,
-                                   str(message.photo[-1].file_id), now=int(time.time()))
+    route = v52_router.route_photo(identity, image_file_id, now=int(time.time()))
     if route is False:
         return False
     role, rep_actor = _persona_aware_role(user, chat, getattr(message, "message_thread_id", None))
@@ -6255,6 +6314,24 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if database.is_user_blocked(user.id):
         await update.message.reply_text("⛔️ دسترسی شما به این بات مسدود شده است.")
         return
+    # CP0166/SVC-62: an active support FSM owns this image regardless of the
+    # receipt persona guard below. This lets root in the admin persona reply
+    # with a photo/document image; support_workflows rechecks assignment.
+    # The central gate only runs when such a draft actually owns the image;
+    # a receipt-only photo must not be broken by the support gate.
+    bot_id = getattr(getattr(context, "bot", None), "id", None)
+    support_draft = None
+    try:
+        if bot_id and chat is not None and int(chat.id) > 0:
+            support_draft = v52_router.DEFAULT_FSM.peek(
+                {"bot_id": int(bot_id), "actor_tg_id": int(user.id), "chat_id": int(chat.id)},
+                now=int(time.time()))
+    except (TypeError, ValueError):
+        support_draft = None
+    if (support_draft is not None and support_draft.state in v52_router.PHOTO_STATES
+            and authz.allowed(update, context)
+            and await _route_v52_fsm_photo(update, context)):
+        return
     # A root actor may have switched persona after starting the top-up; the
     # persisted workflow role owns the continuation, so adopt it before the role
     # guard runs instead of refusing the receipt the actor just asked for.
@@ -6274,18 +6351,15 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not authz.allowed(update, context):
         return
-    if await _route_v52_fsm_photo(update, context):
-        return
 
     navigation_keyboard = build_receipt_navigation_keyboard(role)
-    if not update.message.photo:
+    photo_id = _message_image_file_id(update.message)
+    if not photo_id:
         await update.message.reply_text(
-            "⚠️ فرمت تصویر ارسالی برای ثبت فیش پشتیبانی نمی‌شود. لطفاً تصویر را به‌صورت Photo ارسال کنید، نه به‌شکل فایل/Document.",
+            "⚠️ فرمت تصویر ارسالی برای ثبت فیش پشتیبانی نمی‌شود. تصویر Photo یا فایل تصویری حداکثر ۱۰ مگابایت ارسال کنید.",
             reply_markup=navigation_keyboard,
         )
         return
-
-    photo_id = update.message.photo[-1].file_id
     caption = (update.message.caption or "").strip()
     tr_code = context.user_data.get("active_receipt_code")
     amount = int(context.user_data.get("deposit_amount") or 0)
@@ -6329,7 +6403,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         # Receipt submission and durable admin-notification enqueue share one DB transaction.
         from receipt_file_evidence import fingerprint_photo
-        fingerprint = await fingerprint_photo(context.bot, update.message.photo[-1])
+        fingerprint = await fingerprint_photo(
+            context.bot, _message_image_object(update.message))
         receipt = database.submit_payment_receipt(
             user_id=user.id,
             role=dep_role,

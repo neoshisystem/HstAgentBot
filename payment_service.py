@@ -207,6 +207,15 @@ def select_card(
             "WHERE bank_card_id=? AND submitted_tehran_date=? AND status IN ('pending','approved')",
             (int(card[0]), date),
         ).fetchone()[0])
+        # CP0166 SVC-37: an open attempt reserves daily card capacity until
+        # it expires, so two attempts cannot both be promised the same
+        # remaining limit.  This order's own attempt does not block itself.
+        spent += int(conn.execute(
+            "SELECT COALESCE(SUM(amount_toman),0) FROM payment_attempts "
+            "WHERE assigned_card_id=? AND state='pending' AND order_id<>? "
+            "AND created_at+?>?",
+            (int(card[0]), order_id, PAYMENT_ATTEMPT_TTL_SECONDS, now),
+        ).fetchone()[0])
         limit = int(card[8])
         if limit > 0 and spent + requested > limit:
             continue
@@ -428,15 +437,16 @@ def submit_receipt(
         rep_id = int(user[1]) if user[1] is not None else None
         tracking_code = uuid.uuid4().hex[:16].upper()
         submitted_date = _tehran_date(now)
+        submitted_at = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         cur = conn.execute(
             "INSERT INTO payment_receipts(tracking_code,user_id,role,rep_id,amount_toman,"
             "receipt_photo_id,status,order_id,payment_attempt_id,bot_id,bank_card_id,"
-            "merchant_key,submitted_tehran_date) "
-            "VALUES(?,?,?,?,?,?,'pending',?,?,?,?,?,?)",
+            "merchant_key,submitted_tehran_date,created_at) "
+            "VALUES(?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)",
             (
                 tracking_code, actor_tg_id, role, rep_id, amount_toman, photo,
                 str(attempt[1]), attempt_id, bot_id, int(attempt[4]),
-                str(attempt[13]), submitted_date,
+                str(attempt[13]), submitted_date, submitted_at,
             ),
         )
         receipt_id = int(cur.lastrowid)
@@ -573,7 +583,7 @@ def _receipt_context(conn: sqlite3.Connection, receipt_id: int):
     return conn.execute(
         "SELECT r.id,r.status,r.amount_toman,r.user_id,r.order_id,r.payment_attempt_id,"
         "r.bot_id,r.merchant_key,o.status,o.purpose,o.amount_toman,o.received_toman,"
-        "o.expires_at,o.actor_tg_id,o.merchant_key,a.assigned_card_id,o.payment_rail "
+        "o.expires_at,o.actor_tg_id,o.merchant_key,a.assigned_card_id,o.payment_rail,r.created_at "
         "FROM payment_receipts r JOIN payment_orders o ON o.order_id=r.order_id "
         "LEFT JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id WHERE r.id=?",
         (receipt_id,),
@@ -618,29 +628,136 @@ def _credit_wallet_once(
     return entry_id
 
 
+def _receipt_timely(receipt_created_at, order_status, expires_at) -> bool:
+    """Timeliness is submission time vs expiry, never review time (SVC-28)."""
+    try:
+        submitted = _created_epoch(receipt_created_at)
+    except (PaymentError, TypeError, ValueError):
+        # Legacy receipts without a parseable stamp: pending_review could
+        # only be reached by a timely submission.
+        return order_status == "pending_review"
+    return submitted < int(expires_at)
+
+
 def _post_rep_settlement(
     conn: sqlite3.Connection, *, receipt_id: int, order_id: str,
     merchant_key: str, amount: int, actor_id: int,
-) -> int:
+) -> dict:
+    """Post a settlement up to current debt; excess to tenant wallet (SVC-46).
+
+    Money already received is never stranded because debt shrank between
+    quote and review: applied + excess always equals the receipt amount,
+    each leg idempotent by business key.
+    """
     from settlement_service import order_edge
     edge = order_edge(conn, order_id)
     rep_id, edge_id, parent_key = edge["child_rep_id"], edge["edge_id"], edge["parent_key"]
     debt = _edge_debt(conn, edge_id)
-    if amount > debt:
-        raise ReviewConflict("settlement exceeds the recorded edge debt; operator review required")
-    entry_id = post_entry(
-        conn, rep_id=rep_id, user_id=None, transaction_type="credit",
-        amount=amount, balance_after=debt - amount,
-        description=f"Representative settlement receipt {receipt_id}",
-        actor_id=actor_id, business_key=f"receipt:{receipt_id}:rep-settlement",
-        merchant_key=parent_key, ledger_scope="edge", edge_id=edge_id,
-        order_id=order_id, operation_id=f"receipt:{receipt_id}:settlement",
-        policy_version="v1.0",
-    )
-    _sync_projection_cache(
-        conn, ledger_scope="edge", merchant_key=parent_key, edge_id=edge_id
-    )
-    return entry_id
+    applied = min(amount, max(debt, 0))
+    excess = amount - applied
+    entry_id = None
+    if applied:
+        existing = conn.execute(
+            "SELECT id FROM financial_ledger WHERE business_key=?",
+            (f"receipt:{receipt_id}:rep-settlement",),
+        ).fetchone()
+        if existing is None:
+            entry_id = post_entry(
+                conn, rep_id=rep_id, user_id=None, transaction_type="credit",
+                amount=applied, balance_after=debt - applied,
+                description=f"Representative settlement receipt {receipt_id}",
+                actor_id=actor_id, business_key=f"receipt:{receipt_id}:rep-settlement",
+                merchant_key=parent_key, ledger_scope="edge", edge_id=edge_id,
+                order_id=order_id, operation_id=f"receipt:{receipt_id}:settlement",
+                policy_version="v1.0",
+            )
+            _sync_projection_cache(
+                conn, ledger_scope="edge", merchant_key=parent_key, edge_id=edge_id
+            )
+        else:
+            entry_id = int(existing[0])
+    excess_entry_id = None
+    if excess:
+        owner = conn.execute(
+            "SELECT telegram_id FROM representatives WHERE id=?", (rep_id,),
+        ).fetchone()
+        if owner is None or not owner[0]:
+            raise ReviewConflict("settlement excess has no representative wallet owner")
+        excess_entry_id = _credit_wallet_once(
+            conn, receipt_id=receipt_id, order_id=order_id,
+            user_id=int(owner[0]), merchant_key=parent_key,
+            amount=excess, actor_id=actor_id,
+        )
+    return {"ledger_id": entry_id, "applied_toman": applied,
+            "excess_toman": excess, "excess_ledger_id": excess_entry_id,
+            "edge_id": edge_id}
+
+
+def _capture_card_upstream(conn, *, order_id, quote_id, actor_tg_id, bot_id, now):
+    """Capture upstream edge debt for an accepted card order (SVC-01/45).
+
+    New orders reserved edge holds at creation; capture posts the debt.
+    In-flight pre-CP0166 orders have no holds: backfill captured holds with
+    direct postings (debt recording must not strand received money on a
+    credit-limit recheck).
+    """
+    from quote_service import load_quote_for_actor
+    order = conn.execute(
+        "SELECT created_at FROM payment_orders WHERE order_id=?", (order_id,),
+    ).fetchone()
+    quote = load_quote_for_actor(conn, quote_id, actor_tg_id, bot_id, now=int(order[0]))
+    expected = {}
+    for edge in quote["price_edges"]:
+        source = edge.get("source_key") or ""
+        if source.startswith("edge:") and edge.get("price_toman"):
+            expected[source] = expected.get(source, 0) + int(edge["price_toman"])
+    if not expected:
+        return []
+    holds = conn.execute(
+        "SELECT source_key,amount_toman,state FROM financial_holds WHERE order_id=?",
+        (order_id,),
+    ).fetchall()
+    if holds:
+        if {row[0]: int(row[1]) for row in holds} != expected:
+            raise ReviewConflict("upstream holds do not match the frozen quote")
+        if all(row[2] == "captured" for row in holds):
+            return []
+        from financial_service import capture_holds
+        return capture_holds(conn, order_id=order_id, actor_id=actor_tg_id,
+                             now=now, complete_order=False)["ledger_ids"]
+    ledger_ids = []
+    for source, amount in sorted(expected.items()):
+        edge_id = int(source.split(":", 1)[1])
+        edge = conn.execute(
+            "SELECT child_rep_id,parent_key FROM rep_edges WHERE id=?", (edge_id,),
+        ).fetchone()
+        if edge is None:
+            raise ReviewConflict("upstream edge no longer exists")
+        business_key = f"order:{order_id}:capture:{source}"
+        existing = conn.execute(
+            "SELECT id FROM financial_ledger WHERE business_key=?", (business_key,),
+        ).fetchone()
+        if existing is None:
+            ledger_id = post_entry(
+                conn, rep_id=int(edge[0]), user_id=None, transaction_type="debit",
+                amount=amount, balance_after=_edge_debt(conn, edge_id) + amount,
+                description=f"Order {order_id} captured from {source}",
+                actor_id=actor_tg_id, business_key=business_key,
+                merchant_key=str(edge[1]), ledger_scope="edge", edge_id=edge_id,
+                order_id=order_id, operation_id=f"capture:{order_id}",
+                policy_version="v1.0",
+            )
+            _sync_projection_cache(conn, ledger_scope="edge",
+                                   merchant_key=str(edge[1]), edge_id=edge_id)
+        else:
+            ledger_id = int(existing[0])
+        conn.execute(
+            "INSERT INTO financial_holds(hold_id,order_id,source_key,amount_toman,state,"
+            "created_at,expires_at,captured_ledger_id) VALUES(?,?,?,?,'captured',?,?,?)",
+            (uuid.uuid4().hex, order_id, source, amount, now, now, ledger_id),
+        )
+        ledger_ids.append(ledger_id)
+    return ledger_ids
 
 
 def _queue_fulfillment(conn: sqlite3.Connection, *, order_id: str, receipt_id: int, now: int) -> None:
@@ -662,19 +779,27 @@ def _queue_fulfillment(conn: sqlite3.Connection, *, order_id: str, receipt_id: i
 
 
 def approved_card_receipts(conn, order):
-    """Return exact, successful receipts for this order's paid card attempt."""
+    """Return exact, successful receipts for this order's paid card attempt.
+
+    A timely receipt approved after quote expiry is still the order's
+    payment (SVC-28); verified_at is review time, not submission time.
+    """
     from telegram_identity import current
 
-    return conn.execute(
-        "SELECT r.id FROM payment_receipts r JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id "
+    rows = conn.execute(
+        "SELECT r.id,r.created_at,a.verified_at FROM payment_receipts r "
+        "JOIN payment_attempts a ON a.attempt_id=r.payment_attempt_id "
         "WHERE r.order_id=? AND a.order_id=r.order_id "
         "AND r.user_id=? AND r.bot_id=? AND r.merchant_key=? AND a.merchant_key=r.merchant_key "
         "AND r.status='approved' AND a.state='succeeded' AND a.rail='card_to_card' "
         "AND r.amount_toman=? AND a.amount_toman=r.amount_toman "
-        "AND a.verified_at>=? AND a.verified_at<?",
+        "AND a.verified_at>=?",
         (order["order_id"], current(conn, order["actor_tg_id"]), order["bot_id"],
-         order["merchant_key"], order["amount_toman"], order["created_at"], order["expires_at"]),
+         order["merchant_key"], order["amount_toman"], order["created_at"]),
     ).fetchall()
+    return [row for row in rows
+            if int(row[2]) < int(order["expires_at"])
+            or _receipt_timely(row[1], "pending_review", order["expires_at"])]
 
 
 def compensate_card_order(conn, *, order, operation_id, actor_id, bot_id):
@@ -689,12 +814,43 @@ def compensate_card_order(conn, *, order, operation_id, actor_id, bot_id):
             or len(approved_card_receipts(conn, order)) != 1):
         raise ReviewConflict("card compensation has no unique approved payment")
     if conn.execute(
-        "SELECT 1 FROM financial_holds WHERE order_id=? AND state IN ('active','captured') LIMIT 1",
-        (order_id,),
-    ).fetchone() or conn.execute(
         "SELECT 1 FROM refund_requests WHERE order_id=? AND state!='rejected' LIMIT 1", (order_id,),
     ).fetchone():
-        raise ReviewConflict("card compensation conflicts with a hold or refund")
+        raise ReviewConflict("card compensation conflicts with a refund")
+    # CP0166 SVC-01: captured upstream edge debt is reversed (compensating
+    # credit per edge, never a ledger delete); active holds are released.
+    holds = conn.execute(
+        "SELECT source_key,amount_toman,state FROM financial_holds WHERE order_id=?",
+        (order_id,),
+    ).fetchall()
+    for source, hold_amount, state in holds:
+        if not str(source).startswith("edge:"):
+            raise ReviewConflict("card compensation conflicts with a wallet hold")
+        if state == "captured":
+            edge_id = int(str(source).split(":", 1)[1])
+            edge = conn.execute(
+                "SELECT child_rep_id,parent_key FROM rep_edges WHERE id=?", (edge_id,),
+            ).fetchone()
+            if edge is None:
+                raise ReviewConflict("upstream edge no longer exists")
+            key = f"order:{order_id}:capture-reversal:{source}"
+            if not conn.execute(
+                    "SELECT 1 FROM financial_ledger WHERE business_key=?", (key,)).fetchone():
+                post_entry(
+                    conn, rep_id=int(edge[0]), user_id=None, transaction_type="credit",
+                    amount=int(hold_amount),
+                    balance_after=_edge_debt(conn, edge_id) - int(hold_amount),
+                    description="Verified non-application: upstream debt reversal",
+                    actor_id=actor_id, business_key=key,
+                    merchant_key=str(edge[1]), ledger_scope="edge", edge_id=edge_id,
+                    order_id=order_id, operation_id=operation_id,
+                )
+                _sync_projection_cache(conn, ledger_scope="edge",
+                                       merchant_key=str(edge[1]), edge_id=edge_id)
+    conn.execute(
+        "UPDATE financial_holds SET state='released' WHERE order_id=? AND state='active'",
+        (order_id,),
+    )
     rep_id = None if merchant == "root" else int(merchant.removeprefix("rep:"))
     post_entry(
         conn, rep_id=rep_id, user_id=customer, transaction_type="credit", amount=amount,
@@ -855,22 +1011,11 @@ def _approve_order_receipt(
 
         order_id, purpose = str(row[4]), str(row[9])
         order_status, merchant_key = str(row[8]), str(row[14])
-        late_expired = order_status == "expired" or now >= int(row[12])
-        if late_expired and order_status != "expired":
-            conn.execute(
-                "UPDATE payment_orders SET status='expired',received_toman=?,revision=revision+1 "
-                "WHERE order_id=? AND status IN ('awaiting_payment','pending_review')",
-                (received, order_id),
-            )
-            from order_service import release_order_resources
-            release_order_resources(conn, order_id=order_id, now=now)
-        elif late_expired and order_status == "expired":
-            conn.execute(
-                "UPDATE payment_orders SET received_toman=received_toman+?,revision=revision+1 "
-                "WHERE order_id=? AND status='expired'",
-                (received, order_id),
-            )
-        elif not late_expired:
+        # CP0166 SVC-28/46: late is decided by receipt submission time.
+        timely = (order_status == "pending_review"
+                  and _receipt_timely(row[17], order_status, int(row[12])))
+        late_expired = not timely
+        if timely:
             moved = conn.execute(
                 "UPDATE payment_orders SET status='accepted',received_toman=?,revision=revision+1 "
                 "WHERE order_id=? AND status='pending_review'",
@@ -878,6 +1023,20 @@ def _approve_order_receipt(
             )
             if moved.rowcount != 1:
                 raise ReviewConflict("order is no longer pending review")
+        elif order_status != "expired":
+            conn.execute(
+                "UPDATE payment_orders SET status='expired',received_toman=?,revision=revision+1 "
+                "WHERE order_id=? AND status IN ('awaiting_payment','pending_review')",
+                (received, order_id),
+            )
+            from order_service import release_order_resources
+            release_order_resources(conn, order_id=order_id, now=now)
+        else:
+            conn.execute(
+                "UPDATE payment_orders SET received_toman=?,revision=revision+1 "
+                "WHERE order_id=? AND status='expired'",
+                (received, order_id),
+            )
 
         if late_expired and purpose in {"vpn_buy", "vpn_renew", "vpn_addon", "digital_product_buy"}:
             entry_id = _credit_wallet_once(
@@ -894,12 +1053,6 @@ def _approve_order_receipt(
                 "status": "closed_refunded", "late_payment": True,
                 "wallet_ledger_id": entry_id, "wallet_credit": received, "panel_job": False,
             }
-        if late_expired and purpose != "wallet_topup":
-            return {
-                "receipt_id": receipt_id, "order_id": order_id,
-                "status": "exception", "late_payment": True,
-                "wallet_credit": 0, "panel_job": False,
-            }
         if purpose == "wallet_topup":
             entry_id = _credit_wallet_once(
                 conn, receipt_id=receipt_id, order_id=order_id,
@@ -913,17 +1066,35 @@ def _approve_order_receipt(
                 "wallet_credit": received, "panel_job": False,
             }
         if purpose == "rep_settlement":
-            entry_id = _post_rep_settlement(
+            # Even a genuinely late settlement receipt is received money:
+            # post up to current debt and excess to the tenant wallet.
+            if late_expired:
+                conn.execute(
+                    "UPDATE payment_orders SET status='accepted',received_toman=?,revision=revision+1 "
+                    "WHERE order_id=? AND status='expired'",
+                    (received, order_id),
+                )
+            result = _post_rep_settlement(
                 conn, receipt_id=receipt_id, order_id=order_id,
                 merchant_key=merchant_key, amount=received,
                 actor_id=reviewer_tg_id,
             )
             return {
                 "receipt_id": receipt_id, "order_id": order_id,
-                "status": "accepted", "rep_settlement_ledger_id": entry_id,
-                "wallet_credit": 0, "panel_job": False,
+                "status": "accepted", "late_payment": late_expired,
+                "rep_settlement_ledger_id": result["ledger_id"],
+                "settlement_applied_toman": result["applied_toman"],
+                "settlement_excess_toman": result["excess_toman"],
+                "wallet_credit": result["excess_toman"], "panel_job": False,
             }
         if purpose in {"vpn_buy", "vpn_renew", "vpn_addon", "digital_product_buy"}:
+            quote_id = conn.execute(
+                "SELECT quote_id FROM payment_orders WHERE order_id=?", (order_id,),
+            ).fetchone()[0]
+            _capture_card_upstream(
+                conn, order_id=order_id, quote_id=quote_id,
+                actor_tg_id=int(row[13]), bot_id=bot_id, now=now,
+            )
             _queue_fulfillment(
                 conn, order_id=order_id, receipt_id=receipt_id, now=now
             )

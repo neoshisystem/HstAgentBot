@@ -47,7 +47,7 @@ def settlement_page(ctx, edge_id):
             callback, title = "v52:order:"+quote["quote_id"], "پرداخت بدهی و ثبت رسید"
     return render_page("پیش‌نمایش تسویهٔ نمایندگی",
         f"یال {edge_id}\nبدهی همین رابطهٔ مالی {edge['debt_toman']:,} تومان\n"
-        "واریزی فقط پس از تأیید به همین رابطهٔ مالی منظور می‌شود.",
+        "واریزی فقط پس از تأیید به همین رابطهٔ مالی منظور می‌شود؛ اگر بدهی تا زمان تأیید کمتر شده باشد، مازاد به کیف پول شما نزد همین فروشنده برمی‌گردد.",
         persona="admin" if root else "rep", page_kind="preview",
         parent_callback="v52:finance" if root else "v52:home:rep", rows=[[button(title, callback)]])
 
