@@ -2991,6 +2991,16 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 text, rows = goods_ui.handle_product_wizard_choice(
                     ctx, "category", str(params["value"]))
                 page = render_page("➕ افزودن محصول", text, persona="admin", rows=rows)
+            elif name in {"managed_stock_list", "managed_stock_stage", "managed_stock_confirm"}:
+                import goods_ui
+                from ui_v52 import render_page
+                if name == "managed_stock_list":
+                    text, rows = goods_ui.managed_stock_page(ctx, **params)
+                elif name == "managed_stock_stage":
+                    text, rows = goods_ui.begin_stock_change(ctx, **params)
+                else:
+                    text, rows = goods_ui.confirm_stock_change(ctx, **params)
+                page = render_page("مدیریت موجودی", text, persona="admin", rows=rows)
             elif name == "begin_product_stock":
                 import goods_ui
                 from ui_v52 import render_page
@@ -3898,6 +3908,22 @@ async def _route_v52_fsm_text(update, context):
             page = inventory_admin_ui.begin_manual_import(
                 ctx, int(payload.get("panel_id", 0)), parts[0], parts[1:],
                 parent_callback="v52:panels")
+            await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+            return True
+        if route.name in {"inventory_digital_replace", "inventory_digital_confirm"}:
+            import goods_ui
+            from ui_v52 import render_page
+            back = route.params.get("parent_callback") or "v52:shop"
+            if route.name == "inventory_digital_confirm":
+                from ui_v52 import button
+                text, rows = "این ورودی ثبت نشد. برای ادامه از فهرست دوباره شروع کنید.", [[button("بازگشت", back)]]
+            else:
+                text, rows = goods_ui.stage_stock_replacement(ctx, payload, text_value, back)
+            page = render_page("مدیریت موجودی", text, persona="admin", rows=rows)
+            try:
+                await message.delete()
+            except Exception:
+                pass
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
         if route.name == "inventory_digital_batch":

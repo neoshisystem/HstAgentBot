@@ -887,6 +887,7 @@ def begin_stock_import(ctx: Any, product_id: int, *, parent_callback: str | None
                     f"v52:shop:stock:block:{pid}")],
             [button("🧩 ویزارد ساخت آیتم ساختاریافته",
                     f"v52:shop:stock:wiz:{pid}")],
+            [button("مدیریت اقلام قابل فروش", f"v52:shop:sl:{pid}:1")],
             [button("بازگشت به محصول", f"v52:shop:product:{pid}")],
         ]
     except (TypeError, ValueError, PermissionError) as exc:
@@ -919,6 +920,94 @@ _STOCK_MODE_PROMPTS = {
         "مقادیر رمزنگاری می‌شوند و در لاگ نمایش داده نمی‌شوند."
     ),
 }
+
+
+def managed_stock_page(ctx, product_id, page=1):
+    from goods_service import managed_stock
+    import v52_router
+
+    back = f"v52:shop:stock:{product_id}"
+    try:
+        ids, page, pages = managed_stock(ctx, product_id, page=page)
+        v52_router.DEFAULT_FSM.clear(ctx)
+    except (PermissionError, ValueError):
+        return "موجودی در این مسیر در دسترس نیست.", [[button("بازگشت", back)]]
+    rows = []
+    for item in ids:
+        rows.append([button(f"ویرایش قلم {item}", f"v52:shop:si:e:{product_id}:{item}:{page}"),
+                     button("خروج از موجودی", f"v52:shop:si:r:{product_id}:{item}:{page}")])
+    nav = [button(label, f"v52:shop:sl:{product_id}:{target}")
+           for label, target in (("قبلی", page-1), ("بعدی", page+1)) if 1 <= target <= pages]
+    if nav:
+        rows.append(nav)
+    rows.append([button("بازگشت به ورود موجودی", back)])
+    text = f"اقلام قابل فروش · صفحه {page} از {pages}\nمقادیر اقلام پنهان هستند."
+    return (text if ids else text + "\nقلم قابل فروش وجود ندارد."), rows
+
+
+def _stock_confirm_card(ctx, payload, back):
+    from secrets import token_hex
+    import v52_router
+
+    nonce = token_hex(16)
+    v52_router.DEFAULT_FSM.set(ctx, "inventory_digital_confirm", payload={**payload, "nonce": nonce},
+                               parent_callback=back, now=_now())
+    choice = "جایگزین" if payload.get("replacement") is not None else "از فروش خارج"
+    return f"قلم {payload['item']} {choice} می‌شود. تأیید می‌کنید؟", [
+        [button("تأیید", f"v52:shop:sc:{nonce}")], [button("لغو و بازگشت", back)],
+    ]
+
+
+def begin_stock_change(ctx, product_id, item, page, operation):
+    from goods_service import managed_stock
+    import v52_router
+
+    back = f"v52:shop:sl:{product_id}:{page}"
+    try:
+        managed_stock(ctx, product_id, inventory_id=item)
+    except (PermissionError, ValueError):
+        return "قلم برای این عملیات در دسترس نیست.", [[button("بازگشت", back)]]
+    payload = {"product_id": product_id, "item": item, "page": page}
+    if operation == "r":
+        return _stock_confirm_card(ctx, payload, back)
+    v52_router.DEFAULT_FSM.set(ctx, "inventory_digital_replace", payload=payload,
+                               parent_callback=back, now=_now())
+    return "مقدار جایگزین را در همین گفت‌وگوی خصوصی بفرستید. مقدار فعلی نمایش داده نمی‌شود.", [
+        [button("لغو و بازگشت", back)],
+    ]
+
+
+def stage_stock_replacement(ctx, payload, text, back):
+    from crypto_store import encrypt_secret
+    from goods_service import managed_stock
+
+    try:
+        managed_stock(ctx, payload["product_id"], inventory_id=payload["item"])
+        if not text.strip() or len(text.encode("utf-8")) > 8192:
+            return "مقدار خالی یا بیش از حد طولانی است. از فهرست دوباره تلاش کنید.", [[button("بازگشت", back)]]
+        cipher = encrypt_secret(text, "hstagent/columns/v1")
+    except (PermissionError, ValueError):
+        return "آماده‌سازی جایگزین ممکن نبود.", [[button("بازگشت", back)]]
+    return _stock_confirm_card(ctx, {**payload, "replacement": cipher}, back)
+
+
+def confirm_stock_change(ctx, nonce):
+    from goods_service import archive_managed_stock
+    import v52_router
+
+    entry = v52_router.DEFAULT_FSM.peek(ctx, now=_now())
+    if entry is None or entry.state != "inventory_digital_confirm" or entry.payload.get("nonce") != nonce:
+        return "این تأیید معتبر نیست.", [[button("بازگشت به مدیریت فروشگاه", "v52:shop")]]
+    payload = entry.payload
+    back = entry.parent_callback
+    v52_router.DEFAULT_FSM.clear(ctx)
+    try:
+        result = archive_managed_stock(ctx, payload["product_id"], payload["item"],
+                                       replacement=payload.get("replacement"))
+        text = "قلم از فروش خارج شد." if result is None else f"قلم با شناسهٔ جدید {result} جایگزین شد."
+    except (PermissionError, ValueError, sqlite3.Error):
+        text = "عملیات انجام نشد. دسترسی، وضعیت قلم یا تکراری نبودن جایگزین را بررسی کنید."
+    return text, [[button("بازگشت به فهرست", back)]]
 
 
 def begin_stock_import_mode(ctx: Any, product_id: int, mode: str, *,
@@ -1160,11 +1249,11 @@ def preview_product_delete(ctx: Any, product_id: int, *, parent_callback: str | 
         if row is None:
             raise ValueError("محصول موردنظر یافت نشد.")
         text = (
-            f"حذف محصول #{pid} · {row['title']}\n"
-            "این عملیات بازگشت‌پذیر نیست. برای تأیید نهایی دکمهٔ زیر را بزنید."
+            f"غیرفعال‌سازی محصول #{pid} · {row['title']}\n"
+            "محصول از فروش خارج می‌شود و سابقهٔ آن باقی می‌ماند."
         )
         rows = [
-            [button("✅ تأیید حذف نهایی", f"v52:shop:delete:{pid}:confirm")],
+            [button("✅ تأیید غیرفعال‌سازی", f"v52:shop:delete:{pid}:confirm")],
             [button("لغو و بازگشت", f"v52:shop:product:{pid}")],
         ]
         return text, rows

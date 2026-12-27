@@ -26,7 +26,7 @@ TEXT_STATES: frozenset[str] = frozenset({
     "account_form",
     "goods_manual_secret", "support_ticket_body", "support_reply",
     "panel_connection_url", "panel_connection_token",
-    "inventory_manual_batch", "inventory_digital_batch",
+    "inventory_manual_batch", "inventory_digital_batch", "inventory_digital_replace", "inventory_digital_confirm",
     "addon_quantity", "root_adjustment",
     "ownership_transfer", "ownership_transfer_reason", "goods_product_draft",
     "goods_product_price", "goods_product_guide",
@@ -212,6 +212,9 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:shop:wiz:(confirm|edit)$"), "product_wizard_choice", "root", lambda m: {"field": m[1], "value": ""}),
     (re.compile(r"^v52:shop:wiz:skip:([a-z_]+)$"), "product_wizard_choice", "root", lambda m: {"field": "skip", "value": ""}),
     (re.compile(r"^v52:shop:product:([1-9][0-9]{0,17})$"), "admin_product_detail", "root", lambda m: {"product_id": int(m[1])}),
+    (re.compile(r"^v52:shop:sl:([1-9][0-9]{0,17}):([1-9][0-9]{0,7})$"), "managed_stock_list", "root", lambda m: {"product_id": int(m[1]), "page": int(m[2])}),
+    (re.compile(r"^v52:shop:si:([er]):([1-9][0-9]{0,17}):([1-9][0-9]{0,17}):([1-9][0-9]{0,7})$"), "managed_stock_stage", "root", lambda m: {"operation": m[1], "product_id": int(m[2]), "item": int(m[3]), "page": int(m[4])}),
+    (re.compile(r"^v52:shop:sc:([a-f0-9]{32})$"), "managed_stock_confirm", "root", lambda m: {"nonce": m[1]}),
     (re.compile(r"^v52:shop:stock:([1-9][0-9]{0,17})$"), "begin_product_stock", "root", lambda m: {"product_id": int(m[1])}),
     # S60 — the explicit split modes and the structured-item wizard. The bare route
     # above now renders the chooser, so these three carry the operator's decision.

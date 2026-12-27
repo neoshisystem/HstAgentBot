@@ -319,3 +319,56 @@ def test_confirm_product_commits_category_and_guide_together(lab, monkeypatch, f
             assert list(map(tuple, rows)) == ([] if failure else [("PRD-1001", guide)])
     finally:
         v52_router.DEFAULT_FSM.clear(ctx)
+
+
+
+def test_managed_stock_actual_menu_edit_archive_and_stale_reservation(lab):
+    import database
+    import goods_service
+    from test_callback_confirmations import _button, _press, _type_as_root, ROOT, BOT, OWNER
+
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO digital_categories(id,title) VALUES(94,'Synthetic')")
+    product = goods_service.save_product(product_code="stock-fixture", title="Fixture", category_id=94,
+                                         delivery_type="auto_inventory")
+    pid = product["id"]
+    item, other = goods_service.import_inventory(pid, ["ORIGINAL-PRIVATE", "DUPLICATE-PRIVATE"])
+
+    def press(data):
+        return _press(data, actor=ROOT, bot=BOT, role="super_admin")
+
+    hub = press(f"v52:shop:stock:{pid}")
+    listing = _button(hub, "v52:shop:sl:")
+    card = press(listing)
+    assert "ORIGINAL-PRIVATE" not in card.text
+    edit = f"v52:shop:si:e:{pid}:{item}:1"
+    assert edit in _callbacks(card)
+    press(edit)
+    duplicate = _type_as_root("DUPLICATE-PRIVATE")
+    press(_button(duplicate, "v52:shop:sc:"))
+    press(edit)
+    draft = _type_as_root("REPLACEMENT-PRIVATE")
+    assert "REPLACEMENT-PRIVATE" not in draft.text
+    code = _button(draft, "v52:shop:sc:")
+    assert len(code.encode()) <= 64
+    press(code)
+    press(code)
+    with database.get_db() as conn:
+        assert conn.execute("SELECT status FROM digital_inventory WHERE id=?", (item,)).fetchone()[0] == "defective"
+        replacement = conn.execute("SELECT MAX(id) FROM digital_inventory").fetchone()[0]
+        assert conn.execute("SELECT count(*) FROM digital_inventory WHERE product_id=?", (pid,)).fetchone()[0] == 3
+    archive = press(f"v52:shop:si:r:{pid}:{replacement}:1")
+    press(listing)  # Back cancels the pending confirmation.
+    press(_button(archive, "v52:shop:sc:"))
+    archive = press(f"v52:shop:si:r:{pid}:{replacement}:1")
+    with database.get_db() as conn:
+        conn.execute("UPDATE digital_inventory SET status='reserved' WHERE id=?", (replacement,))
+    press(_button(archive, "v52:shop:sc:"))
+    with database.get_db() as conn:
+        assert conn.execute("SELECT status FROM digital_inventory WHERE id=?", (replacement,)).fetchone()[0] == "reserved"
+    assert goods_service.import_inventory(pid, ["ORIGINAL-PRIVATE"]) == []
+    with pytest.raises(PermissionError):
+        goods_service.archive_managed_stock(
+            {"bot_id": BOT, "actor_tg_id": OWNER, "chat_id": OWNER, "chat_type": "private"},
+            pid, other,
+        )

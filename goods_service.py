@@ -395,6 +395,79 @@ def import_inventory(
         return inserted
 
 
+_UNUSED_STOCK = (
+    "i.status='available' AND i.order_id IS NULL AND i.sold_to_tg_id IS NULL "
+    "AND i.reservation_until IS NULL AND i.exposed_at IS NULL AND i.sold_at IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM goods_fulfillments f WHERE f.inventory_id=i.id)"
+)
+
+
+def _require_stock_admin(conn, actor, product_id):
+    from authorization_policy import require_root
+
+    if (actor.get("chat_type") != "private" or not actor.get("bot_id")
+            or actor.get("chat_id") != actor.get("actor_tg_id")):
+        raise PermissionError("مدیریت موجودی فقط در گفت‌وگوی خصوصی بات اصلی مجاز است.")
+    require_root(conn, actor)
+    if not conn.execute(
+        "SELECT 1 FROM bot_registry WHERE bot_id=? AND is_primary=1 AND rep_id IS NULL AND status='active'",
+        (actor["bot_id"],),
+    ).fetchone():
+        raise PermissionError("مدیریت موجودی فقط در بات اصلی مجاز است.")
+    if not conn.execute(
+        "SELECT 1 FROM digital_products WHERE id=? AND delivery_type='auto_inventory'",
+        (product_id,),
+    ).fetchone():
+        raise GoodsValidationError("محصول انبار معتبر نیست.")
+
+
+def managed_stock(actor, product_id, *, page=1, inventory_id=None):
+    """Read actionable IDs only. No ciphertext or notes leave the database."""
+    with _database_connection() as conn:
+        conn.execute("BEGIN")
+        _require_stock_admin(conn, actor, product_id)
+        scope = " FROM digital_inventory i WHERE i.product_id=? AND " + _UNUSED_STOCK
+        if inventory_id is not None:
+            if not conn.execute("SELECT 1" + scope + " AND i.id=?", (product_id, inventory_id)).fetchone():
+                raise GoodsValidationError("این قلم دیگر قابل تغییر نیست.")
+            return
+        total = conn.execute("SELECT count(*)" + scope, (product_id,)).fetchone()[0]
+        pages = max(1, (total+4)//5)
+        page = min(max(1, page), pages)
+        ids = conn.execute("SELECT i.id" + scope + " ORDER BY i.id DESC LIMIT 5 OFFSET ?",
+                           (product_id, (page-1)*5)).fetchall()
+        return [row[0] for row in ids], page, pages
+
+
+def archive_managed_stock(actor, product_id, inventory_id, *, replacement=None):
+    """Retire the original row and optionally replace it with a fresh unique item."""
+    with _database_connection() as conn, _atomic(conn):
+        _require_stock_admin(conn, actor, product_id)
+        if not conn.execute(
+            "SELECT 1 FROM digital_inventory i WHERE i.id=? AND i.product_id=? AND " + _UNUSED_STOCK,
+            (inventory_id, product_id),
+        ).fetchone():
+            raise GoodsValidationError("این قلم دیگر قابل تغییر نیست.")
+        # Preserve the original credential identity even for unexposed stock.
+        _ensure_inventory_identity(conn)
+        conn.execute("UPDATE digital_inventory SET status='defective' WHERE id=?", (inventory_id,))
+        new_id = None
+        if replacement is not None:
+            secret = decrypt_secret(replacement, _COLUMNS_LABEL)
+            ids = import_inventory(product_id, [secret], conn=conn)
+            if not ids:
+                raise GoodsValidationError("مقدار جایگزین قبلاً ثبت شده است.")
+            new_id = ids[0]
+        audit = encrypt_secret(json.dumps({"product_id": product_id, "inventory_id": inventory_id,
+                                          "replacement_id": new_id}), _COLUMNS_LABEL)
+        conn.execute(
+            "INSERT INTO audit_logs(action,actor_id,actor_name,details_cipher,result_status) "
+            "VALUES('goods_stock_retired',?,'Root',?,'success')",
+            (actor["actor_tg_id"], audit),
+        )
+        return new_id
+
+
 MAX_USAGE_GUIDE_BYTES = 4000
 
 
