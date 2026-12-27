@@ -159,8 +159,8 @@ def resolve_amount(conn, *, receipt_id, reviewer_tg_id, bot_id, nonce, now):
                     or detail.get("receipt_id") != receipt_id or detail.get("order_id") != row[4]
                     or detail.get("expected_toman") != row[10] or detail.get("received_toman") != row[2]):
                 raise payments.ReviewConflict("unrelated or stale payment exception")
-        if row[9] == "rep_settlement" and now >= row[12]:
-            raise payments.ReviewConflict("expired settlement requires separate review")
+        # CP0166 SVC-46: an expired settlement with bank evidence still
+        # posts (partial to debt, excess to tenant wallet) in approve.
         payload = json.loads(confirmation[0])
         binding, suffix = payments.review_binding(conn, receipt_id, posting=True)
         fingerprint = payload.get("reference_hash")

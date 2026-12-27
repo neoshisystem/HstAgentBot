@@ -140,3 +140,41 @@ async def submit(ctx, state, payload, *, body="", file_id=None):
         ctx, aid, body=body, attachment_file_id=file_id,
         ticket_type=str(payload.get("ticket_type", "general")), submit=True,
         panel_reader=reader if aid else None, parent_callback="v52:tickets"))
+
+
+MAX_SUPPORT_IMAGE_BYTES = 10 * 1024 * 1024
+_SUPPORT_IMAGE_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+
+
+def photo_attachment_decision(ctx, state, message):
+    """SVC-62: who may attach an image, and which file_id to persist.
+
+    Admission follows the FSM state and the workflow role, not a hard-coded
+    end_user/rep gate: root/admin, rep and end user may all attach in a
+    support state. Both Telegram photos and image documents are accepted
+    with type/size validation. Returns (file_id, caption) or raises
+    PermissionError/ValueError with a Persian, secret-free reason. The
+    entrypoint (rep_bot.handle_photo) must call this before its role gate.
+    """
+    if state not in {"support_ticket_body", "support_reply"}:
+        raise PermissionError("در این مرحله ارسال عکس پشتیبانی فعال نیست.")
+    role = str(support._value(ctx, "persona", "") or support._value(ctx, "role", "")).lower()
+    if role not in {"admin", "root", "super_admin", "rep", "representative", "user", "end_user"}:
+        raise PermissionError("نقش شما اجازهٔ ارسال عکس پشتیبانی ندارد.")
+    caption = str(getattr(message, "caption", "") or "")
+    photos = getattr(message, "photo", None) or []
+    if photos:
+        largest = max(photos, key=lambda item: int(getattr(item, "file_size", 0) or 0))
+        size = int(getattr(largest, "file_size", 0) or 0)
+        if size > MAX_SUPPORT_IMAGE_BYTES:
+            raise ValueError("حجم عکس بیش از سقف مجاز است.")
+        return str(largest.file_id), caption
+    document = getattr(message, "document", None)
+    if document is not None:
+        mime = str(getattr(document, "mime_type", "") or "").lower()
+        if mime not in _SUPPORT_IMAGE_MIME:
+            raise ValueError("فقط سند تصویری (JPEG/PNG/WebP/GIF) پذیرفته می‌شود.")
+        if int(getattr(document, "file_size", 0) or 0) > MAX_SUPPORT_IMAGE_BYTES:
+            raise ValueError("حجم سند تصویری بیش از سقف مجاز است.")
+        return str(document.file_id), caption
+    raise ValueError("عکس یا سند تصویری ارسال کنید.")

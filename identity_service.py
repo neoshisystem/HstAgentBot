@@ -24,6 +24,8 @@ class ActorContext:
     is_root: bool
     is_blocked: bool
     rep_id: int | None = None
+    tier: str = "normal"
+    parent_rep_id: int | None = None
 
 
 def _telegram_id(value: int) -> int:
@@ -128,6 +130,48 @@ def ensure_personal_identity(
     }
 
 
+def active_rep_membership(conn: sqlite3.Connection, actor_tg_id: int) -> dict | None:
+    """Return the actor's unique active representative membership, if any.
+
+    CP0166 SVC-06/07: representative authority comes only from
+    ``representatives.telegram_id`` on an active, non-deleted row.
+    ``bot_users.role``/``bot_users.rep_id`` are display projections and are
+    never authority.  Multiple active memberships for one Telegram identity
+    are ambiguous and therefore grant no representative authority.
+    """
+    actor_id = _telegram_id(actor_tg_id)
+    # parent_rep_id/tier/deleted_at arrive with migration 005; a
+    # pre-migration database has no tree and no tombstones, so those
+    # projections default instead of crashing the legacy drain path.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(representatives)")}
+    parent_expr = "parent_rep_id" if "parent_rep_id" in columns else "NULL"
+    tier_expr = "tier" if "tier" in columns else "'normal'"
+    not_deleted = " AND deleted_at IS NULL" if "deleted_at" in columns else ""
+    rows = conn.execute(
+        f"SELECT id,{parent_expr},{tier_expr},telegram_id FROM representatives "
+        f"WHERE telegram_id=? AND is_active=1{not_deleted} ORDER BY id",
+        (actor_id,),
+    ).fetchall()
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    return {
+        "rep_id": int(row[0]),
+        "parent_rep_id": None if row[1] is None else int(row[1]),
+        "tier": str(row[2] or "normal").strip().lower() or "normal",
+        "telegram_id": int(row[3]),
+        "seller_key": "root" if row[1] is None else f"rep:{int(row[1])}",
+    }
+
+
+def require_active_rep(conn: sqlite3.Connection, rep_id: int, actor_tg_id: int) -> dict:
+    """Fail closed unless ``actor_tg_id`` currently owns active rep ``rep_id``."""
+    membership = active_rep_membership(conn, actor_tg_id)
+    if membership is None or membership["rep_id"] != int(rep_id):
+        raise PermissionError("representative membership is inactive, deleted or not owned by the actor")
+    return membership
+
+
 def resolve_actor(
     conn: sqlite3.Connection,
     actor_tg_id: int,
@@ -159,16 +203,15 @@ def resolve_actor(
 
     persona = "end_user"
     rep_id = None
+    tier = "normal"
+    parent_rep_id = None
     if requested in {"rep", "representative"}:
-        memberships = conn.execute(
-            "SELECT id FROM representatives "
-            "WHERE telegram_id=? AND is_active=1 AND deleted_at IS NULL "
-            "ORDER BY id",
-            (actor_id,),
-        ).fetchall()
-        if len(memberships) == 1:
+        membership = active_rep_membership(conn, actor_id)
+        if membership is not None:
             persona = "rep"
-            rep_id = int(memberships[0]["id"])
+            rep_id = membership["rep_id"]
+            tier = membership["tier"]
+            parent_rep_id = membership["parent_rep_id"]
 
     root_id = _configured_root_id()
     return ActorContext(
@@ -177,4 +220,6 @@ def resolve_actor(
         is_root=(root_id > 0 and actor_id == root_id),
         is_blocked=bool(row["is_blocked"]),
         rep_id=rep_id,
+        tier=tier,
+        parent_rep_id=parent_rep_id,
     )

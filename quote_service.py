@@ -112,7 +112,8 @@ def _bot_context(conn: sqlite3.Connection, bot_id: int) -> dict:
 def _fingerprint(
     quote_id: str, actor_tg_id: int, bot_id: int, merchant_key: str, purpose: str,
     amount_toman: int, spec_json: str, price_edges_json: str, policy_version: str,
-    created_at: int, expires_at: int,
+    created_at: int, expires_at: int, *, account_id=None, plan_code=None,
+    product_id=None, panel_id=None, legacy: bool = False,
 ) -> str:
     material = {
         "quote_id": quote_id,
@@ -127,6 +128,13 @@ def _fingerprint(
         "created_at": created_at,
         "expires_at": expires_at,
     }
+    if not legacy:
+        # CP0166 SVC-49: destination columns are part of the immutable
+        # quote; tampering with any of them breaks the fingerprint.
+        material["destination"] = {
+            "account_id": account_id, "plan_code": plan_code,
+            "product_id": product_id, "panel_id": panel_id,
+        }
     return hashlib.sha256(_canonical(material).encode("utf-8")).hexdigest()
 
 
@@ -202,6 +210,18 @@ def create_quote(
     if plan_code is not None and (not isinstance(plan_code, str) or not plan_code.strip()):
         raise QuoteError("plan_code must be a non-empty string")
 
+    if purpose in {"vpn_renew", "vpn_addon"}:
+        # CP0166 SVC-19: a renewal/addon quote without binding revisions
+        # cannot prove the account did not move; refuse to freeze it.
+        for key in ("account_revision", "acl_revision", "panel_revision"):
+            if type(clean_spec.get(key)) is not int:
+                raise QuoteError(f"{key} is required for {purpose} quotes")
+        if account_id is None:
+            raise QuoteError(f"account_id is required for {purpose} quotes")
+    clean_spec["destination"] = {
+        "account_id": account_id, "plan_code": plan_code,
+        "product_id": product_id, "panel_id": panel_id,
+    }
     snapshot = {
         "policy_version": policy_version,
         "bot": context,
@@ -222,6 +242,8 @@ def create_quote(
     fingerprint = _fingerprint(
         quote_id, actor_tg_id, bot_id, merchant_key, purpose, amount_toman,
         spec_json, price_edges_json, policy_version, created_at, expires_at,
+        account_id=account_id, plan_code=plan_code,
+        product_id=product_id, panel_id=panel_id,
     )
 
     conn.execute(
@@ -287,17 +309,32 @@ def load_quote_for_actor(
     if context["merchant_key"] != str(row[3]):
         raise QuoteTenantMismatch("registered bot tenant changed")
 
+    destination = {"account_id": row[5], "plan_code": row[6],
+                   "product_id": row[7], "panel_id": row[8]}
     expected = _fingerprint(
         str(row[0]), int(row[1]), int(row[2]), str(row[3]), str(row[4]),
         int(row[9]), str(row[10]), str(row[11]), str(row[12]), int(row[13]), int(row[14]),
+        **destination,
     )
-    if not secrets.compare_digest(expected, str(row[15])):
+    legacy = _fingerprint(
+        str(row[0]), int(row[1]), int(row[2]), str(row[3]), str(row[4]),
+        int(row[9]), str(row[10]), str(row[11]), str(row[12]), int(row[13]), int(row[14]),
+        legacy=True,
+    )
+    # Pre-CP0166 quotes (30-minute TTL) keep loading during the migration
+    # window, but only when their snapshot destination, if present, still
+    # matches the columns; new quotes must match the full fingerprint.
+    if not (secrets.compare_digest(expected, str(row[15]))
+            or secrets.compare_digest(legacy, str(row[15]))):
         raise QuoteError("quote fingerprint integrity check failed")
     try:
         snapshot = json.loads(row[10])
         edges = json.loads(row[11])
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise QuoteError("quote snapshot is not valid JSON") from exc
+    frozen_destination = snapshot.get("spec", {}).get("destination")
+    if frozen_destination is not None and frozen_destination != destination:
+        raise QuoteError("quote destination columns were tampered with")
     _clean_json(snapshot)
     _clean_json(edges)
     return {

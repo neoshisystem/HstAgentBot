@@ -68,6 +68,11 @@ _FEATURE_HELP = {
         "راه‌اندازی و آمادگی رسیدگی به گزارش‌ها باید بررسی شود."),
     "service": ("v52:shop", "corefinance", ("user",), "خرید سرویس جدید",
         "امور مالی و حداقل یک پنل فعالِ قابل فروش با اتصال تنظیم‌شده لازم است."),
+    # CP0166 SVC-38: an unclassified affordance stays visible-but-disabled with
+    # a why/how page instead of silently disappearing from the menu.
+    "unavailable": ("v52:featurehelp:unavailable", "corefinance", ("admin", "rep", "user"),
+        "قابلیت غیرفعال",
+        "این بخش هنوز برای فروش/استفاده آماده نشده است؛ مدیر سامانه باید پیش‌شرط‌های آن را در بخش آمادگی سامانه بررسی و تکمیل کند."),
 }
 
 
@@ -78,20 +83,55 @@ def _help_key(route, persona, feature):
     return None
 
 
+def _columns(conn, table):
+    try:
+        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    except Exception:
+        return set()
+
+
+def service_sellable_reasons(conn=None):
+    """CP0166 SVC-38: why new-service sale is (not) ready, from catalog facts.
+
+    Menu readiness mirrors what the catalogue/checkout can actually use: an
+    active, visible end-user panel with a URL and a credential in either
+    cipher column (password auth or API token). A default inbound is not
+    required (quote falls back to an enabled inbound) and neither is a
+    plan/panel mapping row (``panel_scope='all'`` plans sell unmapped, and a
+    configured panel with no eligible offer is the catalogue's own
+    "no offer" state, not a disabled menu). Returns (ready, reasons_fa);
+    configuration only, never a live panel probe during menu rendering.
+    """
+    import sqlite3
+    if conn is None:
+        import database
+        try:
+            with database.get_db() as owned:
+                return service_sellable_reasons(owned)
+        except (OSError, ValueError, sqlite3.Error):
+            return False, ["وضعیت پنل قابل فروش قابل بررسی نیست"]
+    try:
+        panel_cols = _columns(conn, "panels")
+        if not panel_cols:
+            return False, ["پنلی ثبت نشده است"]
+        cred = " OR ".join(
+            f"length(trim(COALESCE({c},'')))>0"
+            for c in ("auth_cipher", "api_token_cipher") if c in panel_cols) or "0"
+        base = ("lifecycle='active' AND is_hidden=0 AND for_end_users=1 "
+                "AND lower(replace(panel_type,'_','-')) "
+                "IN ('3x-ui','3xui','xui') AND length(trim(raw_url))>0")
+        if conn.execute(f"SELECT 1 FROM panels WHERE {base} AND ({cred}) LIMIT 1").fetchone():
+            return True, []
+        if conn.execute(f"SELECT 1 FROM panels WHERE {base} LIMIT 1").fetchone():
+            return False, ["اتصال پنل فعال تنظیم نشده است"]
+        return False, ["پنل فعالِ قابل فروش وجود ندارد"]
+    except (OSError, ValueError, sqlite3.Error):
+        return False, ["وضعیت پنل قابل فروش قابل بررسی نیست"]
+
+
 def service_panel_configured():
     """Configuration only; never probe panel health during menu rendering."""
-    import database
-    import sqlite3
-    try:
-        with database.get_db() as conn:
-            return conn.execute(
-                "SELECT 1 FROM panels WHERE lifecycle='active' AND is_hidden=0 "
-                "AND for_end_users=1 AND lower(replace(panel_type,'_','-')) "
-                "IN ('3x-ui','3xui','xui') AND length(trim(raw_url))>0 "
-                "AND length(trim(auth_cipher))>0 LIMIT 1"
-            ).fetchone() is not None
-    except (OSError, ValueError, sqlite3.Error):
-        return False
+    return service_sellable_reasons()[0]
 
 
 def feature_help(key, persona):
@@ -102,15 +142,23 @@ def feature_help(key, persona):
         return None
     _, feature, _, label, admin_guidance = entry
     ready = database.v52_feature_available(None if feature == "preview" else feature)
+    reasons = []
     if key == "service":
-        ready = bool(ready and service_panel_configured())
+        sellable, reasons = service_sellable_reasons()
+        ready = bool(ready and sellable)
+    if key == "unavailable":
+        ready = False
     if ready:
         body = "شرایط نمایش این قابلیت اکنون فراهم است. به خانه برگردید و دوباره وارد آن شوید."
     elif persona == "admin":
         body = "این قابلیت فعلاً غیرفعال است. " + admin_guidance
+        if reasons:
+            body += " دلیل فعلی: " + "؛ ".join(reasons) + "."
     else:
         body = ("خرید سرویس جدید فعلاً غیرفعال است؛ هنوز برای فروش آماده نشده است." if key == "service"
                 else "این قابلیت فعلاً غیرفعال است.")
+        if reasons:
+            body += " دلیل: " + "؛ ".join(reasons) + "."
         body += " برای فعال‌سازی یا اطلاع از وضعیت، با مدیر سامانه تماس بگیرید."
     return label, body
 
@@ -143,11 +191,12 @@ def available_menu_rows(rows, *, persona=None):
             if ready:
                 selected.append(button)
                 continue
-            key = _help_key(route, persona, feature)
-            if key is not None:
-                selected.append(InlineKeyboardButton(button.text + " (غیرفعال)",
-                                                    callback_data="v52:featurehelp:" + key))
-            # Unknown or unclassified affordances remain fail-closed.
+            key = _help_key(route, persona, feature) or "unavailable"
+            # CP0166 SVC-38: never silently drop a menu item. It stays visible,
+            # labelled disabled, and opens a why/how page; the original route
+            # itself remains fail-closed in the router/service layer.
+            selected.append(InlineKeyboardButton(button.text + " (غیرفعال)",
+                                                callback_data="v52:featurehelp:" + key))
         if selected:
             result.append(selected)
     return result

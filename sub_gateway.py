@@ -130,8 +130,30 @@ def create_app(
     app["max_body_bytes"] = int(max_body_bytes)
     app["config_cache"] = {}
     app.cleanup_ctx.append(_maintenance)
+    app.router.add_get("/healthz", handle_health)
+    app.router.add_get("/readyz", handle_ready)
     app.router.add_get("/s/{token}", handle_subscription)
     return app
+
+
+async def handle_health(request: web.Request) -> web.Response:
+    """Listener liveness only; no token, DB content or config is exposed."""
+    return web.json_response({"status": "ok", "service": "subscription-gateway",
+                              "independent_of_polling": True},
+                             headers={"Cache-Control": "no-store"})
+
+
+async def handle_ready(request: web.Request) -> web.Response:
+    """Readiness: listener up AND the canonical DB is readable."""
+    try:
+        with _connection(request.app["db_factory"]) as conn:
+            conn.execute("SELECT 1").fetchone()
+    except Exception:
+        return web.json_response({"status": "not_ready", "reason": "database_unreadable"},
+                                 status=503, headers={"Cache-Control": "no-store",
+                                                      "Retry-After": "30"})
+    return web.json_response({"status": "ready", "service": "subscription-gateway"},
+                             headers={"Cache-Control": "no-store"})
 
 
 def _remote_ip(request: web.Request) -> str:
@@ -188,6 +210,9 @@ async def handle_subscription(request: web.Request) -> web.Response:
         return web.Response(status=503, body=b"", headers=no_store, content_type="text/plain", charset="utf-8")
     if result.status != 200:
         no_store["X-Subscription-Status"] = result.outcome
+        if result.status == 503:
+            # Partial/total source failure: keep the client's previous list.
+            no_store["Retry-After"] = "60"
         _LOG.info("subscription request status=%s outcome=%s failures=%d", result.status, result.outcome, result.failures)
         return web.Response(status=result.status, body=b"", headers=no_store,
                             content_type="text/plain", charset="utf-8")

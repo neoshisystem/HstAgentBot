@@ -960,15 +960,19 @@ async def _apply_scoped_promotion(update, context, user_id: int, viewer_rep_id: 
     name = str(u_info.get("full_name") or u_info.get("username") or f"rep-{int(user_id)}")
     try:
         import rep_tree_service
-        rep_tree_service.promote_actor(
-            {"actor_tg_id": int(getattr(update.effective_user, "id", 0) or 0),
-             "rep_id": int(viewer_rep_id)},
-            int(user_id),
-            rep_code=f"rep-{int(user_id)}",
-            name=name,
-            parent_rep_id=int(viewer_rep_id),
-            scope_filter=str(u_info.get("username") or ""),
-        )
+        # Explicit conn: promotion must write the same database this page
+        # read, never whatever module-global the service bound at import.
+        with database.get_db() as conn:
+            rep_tree_service.promote_actor(
+                {"actor_tg_id": int(getattr(update.effective_user, "id", 0) or 0),
+                 "rep_id": int(viewer_rep_id)},
+                int(user_id),
+                rep_code=f"rep-{int(user_id)}",
+                name=name,
+                parent_rep_id=int(viewer_rep_id),
+                scope_filter=str(u_info.get("username") or ""),
+                conn=conn,
+            )
     except Exception:
         logger.exception("Scoped promotion failed for %s", user_id)
         await query.answer("❌ ارتقاء ناموفق بود؛ لاگ سرور را بررسی کنید.", show_alert=True)
@@ -1044,11 +1048,12 @@ def build_issue_service_page(user_id: int, *, viewer_rep_id: int | None = None,
                 f"admin:prompt_link_user_id:{user_id}", origin, ref))])
     elif scoped:
         lines.append("")
-        lines.append("به‌عنوان نمایندهٔ بالاسری این کاربر، صدور اکانت جدید از استخر آزاد "
-                     "پنل نمایندگی انجام می‌شود؛ در فرم صدور، نام همین کاربر را وارد کنید.")
+        lines.append("به‌عنوان نمایندهٔ بالاسری این کاربر، صدور برای همین مشتری انجام "
+                     "می‌شود و مالک اکانت خود مشتری خواهد بود؛ کانفیگ برای مشتری ارسال "
+                     "می‌شود و نماینده فقط رسید می‌گیرد.")
         rows.append([InlineKeyboardButton(
-            "🆕 صدور اکانت جدید از استخر آزاد (پنل نمایندگی)",
-            callback_data="rep:new_acc_plans")])
+            "🆕 صدور اکانت جدید برای این مشتری",
+            callback_data=f"rep:new_acc_plans:{user_id}")])
     rows.append([InlineKeyboardButton(
         f"📱 سرویس‌های فعلی این کاربر ({_service_count(user_id)})",
         callback_data=profile_callback("services", user_id, origin, ref))])
@@ -1376,14 +1381,16 @@ async def _apply_promotion(update, context, user_id: int, kind: str,
     name = str(u_info.get("full_name") or u_info.get("username") or f"rep-{user_id}")
     try:
         import rep_tree_service
-        rep_tree_service.promote_actor(
-            {"actor_tg_id": int(getattr(update.effective_user, "id", 0) or 0), "rep_id": None},
-            int(user_id),
-            rep_code=f"rep-{int(user_id)}",
-            name=name,
-            parent_rep_id=parent_rep_id,
-            scope_filter=str(u_info.get("username") or ""),
-        )
+        with database.get_db() as conn:
+            rep_tree_service.promote_actor(
+                {"actor_tg_id": int(getattr(update.effective_user, "id", 0) or 0), "rep_id": None},
+                int(user_id),
+                rep_code=f"rep-{int(user_id)}",
+                name=name,
+                parent_rep_id=parent_rep_id,
+                scope_filter=str(u_info.get("username") or ""),
+                conn=conn,
+            )
     except Exception:
         logger.exception("Promotion failed for %s", user_id)
         await query.answer("❌ ارتقاء ناموفق بود؛ لاگ سرور را بررسی کنید.", show_alert=True)

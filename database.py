@@ -220,14 +220,16 @@ def _record_rep_ledger_entry(cur, rep_id, account_code, email, plan_code, tx_typ
     if tx_type not in ("debit", "credit"):
         raise ValueError("Unsupported representative transaction type")
     rep = cur.execute(
-        "SELECT balance_toman, credit_limit_toman, is_active FROM representatives WHERE id = ?",
+        "SELECT balance_toman, credit_limit_toman, is_active, "
+        f"{_representative_deleted_at_expr(cur.connection)} AS deleted_at "
+        "FROM representatives WHERE id = ?",
         (rep_id,)
     ).fetchone()
     if not rep:
         raise ValueError("Representative not found")
     current = int(rep["balance_toman"] or 0)
     if tx_type == "debit":
-        if not bool(rep["is_active"]):
+        if not bool(rep["is_active"]) or rep["deleted_at"] is not None:
             raise ValueError("Representative is inactive; new debits are not allowed")
         limit = int(rep["credit_limit_toman"] if rep["credit_limit_toman"] is not None else 5_000_000)
         if limit > 0 and current + amount > limit:
@@ -268,6 +270,62 @@ def _credit_user_wallet(cur, user_id, amount, description, actor_id, actor_name)
     return new_balance
 
 
+def _table_columns(conn, table):
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def representative_not_deleted_clause(conn, alias=""):
+    """``deleted_at`` fence that also works on a pre-migration database.
+
+    ``representatives.deleted_at`` arrives with migration 005, but the
+    legacy issuance/sync paths must keep draining before that migration is
+    applied (and ``init_db`` must not pre-create the column, or migration
+    005 would fail on a duplicate column).  Before the migration no rep can
+    be tombstoned, so the fence is vacuous; afterwards it is exact.
+    """
+    if "deleted_at" not in _table_columns(conn, "representatives"):
+        return ""
+    prefix = f"{alias}." if alias else ""
+    return f" AND {prefix}deleted_at IS NULL"
+
+
+def _representative_deleted_at_expr(conn):
+    return "deleted_at" if "deleted_at" in _table_columns(conn, "representatives") else "NULL"
+
+
+def _enforce_private_db_parents(db_path):
+    """Clear inherited special bits from already-private DB directories.
+
+    ``ensure_db_parent`` creates missing directories with mode 0o700, but a
+    setgid parent (common for shared tmp/workspace trees) makes the new
+    directory 0o2700: the group still has no access, yet the directory is
+    not the private 0o700 the database contract promises and new files
+    inherit the parent group.  Only directories that are already exactly
+    owner-only (0o700 permission bits) are touched, walking up while that
+    holds; a deliberately group-accessible directory is left alone.
+    """
+    parent = os.path.dirname(os.path.abspath(db_path))
+    while True:
+        try:
+            info = os.stat(parent)
+        except OSError:
+            return
+        mode = info.st_mode & 0o7777
+        if mode & 0o777 != 0o700:
+            return
+        if mode != 0o700:
+            if info.st_uid != os.geteuid():
+                return
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                return
+        upper = os.path.dirname(parent)
+        if upper == parent:
+            return
+        parent = upper
+
+
 @contextmanager
 def get_db():
     """Yield a configured SQLite connection and always close it.
@@ -279,6 +337,7 @@ def get_db():
     db_path = DB_PATH
     if db_path and db_path != ":memory:":
         ensure_db_parent(db_path)
+        _enforce_private_db_parents(db_path)
         try:
             fd = os.open(db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -343,6 +402,18 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_rep_code ON accounts(rep_id, account_code)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_tg_id)")
+        # Panel-sync observations are schema, not sync-time DDL: creating the
+        # table here means a sync never has to take a write lock for DDL
+        # before its BEGIN IMMEDIATE persistence transaction (SVC-39).
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS account_sync_observations (
+            account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+            observed_at INTEGER NOT NULL,
+            state_json TEXT
+        )
+        """)
+        if "state_json" not in _table_columns(conn, "account_sync_observations"):
+            cur.execute("ALTER TABLE account_sync_observations ADD COLUMN state_json TEXT")
         
         # 3. Audit Logs table (compliance and history)
         cur.execute("""
@@ -2111,7 +2182,10 @@ def get_rep_by_code(rep_code):
 def get_all_active_reps():
     with get_db() as conn:
         cur = conn.cursor()
-        rows = cur.execute("SELECT * FROM representatives WHERE is_active = 1").fetchall()
+        rows = cur.execute(
+            "SELECT * FROM representatives WHERE is_active = 1"
+            + representative_not_deleted_clause(conn)  # CP0166 SVC-07
+        ).fetchall()
         return [dict(r) for r in rows]
 
 def add_or_update_rep(rep_code, name, telegram_id, group_id, topic_id, scope_filter):
@@ -3296,13 +3370,23 @@ def _sync_panel_rows(target_reps):
         tokens = [token.strip() for token in scope.split(",") if token.strip()]
         rep_scopes.append((rep, scope, tokens))
 
-    count = ambiguous = unmatched = 0
+    count = ambiguous = unmatched = tombstoned = needs_review = 0
+    # Observation schema normally comes from init_db.  Only a database that
+    # was never initialised needs the fallback DDL, in its own short
+    # transaction; the sync transaction below must not carry DDL (SVC-39),
+    # and a sync waiting on a writer must wait at BEGIN IMMEDIATE, not on
+    # an unconditional CREATE TABLE that blocks first.
+    with get_db() as schema_conn:
+        observation_columns = _table_columns(schema_conn, "account_sync_observations")
+    if not {"account_id", "observed_at", "state_json"} <= observation_columns:
+        with get_db() as schema_conn:
+            schema_conn.execute('CREATE TABLE IF NOT EXISTS account_sync_observations (account_id INTEGER PRIMARY KEY REFERENCES accounts(id), observed_at INTEGER NOT NULL, state_json TEXT)')
+            if 'state_json' not in _table_columns(schema_conn, "account_sync_observations"):
+                schema_conn.execute('ALTER TABLE account_sync_observations ADD COLUMN state_json TEXT')
+            schema_conn.commit()
     with get_db() as conn:
         # Network reads have completed. No panel request is allowed below BEGIN IMMEDIATE.
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute('CREATE TABLE IF NOT EXISTS account_sync_observations (account_id INTEGER PRIMARY KEY REFERENCES accounts(id), observed_at INTEGER NOT NULL, state_json TEXT)')
-        if 'state_json' not in {r[1] for r in conn.execute('PRAGMA table_info(account_sync_observations)')}:
-            conn.execute('ALTER TABLE account_sync_observations ADD COLUMN state_json TEXT')
         pending_sales = set()
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone():
             pending_sales = {(row["panel_id"], row["email"].casefold()) for row in conn.execute(
@@ -3343,7 +3427,13 @@ def _sync_panel_rows(target_reps):
 
                 candidates = []
                 for rep_item, scope, tokens in rep_scopes:
-                    if scope == "all" or any(token in email_l for token in tokens):
+                    # A scope token owns a client only as a delimited prefix
+                    # (token, token-..., token_..., token@...), never as an
+                    # arbitrary substring of someone else's identifier.
+                    if scope == "all" or any(
+                            email_l == token or email_l.startswith(
+                                tuple(token + sep for sep in ("-", "_", ".", "@")))
+                            for token in tokens):
                         candidates.append(rep_item)
 
                 previous_rep_id = prior.get("rep_id") if prior else None
@@ -3369,8 +3459,15 @@ def _sync_panel_rows(target_reps):
 
                 quota_mode = _sync_client_value(client, "quota_mode", "unknown")
                 quota_bytes = _sync_client_value(client, "quota_bytes")
+                time_mode_pre = _sync_client_value(client, "time_mode", "unknown")
+                if prior is None and (quota_mode == "unknown" or time_mode_pre == "unknown"):
+                    # Unknown quota/time must never become a fake unlimited
+                    # account (0 elsewhere means unlimited); leave the client
+                    # for explicit operator review instead of importing it.
+                    needs_review += 1
+                    continue
                 if quota_mode == "finite" and isinstance(quota_bytes, int) and not isinstance(quota_bytes, bool):
-                    total_gb = round(max(0, quota_bytes) / (1024 ** 3), 2)
+                    total_gb = max(0, quota_bytes) / (1024 ** 3)
                 elif quota_mode == "unlimited":
                     total_gb = 0.0
                 else:
@@ -3420,13 +3517,42 @@ def _sync_panel_rows(target_reps):
                 synced = conn.execute('SELECT id,revision FROM accounts WHERE panel_id=? AND email=? COLLATE NOCASE AND deleted_at IS NULL', (panel_id,email)).fetchone()
                 if synced is None:
                     continue
-                metadata = {k: _sync_client_value(client,k) for k in ('quota_mode','quota_bytes','used_bytes','time_mode','expires_at','enabled')}
+                metadata = {k: _sync_client_value(client,k) for k in ('quota_mode','quota_bytes','used_bytes','time_mode','expires_at','enabled','on_hold_expiry_ms')}
                 metadata['account_revision'] = synced['revision']
                 conn.execute('INSERT INTO account_sync_observations(account_id,observed_at,state_json) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET observed_at=excluded.observed_at,state_json=excluded.state_json', (synced['id'],observed_at,json.dumps(metadata,sort_keys=True)))
                 count += 1
+            # Tombstone clients that vanished from a successfully read panel:
+            # only rows previously observed by sync, with no in-flight
+            # operation, and unchanged since the pre-read snapshot.
+            present = set()
+            for client in clients:
+                try:
+                    present.add(_sync_client_identity(client, panel_id)[2].casefold())
+                except (TypeError, ValueError):
+                    continue
+            for row in conn.execute(
+                    "SELECT a.id,a.email FROM accounts a "
+                    "JOIN account_sync_observations o ON o.account_id=a.id "
+                    "WHERE a.panel_id=? AND a.deleted_at IS NULL", (panel_id,)).fetchall():
+                email_l = str(row["email"]).casefold()
+                if email_l in present or (panel_id, email_l) in pending_sales:
+                    continue
+                current = conn.execute('SELECT * FROM accounts WHERE id=?', (row["id"],)).fetchone()
+                if current is None or tuple(current) != versions[panel_id].get(email_l):
+                    continue
+                conn.execute(
+                    "UPDATE accounts SET deleted_at=CURRENT_TIMESTAMP,enable=0,"
+                    "revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND deleted_at IS NULL",
+                    (row["id"],))
+                conn.execute(
+                    "UPDATE account_sync_observations SET state_json=? WHERE account_id=?",
+                    (json.dumps({"state": "absent_from_panel", "panel_id": panel_id}, sort_keys=True),
+                     row["id"]))
+                tombstoned += 1
 
     return {"status": "success", "count": count, "ambiguous": ambiguous,
-            "unmatched": unmatched, "skipped": skipped_panels,
+            "unmatched": unmatched, "tombstoned": tombstoned,
+            "needs_review": needs_review, "skipped": skipped_panels,
             "message": "Reconciliation completed through panel-scoped adapters without network in a DB transaction"}
 
 
@@ -3572,14 +3698,16 @@ def sync_rep_accounts(rep_code=None):
     """Refresh one representative through registered adapters or the legacy read adapter."""
     _require_sync_worker()
     with get_db() as conn:
+        not_deleted = representative_not_deleted_clause(conn)
         if rep_code:
             rows = conn.execute(
-                "SELECT id,scope_filter FROM representatives WHERE rep_code=? AND is_active=1",
+                "SELECT id,scope_filter FROM representatives "
+                f"WHERE rep_code=? AND is_active=1{not_deleted}",
                 (str(rep_code),),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT id,scope_filter FROM representatives WHERE is_active=1"
+                f"SELECT id,scope_filter FROM representatives WHERE is_active=1{not_deleted}"
             ).fetchall()
         target_reps = [dict(row) for row in rows]
     result = _sync_legacy_schema(target_reps) if not _has_panel_registry() else _sync_panel_rows(target_reps)
@@ -4957,10 +5085,14 @@ def create_rep_action_intent(
     with get_db() as conn:
         cur = conn.cursor()
         rep = cur.execute(
-            "SELECT is_active FROM representatives WHERE id = ?", (int(rep_id),)
+            "SELECT is_active,"
+            f"{_representative_deleted_at_expr(conn)} AS deleted_at,telegram_id "
+            "FROM representatives WHERE id = ?",
+            (int(rep_id),),
         ).fetchone()
-        if not rep or not bool(rep["is_active"]):
-            raise ValueError("Representative is inactive or does not exist")
+        if (not rep or not bool(rep["is_active"]) or rep["deleted_at"] is not None
+                or int(rep["telegram_id"] or 0) != int(actor_tg_id)):
+            raise ValueError("Representative is inactive, deleted or not owned by the actor")
         cur.execute("""
             INSERT INTO rep_action_intents
             (intent_id, rep_id, actor_tg_id, action_type, plan_code, plan_name,
@@ -5056,6 +5188,21 @@ def begin_rep_action_intent(intent_id: str, rep_id: int, actor_tg_id: int) -> di
             )
             return {"status": "plan_changed"}
 
+        rep_row = cur.execute(
+            "SELECT is_active,"
+            f"{_representative_deleted_at_expr(conn)} AS deleted_at,telegram_id "
+            "FROM representatives WHERE id = ?",
+            (int(rep_id),),
+        ).fetchone()
+        if (not rep_row or not bool(rep_row["is_active"])
+                or rep_row["deleted_at"] is not None
+                or int(rep_row["telegram_id"] or 0) != int(actor_tg_id)):
+            cur.execute(
+                "UPDATE rep_action_intents SET status='cancelled', result_note=?, "
+                "updated_at=CURRENT_TIMESTAMP WHERE intent_id=? AND status='pending'",
+                ("Representative became inactive/deleted before issuance", key)
+            )
+            return {"status": "rep_inactive"}
         lock_key = f"rep-issue-intent:{key}"
         cur.execute("DELETE FROM operation_locks WHERE expires_at <= ?", (now,))
         if cur.execute(
@@ -6321,18 +6468,74 @@ def unlink_account_owner(account_code_or_email: str, user_tg_id: int | None = No
             params.append(int(user_tg_id))
         cur.execute(sql, tuple(params))
         return cur.rowcount > 0
-def delete_bot_user(tg_id: int) -> bool:
-    """Remove portal profile and links while retaining financial history and wallet records."""
+def user_deletion_obligations(conn, tg_id: int) -> dict:
+    """CP0166 SVC-59: open obligations shown before a deletion is confirmed.
+
+    Counts only; financial/support records themselves are preserved.
+    """
+    def count(sql, params=(tg_id,)):
+        try:
+            return int(conn.execute(sql, params).fetchone()[0])
+        except Exception:
+            return 0
+    return {
+        "owned_accounts": count("SELECT COUNT(*) FROM accounts WHERE owner_tg_id=?"),
+        "open_orders": count(
+            "SELECT COUNT(*) FROM payment_orders WHERE actor_tg_id=? AND status IN "
+            "('awaiting_payment','pending_review','accepted','exception')"),
+        "open_support_tickets": count(
+            "SELECT COUNT(*) FROM support_tickets WHERE sender_tg_id=? AND status NOT IN "
+            "('closed','resolved')"),
+        "active_grants": count(
+            "SELECT COUNT(*) FROM account_access_grants WHERE grantee_tg_id=? AND revoked_at IS NULL"),
+        "active_profiles": count(
+            "SELECT COUNT(*) FROM subscription_profiles WHERE owner_tg_id=? AND enabled=1 "
+            "AND deleted_at IS NULL"),
+    }
+
+
+def delete_bot_user_report(tg_id: int) -> dict:
+    """Tombstone/quarantine deletion (SVC-59); see delete_bot_user."""
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
         exists = cur.execute("SELECT 1 FROM bot_users WHERE telegram_id = ?", (tg_id,)).fetchone()
         if not exists:
-            return False
+            return {"deleted": False, "obligations": {}, "quarantined_accounts": 0}
+        obligations = user_deletion_obligations(conn, tg_id)
+        # Quarantine, do not orphan-claim: owned accounts lose their owner AND
+        # are disabled/tombstoned so nobody can claim or use them until root
+        # explicitly reassigns them. Financial/support/wallet rows are kept.
+        account_cols = {row[1] for row in cur.execute("PRAGMA table_info(accounts)")}
+        assignments = ["owner_tg_id = NULL", "updated_at = CURRENT_TIMESTAMP"]
+        if "enable" in account_cols:
+            assignments.append("enable = 0")
+        if "deleted_at" in account_cols:
+            assignments.append("deleted_at = COALESCE(deleted_at, strftime('%s','now'))")
+        if "sub_id_cipher" in account_cols:
+            assignments.append("sub_id_cipher = NULL")
+        if "sub_id" in account_cols:
+            assignments.append("sub_id = NULL")
         cur.execute(
-            "UPDATE accounts SET owner_tg_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE owner_tg_id = ?",
+            "UPDATE accounts SET " + ", ".join(assignments) + " WHERE owner_tg_id = ?",
             (tg_id,)
         )
+        quarantined = cur.rowcount
+        # Revoke grants and disable subscription profiles of the deleted user;
+        # rows stay for audit, links stop resolving.
+        try:
+            cur.execute(
+                "UPDATE account_access_grants SET revoked_at = strftime('%s','now') "
+                "WHERE grantee_tg_id = ? AND revoked_at IS NULL", (tg_id,))
+        except Exception:
+            pass
+        try:
+            cur.execute(
+                "UPDATE subscription_profiles SET enabled = 0, "
+                "deleted_at = COALESCE(deleted_at, strftime('%s','now')) WHERE owner_tg_id = ?",
+                (tg_id,))
+        except Exception:
+            pass
         cur.execute(
             "INSERT INTO removed_memberships(telegram_id,is_blocked,registration_status,origin_bot_id,"
             "assigned_rep_id,referred_by_user_id,referred_by_code) "
@@ -6343,7 +6546,15 @@ def delete_bot_user(tg_id: int) -> bool:
             (tg_id,),
         )
         cur.execute("DELETE FROM bot_users WHERE telegram_id = ?", (tg_id,))
-        return cur.rowcount == 1
+        return {"deleted": cur.rowcount == 1, "obligations": obligations,
+                "quarantined_accounts": quarantined,
+                "preserved": ["financial_ledger", "payment_orders", "user_wallets",
+                              "support_tickets", "payment_receipts", "audit_logs"]}
+
+
+def delete_bot_user(tg_id: int) -> bool:
+    """Remove portal profile; quarantine accounts, preserve financial history."""
+    return bool(delete_bot_user_report(tg_id)["deleted"])
 def toggle_rep_active(rep_id: int) -> int:
     with get_db() as conn:
         cur = conn.cursor()

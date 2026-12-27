@@ -12,25 +12,36 @@ from outbox_worker import DeliveryRejected, StaleDeliveryLease, deliver_one
 PURPOSE = "scheduled_expiry_warning"
 
 
-def stage_warning(conn, warning, *, now):
+def stage_warning_result(conn, warning, *, now):
+    """Stage via seller bot, falling back to the primary bot (SVC-60).
+
+    Returns (staged, reason); reason is operator-visible and secret-free.
+    Quota-exhausted / on-hold (enable=0) accounts still warn: expiry is the
+    renewal trigger regardless of the panel-side enable flag.
+    """
     with _atomic(conn):
         job = conn.execute(
             "SELECT 1 FROM scheduled_jobs WHERE job_key=? AND state='running' AND lease_token=? AND lease_until>?",
             (warning["job_key"], warning["lease_token"], now),
         ).fetchone()
         if job is None:
-            return False
+            return False, "job_lease_lost"
         account = conn.execute(
-            "SELECT a.id,a.owner_tg_id,a.expiry_time,b.bot_id FROM accounts a JOIN bot_registry b "
-            "ON ((a.seller_key='root' AND b.is_primary=1 AND b.rep_id IS NULL) "
-            "OR (a.seller_key='rep:'||b.rep_id AND b.is_primary=0)) "
-            "WHERE a.id=? AND a.deleted_at IS NULL AND a.enable=1 AND b.status='active'",
+            "SELECT a.id,a.owner_tg_id,a.expiry_time,b.bot_id,b.is_primary FROM accounts a "
+            "JOIN bot_registry b ON b.status='active' AND ("
+            "(a.seller_key='root' AND b.is_primary=1 AND b.rep_id IS NULL) "
+            "OR (a.seller_key='rep:'||b.rep_id AND b.is_primary=0) "
+            "OR b.is_primary=1) "
+            "WHERE a.id=? AND a.deleted_at IS NULL "
+            "ORDER BY CASE WHEN a.seller_key='rep:'||b.rep_id THEN 0 ELSE 1 END LIMIT 1",
             (warning["account_id"],),
         ).fetchone()
-        if account is None or account["owner_tg_id"] is None:
-            return False
+        if account is None:
+            return False, "no_active_seller_or_primary_bot"
+        if account["owner_tg_id"] is None:
+            return False, "owner_unknown"
         if account["expiry_time"] != warning["expiry_time"]:
-            return False
+            return False, "expiry_changed"
         reference = f'{account["id"]}:{account["expiry_time"]}:{warning["tehran_date"]}'
         enqueue_delivery(
             conn, event_key="expiry-warning:" + reference, bot_id=account["bot_id"],
@@ -42,7 +53,11 @@ def stage_warning(conn, warning, *, now):
             "WHERE job_key=? AND state='running' AND lease_token=?",
             (warning["job_key"], warning["lease_token"]),
         )
-        return True
+        return True, "staged_primary_fallback" if account["is_primary"] else "staged_seller_bot"
+
+
+def stage_warning(conn, warning, *, now):
+    return stage_warning_result(conn, warning, now=now)[0]
 
 
 def _account(conn, claim):
@@ -63,9 +78,9 @@ def _account(conn, claim):
     return conn.execute(
         "SELECT a.id FROM accounts a JOIN bot_registry b ON b.bot_id=? AND b.status='active' "
         "JOIN bot_users u ON u.telegram_id=a.owner_tg_id AND u.is_blocked=0 "
-        "WHERE a.id=? AND a.owner_tg_id=? AND a.expiry_time=? AND a.deleted_at IS NULL AND a.enable=1 "
+        "WHERE a.id=? AND a.owner_tg_id=? AND a.expiry_time=? AND a.deleted_at IS NULL "
         "AND ((a.seller_key='root' AND b.is_primary=1 AND b.rep_id IS NULL) "
-        "OR (a.seller_key='rep:'||b.rep_id AND b.is_primary=0))",
+        "OR (a.seller_key='rep:'||b.rep_id AND b.is_primary=0) OR b.is_primary=1)",
         (claim["bot_id"], account_id, claim["chat_id"], expiry),
     ).fetchone()
 

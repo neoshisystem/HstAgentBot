@@ -375,6 +375,89 @@ def _pending_backup_paths(conn):
     return paths
 
 
+QUARANTINE_DIRNAME = "quarantine"
+DEFAULT_QUARANTINE_KEEP = 3
+
+
+def archive_retention_report(backup_dir: str | None = None, *, now=None) -> dict:
+    """SVC-66: age/size/count visibility for verified and corrupt archives."""
+    import time as _time
+    backup_dir = os.path.abspath(backup_dir or BACKUP_DIR)
+    stamp = _time.time() if now is None else now
+    report = {"backup_dir": backup_dir, "verified": 0, "corrupt": 0,
+              "total_bytes": 0, "oldest_verified_age_days": None,
+              "newest_verified_age_days": None, "alarm": False}
+    ages = []
+    if not os.path.isdir(backup_dir):
+        report["alarm"] = True
+        return report
+    for filename in os.listdir(backup_dir):
+        if not filename.startswith(ARCHIVE_PREFIX) or not filename.endswith(
+                (ARCHIVE_SUFFIX, ENCRYPTED_ARCHIVE_SUFFIX)):
+            continue
+        path = os.path.join(backup_dir, filename)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        report["total_bytes"] += os.path.getsize(path)
+        try:
+            verify_backup_archive(path)
+            report["verified"] += 1
+            ages.append(max(0.0, (stamp - os.path.getmtime(path)) / 86400))
+        except Exception:
+            report["corrupt"] += 1
+    if ages:
+        report["oldest_verified_age_days"] = round(max(ages), 2)
+        report["newest_verified_age_days"] = round(min(ages), 2)
+    # Alarm when no verified backup is fresh or corrupt archives pile up.
+    report["alarm"] = bool(report["corrupt"] > DEFAULT_QUARANTINE_KEEP
+                           or not ages or min(ages) > 2)
+    return report
+
+
+def quarantine_corrupt_backups(backup_dir: str | None = None, *,
+                               keep_corrupt: int = DEFAULT_QUARANTINE_KEEP,
+                               dry_run: bool = False) -> dict:
+    """Bound corrupt-archive growth without deleting evidence (SVC-66).
+
+    The newest ``keep_corrupt`` unverifiable archives stay in place for
+    inspection; older ones are moved (never deleted) into ``quarantine/``
+    with their sidecars. Verified archives are untouched.
+    """
+    if type(keep_corrupt) is not int or keep_corrupt < 0:
+        raise ValueError("keep_corrupt must be a non-negative integer")
+    backup_dir = os.path.abspath(backup_dir or BACKUP_DIR)
+    corrupt = []
+    for filename in os.listdir(backup_dir):
+        if not filename.startswith(ARCHIVE_PREFIX) or not filename.endswith(
+                (ARCHIVE_SUFFIX, ENCRYPTED_ARCHIVE_SUFFIX)):
+            continue
+        path = os.path.join(backup_dir, filename)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        try:
+            verify_backup_archive(path)
+        except Exception:
+            corrupt.append((os.path.getmtime(path), path))
+    corrupt.sort(reverse=True)
+    excess = [path for _mtime, path in corrupt[keep_corrupt:]]
+    moved = []
+    if excess and not dry_run:
+        quarantine = os.path.join(backup_dir, QUARANTINE_DIRNAME)
+        os.makedirs(quarantine, exist_ok=True)
+        for path in excess:
+            target = os.path.join(quarantine, os.path.basename(path))
+            if os.path.exists(target):
+                continue
+            os.replace(path, target)
+            sidecar = path + ".sha256"
+            if os.path.isfile(sidecar) and not os.path.islink(sidecar):
+                os.replace(sidecar, target + ".sha256")
+            moved.append(target)
+    return {"corrupt_total": len(corrupt), "kept_in_place": min(len(corrupt), keep_corrupt),
+            "quarantined": moved, "would_quarantine": excess if dry_run else [],
+            "dry_run": dry_run}
+
+
 def prune_old_backups(backup_dir: str | None = None, keep: int | None = None, *, queue_db=None) -> list[str]:
     """Remove verified older backups after checking the durable delivery references."""
     keep = config.BACKUP_ARCHIVE_KEEP if keep is None else keep

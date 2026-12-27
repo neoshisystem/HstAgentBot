@@ -18,6 +18,7 @@ SYSTEM_PYTHON=""
 FRESH_INSTALL=0
 ADVANCED=0
 SKIP_TESTS=0
+GATEWAY_EXTERNAL="${HSTAGENTBOT_GATEWAY_EXTERNAL:-0}"
 CHECK_ONLY=0
 UPDATE_APPROVED=0
 REPO_HEAD=""
@@ -58,6 +59,9 @@ Options:
   --service-name NAME    Install the systemd service under NAME.
   --service-user NAME    Run the service as NAME (default: hstagentbot).
   --advanced             Ask for optional legacy topic and subscription settings.
+  --gateway-external     Do not install the same-host subscription gateway unit;
+                         requires an explicit external HTTPS SUB_GATEWAY_BASE_URL
+                         whose /healthz the operator verifies separately.
 
 Environment:
   HSTAGENTBOT_INSTALL_DIR  Installation directory (default: /opt/hstagentbot)
@@ -89,6 +93,7 @@ parse_args() {
             --skip-tests) SKIP_TESTS=1; shift ;;
             --update) UPDATE_APPROVED=1; shift ;;
             --advanced) ADVANCED=1; shift ;;
+            --gateway-external) GATEWAY_EXTERNAL=1; shift ;;
             --service-name)
                 (($# >= 2)) || die "--service-name requires a name"
                 [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]{0,62}$ ]] ||
@@ -219,14 +224,19 @@ verify_existing_checkout_is_safe() {
 }
 stop_installed_service() {
     # The old workers must release the DB before the financial snapshot begins.
-    local unit_load
-    unit_load="$(systemctl show "$SERVICE_NAME.service" --property=LoadState --value)" ||
-        [[ "$unit_load" == "not-found" ]] || die "Cannot check service state before cutover"
-    case "$unit_load" in
-        not-found) ;;
-        loaded|masked) systemctl stop "$SERVICE_NAME.service" || die "Cannot stop service before cutover" ;;
-        *) die "Unknown service state before cutover: $unit_load" ;;
-    esac
+    # That includes the independent gateway unit (it reads the same DB) and
+    # the backup timer/service (a backup must not fire mid-cutover).
+    local unit unit_load
+    for unit in "$SERVICE_NAME-backup.timer" "$SERVICE_NAME-backup.service" \
+            "$SERVICE_NAME-gateway.service" "$SERVICE_NAME.service"; do
+        unit_load="$(systemctl show "$unit" --property=LoadState --value)" ||
+            [[ "$unit_load" == "not-found" ]] || die "Cannot check service state before cutover"
+        case "$unit_load" in
+            not-found) ;;
+            loaded|masked) systemctl stop "$unit" || die "Cannot stop service before cutover" ;;
+            *) die "Unknown service state before cutover: $unit_load" ;;
+        esac
+    done
 }
 checkout_source() {
     step 2 "Resolve source checkout and pin actual Git objects"
@@ -473,6 +483,17 @@ configure_environment() {
         set_env_value SUB_PATH "sub" "$env_file"
     fi
 
+    # CP0166 SVC-52: same-host gateway listener defaults to loopback; a
+    # reverse proxy/TLS terminator publishes it. Preserve operator values.
+    local gateway_bind gateway_base
+    gateway_bind="$(get_env_value SUB_GATEWAY_BIND "$env_file")"
+    [[ -n "$gateway_bind" ]] || gateway_bind="127.0.0.1:8088"
+    set_env_value SUB_GATEWAY_BIND "$gateway_bind" "$env_file"
+    if ((GATEWAY_EXTERNAL == 1)); then
+        gateway_base="$(get_env_value SUB_GATEWAY_BASE_URL "$env_file")"
+        [[ "$gateway_base" == https://* ]] ||
+            die "--gateway-external requires an explicit external HTTPS SUB_GATEWAY_BASE_URL in $env_file"
+    fi
     set_env_value V52_MIGRATIONS_ENABLED "1" "$env_file"
     set_env_value V52_UI_ENABLED "0" "$env_file"
     set_env_value BUILD_COMMIT "$REPO_HEAD" "$env_file"
@@ -670,6 +691,110 @@ UNIT
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME.service"
 }
+write_gateway_and_backup_units() {
+    # CP0166 SVC-52/57: the subscription gateway is an independent service
+    # (own unit, own restart/health), and backups run on a daily timer.
+    # Same-host is the default; --gateway-external is the explicit contract
+    # for an externally hosted gateway and skips only the gateway unit.
+    local common_hardening="ProtectSystem=strict
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=$INSTALL_DIR/data $INSTALL_DIR/backups $INSTALL_DIR/logs"
+    if ((GATEWAY_EXTERNAL == 0)); then
+        cat > "/etc/systemd/system/$SERVICE_NAME-gateway.service" <<UNIT
+[Unit]
+Description=HstAgentBot Subscription Gateway (independent of bot polling)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
+WorkingDirectory=$INSTALL_DIR
+EnvironmentFile=$INSTALL_DIR/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$VENV_DIR/bin/python -u sub_gateway.py
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+UMask=0027
+$common_hardening
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        chmod 0644 "/etc/systemd/system/$SERVICE_NAME-gateway.service"
+    else
+        log "Gateway hosted externally by explicit contract; no gateway unit installed. Verify external /healthz and SUB_GATEWAY_BASE_URL separately."
+    fi
+    cat > "/etc/systemd/system/$SERVICE_NAME-backup.service" <<UNIT
+[Unit]
+Description=HstAgentBot scheduled encrypted backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
+WorkingDirectory=$INSTALL_DIR
+EnvironmentFile=$INSTALL_DIR/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$VENV_DIR/bin/python -u -m backup
+UMask=0027
+$common_hardening
+UNIT
+    cat > "/etc/systemd/system/$SERVICE_NAME-backup.timer" <<UNIT
+[Unit]
+Description=Daily HstAgentBot backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30m
+Unit=$SERVICE_NAME-backup.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+    chmod 0644 "/etc/systemd/system/$SERVICE_NAME-backup.service" \
+        "/etc/systemd/system/$SERVICE_NAME-backup.timer"
+    systemctl daemon-reload
+    if ((GATEWAY_EXTERNAL == 0)); then
+        systemctl enable "$SERVICE_NAME-gateway.service"
+    fi
+    systemctl enable "$SERVICE_NAME-backup.timer"
+}
+
+gateway_health_check() {
+    # Real listener health, not just unit state (SVC-52). Loopback bind is
+    # probed directly; an external gateway is the operator's contract.
+    ((GATEWAY_EXTERNAL == 1)) && return 0
+    local bind host port attempt
+    bind="$(get_env_value SUB_GATEWAY_BIND "$INSTALL_DIR/.env")"
+    bind="${bind:-127.0.0.1:8088}"
+    host="${bind%:*}"; port="${bind##*:}"
+    host="${host#[}"; host="${host%]}"
+    [[ "$host" == "0.0.0.0" || "$host" == "::" ]] && host="127.0.0.1"
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if curl --silent --fail --max-time 5 "http://$host:$port/healthz" >/dev/null 2>&1; then
+            green "Subscription gateway health OK (http://$host:$port/healthz)"
+            return 0
+        fi
+        sleep 2
+    done
+    die "Subscription gateway listener did not become healthy; inspect journalctl -u $SERVICE_NAME-gateway.service"
+}
+
 apply_permissions() {
     # Adjust tracked source only. Configuration, runtime files and snapshots
     # keep their private modes throughout the installer.
@@ -715,6 +840,8 @@ Resolved HEAD: $REPO_HEAD
 Resolved tree: $REPO_TREE
 Install dir: $INSTALL_DIR
 Service: $SERVICE_NAME.service
+Gateway: $([[ "$GATEWAY_EXTERNAL" -eq 1 ]] && printf 'external (operator contract)' || printf '%s-gateway.service (same-host, independent unit)' "$SERVICE_NAME")
+Backup timer: $SERVICE_NAME-backup.timer (daily, Persistent)
 Service user: $SERVICE_USER (/usr/sbin/nologin)
 Base tests: $([[ "$SKIP_TESTS" -eq 1 ]] && printf 'SKIPPED' || printf 'PASS')
 Main DB migrations: V52_MIGRATIONS_ENABLED=1
@@ -769,11 +896,21 @@ main() {
     step 10 "Apply ownership, install hardened systemd unit, and start service"
     apply_permissions
     write_systemd_unit
+    write_gateway_and_backup_units
     write_install_report
     systemctl restart "$SERVICE_NAME.service"
+    if ((GATEWAY_EXTERNAL == 0)); then
+        systemctl restart "$SERVICE_NAME-gateway.service"
+    fi
+    systemctl start "$SERVICE_NAME-backup.timer"
     sleep 2
     systemctl is-active --quiet "$SERVICE_NAME.service" ||
         die "Service did not become active; inspect journalctl -u $SERVICE_NAME.service"
+    if ((GATEWAY_EXTERNAL == 0)); then
+        systemctl is-active --quiet "$SERVICE_NAME-gateway.service" ||
+            die "Gateway service did not become active; inspect journalctl -u $SERVICE_NAME-gateway.service"
+    fi
+    gateway_health_check
     print_summary
     green "HstAgentBot v$INSTALLER_VERSION installation completed successfully"
 }

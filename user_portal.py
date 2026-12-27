@@ -40,7 +40,8 @@ def _v52_ui_enabled() -> bool:
 
 
 async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, order_id,
-                              for_role="end_user", rep_id=None):
+                              for_role="end_user", rep_id=None, owner_tg_id=None,
+                              customer_name=None):
     """Create the client on an active panel when the pre-allocated pool is empty.
 
     Returns a legacy-shaped result so the caller's existing SUCCESS / FAILURE /
@@ -49,6 +50,17 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
     lock for reconciliation.
     """
     import panel_provisioning_service as provisioning
+    if for_role == "rep":
+        # CP0166 SVC-07: a deleted/inactive rep cannot provision on a panel,
+        # and the actor must own the membership.  Checked before dispatch.
+        with database.get_db() as conn:
+            rep_row = conn.execute(
+                "SELECT telegram_id FROM representatives WHERE id=? AND is_active=1"
+                + database.representative_not_deleted_clause(conn),
+                (rep_id,)).fetchone()
+        if rep_row is None or int(rep_row[0] or 0) != int(user.id):
+            return {"status": "failed", "state": "definite_failure", "dispatched": False,
+                    "reason": "representative_inactive_or_deleted"}
     try:
         with database.get_db() as conn:
             panel = provisioning.select_panel(
@@ -71,10 +83,12 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
                 adapter, conn,
                 panel=panel, email=email, gb=float(gb), days=int(days),
                 plan_code=plan_code, for_role=for_role,
-                owner_tg_id=int(user.id), actor_tg_id=int(user.id),
+                owner_tg_id=int(owner_tg_id or user.id), actor_tg_id=int(user.id),
                 bot_id=int(getattr(context.bot, "id", 0) or 0),
                 seller_key="root" if rep_id is None else f"rep:{int(rep_id)}",
-                rep_id=rep_id, customer_name=getattr(user, "full_name", "") or "",
+                rep_id=rep_id,
+                customer_name=(customer_name if customer_name is not None
+                               else getattr(user, "full_name", "") or ""),
                 # ``panel_operations.order_id`` is a foreign key into
                 # ``payment_orders``; a wallet purchase is keyed by its
                 # user_action_intent, so the intent id travels in the comment

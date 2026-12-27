@@ -228,11 +228,19 @@ async def resolve_subscription_request(
         if (fresh is None or not _can_view_account(conn, int(current["owner_tg_id"]), fresh)
                 or _cache_key(fresh) != _cache_key(account) or fresh["email"] != account["email"]):
             return GatewayResult(404)
-    if failures == len(authorized):
-        return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=failures, outcome="all_sources_failed")
+    if failures:
+        # CP0166 SVC-40 partial-failure contract: never return HTTP 200 with a
+        # subset, because subscription clients replace their whole list with
+        # the response. Any failed source makes the whole subscription a
+        # retryable 503 with an empty body; the client keeps its previous
+        # complete list and retries. Healthy-empty (no authorized accounts /
+        # no configs and no failures) remains a genuine 200.
+        return GatewayResult(503, b"", int(profile["profile_id"]), failures,
+                             "partial_failure_retryable" if failures < len(authorized)
+                             else "all_sources_failed")
     return GatewayResult(200, "\n".join(uris).encode("utf-8"),
-                         int(profile["profile_id"]), failures,
-                         "partial_failure" if failures else "success" if uris else "healthy_empty")
+                         int(profile["profile_id"]), 0,
+                         "success" if uris else "healthy_empty")
 
 
 def encode_subscription(uris_or_body: Iterable[str] | bytes, format_name: str) -> bytes:

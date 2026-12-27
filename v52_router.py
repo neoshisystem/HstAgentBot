@@ -77,7 +77,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     # The bridge handles this read-only route before action/readiness dispatch;
     # only the known affordance identifiers are registered. Actual actor and
     # per-key persona admission are rechecked by _v52_show_feature_help.
-    (re.compile(r"^v52:featurehelp:(panels|bots|domains|cards|plans|shop|tickets|ticketsettings|abuse_admin|tiers|forums|coupons|profiles|catalog|abuse_user|service)$"), "show_feature_help", "actor", lambda m: {"key": m[1]}),
+    (re.compile(r"^v52:featurehelp:(panels|bots|domains|cards|plans|shop|tickets|ticketsettings|abuse_admin|tiers|forums|coupons|profiles|catalog|abuse_user|service|unavailable)$"), "show_feature_help", "actor", lambda m: {"key": m[1]}),
     (re.compile(r"^v52:ri:([a-f0-9]{32})$"), "radar_incident", "root DM", lambda m: {"tracking_id": m[1]}),
     (re.compile(r"^v52:rp:([a-f0-9]{32}):([1-9][0-9]{0,17})$"), "radar_customer_profile", "root DM", lambda m: {"tracking_id": m[1], "customer_id": int(m[2])}),
     (re.compile(r"^v52:home:(admin|rep|user)$"), "route_home", "persona", lambda m: {"persona": m[1]}),
@@ -167,6 +167,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:cards$"), "list_cards", "root", lambda m: {}),
     (re.compile(r"^v52:card:new$"), "begin_bank_card_new", "root DM", lambda m: {}),
     (re.compile(r"^v52:plans$"), "plan_hub", "root", lambda m: {}),
+    (re.compile(r"^v52:plans:page:([0-9]{1,7})$"), "plan_hub_page", "root", lambda m: {"page": int(m[1])}),
+    (re.compile(r"^v52:ps:([A-Za-z0-9][A-Za-z0-9._-]{0,47}):(active|paused|hidden|sold_out)$"), "set_plan_sale_status", "root", lambda m: {"plan_code": m[1], "sale_status": m[2]}),
     (re.compile(r"^v52:finance$"), "show_finance", "root", lambda m: {}),
     (re.compile(r"^v52:settle:([1-9][0-9]{0,17})$"), "preview_edge_settlement", "same rep/root DM", lambda m: {"edge_id":int(m[1])}),
     (re.compile(r"^v52:edgepay:([1-9][0-9]{0,17})$"), "manual_edge_payment", "root DM", lambda m: {"edge_id":int(m[1])}),
@@ -472,5 +474,18 @@ def route_photo(context: Any, file_id: str, *, now: int, fsm: DraftFSM = DEFAULT
                                            "parent_callback": entry.parent_callback}, "fsm")
 
 
+def callback_inventory():
+    """CP0166 SVC-27/43: explicit registry of every routable callback.
+
+    Each entry carries its handler name and actor scope so tests/CI can assert
+    emitted callbacks are a subset of handled ones and no handler lacks a
+    declared scope. This is metadata over the same patterns route_callback
+    executes; it does not widen admission.
+    """
+    return [{"pattern": pattern.pattern, "handler": handler, "scope": scope}
+            for pattern, handler, scope, _decode in _CALLBACK_PATTERNS]
+
+
 __all__ = ["Route", "FSMEntry", "DraftFSM", "DEFAULT_FSM", "PHOTO_STATES",
-           "TEXT_STATES", "route_callback", "route_text", "route_photo"]
+           "TEXT_STATES", "route_callback", "route_text", "route_photo",
+           "callback_inventory"]

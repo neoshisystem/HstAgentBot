@@ -600,7 +600,10 @@ def show_link(
             persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}",
         )
         return {"status": "ok", "profile_id": int(profile_id), "link": link,
-                "text": page.text, "reply_markup": page.reply_markup}
+                "text": page.text, "reply_markup": page.reply_markup,
+                # SVC-52: this link is only "ready" when the independent
+                # gateway listener (separate unit, /healthz) is healthy.
+                "gateway_contract": "independent_listener_health_required"}
 
 
 def show_qr(

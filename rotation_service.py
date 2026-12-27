@@ -16,9 +16,16 @@ import database
 from access_service import _actor, _authorize_row
 from confirmation_service import consume_confirmation, create_confirmation
 from crypto_store import decrypt_secret, encrypt_secret
-from operation_service import _atomic, _canonical, finalize_failure, finalize_success
+from operation_node_scope import expected_nodes_from_row, node_results_verdict
+from operation_service import (
+    _atomic, _canonical, finalize_failure, finalize_success,
+    sanitize_node_results, unknown_policy,
+)
 from operation_worker import claim_prepared, dispatch_claimed
-from reconciliation_service import mark_unknown
+from reconciliation_service import (
+    attempt_classification, mark_unknown, record_unknown_probe,
+    recovery_state, requeue_unsent,
+)
 from v52_models import MutationResult
 
 
@@ -145,19 +152,47 @@ def _ref_matches(snapshot, row, request):
             and ref[2].casefold() == request["email"].casefold())
 
 
-def _effect_matches(observed, row, request, baseline, kind):
+def _effect_verdict(observed, row, request, baseline, kind):
+    """Candidate equality is authoritative proof of application (SVC-16).
+
+    Concurrent legitimate inbound/invariant drift is recorded as diff, not
+    allowed to strand a proven rotation in UNKNOWN forever.
+    """
     if observed is None:
-        return False
+        return {"matched": False, "classification": "unknown", "diff": {}}
     scope, current = observed
     target = request["candidate"] if kind == "sub" else request["candidate"]["id"]
-    return (isinstance(current, str) and _ref_matches(scope, row, request)
-            and hmac.compare_digest(current.encode(), target.encode())
-            and scope["inbounds"] == baseline["inbounds"]
-            and scope["invariants"] == baseline["invariants"])
+    if not _ref_matches(scope, row, request):
+        return {"matched": False, "classification": "conflict",
+                "diff": {"identity": {"observed": "mismatch"}}}
+    diff = {}
+    if baseline:
+        if scope["inbounds"] != baseline.get("inbounds"):
+            diff["inbounds"] = {"observed": "changed"}
+        if scope["invariants"] != baseline.get("invariants"):
+            diff["invariants"] = {"observed": "changed"}
+    matched = isinstance(current, str) and hmac.compare_digest(
+        current.encode(), target.encode())
+    return {"matched": matched,
+            "classification": "applied" if matched else "conflict",
+            "diff": diff}
+
+
+def _effect_matches(observed, row, request, baseline, kind):
+    return _effect_verdict(observed, row, request, baseline, kind)["matched"]
 
 
 def _no_write(reason):
-    return MutationResult("definite_failure", {"not_applied_proven": True, "proof": reason})
+    return MutationResult("definite_failure", {
+        "not_applied_proven": True, "proof": reason,
+        "classification": "failed_not_applied", "wire_write_started": False})
+
+
+def _retryable(reason):
+    """Provably unsent, transient (SVC-14); bounded by prepared TTL."""
+    return MutationResult("unknown", {
+        "reason": reason, "classification": "unsent_retryable",
+        "not_applied_proven": True, "wire_write_started": False})
 
 
 def _dispatch(conn, row, claim, envelope, kind, ready, clock):
@@ -185,8 +220,14 @@ def _dispatch(conn, row, claim, envelope, kind, ready, clock):
             return False
         return _matches_binding(account, request) and is_current()
 
+    if not ready(kind) or not is_current():
+        return _retryable("rotation_scope_or_lease_changed_before_send")
     if not preflight(operation_id, request["candidate"], KINDS[kind]):
-        return _no_write("rotation_scope_or_lease_changed_before_send")
+        # Authority/binding is bound to this prepared intent: revocation
+        # before send is a proven permanent failure, never a blind retry
+        # that could execute after authority is restored without a fresh
+        # preview/confirmation.
+        return _no_write("rotation_scope_changed_before_send")
 
     async def run():
         try:
@@ -196,26 +237,45 @@ def _dispatch(conn, row, claim, envelope, kind, ready, clock):
                 return _no_write("rotation_capability_unavailable")
             observed = await read(request["email"], kind)
         except Exception:
-            return _no_write("rotation_pre_read_failed")
+            return _retryable("rotation_pre_read_failed")
         if observed is None or not _ref_matches(observed[0], row, request):
+            # The read itself succeeded (exceptions above stay retryable);
+            # an unverifiable/unsupported credential scope or identity
+            # mismatch is permanent for this bound intent.
             return _no_write("rotation_pre_read_scope_unverified")
 
         baseline = {key: observed[0][key] for key in ("inbounds", "invariants")}
         with _atomic(conn):
             if not is_current():
-                return _no_write("rotation_lease_expired_before_send")
+                return _retryable("rotation_lease_expired_before_send")
             conn.execute(
                 "UPDATE panel_operations SET expected_effect_json=? WHERE operation_id=?",
                 (_canonical({"target": {"effect_verified": True}, "baseline": baseline}), operation_id),
             )
+        if not ready(kind) or not is_current():
+            return _retryable("rotation_scope_or_lease_changed_before_send")
         if not preflight(operation_id, request["candidate"], KINDS[kind]):
-            return _no_write("rotation_scope_or_lease_changed_before_send")
+            return _no_write("rotation_scope_changed_before_send")
         mutate = getattr(adapter, KINDS[kind])
         options = {"require_uuid_inbounds": True} if kind == "cred" else {}
         result = await mutate(request["email"], request["candidate"], operation_id, **options)
         if node_application_unverified(result.evidence):
-            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
+            evidence = {"reason": "node_apply_unverified",
+                        "node_apply_unverified": True,
+                        "classification": "unknown"}
+            nodes = sanitize_node_results(result.evidence.get("node_results")
+                                          or result.evidence.get("nodeResults"))
+            if nodes:
+                evidence["node_results"] = nodes
+                evidence["expected_nodes"] = [n["node_id"] for n in nodes]
+            return MutationResult("unknown", evidence)
         if result.state == "definite_failure" and result.evidence.get("network_call_made") is False:
+            # Adapter definite_failure with no network call is already the
+            # permanent classification (e.g. unsupported credential scope);
+            # only an explicit transient marker makes it retryable.
+            if result.evidence.get("retryable") is True or \
+                    result.evidence.get("transient") is True:
+                return _retryable("adapter_proved_no_rotation_write")
             return _no_write("adapter_proved_no_rotation_write")
         if result.state == "success" and _effect_matches(
             await read(request["email"], kind), row, request, baseline, kind,
@@ -272,16 +332,116 @@ def _finalize(conn, row, request, kind, *, clock, recovered=False):
         conn.execute("UPDATE accounts SET revision=revision+1 WHERE id=?", (row["account_id"],))
 
 
+def _expire_prepared(conn, row, kind, *, clock):
+    """Stale prepared intent never dispatches (SVC-20); terminal + visible."""
+    claim = claim_prepared(conn, operation_id=row["operation_id"],
+                           lease_seconds=120, clock=clock)
+    if claim is None or claim.get("state") != "claimed":
+        return
+    dispatch_claimed(
+        conn, claim=claim, clock=clock,
+        dispatch=lambda payload: _no_write("prepared_rotation_expired_unsent"))
+    fresh = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?",
+                         (row["operation_id"],)).fetchone()
+    request = json.loads(decrypt_secret(fresh["request_cipher"], _DOMAIN))["request"]
+    _finalize(conn, fresh, request, kind, clock=clock)
+
+
+def _handle_unsent(conn, row, *, clock):
+    now, op_id, generation = int(clock()), row["operation_id"], row["generation"]
+    verdict = attempt_classification(conn, op_id, generation)
+    if verdict["classification"] in ("unsent", "unsent_retryable"):
+        requeue_unsent(conn, operation_id=op_id, generation=generation,
+                       now=now, reason=verdict.get("reason") or "unsent")
+        return True
+    if verdict["classification"] == "unsent_operator":
+        policy = unknown_policy()
+        record_unknown_probe(
+            conn, operation_id=op_id, generation=generation, now=now,
+            classification="unsent_operator", reason=verdict.get("reason"),
+            policy=type(policy)(**{**policy.__dict__,
+                                   "escalate_after_seconds": 0,
+                                   "max_probes": 1}))
+        return True
+    return False
+
+
+def _reconcile(conn, row, request, kind, *, clock):
+    now, op_id, generation = int(clock()), row["operation_id"], row["generation"]
+    if node_application_unverified(row["evidence_json"]):
+        adapter = database._get_panel_adapter(row["panel_id"])
+        probe = getattr(adapter, "probe_node_application", None)
+        results = None
+        if callable(probe):
+            try:
+                raw = probe(request["email"])
+                if asyncio.iscoroutine(raw):
+                    raw = asyncio.run(raw)
+                results = sanitize_node_results(
+                    raw.get("node_results") if isinstance(raw, dict) else raw)
+            except Exception:
+                results = None
+        if results is not None:
+            verdict = node_results_verdict(expected_nodes_from_row(row), results)
+            if verdict["state"] == "applied":
+                baseline = json.loads(row["expected_effect_json"]).get("baseline")
+                observed = asyncio.run(
+                    adapter.read_rotation_snapshot(request["email"], kind))
+                if _effect_matches(observed, row, request, baseline, kind):
+                    _finalize(conn, row, request, kind, clock=clock,
+                              recovered=True)
+                    return
+            record_unknown_probe(conn, operation_id=op_id,
+                                 generation=generation, now=now,
+                                 classification=verdict["state"],
+                                 reason="node_results_" + verdict["state"],
+                                 node_results=results)
+        else:
+            record_unknown_probe(conn, operation_id=op_id,
+                                 generation=generation, now=now,
+                                 classification="unknown",
+                                 reason="node_probe_unavailable")
+        return
+    baseline = json.loads(row["expected_effect_json"]).get("baseline")
+    if not _matches_binding(_binding(conn, row["account_id"]), request):
+        record_unknown_probe(conn, operation_id=op_id, generation=generation,
+                             now=now, classification="conflict",
+                             reason="account_binding_changed")
+        return
+    adapter = database._get_panel_adapter(row["panel_id"])
+    try:
+        observed = asyncio.run(adapter.read_rotation_snapshot(request["email"], kind))
+    except Exception:
+        observed = None
+    verdict = _effect_verdict(observed, row, request, baseline, kind)
+    if verdict["matched"]:
+        _finalize(conn, row, request, kind, clock=clock, recovered=True)
+        return
+    # No baseline (crash before pre-read persisted) is not a dead end:
+    # candidate absence + unsent proof requeues, otherwise bounded probes
+    # escalate to the operator (SVC-13). Never resend on ambiguity.
+    record_unknown_probe(conn, operation_id=op_id, generation=generation,
+                         now=now, classification=verdict["classification"],
+                         reason="rotation_effect_" + verdict["classification"],
+                         diff=verdict["diff"] or None)
+
+
 def _process(conn, op_id, *, ready, clock):
     row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
     kind = next(key for key, name in KINDS.items() if name == row["kind"])
+    now = int(clock())
     if row["state"] == "prepared":
-        if not ready(kind):
+        if now - int(row["created_at"]) > unknown_policy().prepared_ttl_seconds:
+            _expire_prepared(conn, row, kind, clock=clock)
+            return
+        recovery = recovery_state(row["evidence_json"])
+        if int(recovery.get("next_attempt_at") or 0) > now or not ready(kind):
             return
         claim = claim_prepared(conn, operation_id=op_id, lease_seconds=120, clock=clock)
         if claim is not None and claim["state"] == "claimed":
             dispatch_claimed(
                 conn, claim=claim, clock=clock,
+                heartbeat_factory=lambda: database.get_db(),
                 dispatch=lambda payload: _dispatch(conn, row, claim, payload, kind, ready, clock),
             )
         row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
@@ -290,29 +450,27 @@ def _process(conn, op_id, *, ready, clock):
         row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
     if row["state"] not in {"dispatching", "needs_reconciliation"}:
         return
-    request = json.loads(decrypt_secret(row["request_cipher"], _DOMAIN))["request"]
+    try:
+        request = json.loads(decrypt_secret(row["request_cipher"], _DOMAIN))["request"]
+    except Exception:
+        _handle_unsent(conn, row, clock=clock)
+        return
     if row["state"] == "dispatching":
         _finalize(conn, row, request, kind, clock=clock)
-    elif row["updated_at"] < int(clock()) - 30:
-        # Rate-limit read-only reconciliation independently of write attempts.
-        with _atomic(conn):
-            touched = conn.execute(
-                "UPDATE panel_operations SET updated_at=? WHERE operation_id=? AND state='needs_reconciliation' "
-                "AND generation=? AND updated_at=?",
-                (int(clock()), op_id, row["generation"], row["updated_at"]),
-            ).rowcount
-        baseline = json.loads(row["expected_effect_json"]).get("baseline")
-        if not touched or not isinstance(baseline, Mapping) or node_application_unverified(row["evidence_json"]):
+    elif _handle_unsent(conn, row, clock=clock):
+        return
+    else:
+        recovery = recovery_state(row["evidence_json"])
+        if recovery.get("escalated_at") or recovery.get("dead_letter_at"):
             return
-        if not _matches_binding(_binding(conn, row["account_id"]), request):
-            return
-        adapter = database._get_panel_adapter(row["panel_id"])
-        observed = asyncio.run(adapter.read_rotation_snapshot(request["email"], kind))
-        if _effect_matches(observed, row, request, baseline, kind):
-            _finalize(conn, row, request, kind, clock=clock, recovered=True)
+        if int(recovery.get("next_probe_at")
+               or (row["updated_at"] + 30)) <= int(clock()):
+            _reconcile(conn, row, request, kind, clock=clock)
 
 
 def process_pending(*, limit=5, clock=time.time):
+    """Fair prepared/reconciliation queues with backoff + escalation."""
+    limit = max(1, int(limit))
     ready = lambda kind: database.v52_feature_available(_FEATURES[kind])
     ready_actions = tuple(action for kind, action in KINDS.items() if ready(kind))
     with database.get_db() as conn:
@@ -320,16 +478,41 @@ def process_pending(*, limit=5, clock=time.time):
             return
         now = int(clock())
         placeholders = ",".join("?" for _ in ready_actions) or "NULL"
-        rows = conn.execute(
-            "SELECT operation_id FROM panel_operations WHERE order_id IS NULL AND kind IN (?,?) "
-            "AND ((state='dispatching' AND (lease_until IS NULL OR lease_until<=?)) "
-            "OR (state='needs_reconciliation' AND updated_at<?) "
-            f"OR (state='prepared' AND kind IN ({placeholders}))) ORDER BY updated_at,operation_id LIMIT ?",
-            (*KINDS.values(), now, now - 30, *ready_actions, limit),
-        ).fetchall()
-    for row in rows:
+        dispatch_rows = conn.execute(
+            "SELECT operation_id FROM panel_operations WHERE order_id IS NULL "
+            "AND kind IN (?,?) AND ((state='dispatching' AND "
+            "(lease_until IS NULL OR lease_until<=?)) OR (state='prepared' "
+            f"AND (kind IN ({placeholders}) OR created_at<?) "
+            "AND COALESCE(json_extract(evidence_json,"
+            "'$.unknown_recovery.next_attempt_at'),0)<=?)) "
+            "ORDER BY updated_at,operation_id LIMIT ?",
+            (*KINDS.values(), now, *ready_actions,
+             now - unknown_policy().prepared_ttl_seconds, now, limit)).fetchall()
+        recon_rows = conn.execute(
+            "SELECT operation_id FROM panel_operations WHERE order_id IS NULL "
+            "AND kind IN (?,?) AND state='needs_reconciliation' "
+            "AND json_extract(evidence_json,"
+            "'$.unknown_recovery.escalated_at') IS NULL "
+            "AND json_extract(evidence_json,"
+            "'$.unknown_recovery.dead_letter_at') IS NULL "
+            "AND COALESCE(json_extract(evidence_json,"
+            "'$.unknown_recovery.next_probe_at'),updated_at+30)<=? "
+            "ORDER BY COALESCE(json_extract(evidence_json,"
+            "'$.unknown_recovery.next_probe_at'),updated_at),operation_id LIMIT ?",
+            (*KINDS.values(), now, limit)).fetchall()
+    ordered, seen = [], set()
+    queues = [[r["operation_id"] for r in dispatch_rows],
+              [r["operation_id"] for r in recon_rows]]
+    while len(ordered) < limit and any(queues):
+        for queue in queues:
+            if queue and len(ordered) < limit:
+                op_id = queue.pop(0)
+                if op_id not in seen:
+                    seen.add(op_id)
+                    ordered.append(op_id)
+    for op_id in ordered:
         try:
             with database.get_db() as conn:
-                _process(conn, row["operation_id"], ready=ready, clock=clock)
+                _process(conn, op_id, ready=ready, clock=clock)
         except Exception as exc:
-            logger.warning("Rotation %s remains pending: %s", row["operation_id"], type(exc).__name__)
+            logger.warning("Rotation %s remains pending: %s", op_id, type(exc).__name__)
