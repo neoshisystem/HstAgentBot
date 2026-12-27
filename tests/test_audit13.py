@@ -115,19 +115,52 @@ def test_r060_create_and_rename_through_callback_text(db):
     assert _select("SELECT name FROM subscription_profiles WHERE profile_id=?",(pid,))[0]=="نام تازه"
 
 
-def test_r066_same_name_selection_keeps_exact_id(db):
-    import access_ui
-    with database.get_db() as c:
-        code=c.execute("SELECT account_code FROM accounts WHERE id=303").fetchone()[0]
-        c.execute("UPDATE accounts SET owner_tg_id=NULL WHERE id=303")
-        c.execute("INSERT INTO accounts(id,account_code,email) VALUES(304,?,'other@example.invalid')",(code,))
-    page=access_ui.show_link_candidates({"actor_tg_id":OWNER},code)
-    assert _button(SimpleNamespace(markup=page.reply_markup),"v52:link:304")=="v52:link:304"
-    # Selection still carries the exact id but cannot stand in for proof.
-    page = _press("v52:link:304")
-    assert "پشتیبانی" in page.text
-    assert _select("SELECT owner_tg_id FROM accounts WHERE id=304")[0] is None
-    assert _select("SELECT owner_tg_id FROM accounts WHERE id=303")[0] is None
+def test_r066_private_link_uses_uniform_support_and_preserves_existing_access(db):
+    from account_link_service import EXISTING_NOTICE, SUPPORT_NOTICE
+    from test_callback_confirmations import OTHER_BOT
+    from test_root_admin_return import _event
+
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET account_code='owned-fixture' WHERE id=303")
+        conn.execute("INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter) "
+                     "VALUES(42,'fixture-link','Fixture',451,'all')")
+        conn.execute("UPDATE bot_registry SET rep_id=42 WHERE bot_id=?", (OTHER_BOT,))
+        conn.execute("INSERT INTO panels(id,panel_code,name,panel_type,lifecycle) "
+                     "VALUES(42,'fixture-link','Fixture','3x-ui','active')")
+        conn.execute("INSERT INTO accounts(id,account_code,email,panel_id,seller_key) "
+                     "VALUES(304,'duplicate','a@fixture.invalid',NULL,'root'),"
+                     "(305,'duplicate','b@fixture.invalid',42,'rep:42')")
+
+    def command(identifier, actor=OWNER, bot=BOT, chat_type="private"):
+        update, context = _event("/link", actor=actor, chat_type=chat_type)
+        update.message = update.effective_message
+        update.message.reply_text = AsyncMock()
+        context.args = [identifier]
+        context.bot.id = bot
+        asyncio.run(rep_bot.link_cmd(update, context))
+        return [call.args[0] for call in update.message.reply_text.call_args_list]
+
+    assert command("duplicate") == command("unknown")
+    assert SUPPORT_NOTICE in command("duplicate")[0]
+    assert command("duplicate", chat_type="group") == []
+    assert EXISTING_NOTICE in command("owned-fixture")[0]
+    assert command("owned-fixture", actor=102) == command("unknown", actor=102)
+    assert command("owned-fixture", bot=OTHER_BOT) == command("unknown", bot=OTHER_BOT)
+    assert SUPPORT_NOTICE in _press("v52:link:304").text
+    assert _press("v52:link:304").text == _press("v52:link:999").text
+    assert EXISTING_NOTICE in _press("v52:link:303").text
+    import user_portal
+
+    update, context = _event("user:prompt_link", actor=OWNER)
+    asyncio.run(user_portal.handle_user_callbacks(update, context))
+    assert context.user_data["user_state"]["bot_id"] == BOT
+    update.message = update.effective_message
+    update.message.text = "duplicate"
+    update.message.reply_text = AsyncMock()
+    asyncio.run(user_portal.process_user_text_input(update, context))
+    assert SUPPORT_NOTICE in update.message.reply_text.call_args.args[0]
+    assert "fixture.invalid" not in update.message.reply_text.call_args.args[0]
+    assert _select("SELECT COUNT(*) FROM accounts WHERE id IN (304,305) AND owner_tg_id IS NULL")[0] == 2
 
 
 def test_r029_rep_returns_from_customer_workspace(db,monkeypatch):

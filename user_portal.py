@@ -1142,21 +1142,25 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer("سوابق پرداخت")
 
-    # 5. Link Account Prompt
+    # 5. Account activation and existing-access prompt
     elif action == "prompt_link":
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("این مسیر در گفت‌وگوی خصوصی فعال است.", show_alert=True)
+            return
+        from account_link_service import SUPPORT_NOTICE
+
         context.user_data["user_state"] = {
             "action": "awaiting_link_code",
             "user_id": user.id,
+            "actor_tg_id": user.id,
+            "bot_id": getattr(getattr(context, "bot", None), "id", None),
             "ts": time.time(),
             "return_callback": "user:main",
         }
-        keyboard = build_back_to_user_keyboard()
-        msg = (
-            "🔗 **اتصال اکانت به حساب کاربری تلگرام شما:**\n\n"
-            "لطفاً **کد ۴ رقمی اکانت** یا **نام ایمیل سرویس** خود را ارسال فرمایید تا این سرویس به منوی شما متصل گردد:\n\n"
-            "💡 (مثال: `1001` یا `Hst-sm-1001`)"
+        await query.edit_message_text(
+            "برای بررسی دسترسی قبلی، شناسهٔ سرویس را بفرستید.\n" + SUPPORT_NOTICE,
+            reply_markup=build_back_to_user_keyboard(),
         )
-        await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         _remember_form_prompt(context.user_data["user_state"], query)
         await query.answer()
 
@@ -1600,36 +1604,23 @@ async def _process_user_text_input_impl(update: Update, context: ContextTypes.DE
         return True
 
     if action == "awaiting_link_code":
-        if not msg_text:
-            return await _reply_fsm_validation_error(
-                update, context, user_state, "کد اکانت یا ایمیل سرویس نمی‌تواند خالی باشد."
-            )
-        try:
-            linked = database.link_user_to_account(
-                msg_text, user.id, user.username or "", user.full_name or ""
-            )
-        except ValueError as exc:
-            return await _reply_fsm_validation_error(update, context, user_state, f"اتصال اکانت انجام نشد: {exc}")
-        except Exception:
-            logger.exception("End-user account link failed")
-            return await _reply_fsm_validation_error(update, context, user_state, "اتصال سرویس موقتاً ممکن نشد؛ دوباره تلاش کنید.")
-        if isinstance(linked, dict) and linked.get("status") == "ambiguous":
-            import access_ui
-            page = access_ui.show_link_candidates({"actor_tg_id": user.id}, msg_text,
-                                                 persona="user", parent_callback="user:main")
-            await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
-            return True
-        if not (isinstance(linked, dict) and linked.get("status") == "ok"):
-            return await _reply_fsm_validation_error(
-                update, context, user_state, "اکانتی با این کد یا ایمیل در محدوده مجاز شما پیدا نشد؛ ورودی را اصلاح کنید."
-            )
+        from account_link_service import SUPPORT_NOTICE
+        import access_ui
+
+        chat = getattr(update, "effective_chat", None)
         context.user_data.pop("user_state", None)
-        await update.message.reply_text(
-            f"✅ اکانت {msg_text} با موفقیت به حساب تلگرام شما متصل گردید.\n"
-            "از این پس می‌توانید وضعیت مصرف این سرویس را در بخش «📱 سرویس‌های من» مشاهده و تمدید نمایید.",
-            parse_mode=ParseMode.MARKDOWN,
-            reply_markup=build_user_portal_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness"))),
+        if (getattr(chat, "type", None) != "private" or getattr(chat, "id", None) != user.id
+                or user_state.get("actor_tg_id") != user.id
+                or not active_bot_id or user_state.get("bot_id") != active_bot_id):
+            await update.message.reply_text(
+                SUPPORT_NOTICE, reply_markup=build_back_to_user_keyboard(back_callback=parent),
+            )
+            return True
+        page = access_ui.show_link_candidates(
+            {"actor_tg_id": user.id, "bot_id": active_bot_id, "chat_type": chat.type, "chat_id": chat.id},
+            msg_text, persona="user", parent_callback=parent,
         )
+        await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
         return True
 
     # Search, deposit and sub-profile state names are not implicitly accepted here.

@@ -3081,10 +3081,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 from ui_v52 import render_page
                 _v52_confirmation_identity(ctx)
                 result = account_link_service.claim_or_access(ctx, params["account_id"])
-                if result["status"] in {"owner", "grant_access", "root_access"}:
-                    notice = f"دسترسی حساب {params['account_id']} تأیید شد."
-                else:
-                    notice = "اتصال انجام نشد. برای تأیید مالکیت با پشتیبانی تماس بگیرید."
+                notice = (account_link_service.EXISTING_NOTICE if result["status"] in {"owner", "grant_access"}
+                          else account_link_service.SUPPORT_NOTICE)
                 page = render_page("اتصال حساب", notice, persona=persona,
                                    parent_callback="v52:home:user")
             elif name == "show_link":
@@ -4080,38 +4078,16 @@ async def link_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role != "end_user":
         return
 
-    # Allow /link in Private DM (chat.id > 0) AND in End-User Sandbox topic
-    sandbox_topic_val = database.get_setting("end_user_sandbox_topic_id", "55")
-    sandbox_topic_id = int(sandbox_topic_val) if sandbox_topic_val else 55
-    sandbox_group_val = database.get_setting("end_user_sandbox_group_id", str(config.MY_PROJECT_GROUP_ID))
-    sandbox_group_id = int(sandbox_group_val) if sandbox_group_val else int(config.MY_PROJECT_GROUP_ID)
-    if int(chat.id) < 0 and not ((int(chat.id) == sandbox_group_id or int(chat.id) == int(config.MY_PROJECT_GROUP_ID)) and int(thread_id or 0) == sandbox_topic_id):
+    if chat.type != "private" or chat.id != user.id:
         return
 
-    args = context.args
-    if not args:
-        await update.message.reply_text("⚠️ لطفاً کد اکانت را وارد کنید:\n`/link 3029`", parse_mode=ParseMode.MARKDOWN)
-        return
-    code = args[0].strip()
-    u_name = getattr(user, "username", "") or ""
-    u_full = getattr(user, "full_name", "") or ""
-    import account_link_service
-    link_context = {"actor_tg_id": user.id, "telegram_id": user.id}
-    candidates = account_link_service.resolve_link_candidates(link_context, code)
-    if candidates.get("status") == "ambiguous":
-        import access_ui
-        page = access_ui.show_link_candidates(link_context, code, persona="user", parent_callback="user:main")
-        await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
-        return
-    if candidates.get("status") != "resolved" or len(candidates.get("account_ids", [])) != 1:
-        await update.message.reply_text(f"❌ حساب مجاز و یکتایی با کد `{code}` پیدا نشد.", parse_mode=ParseMode.MARKDOWN)
-        return
-    result = account_link_service.claim_or_access(link_context, int(candidates["account_ids"][0]))
-    if result.get("status") in {"claimed", "owner", "grant_access", "root_access"}:
-        await update.message.reply_text(f"✅ دسترسی حساب `{code}` برای این حساب تلگرام تأیید شد.\nاکنون می‌توانید سرویس را از پورتال مشاهده کنید.",
-                                        parse_mode=ParseMode.MARKDOWN)
-    else:
-        await update.message.reply_text("⛔️ برای اتصال، مالکیت باید توسط پشتیبانی تأیید شود.", parse_mode=ParseMode.MARKDOWN)
+    import access_ui
+    args = getattr(context, "args", ()) or ()
+    page = access_ui.show_link_candidates(
+        _v52_actor_context(update, context, "user"), args[0] if args else "",
+        persona="user", parent_callback="user:main",
+    )
+    await update.message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
 
 async def pricing_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user

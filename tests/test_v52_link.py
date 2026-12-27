@@ -85,16 +85,15 @@ def test_two_claimants_and_ambiguous_code(tmp_path, monkeypatch):
                 "granted_by_tg_id,created_at,revoked_at,revision) "
                 "VALUES(720,501,'viewer',101,1794237000,NULL,1)"
             )
-        identity = _load_product_module(root, "identity_service.py", "identity_service", monkeypatch)
         linker = _load_product_module(root, "account_link_service.py", "account_link_service", monkeypatch)
         with database.get_db() as conn:
-            identity.ensure_personal_identity(conn, 9090)
-            claimant_a = identity.resolve_actor(conn, 501)
-            claimant_b = identity.resolve_actor(conn, 502)
-
-        candidates = linker.resolve_link_candidates(claimant_a, "  w05-shared  ")
-        assert candidates["status"] == "resolved"
-        assert candidates["account_ids"] == [710]
+            conn.execute("INSERT INTO bot_registry(bot_id,is_primary,status,revision) VALUES(9001,1,'active',1)")
+        claimant_a = {"actor_tg_id": 501, "bot_id": 9001, "chat_id": 501, "chat_type": "private"}
+        claimant_b = {**claimant_a, "actor_tg_id": 502, "chat_id": 502}
+        no_match = linker.resolve_link_candidates(claimant_a, "missing")
+        assert no_match == {"status": "proof_required", "account_ids": [], "candidates": []}
+        assert linker.resolve_link_candidates(claimant_a, "W05-SHARED") == no_match
+        assert linker.resolve_link_candidates(claimant_a, "W05-OWNED")["account_ids"] == [720]
 
         # An account id and a concurrent lookup are not proof of ownership.
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -118,15 +117,13 @@ def test_two_claimants_and_ambiguous_code(tmp_path, monkeypatch):
                 "SELECT owner_tg_id FROM accounts WHERE id=720"
             ).fetchone()[0] == 101
 
-        ambiguous = linker.resolve_link_candidates(claimant_b, "W05-DUPLICATE")
-        assert ambiguous["status"] == "ambiguous"
-        assert ambiguous["account_ids"] == [730, 731]
+        assert linker.resolve_link_candidates(claimant_b, "W05-DUPLICATE") == no_match
+        assert linker.resolve_link_candidates({**claimant_a, "chat_type": "group"}, "W05-OWNED") == no_match
         with database.get_db() as conn:
             assert conn.execute(
                 "SELECT COUNT(*) FROM accounts WHERE id IN (730,731) AND owner_tg_id IS NULL"
             ).fetchone()[0] == 2
-        email_match = linker.resolve_link_candidates(claimant_b, "DUP-A@EXAMPLE.INVALID")
-        assert email_match["status"] == "resolved"
-        assert email_match["account_ids"] == [730]
+        assert linker.resolve_link_candidates(claimant_b, "DUP-A@EXAMPLE.INVALID") == no_match
+        assert linker.claim_or_access(claimant_b, 720) == linker.claim_or_access(claimant_b, 9000)
         assert network_attempts == []
         assert not Path(sentinel).exists()
