@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import rep_bot
+from test_callback_confirmations import db  # noqa: F401
 
 
 def _update(uid=7, chat_type="private"):
@@ -130,3 +131,151 @@ def test_callback_inventory_handlers_have_dispatch():
         elif f'"{handler}"' not in source and f"'{handler}'" not in source:
             missing.append(handler)
     assert missing == []
+
+
+# --- Real dispatch: admin/rep entrypoints, role + tenant + private chat ---
+
+def _dispatch_fixture(db):
+    import database
+    from test_callback_confirmations import BOT, OTHER_BOT
+    from test_cp0166_auth_finance import REP1, REP2, _tree
+
+    database.ADMIN_TELEGRAM_ID = 777
+    with database.get_db() as conn:
+        _tree(conn)  # OTHER_BOT owned by REP1
+        conn.execute(
+            "INSERT INTO bot_registry(bot_id,rep_id,is_primary,status,revision) "
+            "VALUES(9004,?,0,'active',1)", (REP2,))
+        conn.execute(
+            "UPDATE system_settings SET value='0' "
+            "WHERE key='v52_persona_switcher_enabled'")
+    return BOT, OTHER_BOT, 9004
+
+
+def _press_callback(callback, *, actor, bot, chat_type="private", chat_id=None):
+    answers, edits = [], []
+
+    async def answer(*args, **kwargs):
+        answers.append(args[0] if args else "")
+
+    async def edit(text, **kwargs):
+        edits.append(text)
+
+    async def reply(text, **kwargs):
+        edits.append(text)
+
+    message = SimpleNamespace(
+        message_thread_id=None, chat=SimpleNamespace(
+            id=actor if chat_type == "private" else -51, type=chat_type),
+        reply_text=reply, edit_message_text=edit, edit_text=edit,
+        caption=None, photo=None, document=None,
+    )
+    query = SimpleNamespace(
+        data=callback, answer=answer, edit_message_text=edit, message=message)
+    update = SimpleNamespace(
+        callback_query=query,
+        effective_user=SimpleNamespace(id=actor, username="synthetic", full_name="Synthetic"),
+        effective_chat=SimpleNamespace(
+            id=chat_id if chat_id is not None else (actor if chat_type == "private" else -51),
+            type=chat_type),
+        effective_message=message, message=message,
+    )
+    context = SimpleNamespace(bot=SimpleNamespace(id=bot), user_data={}, bot_data={})
+    asyncio.run(rep_bot.handle_callback(update, context))
+    return answers, edits
+
+
+def test_admin_entrypoint_dispatch_role_tenant_private(db):
+    from test_callback_confirmations import DISABLED_BOT, OWNER, ROOT
+    from test_cp0166_auth_finance import REP1_TG
+    import authorization_policy
+
+    primary, rep_bot_id, _sibling = _dispatch_fixture(db)
+    # Positive: root, primary bot, own private chat reaches the admin surface.
+    answers, edits = _press_callback("admin:main", actor=ROOT, bot=primary)
+    assert authorization_policy.DENIED not in answers
+    assert edits or answers != [authorization_policy.DENIED]
+    # Root in a rep tenant bot never opens the admin desk there.
+    answers, _ = _press_callback("admin:main", actor=ROOT, bot=rep_bot_id)
+    assert authorization_policy.DENIED in answers
+    answers, _ = _press_callback("v52:home:admin", actor=ROOT, bot=rep_bot_id)
+    assert authorization_policy.DENIED in answers
+    # Wrong roles, disabled bot, group and foreign private chat are denied.
+    for actor, bot, kwargs in (
+        (OWNER, primary, {}),
+        (REP1_TG, primary, {}),
+        (ROOT, DISABLED_BOT, {}),
+        (ROOT, primary, {"chat_type": "supergroup"}),
+        (ROOT, primary, {"chat_id": OWNER}),
+    ):
+        answers, _ = _press_callback("admin:main", actor=actor, bot=bot, **kwargs)
+        assert any("⛔" in str(item) or item == authorization_policy.DENIED
+                   for item in answers), (actor, bot, kwargs, answers)
+
+
+def test_rep_entrypoint_dispatch_role_tenant_private(db):
+    from test_callback_confirmations import DISABLED_BOT, OWNER, ROOT
+    from test_cp0166_auth_finance import REP1_TG, REP2_TG
+    import authorization_policy
+
+    primary, own_bot, sibling_bot = _dispatch_fixture(db)
+    # Positive: rep desk in the primary bot and in the rep's own tenant bot.
+    for bot in (primary, own_bot):
+        answers, edits = _press_callback("rep:main", actor=REP1_TG, bot=bot)
+        assert authorization_policy.DENIED not in answers, (bot, answers)
+        assert edits, (bot, answers)
+    # Sibling tenant, wrong roles, disabled bot, group, foreign private chat.
+    for actor, bot, kwargs in (
+        (REP1_TG, sibling_bot, {}),
+        (REP2_TG, own_bot, {}),
+        (OWNER, own_bot, {}),
+        (ROOT, own_bot, {}),
+        (REP1_TG, DISABLED_BOT, {}),
+        (REP1_TG, own_bot, {"chat_type": "supergroup"}),
+        (REP1_TG, own_bot, {"chat_id": OWNER}),
+    ):
+        answers, edits = _press_callback("rep:main", actor=actor, bot=bot, **kwargs)
+        assert any("⛔" in str(item) or item == authorization_policy.DENIED
+                   for item in answers), (actor, bot, kwargs, answers)
+    answers, _ = _press_callback("v52:home:rep", actor=REP1_TG, bot=sibling_bot)
+    assert authorization_policy.DENIED in answers
+
+
+def test_start_command_tenant_desk_matrix(db, monkeypatch):
+    from test_callback_confirmations import OWNER, ROOT
+    from test_cp0166_auth_finance import REP1_TG
+
+    primary, own_bot, sibling_bot = _dispatch_fixture(db)
+    opened = []
+
+    async def admin_dash(update, context, **kwargs):
+        opened.append("admin")
+
+    async def rep_dash(update, context, rep, **kwargs):
+        opened.append("rep")
+
+    async def user_portal(update, context, **kwargs):
+        opened.append("user")
+
+    monkeypatch.setattr(rep_bot.admin_panel, "show_admin_dashboard", admin_dash)
+    monkeypatch.setattr(rep_bot.rep_panel, "show_rep_dashboard", rep_dash)
+    monkeypatch.setattr(rep_bot.user_portal, "show_user_portal", user_portal)
+
+    def start(actor, bot):
+        message = SimpleNamespace(
+            message_thread_id=None, reply_text=AsyncMock(), text="/start")
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=actor, username="synthetic", full_name="Synthetic"),
+            effective_chat=SimpleNamespace(id=actor, type="private"),
+            message=message, effective_message=message, callback_query=None,
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(id=bot), user_data={}, bot_data={}, args=[])
+        asyncio.run(rep_bot.start_cmd(update, context))
+
+    start(ROOT, primary)
+    start(ROOT, own_bot)       # root desk never opens in a rep tenant
+    start(REP1_TG, own_bot)
+    start(REP1_TG, sibling_bot)  # rep desk never opens in a sibling tenant
+    start(OWNER, own_bot)
+    assert opened == ["admin", "user", "rep", "user", "user"]

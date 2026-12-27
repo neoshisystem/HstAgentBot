@@ -2122,9 +2122,11 @@ def update_plan_price(plan_code, rep_price=None, user_price=None):
 def add_or_update_plan(plan_code, name, gb, days, rep_price, user_price, is_quick=0):
     plan_code = str(plan_code or "").strip()
     name = str(name or "").strip()
-    gb, days = float(gb), int(days)
+    gb = float(gb)
+    if type(days) is not int or not 1 <= days <= 3650:
+        raise ValueError("Plan duration must be an integer between 1 and 3650 days")
     rep_price, user_price = int(rep_price), int(user_price)
-    if not plan_code or not name or gb <= 0 or days <= 0 or rep_price <= 0 or user_price <= 0:
+    if not plan_code or not name or gb <= 0 or rep_price <= 0 or user_price <= 0:
         raise ValueError("Plan code/name, volume, duration and both prices must be valid positive values")
     with get_db() as conn:
         cur = conn.cursor()
@@ -6724,8 +6726,10 @@ def set_plan_active_status(
 
 def update_plan_specs(plan_code: str, name: str, gb: float, days: int, rep_price: int = None, user_price: int = None):
     name = str(name or "").strip()
-    gb, days = float(gb), int(days)
-    if not name or gb <= 0 or days <= 0:
+    gb = float(gb)
+    if type(days) is not int or not 1 <= days <= 3650:
+        raise ValueError("Plan duration must be an integer between 1 and 3650 days")
+    if not name or gb <= 0:
         raise ValueError("Plan name, volume and duration must be positive")
     if rep_price is not None and int(rep_price) <= 0:
         raise ValueError("Representative price must be positive")

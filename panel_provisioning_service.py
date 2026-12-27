@@ -246,7 +246,9 @@ def prepare_provisioning(
     identifier = str(email or "").strip()
     if not identifier:
         raise ProvisioningError("email is required")
-    duration_days = _positive(int(days), "days")
+    if type(days) is not int or not 1 <= days <= 3650:
+        raise ProvisioningError("days must be an integer between 1 and 3650")
+    duration_days = days
     quota_gb = float(gb)
     if quota_gb < 0:
         raise ProvisioningError("gb cannot be negative")
@@ -327,6 +329,8 @@ def build_create_spec(ticket: Mapping[str, Any], *, credentials: Mapping[str, An
     documented first-connect timer, and the adapter refuses a ``True`` value.
     """
     gb = float(ticket.get("gb") or 0)
+    if type(ticket.get("days")) is not int or not 1 <= ticket["days"] <= 3650:
+        raise ProvisioningError("days must be an integer between 1 and 3650")
     quota_bytes = int(gb * GIB) if gb > 0 else None
     return {
         "operation_id": str(ticket["operation_id"]),

@@ -460,3 +460,151 @@ def test_legacy_customer_resolution_and_corefinance_gate(db, monkeypatch):
         raise RuntimeError("readiness unavailable")
     monkeypatch.setattr(database, "v52_feature_available", _boom)
     assert legacy_rep_issuance.legacy_issuance_allowed() is False
+
+
+# --- Canonical pricing + two-level upstream debt, both rails ---------------
+
+def _two_level_quote(conn, now, *, bot_id=9004):
+    conn.execute(
+        "INSERT INTO bot_registry(bot_id,rep_id,is_primary,status,revision) "
+        "VALUES(9004,?,0,'active',1) ON CONFLICT(bot_id) DO UPDATE SET rep_id=excluded.rep_id",
+        (REP2,))
+    conn.execute("UPDATE accounts SET seller_key=?,panel_id=9 WHERE id=303", (f"rep:{REP2}",))
+    account = conn.execute("SELECT revision,acl_revision FROM accounts WHERE id=303").fetchone()
+    panel = conn.execute("SELECT revision FROM panels WHERE id=9").fetchone()
+    chain = pricing_service.price_chain(
+        conn, plan_code="20gb_30d", seller_key=f"rep:{REP2}", buyer_tg_id=OWNER)
+    assert [edge["price_toman"] for edge in chain["price_edges"]] == [100000, 110000, 132000]
+    assert chain["amount_toman"] == 132000
+    quote = quote_service.create_quote(
+        conn, actor_tg_id=OWNER, bot_id=bot_id, merchant_key=f"rep:{REP2}",
+        purpose="vpn_addon", amount_toman=chain["amount_toman"],
+        price_edges=chain["price_edges"], account_id=303, panel_id=9, now=now,
+        spec={"purpose": "vpn_addon", "account_revision": account[0],
+              "acl_revision": account[1], "panel_revision": panel[0]})
+    return chain, quote
+
+
+def test_two_level_customer_card_captures_both_edges(db):
+    with database.get_db() as conn:
+        now = _tree(conn)
+        _card(conn, 2, f"rep:{REP2}")
+        chain, quote = _two_level_quote(conn, now)
+        order = create_order(conn, quote_id=quote["quote_id"], actor_tg_id=OWNER,
+                             bot_id=9004, payment_rail="card_to_card", now=now)
+        holds = {row[0]: (row[1], row[2]) for row in conn.execute(
+            "SELECT source_key,amount_toman,state FROM financial_holds WHERE order_id=?",
+            (order["order_id"],))}
+        assert holds == {f"edge:{EDGE1}": (100000, "active"),
+                         f"edge:{EDGE2}": (110000, "active")}
+        attempt = payment_service.create_card_attempt(
+            conn, order_id=order["order_id"], actor_tg_id=OWNER, bot_id=9004, now=now)
+        receipt = payment_service.submit_receipt(
+            conn, attempt_id=attempt["attempt_id"], actor_tg_id=OWNER, bot_id=9004,
+            amount_toman=chain["amount_toman"], receipt_photo_id="cp0166-photo-2", now=now + 10)
+        conn.execute(
+            "INSERT INTO action_confirmations(nonce,actor_tg_id,bot_id,action,target_type,"
+            "target_id,expected_revision,payload_json,expires_at) "
+            "VALUES('cp0166-approve-2',?,9004,'receipt.approve','receipt',?,1,'{}',?)",
+            (ROOT, str(receipt["receipt_id"]), now + 100000))
+        result = payment_service.approve_order_receipt(
+            conn, receipt_id=receipt["receipt_id"], reviewer_tg_id=ROOT, bot_id=9004,
+            nonce="cp0166-approve-2", now=now + 20)
+        assert result["status"] == "accepted"
+        assert (_edge_debt(conn, EDGE1), _edge_debt(conn, EDGE2)) == (100000, 110000)
+        assert {row[0] for row in conn.execute(
+            "SELECT state FROM financial_holds WHERE order_id=?", (order["order_id"],))
+        } == {"captured"}
+
+
+def test_two_level_customer_wallet_captures_both_edges(db):
+    from financial_service import capture_holds
+
+    with database.get_db() as conn:
+        now = _tree(conn)
+        chain, quote = _two_level_quote(conn, now)
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        post_entry(conn, rep_id=REP2, user_id=OWNER, transaction_type="credit",
+                   amount=132000, balance_after=132000, description="synthetic fund",
+                   actor_id=ROOT, business_key="cp0166-fund-2level",
+                   merchant_key=f"rep:{REP2}", ledger_scope="wallet")
+        conn.execute("COMMIT")
+        order = create_order(conn, quote_id=quote["quote_id"], actor_tg_id=OWNER,
+                             bot_id=9004, payment_rail="wallet", now=now)
+        holds = {row[0]: (row[1], row[2]) for row in conn.execute(
+            "SELECT source_key,amount_toman,state FROM financial_holds WHERE order_id=?",
+            (order["order_id"],))}
+        assert holds == {f"edge:{EDGE1}": (100000, "active"),
+                         f"edge:{EDGE2}": (110000, "active"),
+                         f"wallet:rep:{REP2}:{OWNER}": (132000, "active")}
+        conn.execute("UPDATE payment_orders SET status='accepted' WHERE order_id=?",
+                     (order["order_id"],))
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        capture_holds(conn, order_id=order["order_id"], actor_id=ROOT, now=now + 30)
+        conn.execute("COMMIT")
+        assert (_edge_debt(conn, EDGE1), _edge_debt(conn, EDGE2)) == (100000, 110000)
+        ledger = {(row[0], row[1]): row[2] for row in conn.execute(
+            "SELECT ledger_scope,edge_id,amount FROM financial_ledger "
+            "WHERE order_id=? AND transaction_type='debit'", (order["order_id"],))}
+        assert ledger[("edge", EDGE1)] == 100000
+        assert ledger[("edge", EDGE2)] == 110000
+        # Replay does not double-post the upstream debts.
+        conn.execute("BEGIN IMMEDIATE")
+        capture_holds(conn, order_id=order["order_id"], actor_id=ROOT, now=now + 40)
+        conn.execute("COMMIT")
+        assert (_edge_debt(conn, EDGE1), _edge_debt(conn, EDGE2)) == (100000, 110000)
+
+
+# --- Invalid duration: rejected before quote/issuance ----------------------
+
+@pytest.mark.parametrize("days", [0, -5, 1.5, "abc", 3651, 10 ** 9])
+def test_invalid_plan_days_never_issuable(db, days):
+    import eligibility_service
+
+    with database.get_db() as conn:
+        _tree(conn)
+        conn.execute("UPDATE pricing_plans SET days=? WHERE plan_code='20gb_30d'", (days,))
+        plan = conn.execute(
+            "SELECT * FROM pricing_plans WHERE plan_code='20gb_30d'").fetchone()
+        terms = eligibility_service.plan_terms_decision(plan)
+        assert terms["issuable"] is False
+        assert "plan_days_invalid" in terms["reasons"]
+        decision = eligibility_service.sale_decision(
+            conn, plan_code="20gb_30d", panel_id=9, actor_type="end_user")
+        assert decision["sellable"] is False
+        assert conn.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("days", [0, -1, 1.5, True, "30", 3651, 10 ** 9])
+def test_plan_writers_reject_invalid_duration(db, days):
+    with database.get_db() as conn:
+        _tree(conn)
+    with pytest.raises(ValueError):
+        database.add_or_update_plan("bad-days", "Bad", 20, days, 100, 200)
+    with pytest.raises(ValueError):
+        database.update_plan_specs("20gb_30d", "Plan", 20, days)
+    assert database.get_plan("bad-days") is None
+    assert database.get_plan("20gb_30d")["days"] == 30
+
+
+@pytest.mark.parametrize("days", [0, -1, 1.5, True, "30", 3651, 10 ** 9])
+def test_provisioning_rejects_invalid_duration(db, days):
+    import panel_provisioning_service as provisioning
+
+    with database.get_db() as conn:
+        _tree(conn)
+        panel = dict(conn.execute("SELECT * FROM panels WHERE id=9").fetchone())
+        with pytest.raises(provisioning.ProvisioningError):
+            provisioning.prepare_provisioning(
+                conn, panel=panel, email="bad-days@example.invalid", gb=20, days=days,
+                owner_tg_id=OWNER, actor_tg_id=OWNER, bot_id=BOT)
+        with pytest.raises(provisioning.ProvisioningError):
+            provisioning.build_create_spec(
+                {"operation_id": "op", "email": "x@example.invalid", "gb": 20,
+                 "days": days, "inbound_ids": (1,), "prepared_at": 1})
+        assert conn.execute(
+            "SELECT COUNT(*) FROM accounts WHERE email='bad-days@example.invalid'"
+        ).fetchone()[0] == 0

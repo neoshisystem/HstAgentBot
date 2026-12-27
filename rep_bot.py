@@ -645,6 +645,15 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await _apply_registration_gate(
             update, context, role, rep, base_role=base_role, base_rep=base_rep):
         return
+    # Tenant isolation at the entrypoint: the root desk exists only in the
+    # primary bot and a rep desk only in the primary or that rep's own bot.
+    # In a foreign tenant the actor continues as an end user of that tenant.
+    tenant_rep_id = _bot_tenant_rep_id(context)
+    if role == "super_admin" and tenant_rep_id is not None:
+        role, rep = "end_user", None
+    elif role == "rep" and tenant_rep_id is not None and (
+            not rep or int(rep.get("id") or 0) != tenant_rep_id):
+        role, rep = "end_user", None
     if role == "super_admin":
         await admin_panel.show_admin_dashboard(update, context)
         return
@@ -792,6 +801,29 @@ _RECEIPT_TOPIC_ADMIN_PREFIXES = (
     "admin:user_detail:", "admin:main",
 )
 
+
+def _bot_tenant_rep_id(context):
+    """Rep id owning this bot tenant, or None for the primary/legacy bot."""
+    bot_id = _bot_id_of(context) if '_bot_id_of' in globals() else 0
+    if not bot_id:
+        try:
+            bot_id = int(getattr(getattr(context, "bot", None), "id", 0) or 0)
+        except (TypeError, ValueError):
+            bot_id = 0
+    if not bot_id:
+        return None
+    try:
+        with database.get_db() as conn:
+            if not database._table_present(conn, "bot_registry"):
+                return None
+            row = conn.execute(
+                "SELECT rep_id,is_primary FROM bot_registry WHERE bot_id=?", (bot_id,)
+            ).fetchone()
+    except Exception:
+        return None
+    if not row or row[1]:
+        return None
+    return int(row[0]) if row[0] is not None else None
 
 def _is_receipt_topic_context(chat, thread_id) -> bool:
     """True when the callback came from the configured receipt/finance topic.
@@ -2234,12 +2266,14 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 from ui_v52 import render_error
                 page = render_error("کانفیگ مجاز و قابل تحویل در دسترس نیست.", persona=persona, parent_callback="v52:home:" + persona)
         else:
-            match = re.fullmatch(r"v52:qr:([1-9][0-9]{0,17}):([0-9]{1,4})", data)
+            match = re.fullmatch(r"v52:qr:([1-9][0-9]{0,17}):(?:([0-9]{1,4})|([0-9a-f]{16})(?::(t_[0-9a-f]{16}))?)", data)
             if match:
                 import config_delivery_ui
                 try:
                     result = await config_delivery_ui.deliver_config_qr(
-                        ctx, int(match.group(1)), int(match.group(2)),
+                        ctx, int(match.group(1)),
+                        int(match.group(2)) if match.group(2) else None,
+                        config_key=match.group(3), page_token=match.group(4),
                         adapter_factory=admin_panel._get_admin_panel_adapter_factory(context), message=query.message)
                 except (PermissionError, config_delivery_ui.ConfigDeliveryError):
                     await query.answer("کانفیگ مجاز و قابل تحویل در دسترس نیست.", show_alert=True)
@@ -7330,6 +7364,34 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             show_alert=True
         )
         return
+    # Tenant/role gate for desk entrypoints (real dispatch): admin: is
+    # root-in-primary-private only (receipt-topic and scoped rep-profile
+    # exceptions preserved); rep desk entry only in primary/own tenant;
+    # admin/rep home personas never open a foreign tenant desk.
+    tenant_rep_id = _bot_tenant_rep_id(context)
+    if (data.startswith(("admin:", "rep:")) or data in (
+            "v52:home:admin", "v52:persona:admin", "v52:home:rep", "v52:persona:rep")) \
+            and chat is not None and chat.type == "private" and chat.id != user.id:
+        await query.answer(authz.DENIED, show_alert=True)
+        return
+    if data.startswith("admin:") and not _may_use_admin_callback_in_group(user, chat, thread_id, data):
+        base_role, base_rep = _base_role_of(user, chat, thread_id)
+        rep_profile = base_role == "rep" and _rep_may_open_profile(data, base_rep)
+        if rep_profile and tenant_rep_id is not None and (
+                not base_rep or int(base_rep.get("id") or 0) != tenant_rep_id):
+            rep_profile = False
+        if not rep_profile and not authz.allowed(update, context, root=True):
+            await query.answer(authz.DENIED, show_alert=True)
+            return
+    if tenant_rep_id is not None and data in ("v52:home:admin", "v52:persona:admin"):
+        await query.answer(authz.DENIED, show_alert=True)
+        return
+    if (data.startswith("rep:") or data in ("v52:home:rep", "v52:persona:rep")) \
+            and tenant_rep_id is not None:
+        base_role, base_rep = _base_role_of(user, chat, thread_id)
+        if base_role != "rep" or not base_rep or int(base_rep.get("id") or 0) != tenant_rep_id:
+            await query.answer(authz.DENIED, show_alert=True)
+            return
     if await _v52_guard_legacy_service_purchase(update, context):
         return
     if await _v52_guard_rep_issue_callback(update, context):

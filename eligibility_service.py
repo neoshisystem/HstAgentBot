@@ -279,6 +279,16 @@ def can_sell_new(conn: sqlite3.Connection, **kwargs) -> bool:
     return bool(sale_decision(conn, **kwargs)["sellable"])
 
 
+MAX_PLAN_DAYS = 3650
+
+
+def valid_plan_days(raw) -> int | None:
+    """Exact issuable duration: a true int in 1..3650, never truncated."""
+    if type(raw) is not int or not 1 <= raw <= MAX_PLAN_DAYS:
+        return None
+    return raw
+
+
 def plan_terms_decision(plan) -> dict:
     """Whether plan terms can be issued at all (SVC-05 unlimited/custom).
 
@@ -297,15 +307,15 @@ def plan_terms_decision(plan) -> dict:
         gb = float(raw_gb or 0)
     except (TypeError, ValueError):
         gb, reasons = -1.0, ["plan_gb_invalid"]
-    try:
-        days = int(raw_days or 0)
-    except (TypeError, ValueError):
-        days, reasons = 0, reasons + ["plan_days_invalid"]
+    valid_days = valid_plan_days(raw_days)
+    days = valid_days or 0
+    if raw_days is not None and valid_days is None:
+        reasons = reasons + ["plan_days_invalid"]
     if gb < 0:
         reasons.append("plan_gb_negative")
     # Missing columns (pre-migration schema) mean unknown terms, not a
     # zero-day plan; an explicit non-positive days value still fails closed.
-    if raw_days is not None and days <= 0:
+    if raw_days is not None and valid_days is None and "plan_days_invalid" not in reasons:
         reasons.append("plan_days_not_positive")
     kind = str(value("plan_kind") or "fixed").strip().lower()
     return {"issuable": not reasons, "reasons": reasons, "unlimited": gb == 0,

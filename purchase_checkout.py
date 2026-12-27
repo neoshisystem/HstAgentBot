@@ -231,7 +231,10 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
             if current["max_clients"] and _effective_panel_count(conn, panel_id, visible) + inflight >= current["max_clients"]:
                 continue
             now = int(time.time())
-            quota_bytes, duration = int(plan["gb"] * GIB), plan["days"] * 86400
+            from eligibility_service import valid_plan_days
+            plan_days = valid_plan_days(plan["days"])
+            quota_bytes = int(plan["gb"] * GIB)
+            duration = plan_days * 86400 if plan_days is not None else 0
             if not 0 <= quota_bytes <= 2**63 - 1 or not 0 < duration <= 253402300799 - now:
                 raise ValueError("حجم یا مدت تعرفه معتبر نیست.")
             chain = price_chain(conn, plan_code=plan_code, seller_key=scope["seller_key"], now=now, **buyer)

@@ -169,7 +169,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:card:([1-9][0-9]{0,17})$"), "edit_bank_card", "root DM", lambda m: {"card_id": int(m[1])}),
     (re.compile(r"^v52:cfg:([1-9][0-9]{0,17})$"), "show_configs", "view_config", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:cfg:([1-9][0-9]{0,17}):([A-Za-z0-9._~-]{1,40})$"), "show_configs", "view_config", lambda m: {"account_id": int(m[1]), "cursor": m[2]}),
-    (re.compile(r"^v52:qr:([1-9][0-9]{0,17}):([0-9]{1,4})$"), "deliver_config_qr", "view_config", lambda m: {"account_id": int(m[1]), "index": int(m[2])}),
+    (re.compile(r"^v52:qr:([1-9][0-9]{0,17}):(?:([0-9]{1,4})|([0-9a-f]{16})(?::(t_[0-9a-f]{16}))?)$"), "deliver_config_qr", "view_config", lambda m: {"account_id": int(m[1]), "index": int(m[2]) if m[2] else None, "config_key": m[3], "page_token": m[4]}),
     (re.compile(r"^v52:allcfg:([1-9][0-9]{0,17})$"), "deliver_all_configs", "view_config", lambda m: {"account_id": int(m[1])}),
     (re.compile(r"^v52:plans$"), "plan_hub", "root", lambda m: {}),
     (re.compile(r"^v52:plans:page:([0-9]{1,7})$"), "plan_hub_page", "root", lambda m: {"page": int(m[1])}),
