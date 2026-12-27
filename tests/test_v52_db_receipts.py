@@ -32,12 +32,14 @@ def _seed_root_bot(database, now):
 
 
 def _new_order(conn, *, order_id, quote_id, now):
-    conn.execute(
-        "INSERT INTO quotes(quote_id,actor_tg_id,bot_id,merchant_key,purpose,amount_toman,"
-        "spec_json,price_edges_json,policy_version,created_at,expires_at,fingerprint) "
-        "VALUES(?,101,9001,'root','vpn_buy',650,'{}','[]','v1.0',?,?,?)",
-        (quote_id, now, now + 1800, "fingerprint-" + order_id),
-    )
+    # CP0166 SVC-49: approval authenticates the quote fingerprint, so the
+    # fixture must freeze a real quote instead of fabricating a row.
+    from quote_service import create_quote
+    quote = create_quote(
+        conn, actor_tg_id=101, bot_id=9001, merchant_key="root",
+        purpose="vpn_buy", amount_toman=650, spec={"payer_tg_id": 101},
+        price_edges=[], now=now)
+    quote_id = quote["quote_id"]
     conn.execute(
         "INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,purpose,"
         "payment_rail,amount_toman,status,received_toman,created_at,expires_at,revision) "

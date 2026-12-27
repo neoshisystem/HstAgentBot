@@ -431,9 +431,11 @@ def test_handle_photo_success_attaches_role_specific_navigation_keyboard(
         ("end_user", [["user:wallet", "user:receipts"], ["user:main"]]),
     ],
 )
-def test_handle_photo_rejects_image_document_with_recoverable_role_navigation(
+def test_handle_photo_accepts_image_document_with_recoverable_role_navigation(
     monkeypatch, role, expected_callbacks
 ):
+    # CP0166/SVC-62: Telegram may deliver the same receipt image as an image
+    # Document instead of a compressed Photo; both are accepted identically.
     user_id = 94101 if role == "rep" else 94102
     rep = {"id": 94, "name": "Receipt Rep"} if role == "rep" else None
     update, _query, message = make_update(
@@ -442,16 +444,42 @@ def test_handle_photo_rejects_image_document_with_recoverable_role_navigation(
         chat_type="supergroup" if role == "rep" else "private",
     )
     message.photo = []
-    message.document = SimpleNamespace(mime_type="image/png", file_id=f"document-{user_id}")
+    message.document = SimpleNamespace(
+        mime_type="image/png", file_id=f"document-{user_id}", file_size=1234)
     patch_role(monkeypatch, role, rep)
+    monkeypatch.setattr(
+        rep_bot.database, "get_setting",
+        lambda _key, default=0, cast_type=int: 0,
+    )
+    submissions = []
+    monkeypatch.setattr(
+        rep_bot.database, "submit_payment_receipt",
+        lambda **kwargs: (
+            submissions.append(kwargs)
+            or {"id": 502, "tracking_code": "RCP-DOC-TEST", "amount_toman": 500_000}
+        ),
+    )
 
-    asyncio.run(rep_bot.handle_photo(update, SimpleNamespace(user_data={})))
+    async def no_op_outbox(_bot, limit=10):
+        return {"attempted": 0, "sent": 0}
 
+    monkeypatch.setattr(rep_bot, "process_receipt_notification_outbox", no_op_outbox)
+    context = SimpleNamespace(bot=SimpleNamespace(id=9001), user_data={
+        "fsm_state": "awaiting_receipt_photo",
+        "active_receipt_code": "RCP-DOC-TEST",
+        "deposit_amount": 500_000,
+        "deposit_role": role,
+    })
+
+    asyncio.run(rep_bot.handle_photo(update, context))
+
+    assert submissions and submissions[0]["photo_id"] == f"document-{user_id}"
+    assert submissions[0]["role"] == role
     assert message.replies
-    assert "Photo" in message.replies[0][0]
     keyboard = message.replies[0][1]["reply_markup"]
     callbacks = [
         [button.callback_data for button in row]
         for row in keyboard.inline_keyboard
     ]
     assert callbacks == expected_callbacks
+    assert "active_receipt_code" not in context.user_data

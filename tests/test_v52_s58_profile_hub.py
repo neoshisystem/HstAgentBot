@@ -670,7 +670,7 @@ def test_the_issue_service_route_is_registered_and_bridged_for_both_viewers(
             uid=REP_TG_ID, role="rep",
             rep={"id": REP_ID, "name": "نمایندهٔ من"})
         callbacks = _page_callbacks(query)
-        assert "rep:new_acc_plans" in callbacks
+        assert f"rep:new_acc_plans:{CUSTOMER_TG_ID}" in callbacks  # CP0166: issue is customer-bound
         assert "admin:pool" not in callbacks
         assert f"p360:view:{CUSTOMER_TG_ID}:repnet:{REP_ID}" in callbacks
 

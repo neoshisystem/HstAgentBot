@@ -51,6 +51,15 @@ def _card_receipt(
     if panel is not None:
         spec["panel"] = panel
     with database.get_db() as conn:
+        if purpose in {"vpn_renew", "vpn_addon"}:
+            account = conn.execute(
+                "SELECT revision,acl_revision,panel_id FROM accounts WHERE id=?",
+                (account_id,)).fetchone()
+            panel_row = conn.execute(
+                "SELECT revision FROM panels WHERE id=?", (account[2],)).fetchone()
+            spec.update(account_revision=int(account[0]),
+                        acl_revision=int(account[1]),
+                        panel_revision=int(panel_row[0]))
         quote = quotes.create_quote(
             conn, actor_tg_id=actor, bot_id=bot, merchant_key="root",
             purpose=purpose, amount_toman=amount, spec=spec,

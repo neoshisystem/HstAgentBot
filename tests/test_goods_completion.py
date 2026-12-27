@@ -305,6 +305,8 @@ def test_r146_same_seller_operator_and_revocation_before_complete(product):
         conn.execute("INSERT INTO bot_users(telegram_id,role,rep_id) VALUES(991,'rep',991)")
         conn.execute("UPDATE bot_registry SET rep_id=991 WHERE bot_id=?",(OTHER_BOT,))
         conn.execute("UPDATE bank_cards SET merchant_key='rep:991' WHERE id=1")
+        conn.execute("INSERT INTO rep_edges(parent_key,child_rep_id,billing_mode,active,started_at) "
+                     "VALUES('root',991,'credit',1,?)",(int(time.time()),))
     page=_preview(p,bot=OTHER_BOT)
     selected=_press(_button(page,"v52:order:"),bot=OTHER_BOT)
     _,now=_approve_card(selected,bot=OTHER_BOT)

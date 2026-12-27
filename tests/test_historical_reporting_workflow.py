@@ -24,8 +24,11 @@ from test_v52_ledger_views import _add_rep, _ledger
 
 def _history(conn, oid, *, amount=1000, status="completed", product_id=None, payer=OWNER,
              purpose="vpn_renew", created=100):
+    spec = {"payer_tg_id":payer,"is_test":False}
+    if purpose in {"vpn_renew","vpn_addon"}:
+        spec.update(account_revision=1,acl_revision=1,panel_revision=1)
     quote = create_quote(conn,actor_tg_id=OWNER,bot_id=BOT,merchant_key="root",purpose=purpose,
-                         amount_toman=amount,spec={"payer_tg_id":payer,"is_test":False},price_edges=[],
+                         amount_toman=amount,spec=spec,price_edges=[],
                          account_id=303 if purpose=="vpn_renew" else None,product_id=product_id,panel_id=9,now=created)
     conn.execute("INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,purpose,"
                  "payment_rail,amount_toman,status,received_toman,created_at,expires_at) "

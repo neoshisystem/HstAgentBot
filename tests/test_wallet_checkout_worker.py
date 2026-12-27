@@ -118,7 +118,10 @@ def test_wallet_renewal_finalization_rolls_back_and_replays_once(panel, fail_bef
     _press(_confirm_button(preview))
     now = _now()
     if fail_before_write:
-        panel.client["traffic"]["up"] += 1
+        # CP0166 directional semantics: used-traffic growth alone is
+        # legitimate and must not fail a renewal. Drift the quota itself so
+        # the pre-write snapshot genuinely no longer matches the quote.
+        panel.client["totalGB"] += 1
     with database.get_db() as conn:
         conn.execute(
             "CREATE TRIGGER wallet_notice_fault BEFORE INSERT ON delivery_outbox "

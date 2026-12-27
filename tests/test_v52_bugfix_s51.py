@@ -174,6 +174,12 @@ def _set_setting(key: str, value: str) -> None:
         conn.commit()
 
 
+def _enable_referral_rewards() -> None:
+    """CP0166 SVC-51: rewards are off unless a finite budget and cap exist."""
+    _set_setting("referral_budget_toman", "1000000")
+    _set_setting("referral_reward_cap_toman", "100000")
+
+
 def _status_of(user_id: int) -> str:
     with database.get_db() as conn:
         row = conn.execute(
@@ -390,6 +396,7 @@ def test_reward_plan_combines_fixed_and_percentage_rewards(s51):
 
 def test_signup_bonus_credits_the_referrer_wallet_once(s51):
     _set_setting("referral_signup_bonus", "20000")
+    _enable_referral_rewards()
     code = _code_of(REFERRER_TG_ID)
     with database.get_db() as conn:
         reg.register(conn, user_id=JOINER_TG_ID, bot_id=BOT_ID, invite_code=code, now=NOW)
@@ -405,6 +412,7 @@ def test_signup_bonus_credits_the_referrer_wallet_once(s51):
 def test_first_purchase_reward_is_paid_once_and_recorded_in_the_ledger(s51):
     from quote_service import create_quote
     _set_setting("referral_first_purchase_bonus", "5000")
+    _enable_referral_rewards()
     _set_setting("referral_purchase_reward_percent", "10")
     code = _code_of(REFERRER_TG_ID)
     with database.get_db() as conn:
@@ -518,6 +526,7 @@ def test_typed_referral_code_is_captured_before_any_other_handler(s51):
 
 def test_admin_approval_admits_the_user_and_pays_the_bonus(s51):
     _set_setting("registration_mode", "approval_required")
+    _enable_referral_rewards()
     _set_setting("referral_signup_bonus", "15000")
     code = _code_of(REFERRER_TG_ID)
     with database.get_db() as conn:
@@ -774,6 +783,7 @@ def test_purchase_falls_back_to_real_panel_creation_when_the_pool_cannot_serve(s
     """The end-to-end path: pool rejection -> real create -> delivered service."""
     _set_setting("referral_first_purchase_bonus", "100")
     code = _code_of(REFERRER_TG_ID)
+    _enable_referral_rewards()
     with database.get_db() as conn:
         reg.register(conn, user_id=JOINER_TG_ID, bot_id=BOT_ID, invite_code=code)
     database.record_user_payment(JOINER_TG_ID, 500000, "test credit", ROOT_TG_ID, "Root")

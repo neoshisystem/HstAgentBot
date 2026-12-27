@@ -125,6 +125,12 @@ def test_private_smoke_dispatcher(lab, monkeypatch):
     from test_lab_activation import ROOT, OWNER
     import database
 
+    # Offline dispatcher: ambient proxy env must not leak into httpx client
+    # construction (a bracketed IPv6 NO_PROXY entry crashes ExtBot()).
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                 "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+
     async def scenario():
         bot = ExtBot("123:synthetic")
         monkeypatch.setattr(ExtBot, "initialize", AsyncMock())

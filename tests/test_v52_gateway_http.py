@@ -95,7 +95,9 @@ def test_http_contract_and_redacted_log(caplog):
                     headers={"Host": "untrusted.example", "X-Forwarded-Host": "canonical.example"},
                 )
                 assert spoof.status == 404
-                assert len(app.router.routes()) <= 3
+                paths = {route.resource.canonical for route in app.router.routes()}
+                assert {"/healthz", "/readyz"} <= paths  # CP0166/SVC-52
+                assert len(app.router.routes()) <= 6
                 messages = [record.getMessage() for record in caplog.records
                             if record.name == "hstagentbot.subscription_gateway"]
                 assert all(TOKEN_OK not in message and TOKEN_EMPTY not in message for message in messages)

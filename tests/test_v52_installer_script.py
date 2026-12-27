@@ -108,7 +108,8 @@ def test_cutover_failure_keeps_rollout_off_and_prevents_restart(tmp_path):
     stubs = """
 for action in print_banner require_root setup_logging_and_lock check_supported_os install_system_dependencies \
     prompt_install_paths verify_source_contract ensure_service_account configure_environment \
-    prepare_runtime_paths run_project_tests apply_permissions write_systemd_unit write_install_report print_summary sleep; do
+    prepare_runtime_paths run_project_tests apply_permissions write_systemd_unit \
+    write_gateway_and_backup_units gateway_health_check write_install_report print_summary sleep; do
     eval "$action() { :; }"
 done
 checkout_source() { stop_installed_service; echo CHECKOUT; }
@@ -122,10 +123,17 @@ main
                              cwd=tmp_path, text=True, capture_output=True)
         assert run.returncode == code
         assert run.stdout.index("systemctl stop") < run.stdout.index("CHECKOUT") < run.stdout.index("CUTOVER")
+        # CP0166 gateway/backup units release the DB before cutover too.
+        for unit in ("hstagentbot-backup.timer", "hstagentbot-gateway.service"):
+            assert run.stdout.index(f"systemctl stop {unit}") < run.stdout.index("CHECKOUT")
         if code:
             assert "systemctl restart" not in run.stdout and "env V52_UI_ENABLED 1" not in run.stdout
+            assert "systemctl start hstagentbot-backup.timer" not in run.stdout
         else:
             assert run.stdout.index("CUTOVER") < run.stdout.index("systemctl restart")
+            assert run.stdout.index("CUTOVER") < run.stdout.index(
+                "systemctl restart hstagentbot-gateway.service")
+            assert "systemctl start hstagentbot-backup.timer" in run.stdout
             assert "env V52_UI_ENABLED 1" not in run.stdout
 
 

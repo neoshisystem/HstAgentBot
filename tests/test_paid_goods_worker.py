@@ -1,5 +1,6 @@
 """Checkout, paid stock and Telegram delivery with a real SQLite database."""
 import asyncio
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -358,6 +359,8 @@ def test_dedicated_seller_bot_is_the_only_sender(product):
         conn.execute("UPDATE bot_registry SET rep_id=202,token_cipher=? WHERE bot_id=?",
                      (encrypt_secret(rep_token, "hstagent/columns/v1"), OTHER_BOT))
         conn.execute("UPDATE bank_cards SET merchant_key='rep:202'")
+        conn.execute("INSERT INTO rep_edges(parent_key,child_rep_id,billing_mode,active,started_at) "
+                     "VALUES('root',202,'credit',1,?)", (int(time.time()),))
     preview = _preview(product, bot=OTHER_BOT)
     order = _press(_button(preview, "v52:order:"), bot=OTHER_BOT)
     _, now = _approve_card(order, bot=OTHER_BOT)

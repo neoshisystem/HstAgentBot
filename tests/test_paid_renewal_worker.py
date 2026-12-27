@@ -195,7 +195,9 @@ def test_database_failure_after_response_replays_finalizing_without_panel(panel)
 
 def test_proven_no_write_compensation_is_atomic_and_replayed_once(panel):
     def drift():
-        panel.client["traffic"]["up"] += 1
+        # Directional semantics: used-traffic growth alone is legitimate;
+        # a quota change is a non-directional snapshot drift.
+        panel.client["totalGB"] += 1
 
     _, now = _approve(change=drift)
     with database.get_db() as conn:
@@ -232,8 +234,12 @@ def test_proven_addon_failure_credits_only_the_selling_rep_wallet(panel, monkeyp
                      (encrypt_secret(rep_token, "hstagent/columns/v1"), OTHER_BOT))
         conn.execute("UPDATE accounts SET seller_key='rep:202' WHERE id=303")
         conn.execute("UPDATE bank_cards SET merchant_key='rep:202' WHERE id=1")
+        # Upstream price chain requires exactly one active parent edge.
+        conn.execute(
+            "INSERT INTO rep_edges(parent_key,child_rep_id,billing_mode,active,started_at) "
+            "VALUES('root',202,'credit',1,?)", (int(time.time()),))
     _, now = _approve_addon("gib", 2, bot=OTHER_BOT)
-    panel.client["traffic"]["down"] += 1
+    panel.client["totalGB"] += 1
     paid_renewal.process_pending(clock=lambda: now)
     assert _state() == ("complete", "closed_refunded", "definite_failure")
     assert tuple(_select("SELECT merchant_key,user_tg_id,balance_toman FROM merchant_wallets")) == ("rep:202", OWNER, 36000)
@@ -263,6 +269,13 @@ def test_paid_addon_preserves_usage_other_terms_and_identity(panel, kind, expiry
             conn.execute("UPDATE accounts SET expiry_time=? WHERE id=303", (expiry_ms,))
         callbacks = [button.callback_data for row in _press("v52:addon:303").markup.inline_keyboard for button in row]
         assert "v52:addon:303:day" not in callbacks
+        if expiry_mode == "expired":
+            # SVC-58 fail-closed: an expired account gets no one-dimensional
+            # addon at all; renewal is the only path, and no order is made.
+            assert "v52:addon:303:gib" not in callbacks
+            assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
+            assert panel.writes == 0
+            return
     before = dict(panel.client)
     target, now = _approve_addon(kind, 2)
     assert tuple(_select("SELECT purpose,amount_toman FROM payment_orders")) == (

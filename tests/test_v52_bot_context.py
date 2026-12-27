@@ -15,7 +15,8 @@ def _db(monkeypatch):
     conn.row_factory = sqlite3.Row
     conn.executescript("""
         CREATE TABLE representatives(
-            id INTEGER PRIMARY KEY,telegram_id INTEGER,is_active INTEGER,deleted_at INTEGER
+            id INTEGER PRIMARY KEY,telegram_id INTEGER,is_active INTEGER,deleted_at INTEGER,
+            parent_rep_id INTEGER,tier TEXT
         );
         CREATE TABLE bot_users(
             telegram_id INTEGER PRIMARY KEY,role TEXT,rep_id INTEGER,is_blocked INTEGER
@@ -28,7 +29,8 @@ def _db(monkeypatch):
             id INTEGER PRIMARY KEY,seller_key TEXT,deleted_at INTEGER,enable INTEGER
         );
     """)
-    conn.executemany("INSERT INTO representatives VALUES(?,?,1,NULL)", [(202,303),(203,404)])
+    conn.executemany("INSERT INTO representatives VALUES(?,?,1,NULL,NULL,'standard')",
+                     [(202,303),(203,404)])
     conn.executemany("INSERT INTO bot_users VALUES(?,?,?,0)", [
         (101,"end_user",None),(303,"rep",202),(404,"rep",203),(777,"admin",None)])
     conn.executemany("INSERT INTO user_settings VALUES(?,?)", [

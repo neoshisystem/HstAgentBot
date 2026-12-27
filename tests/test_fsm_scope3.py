@@ -54,8 +54,9 @@ def test_expired_admin_form_consumes_input_without_xui_call(monkeypatch):
 
 
 def test_expired_rep_form_consumes_input():
+    # CP0166 SVC-11: rep form TTL matches the 900s issuance intent.
     update,msg=text_update("random text",93002)
-    context=SimpleNamespace(user_data={"rep_state":{"action":"awaiting_search_query","rep_id":3,"ts":rep_panel.time.time()-61,"return_callback":"rep:main"}})
+    context=SimpleNamespace(user_data={"rep_state":{"action":"awaiting_search_query","rep_id":3,"ts":rep_panel.time.time()-901,"return_callback":"rep:main"}})
     assert asyncio.run(rep_panel.process_rep_text_input(update,context,{"id":3,"scope_filter":"all"})) is True
     assert "rep_state" not in context.user_data
     assert "مهلت زمانی تکمیل این فرم" in msg.replies[0][0]

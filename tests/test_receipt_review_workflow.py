@@ -89,17 +89,19 @@ def test_reject_after_expiry_uses_order_service(panel, monkeypatch):
     assert _select("SELECT state FROM payment_attempts WHERE attempt_id=?", (attempt["attempt_id"],))[0] == "failed"
 
 
-def test_concurrent_attempts_are_checked_again_at_submission(panel):
+def test_open_attempt_reserves_card_capacity_against_concurrent_attempt(panel):
+    # CP0166 SVC-37: an open attempt reserves daily card capacity, so the
+    # second 200 attempt cannot be promised the same remaining 300 limit.
     with database.get_db() as conn:
         conn.execute("UPDATE bank_cards SET daily_limit_toman=300 WHERE id=1")
     first, a = _new_attempt(database, actor=OWNER, bot=BOT, merchant="root", card_id=1, now=int(time.time()))
-    second, b = _new_attempt(database, actor=102, bot=BOT, merchant="root", card_id=1, now=int(time.time()))
-    for actor, attempt in ((OWNER, a), (102, b)):
-        with database.get_db() as conn:
-            payment_service.submit_receipt(conn, attempt_id=attempt["attempt_id"], actor_tg_id=actor,
-                bot_id=BOT, amount_toman=200, receipt_photo_id=f"photo-{actor}", now=int(time.time()))
-    assert _select("SELECT COUNT(*) FROM payment_receipts")[0] == 2
-    assert _select("SELECT status FROM payment_orders WHERE order_id=?", (second["order_id"],))[0] == "exception"
+    with pytest.raises(payment_service.NoEligibleCard):
+        _new_attempt(database, actor=102, bot=BOT, merchant="root", card_id=1, now=int(time.time()))
+    with database.get_db() as conn:
+        payment_service.submit_receipt(conn, attempt_id=a["attempt_id"], actor_tg_id=OWNER,
+            bot_id=BOT, amount_toman=200, receipt_photo_id=f"photo-{OWNER}", now=int(time.time()))
+    assert _select("SELECT COUNT(*) FROM payment_receipts")[0] == 1
+    assert _select("SELECT status FROM payment_orders WHERE order_id=?", (first["order_id"],))[0] == "pending_review"
     assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
 
 
@@ -249,7 +251,7 @@ def test_bank_resolution_audit_failure_rolls_back_evidence_and_money(panel):
     assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
 
 
-def test_expired_purchase_bank_resolution_credits_actual_amount_and_releases_capacity(panel, monkeypatch):
+def test_timely_purchase_bank_resolution_after_expiry_fulfills(panel, monkeypatch):
     from test_v52_review import _create_attempt
     now = int(time.time())
     order = _create_attempt(database, actor=OWNER, bot=BOT, merchant="root", purpose="vpn_buy",
@@ -262,10 +264,12 @@ def test_expired_purchase_bank_resolution_credits_actual_amount_and_releases_cap
     _confirm(receipt["receipt_id"])
     monkeypatch.setattr(receipt_review, "time", SimpleNamespace(time=lambda: order["expires_at"]+1))
     _, result = _confirm(receipt["receipt_id"], verified_amount=200, destination_suffix="1111", bank_evidence="BANK-LATE-PURCHASE")
-    assert result["status"] == "closed_refunded" and result["wallet_credit"] == 200
-    assert _select("SELECT state FROM capacity_reservations")[0] == "released"
-    assert _select("SELECT balance_toman FROM user_wallets WHERE user_id=?", (OWNER,))[0] == 200
-    assert _select("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='order_fulfillment'")[0] == 0
+    # CP0166 SVC-28: timeliness is receipt submission, not review time; the
+    # timely receipt fulfills instead of refunding to the wallet.
+    assert result["status"] == "accepted" and result["wallet_credit"] == 0
+    assert _select("SELECT state FROM capacity_reservations")[0] == "active"
+    assert _select("SELECT balance_toman FROM user_wallets WHERE user_id=?", (OWNER,))[0] == 0
+    assert _select("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='fulfill_order'")[0] == 1
 
 
 def test_reject_button_uses_the_confirmation_callback(panel, monkeypatch):
@@ -419,7 +423,7 @@ def test_correction_checks_destination_and_projected_submission_day_total(panel)
     assert _select("SELECT count(*) FROM receipt_bank_evidence")[0] == 1
 
 
-def test_settlement_debt_rechecked_before_posting(panel):
+def test_settlement_posts_partial_to_current_debt_and_excess_to_wallet(panel):
     from test_finance_workflows import REP, EDGE, _debt, _settlement_quote
     now = int(time.time())
     with database.get_db() as conn:
@@ -435,7 +439,17 @@ def test_settlement_debt_rechecked_before_posting(panel):
                     bot_id=BOT, amount_toman=200, receipt_photo_id="settlement", now=now)["receipt_id"]
     nonce = _nonce(rid)
     database.register_rep_payment(202, 100, "Synthetic partial payment", ROOT, "Root")
-    before = _snapshot()
-    with pytest.raises(payment_service.ReviewConflict, match="debt"):
-        receipt_review.confirm(nonce, ROOT, BOT)
-    assert before == _snapshot()
+    # CP0166 SVC-46: received money is never stranded because debt shrank;
+    # 100 posts to the remaining debt and 100 excess to the tenant wallet.
+    _, result = receipt_review.confirm(nonce, ROOT, BOT)
+    assert result["status"] == "accepted"
+    assert result["settlement_applied_toman"] == 100
+    assert result["settlement_excess_toman"] == 100
+    assert result["wallet_credit"] == 100
+    with database.get_db() as conn:
+        from financial_service import _edge_debt
+        assert _edge_debt(conn, EDGE) == 0
+        rows = conn.execute(
+            "SELECT ledger_scope,amount FROM financial_ledger WHERE order_id=? "
+            "ORDER BY ledger_scope", (order["order_id"],)).fetchall()
+    assert [tuple(row) for row in rows] == [("edge", 100), ("wallet", 100)]

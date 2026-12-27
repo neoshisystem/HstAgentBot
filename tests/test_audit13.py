@@ -255,7 +255,7 @@ def test_r031_no_configuration_to_group_or_other_private_chat(method):
     factory.resolve_account_adapter.assert_not_called()
 
 
-@pytest.mark.parametrize("mode,status,expected",[("empty",200,"healthy_empty"),("partial",200,"partial_failure"),("partial_empty",200,"partial_failure"),("failed",503,"all_sources_failed")])
+@pytest.mark.parametrize("mode,status,expected",[("empty",200,"healthy_empty"),("partial",503,"partial_failure_retryable"),("partial_empty",503,"partial_failure_retryable"),("failed",503,"all_sources_failed")])
 def test_r042_http_outcome_distinguishes_empty_partial_and_total(mode,status,expected,caplog):
     from test_v52_gateway_http import _database,_connection,TOKEN_OK
     from aiohttp.test_utils import TestClient,TestServer
@@ -296,10 +296,15 @@ def test_r022_order_and_current_acl_matrix(db,principal,permitted,purpose):
             conn.execute("INSERT INTO account_access_grants(account_id,grantee_tg_id,access_level,granted_by_tg_id,created_at) VALUES(303,102,?,?,1)",(principal,OWNER))
         if principal=="inactive_seller":conn.execute("UPDATE representatives SET is_active=0 WHERE id=202")
         if principal=="blocked":conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=102")
+        conn.execute("INSERT OR IGNORE INTO panels(id,panel_code,name,panel_type,revision) VALUES(9,'r022','R022','3x-ui',1)")
+        conn.execute("UPDATE accounts SET panel_id=9 WHERE id=303")
         account=conn.execute("SELECT * FROM accounts WHERE id=303").fetchone()
         ctx={"actor_tg_id":actor,"is_blocked":principal=="blocked"}
         assert access_service._authorize_row(conn,access_service._actor(ctx),account,"renew")==permitted
-        quote={"account_id":303,"purpose":purpose}
+        # SVC-19: a renew/addon quote must carry its bound revisions.
+        quote={"account_id":303,"purpose":purpose,"spec":{
+            "account_revision":account["revision"],"acl_revision":account["acl_revision"],
+            "panel_revision":1}}
         if permitted:order_service._validate_account(conn,quote,actor,"root")
         else:
             with pytest.raises(order_service.OrderError):order_service._validate_account(conn,quote,actor,"root")

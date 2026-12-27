@@ -34,7 +34,8 @@ def purchase(conn, oid, *, user=JOINER_TG_ID, amount=101, status="completed",
 
 def referred(*, mode="open", signup=0, first=0, percent=0):
     for key, value in (("registration_mode",mode),("referral_signup_bonus",signup),
-                       ("referral_first_purchase_bonus",first),("referral_purchase_reward_percent",percent)):
+                       ("referral_first_purchase_bonus",first),("referral_purchase_reward_percent",percent),
+                       ("referral_budget_toman",1000000),("referral_reward_cap_toman",100000)):
         _set_setting(key,str(value))
     code = _code_of(REFERRER_TG_ID)
     with database.get_db() as conn:
@@ -298,6 +299,8 @@ def test_actual_paid_renewal_stages_reward_without_ui_continuation(panel):
     with database.get_db() as conn:
         conn.execute("UPDATE bot_users SET referred_by_user_id=? WHERE telegram_id=?",(ROOT,OWNER))
     _set_setting("referral_first_purchase_bonus","900")
+    _set_setting("referral_budget_toman","1000000")
+    _set_setting("referral_reward_cap_toman","100000")
     _,now=_approve()
     paid_renewal.process_pending(clock=lambda:now)
     with database.get_db() as conn:
@@ -674,7 +677,9 @@ def test_private_admission_entry_and_origin_scope(s51):
         reg.approve(conn, user_id=uid, actor_id=ROOT_TG_ID)
     foreign, q, _ = make_update(data="user:receipts", user_id=uid)
     asyncio.run(rep_bot.handle_callback(foreign, make_context()))
-    assert not q.edits
+    # CP0166 SVC-48: a decided, approved customer is not locked to the
+    # origin bot; the primary bot serves the same private receipts page.
+    assert "سوابق پرداخت" in q.edits[-1][0]
     asyncio.run(rep_bot.handle_callback(update, ctx))
     assert "سوابق پرداخت" in query.edits[-1][0]
 

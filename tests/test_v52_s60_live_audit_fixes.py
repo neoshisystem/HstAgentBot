@@ -339,7 +339,7 @@ def test_the_bot_detail_page_offers_the_actions_each_status_allows(monkeypatch):
     callbacks = [b.callback_data for row in page.reply_markup.inline_keyboard for b in row]
     assert "v52:bot:enable:9001" in callbacks
     assert "v52:bot:reassign:9001" in callbacks
-    assert "v52:bot:delete:9001" in callbacks
+    assert "v52:bot:del:9001" in callbacks
     assert "🔴 غیرفعال" in page.text
 
     active = dict(disabled, status="active")
@@ -347,13 +347,13 @@ def test_the_bot_detail_page_offers_the_actions_each_status_allows(monkeypatch):
     callbacks = [b.callback_data for row in page.reply_markup.inline_keyboard for b in row]
     assert "v52:bot:disable:9001" in callbacks
     # An active bot is not deletable, so the button must not be offered.
-    assert "v52:bot:delete:9001" not in callbacks
+    assert "v52:bot:del:9001" not in callbacks
 
     primary = dict(disabled, is_primary=1)
     page = bot_admin_ui.build_bot_detail_page(root, primary)
     callbacks = [b.callback_data for row in page.reply_markup.inline_keyboard for b in row]
     assert "v52:bot:reassign:9001" not in callbacks
-    assert "v52:bot:delete:9001" not in callbacks
+    assert "v52:bot:del:9001" not in callbacks
 
 
 def test_the_bot_lifecycle_refusals_are_translated():

@@ -89,7 +89,7 @@ def test_last_slot_two_connections(tmp_path, monkeypatch):
     ).fetchall()
     assert len(active) == 1
     winner = active[0]
-    assert winner["expires_at"] is None
+    assert winner["expires_at"] is not None  # CP0166/SVC-42 reservation TTL
     check.execute(
         "INSERT INTO panel_operations(operation_id,order_id,state) "
         "VALUES('unknown-lock',?,'needs_reconciliation')",
