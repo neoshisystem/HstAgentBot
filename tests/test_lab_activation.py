@@ -170,7 +170,7 @@ _PRIMARY_AFFORDANCES = {
               "forums": "v52:forums:root", "coupons": "v52:coupons"},
     "rep": {"profiles": "v52:profiles", "shop": "v52:shop",
             "tickets": "v52:tickets", "domains": "v52:domains"},
-    "user": {"catalog": "v52:shop:catalog", "profiles": "v52:profiles",
+    "user": {"orders": "v52:orders", "catalog": "v52:shop:catalog", "profiles": "v52:profiles",
              "tickets": "v52:tickets", "abuse_user": "v52:abuse",
              "service": "v52:shop"},
 }
@@ -560,10 +560,13 @@ def test_enforced_all_closed_primary_capabilities_remain_visible(lab, monkeypatc
     asyncio.run(rep_bot.handle_callback(update, context))
     markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
     buttons = {b.callback_data: b.text for row in markup.inline_keyboard for b in row}
-    expected = {"v52:featurehelp:" + key for key in _PRIMARY_AFFORDANCES[persona]}
+    gated = {key: route for key, route in _PRIMARY_AFFORDANCES[persona].items() if key != "orders"}
+    expected = {"v52:featurehelp:" + key for key in gated}
     assert {route for route in buttons if route.startswith("v52:featurehelp:")} == expected
     assert all("غیرفعال" in buttons[route] for route in expected)
-    assert not set(_PRIMARY_AFFORDANCES[persona].values()) & set(buttons)
+    assert not set(gated.values()) & set(buttons)
+    if persona == "user":
+        assert buttons["v52:orders"] == "سفارش‌های من"
     assert "user:buy_service" not in buttons
     assert all(len(route.encode()) <= 64 for route in buttons)
 

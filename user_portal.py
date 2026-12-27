@@ -170,6 +170,7 @@ def build_user_portal_keyboard(base_role: str | None = None, *, enforce_readines
              InlineKeyboardButton("🛍 فروشگاه کالای دیجیتال", callback_data="v52:shop:catalog")],
             [InlineKeyboardButton("👤 پروفایل‌های اشتراک", callback_data="v52:profiles"),
              InlineKeyboardButton("💳 کیف پول", callback_data="user:wallet")],
+            [InlineKeyboardButton("سفارش‌های من", callback_data="v52:orders")],
             [InlineKeyboardButton("🎫 تیکت‌های من", callback_data="v52:tickets"),
              InlineKeyboardButton("📦 محصولات خریداری‌شده من", callback_data="user:digital_goods:1")],
             [InlineKeyboardButton("🚨 گزارش تخلف", callback_data="v52:abuse")],
@@ -281,6 +282,33 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
     except BadRequest as exc:
         if "not modified" not in str(exc).lower():
             raise
+
+
+def _delivered_inventory_scope(conn, update, context):
+    """Use the same buyer and tenant boundary as private order history."""
+    from checkout_ui import order_scope
+    from telegram_identity import placeholders
+
+    user, chat = update.effective_user, update.effective_chat
+    bot, merchant, actors = order_scope(conn, {
+        "actor_tg_id": user.id, "bot_id": getattr(getattr(context, "bot", None), "id", None),
+        "chat_type": chat.type, "chat_id": chat.id,
+    })
+    marks = placeholders(actors)
+    return (
+        " FROM digital_inventory di "
+        "JOIN digital_products dp ON dp.id=di.product_id "
+        "JOIN payment_orders o ON o.order_id=di.order_id "
+        "JOIN quotes q ON q.quote_id=o.quote_id AND q.product_id=di.product_id "
+        "AND q.bot_id=o.bot_id AND q.merchant_key=o.merchant_key AND q.actor_tg_id=o.actor_tg_id "
+        "AND q.purpose=o.purpose AND q.amount_toman=o.amount_toman "
+        "JOIN goods_fulfillments f ON f.order_id=o.order_id AND f.inventory_id=di.id "
+        "WHERE di.status='sold' AND f.state='delivered' AND f.payload_cipher IS NOT NULL "
+        "AND o.purpose='digital_product_buy' AND o.status IN ('accepted','completed') "
+        f"AND o.bot_id=? AND o.merchant_key=? AND o.actor_tg_id IN ({marks}) "
+        f"AND di.sold_to_tg_id IN ({marks})",
+        (bot, merchant, *actors, *actors),
+    )
 
 
 async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1166,24 +1194,25 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             return
         page = max(1, int(parts[2]))
         per_page = 10
-        with database.get_db() as conn:
-            total = conn.execute(
-                "SELECT COUNT(*) FROM digital_inventory WHERE sold_to_tg_id=? AND status='sold'",
-                (user.id,)).fetchone()[0]
-            page = min(page, max(1, (total + per_page - 1) // per_page))
-            offset_val = (page - 1) * per_page
-            items = conn.execute(
-                "SELECT di.id,di.sold_at,dp.title "
-                "FROM digital_inventory di "
-                "JOIN digital_products dp ON dp.id=di.product_id "
-                "WHERE di.sold_to_tg_id=? AND di.status='sold' "
-                "ORDER BY di.sold_at DESC, di.id DESC LIMIT ? OFFSET ?",
-                (user.id, per_page, offset_val)).fetchall()
+        try:
+            with database.get_db() as conn:
+                conn.execute("BEGIN")
+                scope, bindings = _delivered_inventory_scope(conn, update, context)
+                total = conn.execute("SELECT COUNT(*)" + scope, bindings).fetchone()[0]
+                page = min(page, max(1, (total + per_page - 1) // per_page))
+                items = conn.execute(
+                    "SELECT di.id,di.sold_at,dp.title" + scope +
+                    " ORDER BY di.sold_at DESC, di.id DESC LIMIT ? OFFSET ?",
+                    (*bindings, per_page, (page - 1) * per_page),
+                ).fetchall()
+        except (PermissionError, ValueError, sqlite3.OperationalError):
+            await query.answer("فهرست فقط در گفت‌وگوی خصوصی بات مجاز در دسترس است.", show_alert=True)
+            return
         total_pages = max(1, (total + per_page - 1) // per_page)
         lines = ["📦 **محصولات خریداری‌شده من:**\n"]
         extra_btns = []
         if not items:
-            lines.append("شما تاکنون محصول دیجیتالی از فروشگاه خریداری نکرده‌اید.")
+            lines.append("کالایی با تحویل تأییدشده برای نمایش در این بات پیدا نشد.")
         else:
             lines.append(f"تعداد کل: {total} | صفحهٔ {page} از {total_pages}\n")
             for item in items:
@@ -1203,6 +1232,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 nav.append(InlineKeyboardButton("بعد ▶️", callback_data=f"user:digital_goods:{page+1}"))
             if nav:
                 extra_btns.append(nav)
+        lines.append("\nبرای پیگیری کالای تحویل‌نشده یا سابقهٔ قدیمی، با پشتیبانی تماس بگیرید.")
         keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:main")
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer()
@@ -1216,24 +1246,26 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         inv_id = int(parts[2])
         origin = max(1, int(parts[3])) if len(parts) == 4 else 1
         from crypto_store import decrypt_secret
-        with database.get_db() as conn:
-            row = conn.execute(
-                "SELECT di.*, dp.title, dp.usage_guide FROM digital_inventory di "
-                "JOIN digital_products dp ON dp.id=di.product_id "
-                "WHERE di.id=? AND di.sold_to_tg_id=? AND di.status='sold'",
-                (inv_id, user.id)).fetchone()
-        if not row:
-            await query.answer("⛔️ این کالا متعلق به شما نیست یا یافت نشد.", show_alert=True)
+        import json
+
+        try:
+            with database.get_db() as conn:
+                conn.execute("BEGIN")
+                scope, bindings = _delivered_inventory_scope(conn, update, context)
+                row = conn.execute(
+                    "SELECT f.payload_cipher,dp.title,dp.usage_guide" + scope + " AND di.id=?",
+                    (*bindings, inv_id),
+                ).fetchone()
+                if row is None:
+                    raise PermissionError
+                payload = decrypt_secret(row["payload_cipher"], "hstagent/columns/v1")
+        except (PermissionError, ValueError, sqlite3.OperationalError):
+            await query.answer("تحویل قابل تأیید نیست. در صورت نیاز با پشتیبانی پیگیری کنید.", show_alert=True)
             return
         try:
-            payload = decrypt_secret(row["secret_cipher"], "hstagent/columns/v1")
-            import json
-            try:
-                data = json.loads(payload)
-            except (json.JSONDecodeError, TypeError):
-                data = {"محتوای تحویل": payload}
-        except Exception:
-            data = {"error": "رمزگشایی ممکن نشد."}
+            data = json.loads(payload)
+        except (json.JSONDecodeError, TypeError):
+            data = {"محتوای تحویل": payload}
         from goods_service import compose_delivery_text
         if isinstance(data, dict):
             block = "\n".join(f"{k}: {v}" for k, v in data.items())

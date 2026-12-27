@@ -23,11 +23,13 @@ def test_primary_rep_service_readonly(monkeypatch):
 from test_lab_activation import lab, db, OWNER, ROOT, _event
 
 
-def _purchase_page(data, actor=OWNER, chat_type="private"):
+def _purchase_page(data, actor=OWNER, chat_type="private", *, bot=None):
     import rep_bot
 
     update, context = _event(data, actor=actor, chat_type=chat_type,
                              bot_data={"enforce_v52_readiness": True})
+    if bot is not None:
+        context.bot.id = bot
     asyncio.run(rep_bot.handle_callback(update, context))
     query = update.callback_query
     if not query.edit_message_text.called:
@@ -40,50 +42,121 @@ def _purchase_page(data, actor=OWNER, chat_type="private"):
     return str(result), routes
 
 
-def test_owned_goods_preserve_page_and_recheck_owner(lab):
+def _sold_goods(conn, product_id, key, *, actor=OWNER, bot=None, merchant="root", state="delivered"):
+    from crypto_store import encrypt_secret
+    from test_callback_confirmations import BOT
+    bot = BOT if bot is None else bot
+    order = None
+    if state != "legacy":
+        order = key
+        conn.execute(
+            "INSERT INTO quotes(quote_id,actor_tg_id,bot_id,merchant_key,purpose,product_id,amount_toman,"
+            "spec_json,price_edges_json,policy_version,created_at,expires_at,fingerprint) "
+            "VALUES(?,?,?,?,'digital_product_buy',?,20,'{}','[]','v1.0',100,1900,?)",
+            (key, actor, bot, merchant, product_id, key),
+        )
+        status = "completed" if state == "delivered" else "accepted"
+        conn.execute(
+            "INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,purpose,"
+            "payment_rail,amount_toman,status,created_at,expires_at) "
+            "VALUES(?,?,?,?,?,'digital_product_buy','wallet',20,?,100,1900)",
+            (order, key, actor, bot, merchant, status),
+        )
+    payload = encrypt_secret("fixture-content-" + key, "hstagent/columns/v1")
+    inv = conn.execute(
+        "INSERT INTO digital_inventory(product_id,secret_cipher,status,order_id,sold_to_tg_id,sold_at,created_at,exposed_at) "
+        "VALUES(?,?,'sold',?,?,100,100,100)", (product_id, payload, order, actor),
+    ).lastrowid
+    if order:
+        conn.execute("INSERT INTO goods_fulfillments(order_id,state,inventory_id,payload_cipher,exposed_at) "
+                     "VALUES(?,?,?,?,100)", (order, state, inv, payload))
+    return f"user:digital_goods_detail:{inv}"
+
+
+def test_owned_goods_require_delivered_tenant_link_and_preserve_page(lab):
     import database
     import goods_service
-    from crypto_store import encrypt_secret
+    from test_callback_confirmations import BOT, OTHER_BOT
+    from telegram_identity import ensure_schema
 
-    assert not database.v52_feature_available()
     with database.get_db() as conn:
         database.ensure_product_usage_guide_column(conn)
         conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")
     goods_service.save_product(product_code="sample", title="Test_item", category_id=7,
                                delivery_type="auto_inventory", user_price=20, rep_price=10)
     with database.get_db() as conn:
+        conn.execute("INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter) "
+                     "VALUES(4321,'fixture-goods','Fixture',4311,'all')")
+        conn.execute("UPDATE bot_registry SET rep_id=4321 WHERE bot_id=?", (OTHER_BOT,))
+        ensure_schema(conn)
+        old = OWNER + 771
+        conn.execute("INSERT INTO telegram_identity_transfers VALUES(?,?,?,?,?)", (old, OWNER, ROOT, 101, "fixture"))
         pid = conn.execute("SELECT id FROM digital_products WHERE product_code='sample'").fetchone()[0]
-        for i in range(11):
-            conn.execute("INSERT INTO digital_inventory(product_id,secret_cipher,status,sold_to_tg_id,sold_at,created_at) "
-                         "VALUES(?,?,'sold',?,?,1)", (pid, encrypt_secret("sample-item", "hstagent/columns/v1"), OWNER, i+1))
-        conn.execute("INSERT INTO digital_inventory(product_id,secret_cipher,status,sold_to_tg_id,sold_at,created_at) "
-                     "VALUES(?,?,'sold',102,1,1)", (pid, encrypt_secret("other-item", "hstagent/columns/v1")))
+        historical = _sold_goods(conn, pid, "history", actor=old)
+        conn.execute("UPDATE digital_inventory SET sold_to_tg_id=? WHERE order_id='history'", (OWNER,))
+        for i in range(10):
+            _sold_goods(conn, pid, f"own-{i}")
+        legacy = _sold_goods(conn, pid, "legacy", state="legacy")
+        waiting = _sold_goods(conn, pid, "waiting", state="ready")
+        failed = _sold_goods(conn, pid, "unknown", state="exception")
+        foreign = _sold_goods(conn, pid, "foreign", actor=102)
+        other_bot = _sold_goods(conn, pid, "other-bot", bot=OTHER_BOT, merchant="rep:4321")
+        wrong_seller = _sold_goods(conn, pid, "wrong-seller", merchant="rep:4321")
 
     def inventory():
         with database.get_db() as conn:
             return [tuple(row) for row in conn.execute("SELECT * FROM digital_inventory ORDER BY id")]
 
     before = inventory()
-    keyboard = user_portal.build_user_portal_keyboard()
-    routes = [button.callback_data for row in keyboard.inline_keyboard for button in row]
-    assert "v52:shop:catalog" not in routes
-    entry = next(cb for cb in routes if cb == "user:digital_goods:1")
+    _, buttons = _purchase_page("v52:home:user")
+    entry = next(cb for cb in buttons if cb == "user:digital_goods:1")
     _, first = _purchase_page(entry)
-    assert first.count("user:main") == 1 and "user:digital_goods:2" in first
-    _, second = _purchase_page(next(cb for cb in first if cb == "user:digital_goods:2"))
-    def ids(rows):
-        return {item.split(":")[2] for item in rows if item.startswith("user:digital_goods_detail:")}
-    assert len(ids(first)) == 10 and len(ids(second)) == 1 and not ids(first) & ids(second)
-    detail = next(item for item in second if item.startswith("user:digital_goods_detail:"))
-    text, buttons = _purchase_page(detail)
-    assert "sample-item" in text and "user:digital_goods:2" in buttons
-    assert "sample-item" in _purchase_page(detail.rsplit(":", 1)[0])[0]
-    assert detail in _purchase_page(next(cb for cb in buttons if cb == "user:digital_goods:2"))[1]
-    assert entry in _purchase_page(next(cb for cb in first if cb == "user:main"))[1]
-    assert "sample-item" not in _purchase_page(detail, 102)[0]
-    assert "sample-item" not in _purchase_page(detail, OWNER, chat_type="group")[0]
+    assert "user:digital_goods:2" in first
+    text, second = _purchase_page("user:digital_goods:2")
+    assert "تعداد کل: 11" in text
+    assert [cb for cb in second if cb.startswith("user:digital_goods_detail:")] == [historical + ":2"]
+    text, buttons = _purchase_page(historical + ":2")
+    assert "fixture-content-history" in text and "user:digital_goods:2" in buttons
+    assert "fixture-content-history" in _purchase_page(historical)[0]
+    for callback in (legacy, waiting, failed, foreign, other_bot, wrong_seller):
+        assert "fixture-content-" not in _purchase_page(callback)[0]
+    assert "fixture-content-history" not in _purchase_page(historical, 102)[0]
+    assert "fixture-content-history" not in _purchase_page(historical, old)[0]
+    assert "fixture-content-history" not in _purchase_page(historical, chat_type="group")[0]
+    assert "fixture-content-history" not in _purchase_page(historical, bot=OTHER_BOT)[0]
     assert not _purchase_page("user:digital_goods_detail:bad")[1]
     assert before == inventory()
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_users SET registration_status='pending_approval' WHERE telegram_id=?", (OWNER,))
+    assert "fixture-content-history" not in _purchase_page(historical)[0]
+    with database.get_db() as conn:
+        conn.execute("UPDATE bot_users SET registration_status='approved' WHERE telegram_id=?", (OWNER,))
+        conn.execute("UPDATE bot_registry SET status='disabled' WHERE bot_id=?", (BOT,))
+    assert "fixture-content-history" not in _purchase_page(historical)[0]
+
+
+def test_order_history_from_actual_portal_when_intake_is_closed(lab, monkeypatch):
+    import database
+    from test_order_history_workflow import seed
+
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: False)
+    monkeypatch.setattr("v52_ui_policy.service_panel_configured", lambda: False)
+    with database.get_db() as conn:
+        for i in range(13):
+            seed(conn, f"portal-{i:02}", OWNER)
+    _, home = _purchase_page("v52:home:user")
+    assert home.count("v52:orders") == 1
+    _, first = _purchase_page(next(cb for cb in home if cb == "v52:orders"))
+    _, second = _purchase_page(next(cb for cb in first if cb == "v52:orders:2"))
+    key = next(cb for cb in second if cb.startswith("v52:orders:2:"))
+    text, detail = _purchase_page(key)
+    assert "وضعیت پرداخت" in text
+    assert "v52:orders:2" in detail and "v52:home:user" in detail
+    assert key in _purchase_page(next(cb for cb in detail if cb == "v52:orders:2"))[1]
+    assert _purchase_page(next(cb for cb in detail if cb == "v52:home:user"))[1].count("v52:orders") == 1
+    _, switched = _purchase_page("v52:persona:user", actor=ROOT)
+    assert switched.count("v52:orders") == 1
+    assert "portal-00" not in _purchase_page(key, actor=ROOT)[0]
 
 
 def test_scoped_service_catalog_has_no_wallet_intent(lab, monkeypatch):
