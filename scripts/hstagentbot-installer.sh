@@ -271,7 +271,7 @@ checkout_source() {
 verify_source_contract() {
     step 3 "Verify required repository paths and exact migration set"
     local path file count=0
-    for path in requirements.txt database.py rep_bot.py scripts/hstagentbot-installer.sh migrations; do
+    for path in requirements.txt requirements.lock requirements-test.lock database.py rep_bot.py scripts/hstagentbot-installer.sh migrations; do
         [[ -e "$INSTALL_DIR/$path" ]] || die "Required path missing: $path"
     done
     for file in "$INSTALL_DIR"/migrations/*.sql; do
@@ -318,8 +318,8 @@ ensure_service_account() {
     select_python
     VENV_DIR="$INSTALL_DIR/.venv"
     [[ -x "$VENV_DIR/bin/python" ]] || "$SYSTEM_PYTHON" -m venv "$VENV_DIR"
-    "$VENV_DIR/bin/python" -m pip install --upgrade pip
-    "$VENV_DIR/bin/python" -m pip install -r "$INSTALL_DIR/requirements.txt" pytest
+    "$VENV_DIR/bin/python" -m pip install --upgrade "pip==24.0"
+    "$VENV_DIR/bin/python" -m pip install --no-deps -r "$INSTALL_DIR/requirements.lock" -r "$INSTALL_DIR/requirements-test.lock"
     chmod -R a+rX "$VENV_DIR"
 }
 

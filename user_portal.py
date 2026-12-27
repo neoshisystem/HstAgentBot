@@ -64,7 +64,8 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
     try:
         with database.get_db() as conn:
             panel = provisioning.select_panel(
-                conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code)
+                conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code,
+                mintable_only=True, chosen_amount=True)
     except provisioning.ProvisioningError as exc:
         return {"status": "failed", "state": "definite_failure", "dispatched": False,
                 "reason": str(exc)}
@@ -74,15 +75,14 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
         return {"status": "failed", "state": "definite_failure", "dispatched": False,
                 "reason": f"adapter_unavailable:{type(exc).__name__}"}
     try:
-        inbound_ids = provisioning.resolve_inbound_ids(panel)
-        if not inbound_ids:
-            inbound_ids = await provisioning.discover_inbound_ids(adapter)
+        inbounds = await adapter.list_inbounds()
+        inbound_ids = provisioning.resolve_sellable_inbound_ids(panel, inbounds)
         email = None
         with database.get_db() as conn:
             outcome = await provisioning.provision_account(
                 adapter, conn,
                 panel=panel, email=email, gb=float(gb), days=int(days),
-                plan_code=plan_code, for_role=for_role,
+                plan_code=plan_code, for_role=for_role, chosen_amount=True,
                 owner_tg_id=int(owner_tg_id or user.id), actor_tg_id=int(user.id),
                 bot_id=int(getattr(context.bot, "id", 0) or 0),
                 seller_key="root" if rep_id is None else f"rep:{int(rep_id)}",

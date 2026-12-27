@@ -616,6 +616,54 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         except Exception:
             raise AdapterUnavailable("client list could not be normalized") from None
 
+    async def probe_node_application(self, identifier: str) -> dict:
+        """Read-only per-node application probe for UNKNOWN reconciliation.
+
+        3x-ui v3.13.0 exposes ``nodeResults`` only on mutation responses;
+        there is no per-client node-application GET. A master client/inbound
+        read therefore can never prove ``applied``. This probe derives the
+        expected node set from the client's current inboundIds and reports
+        ``pending`` while the node is enabled/online with no config-dirty or
+        last-error marker, otherwise ``unknown``. Callers keep the operation
+        UNKNOWN/escalated; only a mutation ACK or operator decision with
+        directional master read-back can close it. No mutation is sent.
+        """
+        if not isinstance(identifier, str) or not identifier:
+            return {"node_results": [], "reason": "invalid_identifier"}
+        state, wire, _result = await self._get_wire_client(identifier)
+        if state != "found" or wire is None:
+            return {"node_results": [], "reason": "client_" + state}
+        inbound_ids = wire.get("inboundIds")
+        if not isinstance(inbound_ids, list) or not inbound_ids or any(
+                type(v) is not int or v <= 0 for v in inbound_ids):
+            return {"node_results": [], "reason": "inbound_ids_unavailable"}
+        inbounds = await self.list_inbounds()
+        by_id = {row["id"]: row for row in inbounds}
+        if any(v not in by_id for v in inbound_ids):
+            return {"node_results": [], "reason": "inbound_mapping_incomplete"}
+        node_ids = sorted({by_id[v]["node_id"] for v in inbound_ids
+                           if type(by_id[v].get("node_id")) is int and by_id[v]["node_id"] > 0})
+        if not node_ids:
+            return {"node_results": [], "reason": "no_remote_nodes"}
+        try:
+            result = await self._request("GET", "nodes/list")
+            rows = self._obj(result)
+        except Exception:
+            rows = None
+        health = {}
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, Mapping) and type(row.get("id")) is int:
+                    health[row["id"]] = row
+        results = []
+        for node_id in node_ids:
+            row = health.get(node_id)
+            clean = bool(row) and row.get("enable") is not False and str(row.get("status") or "").lower() == "online" and not row.get("configDirty") and not str(row.get("lastError") or "").strip()
+            results.append({"node_id": node_id,
+                            "status": "pending" if clean else "unknown",
+                            "reason": "node_application_unverified_by_master_read" if clean else "node_health_unverified"})
+        return {"node_results": results, "reason": "master_read_cannot_prove_node_application"}
+
     async def get_client_configs(self, identifier: str) -> list[NodeConfig]:
         try:
             result = await self._request("GET", f"clients/links/{quote(identifier, safe='')}")

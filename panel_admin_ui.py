@@ -37,6 +37,25 @@ PANEL_TYPE_LABELS = dict(PANEL_CORE_TYPES)
 _PANEL_WIZARD_HOME = "v52:home:admin"
 
 
+def panel_transport_warning(panel) -> str | None:
+    """Persistent SVC-63 warning derived from the stored URL on every render.
+
+    Derived (never cached in a flag) so restart, URL edit and legacy rows all
+    show the current truth. Invalid/unset URLs return None here; connection
+    validation owns that error and must not be masked as a transport warning.
+    """
+    if panel is None:
+        return None
+    get = panel.get if isinstance(panel, Mapping) else lambda k, d=None: getattr(panel, k, d)
+    raw = str(get("raw_url") or get("base_url") or get("url") or "").strip()
+    if not raw:
+        return None
+    try:
+        return http_panel_warning(raw).get("warning_fa")
+    except Exception:
+        return None
+
+
 def require_admin_read(conn, ctx):
     """Authorize before reading management metadata, in the caller's snapshot."""
     import identity_service
@@ -640,6 +659,7 @@ def panel_advanced_settings(ctx, panel_id, *, parent_callback: str | None = None
         lines = [
             f"پنل: {panel.get('name')} ({panel.get('panel_code')})",
             f"وضعیت: {panel.get('lifecycle')}",
+            *([panel_transport_warning(panel)] if panel_transport_warning(panel) else []),
             "",
             f"• سقف ظرفیت: "
             f"{'بدون محدودیت' if not int(panel.get('max_clients') or 0) else int(panel['max_clients'])}",
@@ -906,7 +926,7 @@ def edit_panel_policy(
 __all__ = ["ADVANCED_FIELDS", "ADVANCED_FIELD_FA", "ADVANCED_FORMATS",
            "PANEL_TYPES", "PANEL_LIFECYCLES", "PANEL_CORE_TYPES", "PANEL_CORE_TYPE_SLUGS",
            "PANEL_SELECTABLE_TYPES",
-           "PANEL_TYPE_LABELS", "STRATEGY_FA", "apply_panel_advanced",
+           "PANEL_TYPE_LABELS", "STRATEGY_FA", "apply_panel_advanced", "panel_transport_warning",
            "begin_add_panel", "begin_panel_advanced", "render_panel_type_step",
            "render_panel_name_step", "render_panel_url_step", "render_panel_credential_step",
            "render_panel_connection_result", "render_panel_connection_saved",

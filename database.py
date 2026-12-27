@@ -154,6 +154,9 @@ DEFAULT_SETTINGS = [
     ("referral_signup_bonus", "0", "هدیه ثبت‌نام معرف (تومان)", "مبلغ ثابت واریز به کیف پول معرف پس از تایید عضویت زیرمجموعه"),
     ("referral_first_purchase_bonus", "0", "هدیه اولین خرید معرف (تومان)", "مبلغ ثابت واریز به کیف پول معرف پس از اولین خرید موفق زیرمجموعه"),
     ("referral_purchase_reward_percent", "0", "درصد پاداش خرید معرف", "درصدی از مبلغ اولین خرید زیرمجموعه که به کیف پول معرف واریز می‌شود"),
+    ("referral_budget_toman", "0", "بودجهٔ کل پاداش معرف (تومان)", "سقف متناهی کل برنامهٔ معرف؛ صفر یعنی پاداش معرف غیرفعال است"),
+    ("referral_reward_cap_toman", "0", "سقف هر پاداش معرف (تومان)", "حداکثر مبلغ هر پاداش معرف؛ صفر یعنی پاداش معرف غیرفعال است"),
+    ("referral_referrer_cap_toman", "0", "سقف پاداش هر معرف (تومان)", "حداکثر مجموع پاداش یک معرف؛ صفر یعنی سقف جداگانه ندارد"),
     # The v5.2 feature flags and the profile cap are written by the bootstrap and
     # the policy registry with a value only, so they used to reach the settings
     # centre with no Persian title and no explanation. Listing them here gives the
@@ -3492,8 +3495,13 @@ def _sync_panel_rows(target_reps):
                     from crypto_store import encrypt_secret
                     sub_id_cipher = encrypt_secret(sub_id, "hstagent/columns/v1")
                 account_code = str(prior.get("account_code") or email) if prior else email
-                customer_name = str(prior.get("customer_name") or "") if prior else ""
-                owner_tg_id = prior.get("owner_tg_id") if prior else None
+                observed_name = _sync_client_value(client, "customer_name") or _sync_client_value(client, "comment") or ""
+                customer_name = str(prior.get("customer_name") or observed_name or "")[:100] if prior else str(observed_name or "")[:100]
+                observed_owner = _sync_client_value(client, "owner_tg_id") or _sync_client_value(client, "tg_id")
+                owner_tg_id = prior.get("owner_tg_id") if prior and prior.get("owner_tg_id") else (
+                    int(observed_owner) if type(observed_owner) is int and observed_owner > 0 else None)
+                seller_key = (prior.get("seller_key") if prior and prior.get("rep_id") is not None else
+                              (f"rep:{selected_rep_id}" if selected_rep_id is not None else "root"))
 
                 # A discovered client (account_id 0) has no local row yet: pass
                 # NULL so the INTEGER PRIMARY KEY AUTOINCREMENT column assigns
@@ -3502,22 +3510,25 @@ def _sync_panel_rows(target_reps):
                 insert_id = account_id if account_id > 0 else None
                 conn.execute(
                     "INSERT INTO accounts(id,rep_id,account_code,email,customer_name,sub_id_cipher,enable,"
-                    "total_gb,expiry_time,owner_tg_id,panel_id,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
+                    "total_gb,expiry_time,owner_tg_id,panel_id,seller_key,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
                     "ON CONFLICT(panel_id,email COLLATE NOCASE) DO UPDATE SET "
                     "account_code=CASE WHEN accounts.account_code='' THEN excluded.account_code ELSE accounts.account_code END, "
                     "customer_name=CASE WHEN excluded.customer_name<>'' THEN excluded.customer_name ELSE accounts.customer_name END, "
                     "sub_id=CASE WHEN excluded.sub_id_cipher IS NOT NULL THEN NULL ELSE accounts.sub_id END, "
                     "sub_id_cipher=COALESCE(excluded.sub_id_cipher,accounts.sub_id_cipher), "
+                    "rep_id=CASE WHEN accounts.rep_id IS NULL THEN excluded.rep_id ELSE accounts.rep_id END, "
+                    "owner_tg_id=CASE WHEN accounts.owner_tg_id IS NULL THEN excluded.owner_tg_id ELSE accounts.owner_tg_id END, "
+                    "seller_key=CASE WHEN accounts.rep_id IS NULL AND excluded.rep_id IS NOT NULL THEN excluded.seller_key ELSE accounts.seller_key END, "
                     "enable=excluded.enable,total_gb=excluded.total_gb,expiry_time=excluded.expiry_time, "
                     "revision=accounts.revision+1,updated_at=CURRENT_TIMESTAMP",
                     (insert_id, selected_rep_id, account_code, email, customer_name, sub_id_cipher,
-                     enabled, total_gb, expiry_time, owner_tg_id, panel_id),
+                     enabled, total_gb, expiry_time, owner_tg_id, panel_id, seller_key),
                 )
                 synced = conn.execute('SELECT id,revision FROM accounts WHERE panel_id=? AND email=? COLLATE NOCASE AND deleted_at IS NULL', (panel_id,email)).fetchone()
                 if synced is None:
                     continue
-                metadata = {k: _sync_client_value(client,k) for k in ('quota_mode','quota_bytes','used_bytes','time_mode','expires_at','enabled','on_hold_expiry_ms')}
+                metadata = {k: _sync_client_value(client,k) for k in ('quota_mode','quota_bytes','used_bytes','time_mode','expires_at','enabled','on_hold_expiry_ms','disable_reason','inbound_ids','protocol')}
                 metadata['account_revision'] = synced['revision']
                 conn.execute('INSERT INTO account_sync_observations(account_id,observed_at,state_json) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET observed_at=excluded.observed_at,state_json=excluded.state_json', (synced['id'],observed_at,json.dumps(metadata,sort_keys=True)))
                 count += 1

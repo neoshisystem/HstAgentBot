@@ -201,6 +201,7 @@ def sale_decision(
     actor_tier: str | None = None,
     tier_rank: int | None = None,
     is_root: bool = False,
+    chosen_amount: bool = False,
 ) -> dict:
     """New-sale eligibility with machine-readable denial reasons.
 
@@ -249,6 +250,10 @@ def sale_decision(
     sale_status = str(_row_value(plan, "sale_status") or "active").strip().lower()
     if sale_status != "active":
         reasons.append(f"plan_sale_status_{sale_status or 'unknown'}")
+    terms = plan_terms_decision(plan)
+    reasons.extend(terms["reasons"])
+    if terms["needs_chosen_amount"] and not chosen_amount:
+        reasons.append("plan_custom_amount_required")
     assignment_denied, assignment_allowed = _rep_assignment(conn, panel_id, rep_id)
     if not is_root and assignment_denied:
         reasons.append("rep_assignment_denied")

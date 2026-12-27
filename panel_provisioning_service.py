@@ -87,6 +87,7 @@ def _parse_inbound_ids(raw: Any) -> tuple[int, ...]:
 def eligible_panels(
     conn: sqlite3.Connection, *, for_role: str = "end_user", rep_id: int | None = None,
     plan_code: str | None = None, mintable_only: bool = False,
+    chosen_amount: bool = False,
 ) -> list[dict[str, Any]]:
     """Active panels this actor may be provisioned on, most specific first.
 
@@ -109,7 +110,8 @@ def eligible_panels(
                 if panel_type_support(p.get("panel_type"), p.get("username_strategy"))["supported"]]
     if plan_code is not None:
         rows = [p for p in rows if can_sell_new(conn, panel_id=p['id'], plan_code=plan_code,
-                                               actor_type=for_role, rep_id=rep_id)]
+                                               actor_type=for_role, rep_id=rep_id,
+                                               chosen_amount=chosen_amount)]
     return rows
 
 
@@ -122,11 +124,11 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 def select_panel(
     conn: sqlite3.Connection, *, for_role: str = "end_user", rep_id: int | None = None,
     plan_code: str | None = None, panel_id: int | None = None,
-    mintable_only: bool = False,
+    mintable_only: bool = False, chosen_amount: bool = False,
 ) -> dict[str, Any]:
     """Pick the panel a new client should be created on, or raise."""
     candidates = eligible_panels(conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code,
-                                 mintable_only=mintable_only)
+                                 mintable_only=mintable_only, chosen_amount=chosen_amount)
     if panel_id is not None:
         candidates = [p for p in candidates if p['id'] == int(panel_id)]
     if not candidates:
@@ -227,7 +229,7 @@ def prepare_provisioning(
     order_id: str | None = None,
     inbound_ids: Sequence[int] | None = None,
     comment: str = "",
-    plan_code: str | None = None, for_role: str = "end_user",
+    plan_code: str | None = None, for_role: str = "end_user", chosen_amount: bool = False,
     now: int | None = None,
 ) -> dict[str, Any]:
     """Persist the provisional account and the prepared operation; no network.
@@ -237,7 +239,8 @@ def prepare_provisioning(
     """
     panel_id = _positive(int(panel.get("id") or 0), "panel_id")
     if plan_code is not None:
-        select_panel(conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code, panel_id=panel_id)
+        select_panel(conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code, panel_id=panel_id,
+                     mintable_only=True, chosen_amount=chosen_amount)
     actor = _positive(int(actor_tg_id), "actor_tg_id")
     bot = _positive(int(bot_id), "bot_id")
     identifier = str(email or "").strip()

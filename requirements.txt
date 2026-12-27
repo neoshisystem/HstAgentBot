@@ -1,6 +1,7 @@
 # CP0166 SVC-24: compatible-release caps so install/upgrade is reproducible.
 # Upper bounds are the next untested major; raise only after the full suite
-# passes on the new major. A hashed lockfile remains the release target.
+# passes on the new major. Installer/CI use exact requirements.lock pins;
+# an index-generated multi-platform hashed lock remains the release target.
 python-telegram-bot>=21.0,<23
 python-dotenv>=1.0.0,<2
 requests>=2.31.0,<3

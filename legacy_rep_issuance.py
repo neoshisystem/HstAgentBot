@@ -17,16 +17,16 @@ def ensure_customer_column(conn):
 
 
 def legacy_issuance_allowed():
-    """Legacy issuance closes once corefinance is ready (SVC-02).
+    """New legacy issuance is permanently closed (SVC-02, fail-closed).
 
-    Before readiness it remains the migration path; after readiness new
-    issuance must go through price_chain/quote/order so edge debt and
-    credit/prepaid cannot be bypassed.  Already-started intents drain.
+    Readiness being False, unavailable or raising must never reopen a path
+    that bypasses price_chain/quote/order, edge debt and credit/prepaid.
+    This gate only governs starting a NEW legacy intent: already-accepted
+    pre-cutover intents still drain through claim_pool/provisioning, and
+    canonical/manual-pool sales remain available through their authorized
+    quote/order paths, independent of this legacy gate.
     """
-    try:
-        return not database.v52_feature_available("corefinance")
-    except Exception:
-        return True
+    return False
 
 
 def resolve_customer(conn, rep_id, text):
@@ -91,14 +91,16 @@ def claim_pool(intent_id, rep_id, actor_id):
             account=conn.execute('SELECT * FROM accounts WHERE id=? AND rep_id=? AND deleted_at IS NULL', (prior['account_id'],rep_id)).fetchone()
             if account is None: raise ValueError('pool replay account binding changed')
             return _result(prior,account)
-        panels = eligible_panels(conn,for_role='rep',rep_id=rep_id,plan_code=intent['plan_code'])
+        panels = eligible_panels(conn,for_role='rep',rep_id=rep_id,plan_code=intent['plan_code'],chosen_amount=True)
         for panel in panels:
             rows=conn.execute("SELECT * FROM manual_pool_clients WHERE panel_id=? AND status='available' AND account_id IS NULL ORDER BY id",(panel['id'],)).fetchall()
             for pool in rows:
                 # Existing pool inventory must satisfy the purchased package;
                 # unknown metadata is never presented as a paid service.
                 quota=int(float(intent['gb'])*1024**3)
-                if not pool['enabled'] or pool['quota_mode']!='finite' or pool['quota_bytes']!=quota or pool['used_bytes']!=0:
+                quota_ok = (pool['quota_mode']=='unlimited' and quota==0) or (
+                    pool['quota_mode']=='finite' and pool['quota_bytes']==quota)
+                if not pool['enabled'] or not quota_ok or pool['used_bytes']!=0:
                     continue
                 # SVC-11: no free extra time beyond a one-day grace window.
                 required_expiry=int(time.time())+int(intent['days'])*86400
