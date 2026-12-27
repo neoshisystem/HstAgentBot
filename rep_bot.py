@@ -7372,7 +7372,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if (data.startswith(("admin:", "rep:")) or data in (
             "v52:home:admin", "v52:persona:admin", "v52:home:rep", "v52:persona:rep")) \
             and chat is not None and chat.type == "private" and chat.id != user.id:
-        await query.answer(authz.DENIED, show_alert=True)
+        await query.answer(
+            "⛔️ برای ورود به پنل نمایندگی باید در تاپیک اختصاصی همان نماینده باشید."
+            if data.startswith("rep:") or data in ("v52:home:rep", "v52:persona:rep")
+            else authz.DENIED, show_alert=True)
         return
     if data.startswith("admin:") and not _may_use_admin_callback_in_group(user, chat, thread_id, data):
         base_role, base_rep = _base_role_of(user, chat, thread_id)
