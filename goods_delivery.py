@@ -27,7 +27,7 @@ def _bound_order(conn, claim):
             or claim["event_key"] != EVENT_PREFIX + claim["resource_id"]):
         return None
     order = conn.execute(
-        "SELECT o.*,q.spec_json,p.delivery_type,f.payload_cipher,f.inventory_id "
+        "SELECT o.*,q.spec_json,q.product_id,p.delivery_type,f.payload_cipher,f.inventory_id "
         "FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
         "JOIN digital_products p ON p.id=q.product_id JOIN goods_fulfillments f ON f.order_id=o.order_id "
         "JOIN bot_users u ON u.telegram_id=o.actor_tg_id AND u.is_blocked=0 "
@@ -65,7 +65,18 @@ def _resource(conn, claim):
         payload = _decrypt_payload(order["payload_cipher"], as_json=True)
         if payload["order_id"] != order["order_id"]:
             raise ValueError("digital file belongs to another order")
-        return {"file_id": payload["file_telegram_id"], "file_bot_id": payload["file_bot_id"]}
+        if payload["file_bot_id"] != claim["bot_id"]:
+            raise ValueError("digital file belongs to another bot")
+        columns = {col["name"] for col in conn.execute("PRAGMA table_info(digital_products)")}
+        guide = ""
+        if "usage_guide" in columns:
+            guide = conn.execute("SELECT usage_guide FROM digital_products WHERE id=?",
+                                 (order["product_id"],)).fetchone()[0] or ""
+        caption = guide.strip()
+        encoded = caption.encode("utf-16-le")
+        if len(encoded) > 2048:
+            caption = encoded[:1960].decode("utf-16-le", errors="ignore") + "…"
+        return {"file_id": payload["file_telegram_id"], "file_bot_id": payload["file_bot_id"], "caption": caption}
     if kind not in {"auto_inventory", "manual_fulfill"}:
         raise ValueError("stored digital delivery type is unsupported")
     text = delivery_text_for(order["order_id"], _decrypt_payload(order["payload_cipher"]), conn=conn)
@@ -143,7 +154,8 @@ async def deliver_pending(bot, *, clock=time.time, limit=10):
         if not hmac.compare_digest(token, bot.token):
             raise DeliveryRejected("registered bot credential differs from the running bot")
         if "file_id" in resource:
-            request = bot.send_document(chat_id=chat_id, document=resource["file_id"])
+            caption = {"caption": resource["caption"], "parse_mode": None} if resource["caption"] else {}
+            request = bot.send_document(chat_id=chat_id, document=resource["file_id"], **caption)
         elif "document" in resource:
             request = bot.send_document(chat_id=chat_id, document=InputFile(resource["document"], filename="order.txt"))
         else:

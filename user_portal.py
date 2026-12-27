@@ -1253,15 +1253,19 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer()
 
-    elif action in {"digital_goods_detail", "dg_order"}:
+    elif action in {"digital_goods_detail", "dg_order", "dg_guide"}:
         key = parts[2] if len(parts) >= 3 else ""
-        page = parts[3] if len(parts) == 4 else "1"
+        show_guide = action == "dg_guide"
+        page = parts[3] if len(parts) >= 4 else "1"
+        guide_page = parts[4] if show_guide and len(parts) == 5 else ""
         inventory_detail = action == "digital_goods_detail"
         if inventory_detail:
             key_ok = re.fullmatch(r"[0-9]{1,19}", key) and int(key) <= 2**63 - 1
         else:
             key_ok = re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", key)
-        if len(parts) not in (3, 4) or not key_ok or not re.fullmatch(r"[0-9]{1,9}", page):
+        valid_route = (len(parts) == 5 and re.fullmatch(r"[0-9]{1,3}", guide_page)
+                       if show_guide else len(parts) in (3, 4))
+        if not valid_route or not key_ok or not re.fullmatch(r"[0-9]{1,9}", page):
             await query.answer("شناسه یا صفحه معتبر نیست.", show_alert=True)
             return
         origin = max(1, int(page))
@@ -1277,13 +1281,17 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 columns = {column["name"] for column in conn.execute("PRAGMA table_info(digital_products)")}
                 guide = "dp.usage_guide" if "usage_guide" in columns else "''"
                 row = conn.execute(
-                    f"SELECT o.order_id,dp.title,{guide} AS usage_guide,"
+                    f"SELECT o.order_id,o.actor_tg_id,dp.title,{guide} AS usage_guide,"
                     "json_extract(q.spec_json,'$.spec.delivery_type') AS kind,"
                     "CASE WHEN json_extract(q.spec_json,'$.spec.delivery_type')='file_document' "
                     "THEN NULL ELSE f.payload_cipher END AS payload_cipher" + scope + selector,
                     (*bindings, int(key) if inventory_detail else key),
                 ).fetchone()
                 if row is None:
+                    raise PermissionError
+                file_guide = (str(row["usage_guide"] or "").strip()
+                              if row["kind"] == "file_document" and row["actor_tg_id"] == user.id else "")
+                if show_guide and not file_guide:
                     raise PermissionError
                 validity = delivered_validity(conn, row["order_id"], now=int(time.time()))
                 if row["kind"] == "file_document":
@@ -1298,14 +1306,32 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         except (PermissionError, ValueError, sqlite3.OperationalError):
             await query.answer("تحویل قابل تأیید نیست. در صورت نیاز با پشتیبانی پیگیری کنید.", show_alert=True)
             return
+        if show_guide:
+            pages = [file_guide[i:i + 1500] for i in range(0, len(file_guide), 1500)]
+            number = max(1, min(int(guide_page), len(pages)))
+            navigation = [
+                InlineKeyboardButton(label, callback_data=f"user:dg_guide:{key}:{origin}:{target}")
+                for target, label in ((number - 1, "قبلی"), (number + 1, "بعدی"))
+                if 1 <= target <= len(pages)
+            ]
+            keyboard = build_back_to_user_keyboard([navigation] if navigation else [],
+                                                   back_callback=f"user:dg_order:{key}:{origin}")
+            await query.edit_message_text(
+                f"راهنمای جاری محصول ({number}/{len(pages)})\n\n{pages[number - 1]}",
+                parse_mode=None, reply_markup=keyboard,
+            )
+            await query.answer()
+            return
+
         from html import escape
 
         heading = f"<b>{escape(str(row['title'] or 'محصول'))}</b>\n{validity}\nوضعیت سرویس خارجی: تأیید نشده"
         html_text = heading + "\n\n" + compose_delivery_text("جزئیات تحویل", block,
-                                                             usage_guide=str(row["usage_guide"] or ""))
+                                                             usage_guide="" if row["kind"] == "file_document" else str(row["usage_guide"] or ""))
         if len(html_text.encode("utf-16-le")) // 2 > 4096:
             html_text = heading + "\n\nبرای محتوای کامل، پیام تحویل را ببینید یا با پشتیبانی تماس بگیرید."
-        keyboard = build_back_to_user_keyboard(back_callback=f"user:digital_goods:{origin}")
+        extra = [[InlineKeyboardButton("راهنمای کامل محصول", callback_data=f"user:dg_guide:{key}:{origin}:1")]] if file_guide else []
+        keyboard = build_back_to_user_keyboard(extra, back_callback=f"user:digital_goods:{origin}")
         await query.edit_message_text(
             html_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         await query.answer()

@@ -204,7 +204,8 @@ def test_restart_after_send_or_rolled_back_ack_never_resends(product, interrupte
     assert _state() == ("accepted", "exception", "delivery_unknown", "operator_review")
 
 
-def test_file_is_bound_to_registered_origin_and_sent_as_document(product):
+@pytest.mark.parametrize("mode", ["legacy", "long", "unknown"])
+def test_file_is_bound_to_registered_origin_and_sent_as_document(product, mode):
     file_id = "OFFLINE-TELEGRAM-FILE"
     file_product = _product("file_document", file_telegram_id=file_id, file_bot_id=BOT)
     with database.get_db() as conn:
@@ -214,16 +215,33 @@ def test_file_is_bound_to_registered_origin_and_sent_as_document(product):
 
     with database.get_db() as conn:
         set_product_validity(conn, file_product["id"], 0)
+    from goods_service import set_product_usage_guide
+
+    guide = "<b>راهنما</b>" + "a" * 750 + "😀" * 595 + "b" * 400 + "پایان راهنما"
+    if mode != "legacy":
+        set_product_usage_guide(file_product["id"], guide)
     now = _buy(file_product)
     _stage(now)
     calls = []
 
     async def send(**request):
         calls.append(request)
+        if mode == "unknown":
+            raise TimeoutError
         return SimpleNamespace(message_id=83)
 
     _deliver(send, now)
-    assert calls == [{"chat_id": OWNER, "document": file_id}]
+    _deliver(send, now + 120)
+    assert len(calls) == 1
+    assert calls[0]["chat_id"] == OWNER and calls[0]["document"] == file_id
+    if mode == "legacy":
+        assert "caption" not in calls[0]
+    else:
+        assert calls[0]["parse_mode"] is None and calls[0]["caption"].startswith("<b>راهنما</b>")
+        assert len(calls[0]["caption"].encode("utf-16-le")) // 2 <= 1024
+    if mode == "unknown":
+        assert _state() == ("accepted", "exception", "delivery_unknown", "operator_review")
+        return
     assert _state() == ("completed", "delivered", "sent", "complete")
     assert file_id not in _select("SELECT spec_json FROM quotes")[0]
     from test_v52_bridge_user import _purchase_page
@@ -232,13 +250,33 @@ def test_file_is_bound_to_registered_origin_and_sent_as_document(product):
     details = next(cb for cb in buttons if cb.startswith("user:dg_order:"))
     assert len(details.encode()) <= 64
     with database.get_db() as conn:
-        assert "usage_guide" not in {col["name"] for col in conn.execute("PRAGMA table_info(digital_products)")}
+        assert ("usage_guide" in {col["name"] for col in conn.execute("PRAGMA table_info(digital_products)")}) == (mode != "legacy")
     text, back = _purchase_page(details)
     with database.get_db() as conn:
-        assert "usage_guide" not in {col["name"] for col in conn.execute("PRAGMA table_info(digital_products)")}
+        assert ("usage_guide" in {col["name"] for col in conn.execute("PRAGMA table_info(digital_products)")}) == (mode != "legacy")
     assert "دائمی" in text and file_id not in text and "user:digital_goods:1" in back
     assert "دائمی" not in _purchase_page(details, chat_type="group")[0]
     assert "دائمی" not in _purchase_page(details, bot=OTHER_BOT)[0]
+    links = [route for route in back if route.startswith("user:dg_guide:")]
+    if mode == "legacy":
+        assert not links
+    else:
+        assert len(links) == 1
+        from test_v52_bridge_user import _event
+
+        update, context = _event(links[0], actor=OWNER, chat_type="private",
+                                 bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        call = update.callback_query.edit_message_text.call_args
+        assert call.kwargs["parse_mode"] is None
+        first = call.args[0]
+        nav = [button.callback_data for row in call.kwargs["reply_markup"].inline_keyboard for button in row]
+        assert all(len(route.encode()) <= 64 for route in nav)
+        assert "<b>راهنما</b>" in first and details in nav
+        following = next(route for route in nav if route.startswith("user:dg_guide:"))
+        assert "پایان راهنما" in _purchase_page(following)[0]
+        assert "راهنما</b>" not in _purchase_page(links[0], chat_type="group")[0]
+        assert "راهنما</b>" not in _purchase_page(links[0], bot=OTHER_BOT)[0]
 
 
 def test_manual_delivery_requires_seller_confirmation_and_uses_same_queue(product, monkeypatch):
