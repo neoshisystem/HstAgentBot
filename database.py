@@ -954,6 +954,8 @@ def init_db():
         # service restart leaves the live database fully provisioned instead of
         # waiting for the first ticket page, product edit or import preview to do it.
         # No nineteenth migration file exists, so the frozen count is untouched.
+        from radar_incidents import ensure_schema as ensure_radar_schema
+        ensure_radar_schema(conn)
         ensure_ticket_statuses_table(conn)
         import inventory_import_service
         inventory_import_service.ensure_staging_table(conn)

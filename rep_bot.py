@@ -7,7 +7,6 @@ import asyncio
 import time
 import re
 import html
-from collections import deque
 from traceback import walk_tb
 from types import SimpleNamespace
 from datetime import datetime, timezone
@@ -272,82 +271,73 @@ def _onboard_v52_start(user, bot_id: int) -> tuple[str, dict | None]:
 
 
 async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Global error radar — route unhandled exceptions to the error_logs topic.
+    """Record only catalog metadata and notify the configured Radar topic once."""
+    import forum_manager
+    import radar_incidents
 
-    Never sends to Admin's DM. Errors land in the \"🚨 رادار خطاهای سیستمی\" topic
-    of the main supergroup, or fall back to logging if the topic is not configured.
-    """
     exc = context.error
     if exc is None:
         return
-    # Update content, exception messages and source text can contain private data.
-    update_kind = "background"
+    operation = "background"
     if update is not None:
-        update_kind = "other_update"
+        operation = "other_update"
         if getattr(update, "callback_query", None) is not None:
-            update_kind = "callback_query"
+            operation = "callback_query"
         elif getattr(update, "message", None) is not None:
-            update_kind = "message"
-
-    # BadRequest is a NetworkError subclass in PTB; do not aggregate it or
-    # any other API/application errors. Only the library's polling transport
-    # failures are eligible for a separately-labelled, bounded alert stream.
-    polling_transport = (update is None and type(exc) in (NetworkError, TimedOut)
+            operation = "message"
+    polling = (
+        update is None and type(exc) in (NetworkError, TimedOut)
         and any(frame.f_code.co_name == "get_updates"
-                and (frame.f_globals.get("__name__", "") in ("telegram._bot", "telegram.ext._extbot"))
-                for frame, _ in walk_tb(exc.__traceback__)))
-    frames = deque(walk_tb(exc.__traceback__), maxlen=8)
-    locations = [
-        f"{os.path.basename(frame.f_code.co_filename)[:45]}:{line} in {frame.f_code.co_name[:45]}"
-        for frame, line in frames
-    ]
-    summary = "\n".join([f"{type(exc).__name__[:80]} ({update_kind})", *reversed(locations)])[:650]
-    alert = f"🚨 <b>خطای پیش‌بینی‌نشده</b>\n\n<pre>{html.escape(summary, quote=False)}</pre>"
-
-    if polling_transport:
-        # Preserve every occurrence in sanitized logs, even if a Telegram
-        # notification is coalesced or cannot be delivered during the outage.
-        logger.warning("Telegram polling transport error:\n%s", summary)
-        alert = ("⚠️ <b>اختلال ارتباط در دریافت پیام‌های تلگرام</b>\n"
-                 "مسیر دریافت پیام نیازمند تلاش مجدد است؛ وضعیت بازیابی هنوز تأیید نشده."
-                 f"\n\n<pre>{html.escape(summary, quote=False)}</pre>")
-
-    state = None
-    bot_data = getattr(context, "bot_data", None)
-    state_key = "_v52_polling_error_radar"
+                and frame.f_globals.get("__name__") in ("telegram._bot", "telegram.ext._extbot")
+                for frame, _ in walk_tb(exc.__traceback__))
+    )
+    category = "polling_transport" if polling else "telegram_request" if isinstance(exc, BadRequest) else "application"
+    if polling:
+        operation = "poll"
     try:
-        import forum_manager
         chat_id, thread_id = forum_manager.resolve_topic_destination("errorlogs")
-        if chat_id and thread_id:
-            if polling_transport and isinstance(bot_data, dict):
-                # One fixed slot per application's bot data (not per user).
-                # A changed destination or bot starts a new alert interval.
-                scope = (_bot_id_of(context), int(chat_id), int(thread_id))
-                now = time.monotonic()
-                prior = bot_data.get(state_key)
-                if isinstance(prior, dict) and prior.get("scope") == scope:
-                    if now - prior["first_at"] < 60:
-                        prior["pending"] += 1
-                        return
-                    if prior["pending"]:
-                        alert += f"\nرخدادهای مشابه ثبت‌شده از هشدار قبلی (با این مورد): {prior['pending'] + 1}"
-                state = {"scope": scope, "first_at": now, "pending": 0}
-                bot_data[state_key] = state  # reserve before awaiting send
-            await context.bot.send_message(
-                chat_id=int(chat_id),
-                message_thread_id=int(thread_id),
-                text=alert,
-                parse_mode="HTML",
-            )
-            return
     except Exception:
-        # A failed first send must not silence the next occurrence. Every
-        # suppressed occurrence also has its sanitized log above.
-        if state is not None and bot_data.get(state_key) is state:
-            bot_data.pop(state_key, None)
-        logger.debug("Error-radar topic delivery failed")
+        chat_id, thread_id = None, None
+    try:
+        with database.get_db() as conn:
+            episode, notify = radar_incidents.observe(
+                conn, _bot_id_of(context), category, operation, int(time.time()),
+                destination_ready=bool(chat_id and thread_id),
+            )
+    except Exception:
+        logger.warning("Radar observation unavailable; category=%s operation=%s", category, operation)
+        return
+    if notify:
+        try:
+            await context.bot.send_message(
+                chat_id=int(chat_id), message_thread_id=int(thread_id),
+                text=radar_incidents.render(episode), parse_mode=None,
+            )
+        except Exception:
+            logger.warning("Radar notice outcome unconfirmed; incident=%s", episode[0])
 
-    logger.error("Unhandled exception (error topic unavailable):\n%s", summary)
+
+async def radarreview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Read an open episode in the authorized Root DM for this bot."""
+    import radar_incidents
+    from authorization_policy import require_root
+
+    user, chat = update.effective_user, update.effective_chat
+    if chat is None or user is None or chat.type != "private" or chat.id != user.id:
+        return
+    actor = {"actor_tg_id": user.id, "chat_id": chat.id, "chat_type": chat.type, "bot_id": _bot_id_of(context)}
+    args = context.args or []
+    try:
+        with database.get_db() as conn:
+            require_root(conn, actor)
+            if len(args) != 1 or len(args[0]) != 32 or any(c not in "0123456789abcdef" for c in args[0]):
+                text = "برای بررسی رادار، شناسهٔ پیگیری را بعد از /radarreview وارد کنید."
+            else:
+                episode = radar_incidents.lookup(conn, actor["bot_id"], args[0])
+                text = radar_incidents.render(episode) if episode else "رخداد در این بات یافت نشد."
+    except PermissionError:
+        return
+    await update.effective_message.reply_text(text, parse_mode=None)
 
 
 def _register_application_handlers(application: Application, bot_id: int | None = None):
@@ -381,6 +371,7 @@ def _register_application_handlers(application: Application, bot_id: int | None 
     application.add_handler(MessageHandler(filters.Document.ALL & ~filters.Document.IMAGE, handle_goods_document))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(CallbackQueryHandler(handle_callback))
+    application.add_handler(CommandHandler("radarreview", radarreview_cmd))
     application.add_error_handler(_v52_error_handler)
 
 
