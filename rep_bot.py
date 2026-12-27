@@ -357,55 +357,104 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             logger.warning("Radar notice outcome unconfirmed; incident=%s", episode[0])
 
 
-async def radarreview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Review and acknowledge an incident in the authorized Root DM for this bot."""
-    import radar_incidents
-    from authorization_policy import require_root
-
+def _radar_private_actor(update, context):
     user, chat = update.effective_user, update.effective_chat
     if chat is None or user is None or chat.type != "private" or chat.id != user.id:
+        return None
+    return {"actor_tg_id": user.id, "chat_id": chat.id, "chat_type": chat.type, "bot_id": _bot_id_of(context)}
+
+
+def _radar_private_review(conn, actor, tracking_id, action=""):
+    import radar_incidents
+
+    result = radar_incidents.review(
+        conn, actor, tracking_id, now=int(time.time()),
+        acknowledge=action == "ack", offset=int(action) if action and action != "ack" else 0,
+    )
+    if result is None:
+        return "رخداد در این بات یافت نشد.", []
+    episode, acknowledged, customers, cursor, fingerprint = result
+    text = radar_incidents.render(episode)
+    code, _, site = fingerprint.partition(":")
+    module, _, line = site.rpartition(":")
+    if code in _RADAR_EXCEPTION_CODES:
+        text += f"\nکد خطا: {code}"
+    if module in _RADAR_TRUSTED_MODULES and re.fullmatch(r"[0-9]{1,6}", line):
+        text += f"\nمحل ثبت‌شده: {module}:{line}"
+    rows = []
+    if customers:
+        text += "\nمشتریان تأییدشده در همین بات (شناسه · تعداد):\n"
+        text += "\n".join(f"{uid} · {count}" for uid, count in customers)
+        rows = [[InlineKeyboardButton(f"نمایهٔ مشتری {uid}", callback_data=f"v52:rp:{tracking_id}:{uid}")]
+                for uid, _ in customers]
+    else:
+        text += "\nمشتری قابل نمایش در این صفحه ثبت نشده است."
+    if cursor is not None:
+        text += f"\nصفحهٔ بعد: /radarreview {tracking_id} {cursor}"
+    if acknowledged:
+        text += "\nمشاهده و تأیید مدیر ثبت شده است. وضعیت بازیابی مستقل است."
+    else:
+        text += f"\nثبت مشاهدهٔ مدیر: /radarreview {tracking_id} ack"
+    return text, rows
+
+
+async def radarreview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Review and acknowledge an incident in the authorized Root DM for this bot."""
+    from authorization_policy import require_root
+
+    actor = _radar_private_actor(update, context)
+    if actor is None:
         return
-    actor = {"actor_tg_id": user.id, "chat_id": chat.id, "chat_type": chat.type, "bot_id": _bot_id_of(context)}
     args = context.args or []
+    rows = []
     try:
         with database.get_db() as conn:
             require_root(conn, actor)
             action = args[1] if len(args) == 2 else ""
             valid = (len(args) in (1, 2) and re.fullmatch(r"[a-f0-9]{32}", args[0])
                      and (len(args) == 1 or action == "ack" or re.fullmatch(r"[0-9]{1,6}", action)))
-            if not valid:
-                text = "برای بررسی، /radarreview و شناسهٔ پیگیری را وارد کنید."
+            if valid:
+                text, rows = _radar_private_review(conn, actor, args[0], action)
             else:
-                tracking_id = args[0]
-                result = radar_incidents.review(
-                    conn, actor, tracking_id, now=int(time.time()),
-                    acknowledge=action == "ack", offset=int(action) if action and action != "ack" else 0,
-                )
-                if result is None:
-                    text = "رخداد در این بات یافت نشد."
-                else:
-                    episode, acknowledged, customers, cursor, fingerprint = result
-                    text = radar_incidents.render(episode)
-                    code, _, site = fingerprint.partition(":")
-                    site_module, _, line = site.rpartition(":")
-                    if code in _RADAR_EXCEPTION_CODES:
-                        text += f"\nکد خطا: {code}"
-                    if site_module in _RADAR_TRUSTED_MODULES and re.fullmatch(r"[0-9]{1,6}", line):
-                        text += f"\nمحل ثبت‌شده: {site_module}:{line}"
-                    if customers:
-                        text += "\nمشتریان تأییدشده در همین بات (شناسه · تعداد):\n"
-                        text += "\n".join(f"{uid} · {count}" for uid, count in customers)
-                    else:
-                        text += "\nمشتری قابل نمایش در این صفحه ثبت نشده است."
-                    if cursor is not None:
-                        text += f"\nصفحهٔ بعد: /radarreview {tracking_id} {cursor}"
-                    if acknowledged:
-                        text += "\nمشاهده و تأیید مدیر ثبت شده است. وضعیت بازیابی مستقل است."
-                    else:
-                        text += f"\nثبت مشاهدهٔ مدیر: /radarreview {tracking_id} ack"
+                text = "برای بررسی، /radarreview و شناسهٔ پیگیری را وارد کنید."
     except PermissionError:
         return
-    await update.effective_message.reply_text(text, parse_mode=None)
+    await update.effective_message.reply_text(text, parse_mode=None,
+                                              reply_markup=InlineKeyboardMarkup(rows) if rows else None)
+
+
+async def _radar_followup_callback(update, context, *, tracking_id, customer_id=None):
+    """One incident-scoped profile snapshot, with the original incident as Back."""
+    import radar_incidents
+
+    query = update.callback_query
+    actor = _radar_private_actor(update, context)
+    if actor is None:
+        await query.answer("این مسیر فقط در گفت‌وگوی خصوصی مدیر در دسترس است.", show_alert=True)
+        return True
+    try:
+        with database.get_db() as conn:
+            if customer_id is None:
+                text, rows = _radar_private_review(conn, actor, tracking_id)
+            else:
+                if not radar_incidents.linked_profile_access(
+                    conn, actor, tracking_id, customer_id, now=int(time.time()),
+                ):
+                    raise PermissionError
+        if customer_id is not None:
+            from profile_360 import build_profile_page
+
+            text, _ = build_profile_page(customer_id, allow_management=False)
+            if not text:
+                raise PermissionError
+            rows = [[InlineKeyboardButton("بازگشت به رخداد", callback_data=f"v52:ri:{tracking_id}")]]
+    except PermissionError:
+        await query.answer("نمایه در این رخداد و بات در دسترس نیست.", show_alert=True)
+        return True
+    await query.edit_message_text(text, parse_mode="Markdown" if customer_id is not None else None,
+                                  reply_markup=InlineKeyboardMarkup(rows) if rows else None)
+    await query.answer()
+    return True
 
 def _register_application_handlers(application: Application, bot_id: int | None = None):
     """Attach the exact same command/message/callback surface to each isolated bot."""
@@ -2065,6 +2114,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         else:
             await query.answer(authz.DENIED, show_alert=True)
         return True
+    if isinstance(registered, v52_router.Route) and registered.handler in {"radar_incident", "radar_customer_profile"}:
+        return await _radar_followup_callback(update, context, **registered.params)
     if (not data.startswith("v52:panelpick:") and isinstance(user_data, dict)
             and user_data.get("v52_panel_inbound_draft")):
         import panel_inbound_picker

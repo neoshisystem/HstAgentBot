@@ -173,3 +173,24 @@ def review(conn, actor, tracking_id, *, now, acknowledge=False, offset=0):
         "SELECT fingerprint FROM radar_episodes WHERE tracking_id=? AND bot_id=?", (tracking_id, bot_id),
     ).fetchone()[0]
     return episode, acknowledged, customers, cursor, fingerprint
+
+
+
+def linked_profile_access(conn, actor, tracking_id, customer_id, *, now):
+    """Verify and audit a profile reached from a private Radar incident."""
+    from authorization_policy import require_root
+
+    require_root(conn, actor)
+    bot_id = actor["bot_id"]
+    if lookup(conn, bot_id, tracking_id) is None:
+        return False
+    ensure_schema(conn)
+    if (not conn.execute("SELECT 1 FROM radar_customer_links WHERE tracking_id=? AND customer_id=?",
+                         (tracking_id, customer_id)).fetchone()
+            or not _eligible_customer(conn, bot_id, customer_id)):
+        return False
+    conn.execute(
+        "INSERT INTO radar_private_audit(tracking_id,bot_id,root_id,action,observed_at) VALUES(?,?,?,?,?)",
+        (tracking_id, bot_id, actor["actor_tg_id"], "profile", now),
+    )
+    return True

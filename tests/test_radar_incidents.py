@@ -211,3 +211,68 @@ class TestRadar(unittest.TestCase):
                 self.assertEqual(conn.execute(
                     "SELECT action FROM radar_private_audit ORDER BY id"
                 ).fetchall(), [("acknowledge",), ("review",)])
+
+
+    def test_radar_followup_opens_existing_profile_and_returns_to_exact_incident(self):
+        import rep_bot
+        import v52_router
+
+        with self.connection() as conn:
+            conn.execute("CREATE TABLE bot_users (telegram_id INTEGER PRIMARY KEY, role TEXT)")
+            conn.execute("CREATE TABLE bot_registry (bot_id INTEGER PRIMARY KEY, status TEXT)")
+            conn.executemany("INSERT INTO bot_users VALUES(?, 'end_user')", [(501201,), (501202,), (501203,)])
+            conn.execute("INSERT INTO bot_registry VALUES(11,'active')")
+            episode, _ = radar_incidents.observe(conn, 11, "application", "message", 100)
+            conn.executemany("INSERT INTO radar_customer_links VALUES(?,?,1)",
+                             [(episode[0], 501201), (episode[0], 501202)])
+        permitted = {501201, 501202}
+        snapshots = []
+
+        def current(conn, uid, *, bot_id):
+            if uid not in permitted or bot_id != 11:
+                raise PermissionError
+
+        def require_root(conn, actor):
+            if actor["actor_tg_id"] != 9:
+                raise PermissionError
+
+        def profile(uid, *, allow_management):
+            snapshots.append((uid, allow_management))
+            return "existing profile", []
+
+        def press(data, *, actor=9, chat_type="private", bot=11):
+            route = v52_router.route_callback(data)
+            assert route.scope == "root DM"
+            self.assertLessEqual(len(data.encode()), 64)
+            query = SimpleNamespace(data=data, answer=AsyncMock(), edit_message_text=AsyncMock())
+            update = SimpleNamespace(effective_user=SimpleNamespace(id=actor),
+                                     effective_chat=SimpleNamespace(id=actor, type=chat_type),
+                                     callback_query=query)
+            ctx = SimpleNamespace(bot=SimpleNamespace(id=bot))
+            self.assertTrue(asyncio.run(rep_bot._dispatch_v52_callback(update, ctx)))
+            return query
+
+        fake = {"authorization_policy": SimpleNamespace(require_root=require_root, current=current),
+                "profile_360": SimpleNamespace(build_profile_page=profile)}
+        with patch.dict(sys.modules, fake), patch.object(rep_bot.database, "get_db", self.connection), \
+                patch.object(rep_bot.authz, "allowed", return_value=True):
+            incident = f"v52:ri:{episode[0]}"
+            card = press(incident)
+            rows = card.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+            routes = [row[0].callback_data for row in rows]
+            self.assertEqual(routes, [f"v52:rp:{episode[0]}:501201", f"v52:rp:{episode[0]}:501202"])
+            profile_card = press(routes[0])
+            self.assertEqual(profile_card.edit_message_text.await_args.args[0], "existing profile")
+            back = profile_card.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual(back[0][0].callback_data, incident)
+            self.assertIn(episode[0], press(back[0][0].callback_data).edit_message_text.await_args.args[0])
+            permitted.remove(501202)
+            missing = f"v52:rp:{episode[0]}:501203"
+            for reply in (press(routes[1]), press(missing), press(routes[0], bot=12),
+                          press(routes[0], actor=10), press(routes[0], chat_type="group")):
+                self.assertEqual(reply.edit_message_text.await_count, 0)
+            self.assertEqual(snapshots, [(501201, False)])
+        with self.connection() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT action FROM radar_private_audit ORDER BY id"
+            ).fetchall(), [("review",), ("profile",), ("review",)])
