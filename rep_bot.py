@@ -270,6 +270,28 @@ def _onboard_v52_start(user, bot_id: int) -> tuple[str, dict | None]:
         return "end_user", None
 
 
+_RADAR_EXCEPTION_CODES = frozenset({
+    "BadRequest", "Conflict", "Forbidden", "InvalidToken", "NetworkError", "RetryAfter", "TimedOut",
+    "AttributeError", "KeyError", "OSError", "RuntimeError", "TypeError", "ValueError",
+})
+_RADAR_TRUSTED_MODULES = frozenset({
+    "rep_bot", "database", "goods_delivery", "support_delivery", "outbox_worker",
+    "telegram._bot", "telegram.ext._extbot", "telegram.ext._application",
+})
+
+
+def _radar_diagnostic(exc, frames):
+    name = type(exc).__name__
+    code = name if name in _RADAR_EXCEPTION_CODES else "ApplicationError"
+    site = "unclassified"
+    for frame, line in frames:
+        module = frame.f_globals.get("__name__")
+        source = module.rsplit(".", 1)[-1] + ".py" if module in _RADAR_TRUSTED_MODULES else None
+        if source and os.path.basename(frame.f_code.co_filename) == source and 0 < line <= 999999:
+            site = f"{module}:{line}"
+    return code, site
+
+
 async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Record only catalog metadata and notify the configured Radar topic once."""
     import forum_manager
@@ -285,15 +307,20 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             operation = "callback_query"
         elif getattr(update, "message", None) is not None:
             operation = "message"
+    frames = list(walk_tb(exc.__traceback__))
     polling = (
         update is None and type(exc) in (NetworkError, TimedOut)
         and any(frame.f_code.co_name == "get_updates"
                 and frame.f_globals.get("__name__") in ("telegram._bot", "telegram.ext._extbot")
-                for frame, _ in walk_tb(exc.__traceback__))
+                for frame, _ in frames)
     )
     category = "polling_transport" if polling else "telegram_request" if isinstance(exc, BadRequest) else "application"
     if polling:
         operation = "poll"
+    code, site = _radar_diagnostic(exc, frames)
+    logger.warning("Radar diagnostic code=%s source=%s operation=%s category=%s",
+                   code, site, operation, category)
+    fingerprint = "polling" if polling else f"{code}:{site}"
     try:
         chat_id, thread_id = forum_manager.resolve_topic_destination("errorlogs")
     except Exception:
@@ -302,7 +329,7 @@ async def _v52_error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         with database.get_db() as conn:
             episode, notify = radar_incidents.observe(
                 conn, _bot_id_of(context), category, operation, int(time.time()),
-                destination_ready=bool(chat_id and thread_id),
+                fingerprint=fingerprint, destination=(int(chat_id), int(thread_id)) if chat_id and thread_id else None,
             )
     except Exception:
         logger.warning("Radar observation unavailable; category=%s operation=%s", category, operation)

@@ -29,13 +29,13 @@ class TestRadar(unittest.TestCase):
     def test_episode_reopens_connection_and_deduplicates_by_bot(self):
         with self.connection() as conn:
             first, notify = radar_incidents.observe(conn, 11, "polling_transport", "poll", 100,
-                                                     destination_ready=True)
+                                                     destination=(-1001, 7))
         self.assertTrue(notify)
         with self.connection() as conn:
             second, notify = radar_incidents.observe(conn, 11, "polling_transport", "poll", 101,
-                                                      destination_ready=True)
+                                                      destination=(-1001, 7))
             other, other_notice = radar_incidents.observe(conn, 12, "polling_transport", "poll", 101,
-                                                           destination_ready=True)
+                                                           destination=(-1001, 7))
             self.assertIsNone(radar_incidents.lookup(conn, 12, first[0]))
         self.assertFalse(notify)
         self.assertTrue(other_notice)
@@ -43,12 +43,31 @@ class TestRadar(unittest.TestCase):
         self.assertNotEqual(first[0], other[0])
         self.assertEqual(second[4:], (2, "open"))
 
+    def test_schema_upgrade_preserves_legacy_episode(self):
+        with self.connection() as conn:
+            conn.execute("CREATE TABLE radar_episodes (tracking_id TEXT PRIMARY KEY, bot_id INTEGER NOT NULL,"
+                         " category TEXT NOT NULL, operation TEXT NOT NULL, first_at INTEGER NOT NULL,"
+                         " last_at INTEGER NOT NULL, occurrences INTEGER NOT NULL,"
+                         " notice_claimed INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'open')")
+            conn.execute("CREATE UNIQUE INDEX radar_open_scope ON radar_episodes(bot_id,category,operation)"
+                         " WHERE status='open'")
+            conn.execute("INSERT INTO radar_episodes VALUES"
+                         "('legacy',11,'application','message',100,101,2,1,'open')")
+            radar_incidents.ensure_schema(conn)
+            radar_incidents.ensure_schema(conn)
+            self.assertEqual(radar_incidents.lookup(conn, 11, "legacy")[4:], (2, "open"))
+            first, notify = radar_incidents.observe(conn, 11, "application", "message", 200,
+                                                     fingerprint="RuntimeError:unclassified",
+                                                     destination=(-1001, 7))
+            self.assertNotEqual(first[0], "legacy")
+            self.assertTrue(notify)
+
     def test_missing_destination_does_not_claim_notice(self):
         with self.connection() as conn:
             first, notify = radar_incidents.observe(conn, 11, "application", "message", 100,
-                                                     destination_ready=False)
+                                                     destination=None)
             second, ready = radar_incidents.observe(conn, 11, "application", "message", 101,
-                                                     destination_ready=True)
+                                                     destination=(-1001, 7))
         self.assertFalse(notify)
         self.assertTrue(ready)
         self.assertEqual(first[0], second[0])
@@ -87,7 +106,7 @@ class TestRadar(unittest.TestCase):
 
         with self.connection() as conn:
             episode, _ = radar_incidents.observe(conn, 11, "application", "message", 100,
-                                                  destination_ready=False)
+                                                  destination=None)
         reply = AsyncMock()
 
         def guard(conn, actor):
