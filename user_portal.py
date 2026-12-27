@@ -1274,8 +1274,10 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 conn.execute("BEGIN")
                 scope, bindings = _delivered_goods_scope(conn, update, context)
                 selector = " AND di.id=?" if inventory_detail else " AND f.inventory_id IS NULL AND o.order_id=?"
+                columns = {column["name"] for column in conn.execute("PRAGMA table_info(digital_products)")}
+                guide = "dp.usage_guide" if "usage_guide" in columns else "''"
                 row = conn.execute(
-                    "SELECT o.order_id,dp.title,dp.usage_guide,"
+                    f"SELECT o.order_id,dp.title,{guide} AS usage_guide,"
                     "json_extract(q.spec_json,'$.spec.delivery_type') AS kind,"
                     "CASE WHEN json_extract(q.spec_json,'$.spec.delivery_type')='file_document' "
                     "THEN NULL ELSE f.payload_cipher END AS payload_cipher" + scope + selector,

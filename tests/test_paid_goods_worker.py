@@ -231,7 +231,11 @@ def test_file_is_bound_to_registered_origin_and_sent_as_document(product):
     _, buttons = _purchase_page("user:digital_goods:1")
     details = next(cb for cb in buttons if cb.startswith("user:dg_order:"))
     assert len(details.encode()) <= 64
+    with database.get_db() as conn:
+        assert "usage_guide" not in {col["name"] for col in conn.execute("PRAGMA table_info(digital_products)")}
     text, back = _purchase_page(details)
+    with database.get_db() as conn:
+        assert "usage_guide" not in {col["name"] for col in conn.execute("PRAGMA table_info(digital_products)")}
     assert "دائمی" in text and file_id not in text and "user:digital_goods:1" in back
     assert "دائمی" not in _purchase_page(details, chat_type="group")[0]
     assert "دائمی" not in _purchase_page(details, bot=OTHER_BOT)[0]
@@ -273,7 +277,10 @@ def test_manual_delivery_requires_seller_confirmation_and_uses_same_queue(produc
     _, buttons = _purchase_page("user:digital_goods:1")
     details = next(cb for cb in buttons if cb.startswith("user:dg_order:"))
     text, back = _purchase_page(details)
-    assert ITEM in text and "شروع (تهران)" in text and "user:digital_goods:1" in back
+    from html import escape
+
+    assert escape(ITEM) in text and "شروع (تهران)" in text and "user:digital_goods:1" in back
+    assert "parse_mode=<ParseMode.HTML: 'HTML'>" in text or "parse_mode='HTML'" in text
 
 
 def test_restart_recovers_an_already_expired_outbox_without_sending(product):
