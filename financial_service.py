@@ -128,6 +128,35 @@ def panel_reversal_blocked(conn, order_id):
                         "AND state IN ('prepared','dispatching','needs_reconciliation') LIMIT 1",(order_id,)).fetchone() is not None
 
 
+def wallet_display(conn, merchant_key, user_id):
+    """Read assets and both kinds of escrow in the caller's SQLite snapshot."""
+    user_id = identities.current(conn, user_id)
+    source = f"wallet:{merchant_key}:{user_id}"
+    _source(source)
+    from database import _table_present
+    legacy = 0
+    if merchant_key == "root" and _table_present(conn, "user_action_intents"):
+        family = identities.family(conn, user_id)
+        legacy = int(conn.execute(
+            f"SELECT COALESCE(SUM(amount),0) FROM user_action_intents "
+            f"WHERE user_id IN ({identities.placeholders(family)}) "
+            "AND status IN ('processing','needs_reconciliation')", family,
+        ).fetchone()[0])
+    if not _table_present(conn, "financial_holds"):
+        if merchant_key != "root":
+            raise FinancialSourceError("merchant wallet schema is unavailable")
+        row = conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=?", (user_id,)).fetchone()
+        balance = int(row[0]) if row is not None else 0
+        return {"total": balance + legacy, "available": balance, "held": legacy}
+
+    balance = _wallet_balance(conn, merchant_key, user_id)
+    held = _active_holds(conn, source) + int(conn.execute(
+        "SELECT COALESCE(SUM(amount_toman),0) FROM wallet_refund_holds "
+        "WHERE merchant_key=? AND user_tg_id=? AND state='active'", (merchant_key, user_id),
+    ).fetchone()[0])
+    return {"total": balance + legacy, "available": max(balance - held, 0), "held": held + legacy}
+
+
 def available_balance(conn: sqlite3.Connection, source_key: str) -> int | None:
     """Return spendable ledger balance; None means unbounded credit.
 

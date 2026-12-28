@@ -222,7 +222,7 @@ def service_spec_lines(spec: Mapping[str, Any]) -> list[str]:
     if str(spec.get("quota_mode") or "").lower() == "unlimited":
         volume = _UNLIMITED_FA
     elif _digits(spec.get("quota_bytes")) is not None:
-        volume = _volume_fa(spec)
+        volume = _gib_fa(int(spec["quota_bytes"]))
     elif spec.get("gb") is not None:
         volume = f"{_clean_spec_text(spec.get('gb'))} گیگابایت"
     inbound = spec.get("inbound_name") or spec.get("inbound") or spec.get("protocol")
@@ -329,7 +329,7 @@ def preview_buy(
         if amount <= 0 and purpose != "personal_use":
             raise ValueError("paid purchase quote must be positive")
         spec = snapshot.get("spec", {})
-        lines = [f"پلن: {code}", *service_spec_lines(spec), *_quote_lines(amount, quote, edges)]
+        lines = [f"پلن: {_clean_spec_text(spec.get('plan_name') or code)}", *service_spec_lines(spec), *_quote_lines(amount, quote, edges)]
         if spec.get("panel_name"):
             lines.insert(1, f"پنل: {_clean_spec_text(spec['panel_name'])}")
         rows = [[button("روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]

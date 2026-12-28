@@ -381,7 +381,7 @@ def release_order_resources(
 
 
 def expire_unpaid_orders(
-    conn: sqlite3.Connection, *, now: int, purpose: str | None = None,
+    conn: sqlite3.Connection, *, now: int, purpose: str | None = None, order_id: str | None = None,
 ) -> dict:
     """Expire awaiting_payment orders only; pending_review orders keep their resources."""
     if isinstance(now, bool) or not isinstance(now, int) or now < 0:
@@ -392,8 +392,8 @@ def expire_unpaid_orders(
         rows = conn.execute(
             "SELECT order_id,status FROM payment_orders "
             "WHERE expires_at<=? AND status IN ('awaiting_payment','pending_review') "
-            "AND (? IS NULL OR purpose=?) ORDER BY order_id",
-            (now, purpose, purpose),
+            "AND (? IS NULL OR purpose=?) AND (? IS NULL OR order_id=?) ORDER BY order_id",
+            (now, purpose, purpose, order_id, order_id),
         ).fetchall()
         for row in rows:
             order_id, status = str(row[0]), str(row[1])

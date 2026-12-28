@@ -194,7 +194,7 @@ def test_wallet_purchase_captures_seller_chain_and_assigns_capacity(purchase_pan
     assert _select("SELECT COUNT(*) FROM financial_holds WHERE state='active'")[0] == 2
     assert _select("SELECT state FROM capacity_reservations")[0] == "active"
     assert _capture_count() == 0
-    paid_renewal.process_pending(clock=_now)
+    paid_renewal.process_pending(clock=lambda: _now() - 2)
     assert _state() == ("complete", "completed", "succeeded")
     assert _select("SELECT state FROM capacity_reservations")[0] == "allocated"
     assert purchase_panel.writes == 1 and _capture_count() == 2
@@ -279,7 +279,7 @@ def test_wallet_purchase_recovers_single_panel_write_from_readback(purchase_pane
     pricing = _press("v52:buy:20gb_30d")
     _fund(_quote_amount())
     _press(_confirm_button(pricing))
-    now = _now()
+    now = _now() - 2
     purchase_panel.interrupt = True
     with pytest.raises(ProcessInterrupted):
         paid_renewal.process_pending(clock=lambda: now)
@@ -358,3 +358,43 @@ def test_digital_accepted_recovery(product, monkeypatch, fault, caplog):
     assert _capture_count() == 1
     assert _select("SELECT status FROM digital_inventory")[0] == "sold"
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='digital_goods'")[0] == 1
+
+
+def test_expired_unstarted_wallet_purchase_releases_without_external_write(purchase_panel, monkeypatch):
+    preview = _press("v52:buy:20gb_30d")
+    amount = _quote_amount()
+    _fund(amount)
+    _press(_confirm_button(preview))
+    assert _order_status() == "accepted"
+    before = list(purchase_panel.calls)
+    monkeypatch.setattr(paid_renewal, "_ready", lambda: False)
+    paid_renewal.process_pending(clock=_now)
+    paid_renewal.process_pending(clock=_now)
+    assert _order_status() == "cancelled"
+    assert _select("SELECT state FROM financial_holds")[0] == "released"
+    assert _select("SELECT state FROM capacity_reservations")[0] == "released"
+    assert _select("SELECT COUNT(*) FROM panel_operations")[0] == 0
+    assert purchase_panel.calls == before and _capture_count() == 0
+
+
+def test_wallet_after_purchase_confirmation_shows_canonical_reservation(purchase_panel):
+    import profile_360
+    import user_portal
+    from unittest.mock import AsyncMock
+
+    preview = _press("v52:buy:20gb_30d")
+    amount = _quote_amount()
+    _fund(amount + 520000)
+    _press(_confirm_button(preview))
+    query = SimpleNamespace(data="user:wallet", edit_message_text=AsyncMock(), answer=AsyncMock())
+    user = SimpleNamespace(id=OWNER, first_name="Synthetic")
+    chat = SimpleNamespace(type="private", id=OWNER)
+    update = SimpleNamespace(callback_query=query, effective_user=user, effective_chat=chat, effective_message=None)
+    context = SimpleNamespace(bot=SimpleNamespace(id=BOT), user_data={}, bot_data={})
+    asyncio.run(user_portal.handle_user_callbacks(update, context))
+    wallet_text = query.edit_message_text.await_args.args[0]
+    assert "520,000 تومان" in wallet_text and f"{amount:,} تومان" in wallet_text
+    profile_text, _ = profile_360.build_profile_page(OWNER)
+    assert "520,000 تومان" in profile_text and f"{amount:,} تومان" in profile_text
+    with database.get_db() as conn:
+        assert available_balance(conn, f"wallet:root:{OWNER}") == 520000

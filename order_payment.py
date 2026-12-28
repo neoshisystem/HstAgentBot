@@ -102,6 +102,15 @@ def valid_payment(conn, order, source, receipt_id, *, hold_state="active", funda
     return True
 
 
+def wallet_purchase_deadline_passed(conn, order_id, now):
+    """The wallet authorization deadline for a new service purchase."""
+    return conn.execute(
+        "SELECT 1 FROM financial_holds h JOIN payment_orders o ON o.order_id=h.order_id "
+        "WHERE h.order_id=? AND o.purpose='vpn_buy' AND o.payment_rail='wallet' "
+        "AND h.state='active' AND h.expires_at<=? LIMIT 1", (order_id, now),
+    ).fetchone() is not None
+
+
 def cancel_unstarted_wallet(conn, order_id, now):
     """Release verified holds only when no operation or delivery has begun."""
     order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
@@ -118,6 +127,14 @@ def cancel_unstarted_wallet(conn, order_id, now):
     if payload != {"source": "wallet", "order_id": order_id}:
         return False
     if conn.execute("SELECT 1 FROM panel_operations WHERE order_id=?", (order_id,)).fetchone():
+        return False
+    if order["purpose"] == "vpn_buy" and (
+        conn.execute("SELECT 1 FROM financial_ledger WHERE order_id=? LIMIT 1", (order_id,)).fetchone()
+        or conn.execute(
+            "SELECT 1 FROM capacity_reservations WHERE order_id=? "
+            "AND (state='allocated' OR account_id IS NOT NULL) LIMIT 1", (order_id,),
+        ).fetchone()
+    ):
         return False
     if order["purpose"] == "digital_product_buy" and conn.execute(
         "SELECT 1 FROM goods_fulfillments WHERE order_id=? AND exposed_at IS NOT NULL", (order_id,),

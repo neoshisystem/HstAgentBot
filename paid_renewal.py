@@ -22,7 +22,7 @@ from operation_service import (
     finalize_success, prepare_operation, sanitize_node_results, unknown_policy,
 )
 from operation_worker import claim_prepared, dispatch_claimed
-from order_payment import RAILS, cancel_unstarted_wallet, valid_payment
+from order_payment import RAILS, cancel_unstarted_wallet, valid_payment, wallet_purchase_deadline_passed
 from quote_service import QuoteError, load_quote_for_actor
 from reconciliation_service import (
     attempt_classification, mark_unknown, record_unknown_probe,
@@ -197,6 +197,8 @@ def _prepare(conn, order_id, *, clock, owner=None):
             return op["operation_id"]
         if conn.execute("SELECT 1 FROM panel_operations WHERE order_id=?", (order_id,)).fetchone():
             raise RenewalReview("this order already has a different panel operation")
+        if wallet_purchase_deadline_passed(conn, order_id, int(clock())):
+            raise RenewalReview("wallet authorization expired before provisioning began")
         payload = json.loads(job["result_json"])
         source, receipt_id = payload.get("source"), payload.get("receipt_id")
         if payload.get("order_id") != order_id or not valid_payment(conn, order, source, receipt_id):
@@ -300,6 +302,8 @@ def _operator_unsent(reason):
 def _mutate(conn, row, claim, envelope, *, clock, ready):
     request = envelope["request"]
     if row["kind"] == "vpn_buy":
+        if wallet_purchase_deadline_passed(conn, row["order_id"], int(clock())):
+            return _operator_unsent("wallet_authorization_expired")
         return asyncio.run(paid_purchase.dispatch(
             conn, row, claim, request, clock=clock, ready=ready, approved_payment=_approved_payment,
         ))
@@ -769,9 +773,12 @@ def process_pending(*, limit=5, clock=time.time):
             base + "AND ((? AND (p.operation_id IS NULL OR (p.state='prepared' "
             "AND COALESCE(json_extract(p.evidence_json,"
             "'$.unknown_recovery.next_attempt_at'),0)<=?))) "
-            "OR (p.state='dispatching' AND (p.lease_until IS NULL OR p.lease_until<=?))) "
+            "OR (p.state='dispatching' AND (p.lease_until IS NULL OR p.lease_until<=?)) "
+            "OR (p.operation_id IS NULL AND o.purpose='vpn_buy' AND o.payment_rail='wallet' "
+            "AND EXISTS (SELECT 1 FROM financial_holds h WHERE h.order_id=o.order_id "
+            "AND h.state='active' AND h.expires_at<=?))) "
             "ORDER BY j.due_at,j.job_key LIMIT ?",
-            (len(_KEY) + 1, _KEY, now, _ready(), now, now, limit)).fetchall()
+            (len(_KEY) + 1, _KEY, now, _ready(), now, now, now, limit)).fetchall()
         recon_rows = conn.execute(
             base + "AND p.state='needs_reconciliation' "
             "AND json_extract(p.evidence_json,"

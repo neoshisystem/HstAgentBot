@@ -1033,11 +1033,27 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
     # 4. User Wallet View
     elif action == "wallet":
-        bal = database.get_user_wallet_balance(user.id)
-        locked = database.get_user_locked_amount(user.id)
+        from financial_service import wallet_display
+        from quote_service import _bot_context
+        try:
+            with database.get_db() as conn:
+                conn.execute("BEGIN")
+                merchant = (_bot_context(conn, context.bot.id)["merchant_key"]
+                            if database._table_present(conn, "bot_registry") and
+                            conn.execute("SELECT 1 FROM bot_registry LIMIT 1").fetchone() else "root")
+                wallet = wallet_display(conn, merchant, user.id)
+        except (ValueError, OSError, sqlite3.Error):
+            await query.edit_message_text(
+                "ماندهٔ کیف پول در حال حاضر قابل بررسی نیست. دوباره تلاش کنید.",
+                reply_markup=build_back_to_user_keyboard(),
+            )
+            await query.answer()
+            return
+        locked = wallet["held"]
         lines = [
             f"💳 **کیف پول من: {user.first_name}**\n",
-            f"• موجودی قابل برداشت: **{bal:,} تومان**",
+            f"• کل دارایی: **{wallet['total']:,} تومان**",
+            f"• موجودی قابل برداشت: **{wallet['available']:,} تومان**",
         ]
         if locked:
             lines.append(f"• مبلغ محفوظ در تراکنش معلق: **{locked:,} تومان**")
@@ -1048,7 +1064,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         )
         if locked:
             lines.append(
-                "\nℹ️ مبلغ محفوظ کسر شده اما سرویس آن هنوز نهایی نشده است؛ "
+                "\nℹ️ مبلغ محفوظ فعلاً قابل خرج نیست؛ "
                 "برای مشاهده جزئیات روی «⏳ تراکنش‌های معلق» بزنید."
             )
         extra_btns = [

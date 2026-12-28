@@ -335,7 +335,7 @@ def test_service_catalogue_distinguishes_pool_maintenance_and_mint_without_dispa
         assert all(len(key.encode()) <= 64 for key in callbacks)
         for row in rows:
             if row[0].callback_data.startswith("v52:buy:"):
-                assert len(row) == 1 and row[0].text.startswith("انتخاب ")
+                assert len(row) == 1 and 0 < len(row[0].text) <= 32
     assert purchase_panel.calls == []
     assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
 
@@ -366,3 +366,18 @@ def test_root_personal_catalogue_explains_and_rep_keeps_paid_entry(purchase_pane
         assert conn.execute("SELECT COUNT(*) FROM rep_edges WHERE child_rep_id=?", (root_rep,)).fetchone()[0] == 0
         for table in ("quotes", "payment_orders", "capacity_reservations"):
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+def test_missing_card_does_not_reserve_a_service_order_and_wallet_stays_selectable(purchase_panel):
+    with database.get_db() as conn:
+        conn.execute("UPDATE bank_cards SET is_active=0")
+    preview = _press("v52:buy:20gb_30d")
+    choice = _button(preview, "v52:order:")
+    denied = _press(choice, actor=102)
+    assert "کارت‌به‌کارت در دسترس نیست" not in denied.text
+    page = _press(choice)
+    assert "کارت‌به‌کارت در دسترس نیست" in page.text
+    assert _button(page, "v52:wallet:") == _button(preview, "v52:wallet:")
+    assert _button(page, "v52:service") == "v52:service"
+    assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
+    assert _select("SELECT COUNT(*) FROM capacity_reservations")[0] == 0

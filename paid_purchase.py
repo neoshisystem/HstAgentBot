@@ -88,10 +88,12 @@ def same_panel(conn, row, request):
 
 
 async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment):
+    from order_payment import wallet_purchase_deadline_passed
+
     spec = request["spec"]
 
     def may_write():
-        if not ready():
+        if not ready() or wallet_purchase_deadline_passed(conn, row["order_id"], int(clock())):
             return False
         order = approved_payment(conn, row, request, fundable=True)
         try:

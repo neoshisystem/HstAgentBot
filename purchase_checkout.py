@@ -175,6 +175,7 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
     needle = str(query or "").strip().casefold()
     is_admin = str(ctx.get("persona") or "") == "admin"
     entries = []  # (sort_key, line, callback_or_None)
+    option_labels = {}
     with database.get_db() as conn:
         actor_id = ctx.get("actor_tg_id")
         if (ctx.get("persona") == "rep" and actor_id == _configured_root_id()
@@ -223,12 +224,17 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
                         entries.append((plan_sort(plan), label + " — حذف: callback طولانی‌تر از ۶۴ بایت", None))
                     continue
                 entries.append((plan_sort(plan), label, callback))
+                name = " ".join(str(plan["name"]).split())
+                option_labels[callback] = name if 0 < len(name) <= 25 else f"{volume} | {int(plan['days'])} روزه"
     total = len(entries)
     pages = max(1, (total + page_size - 1) // page_size)
     page = min(page, pages)
     chunk = entries[(page - 1) * page_size: page * page_size]
     lines = [f"{index}. {label}" for index, (_key, label, _callback) in enumerate(chunk, 1)]
-    rows = [[button(f"انتخاب {index}", callback)]
+    from collections import Counter
+    counts = Counter(option_labels[cb] for _key, _label, cb in chunk if cb)
+    rows = [[button(option_labels[callback] if counts[option_labels[callback]] == 1
+                    else f"{option_labels[callback]} · {index}", callback)]
             for index, (_key, _label, callback) in enumerate(chunk, 1) if callback]
     if total:
         lines.insert(0, f"صفحهٔ {page} از {pages} — {total} گزینه" + (f" — جستجو: {query}" if needle else ""))
@@ -281,7 +287,7 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
                 purpose="vpn_buy", amount_toman=chain["amount_toman"], price_edges=chain["price_edges"],
                 plan_code=plan_code, panel_id=panel_id, now=now,
                 spec={"plan_code": plan_code, "panel_id": panel_id, "panel_revision": panel["revision"],
-                      "panel_name": panel["name"], "seller_key": scope["seller_key"],
+                      "panel_name": panel["name"], "plan_name": plan["name"], "seller_key": scope["seller_key"],
                       "buyer_rep_id": scope["buyer_rep_id"], "owner_tg_id": scope["owner_tg_id"],
                       "quota_bytes": quota_bytes, "duration_seconds": duration, "inbound_ids": list(inbound_ids),
                       "inbound_protocols": {str(i): next(iter(protocols[i])) for i in inbound_ids

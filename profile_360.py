@@ -41,6 +41,7 @@ from typing import Any, Mapping
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 
+import sqlite3
 import database
 import message_edit
 
@@ -388,13 +389,16 @@ def build_profile_page(
     if not u_info and not rep_row:
         return "", []
 
-    wallet = int(u_info.get("wallet_balance") or 0)
-    if rep_row and rep_row.get("balance_toman") is not None:
-        wallet = int(rep_row.get("balance_toman") or 0)
-    try:
-        locked = int(database.get_user_locked_amount(user_id) or 0)
-    except Exception:
-        locked = 0
+    wallet = None
+    if viewer_rep_id is None or scoped_rep_scope_holds(user_id, viewer_rep_id):
+        from financial_service import wallet_display
+        try:
+            with database.get_db() as conn:
+                conn.execute("BEGIN")
+                merchant = "root" if viewer_rep_id is None else f"rep:{int(viewer_rep_id)}"
+                wallet = wallet_display(conn, merchant, user_id)
+        except (ValueError, OSError, sqlite3.Error):
+            pass
     is_blocked = int(u_info.get("is_blocked") or 0) == 1
     lifetime = database.get_profile_lifetime_totals(
         user_id, rep_row.get("id") if rep_row else None)
@@ -432,12 +436,16 @@ def build_profile_page(
 
     lines.append("")
     lines.append("💰 **کیف پول:**")
-    lines.append(f"   • موجودی قابل برداشت: **{wallet:,} تومان**")
+    lines.append(f"   • کل دارایی: **{wallet['total']:,} تومان**" if wallet is not None else "   • ماندهٔ کیف پول قابل بررسی نیست.")
+    if rep_row and rep_row.get("balance_toman") is not None:
+        lines.append(f"   • ماندهٔ بدهی نماینده: **{int(rep_row['balance_toman']):,} تومان**")
+    lines.append(f"   • موجودی قابل برداشت: **{wallet['available']:,} تومان**" if wallet is not None else "   • موجودی قابل برداشت: نامشخص")
     # The wording is pinned by the S52 contract test, which asserts both
     # «موجودی قابل برداشت» and «مبلغ محفوظ» on this card. It is the surviving card
     # now that the admin panel's duplicate renderer is gone, so it carries the
     # contract wording rather than its own paraphrase.
-    lines.append(f"   • مبلغ محفوظ در تراکنش معلق: **{locked:,} تومان**")
+    lines.append(f"   • مبلغ محفوظ در تراکنش معلق: **{wallet['held']:,} تومان**"
+                 if wallet is not None else "   • مبلغ محفوظ در تراکنش معلق: نامشخص")
     lines.append("")
     lines.append("📈 **آمار تجمیعی کل دوره (Lifetime):**")
     lines.append(f"   • مجموع کل واریزی‌ها: **{lifetime['deposits_toman']:,} تومان**")

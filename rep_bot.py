@@ -1112,11 +1112,14 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
     """Create (or reuse) the payment order for a locked quote and offer the enabled rail."""
     import checkout_ui
     import order_service
+    from payment_service import NoEligibleCard, select_card
+    from quote_service import load_quote_for_actor
     from telegram_identity import current, retired
     from ui_v52 import render_page, button, render_error
     actor_id = int(ctx.get("actor_tg_id") or 0)
     bot_id = int(ctx.get("bot_id") or 0)
     now = int(time.time())
+    purpose = None
     try:
         with database.get_db() as conn:
             existing = conn.execute(
@@ -1139,19 +1142,34 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
         else:
             if purpose is not None and purpose[0] == "vpn_buy":
                 from purchase_checkout import create_sale_order
-                created = await create_sale_order(ctx, quote_id)
+                def require_card(conn, order, checked_at):
+                    select_card(conn, order_id=order["order_id"], actor_tg_id=actor_id,
+                                bot_id=bot_id, now=checked_at)
+                    return order
+
+                created = await create_sale_order(ctx, quote_id, finalize=require_card)
             else:
                 with database.get_db() as conn:
                     created = order_service.create_order(
                         conn, quote_id=str(quote_id), actor_tg_id=actor_id, bot_id=bot_id,
                         payment_rail="card_to_card", now=now)
             order_id, status = str(created["order_id"]), str(created["status"])
-    except Exception as exc:
-        return render_error(f"ایجاد سفارش پرداخت ممکن نشد: {exc}", persona=persona,
-                            parent_callback="v52:shop")
+    except NoEligibleCard:
+        with database.get_db() as conn:
+            quote = load_quote_for_actor(conn, quote_id, actor_id, bot_id, now=now)
+        wallet = checkout_ui.wallet_option(ctx, quote)
+        return render_page(
+            "کارت‌به‌کارت در دسترس نیست",
+            "برای این سفارش کارت مجاز با ظرفیت کافی موجود نیست. "
+            + ("می‌توانید کیف پول را بررسی کنید." if wallet else "به فهرست سرویس‌ها برگردید."),
+            persona=persona, rows=[wallet] if wallet else [], parent_callback="v52:service",
+        )
+    except (ValueError, PermissionError, OSError, sqlite3.Error):
+        return render_error("پیش‌نمایش پرداخت در دسترس نیست. سفارش را دوباره بررسی کنید.",
+                            persona=persona, parent_callback="v52:service" if purpose and purpose[0] == "vpn_buy" else "v52:shop")
     return render_page(
         "انتخاب روش پرداخت", f"سفارش {order_id}\nوضعیت: {status}",
-        persona=persona, page_kind="preview", parent_callback="v52:shop",
+        persona=persona, page_kind="preview", parent_callback="v52:service" if purpose and purpose[0] == "vpn_buy" else "v52:shop",
         rows=[[button("کارت به کارت", f"v52:pay:{order_id}:card")]],
     )
 
@@ -2894,10 +2912,23 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                                  "expires_at": int(order_row[10]), "revision": int(order_row[11])}
                         if order["actor_tg_id"] != int(user.id) or order["bot_id"] != int(ctx["bot_id"]):
                             raise PermissionError("سفارش متعلق به این کاربر/بات نیست.")
-                        attempt = payment_service.create_card_attempt(
-                            conn, order_id=order_id, actor_tg_id=int(user.id),
-                            bot_id=int(ctx["bot_id"]), now=int(time.time())
-                        )
+                        try:
+                            attempt = payment_service.create_card_attempt(
+                                conn, order_id=order_id, actor_tg_id=int(user.id),
+                                bot_id=int(ctx["bot_id"]), now=int(time.time())
+                            )
+                        except (payment_service.NoEligibleCard, payment_service.AttemptExpired):
+                            from order_service import expire_unpaid_orders
+                            from ui_v52 import render_error
+                            now = int(time.time())
+                            expire_unpaid_orders(conn, now=now, order_id=order_id)
+                            page = render_error(
+                                "کارت‌به‌کارت برای این سفارش در دسترس نیست. "
+                                "وضعیت را در سفارش‌های من بررسی کنید.",
+                                persona=persona, parent_callback="v52:orders",
+                            )
+                            await _send_v52_page(query, page)
+                            return True
                     context.user_data.update({
                         "v52_payment_attempt_id": attempt["attempt_id"],
                         "v52_payment_order_id": order_id,
