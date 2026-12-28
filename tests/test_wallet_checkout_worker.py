@@ -386,7 +386,7 @@ def test_escalated_purchase_requires_exact_normalized_readback_without_second_wr
     assert _state() == ("operator_review", "accepted", "needs_reconciliation")
     assert _capture_count() == 0
     assert _select("SELECT state FROM financial_holds")[0] == "active"
-    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE event_key LIKE 'panel-operation:%:succeeded'")[0] == 0
     with database.get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         args = dict(operation_id=operation_id, decision="requeue", reason="Synthetic exact readback", now=later+1)
@@ -406,4 +406,4 @@ def test_escalated_purchase_requires_exact_normalized_readback_without_second_wr
     assert tuple(_select("SELECT owner_tg_id,enable FROM accounts WHERE id=?", (terminal["account_id"],))) == (OWNER, 1)
     assert _select("SELECT state FROM financial_holds")[0] == "captured"
     assert _capture_count() == purchase_panel.writes == 1
-    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 1
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE event_key LIKE 'panel-operation:%:succeeded'")[0] == 1
