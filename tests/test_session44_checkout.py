@@ -39,6 +39,7 @@ def test_r028_seller_menu_quote_order(purchase_panel):
     with database.get_db() as c:
         c.execute('UPDATE bot_registry SET rep_id=202 WHERE bot_id=?',(OTHER_BOT,))
         c.execute("INSERT INTO rep_edges(id,parent_key,child_rep_id,billing_mode,started_at) VALUES(81,'root',202,'credit',0)")
+        c.execute("UPDATE bank_cards SET merchant_key='rep:202' WHERE id=1")
         expected=price_chain(c,plan_code='20gb_30d',seller_key='rep:202',buyer_tg_id=OWNER,now=int(time.time()))['amount_toman']
     menu=_press('v52:shop',bot=OTHER_BOT)
     assert f'{expected:,}' in menu.text

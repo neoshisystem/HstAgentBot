@@ -769,16 +769,20 @@ def process_pending(*, limit=5, clock=time.time):
             "AND o.purpose IN ('vpn_renew','vpn_addon','vpn_buy') "
             "AND o.payment_rail IN ('card_to_card','wallet') "
             "AND j.state IN ('pending','running') AND j.due_at<=? ")
+        deadline = (
+            "OR (p.operation_id IS NULL AND o.purpose='vpn_buy' AND o.payment_rail='wallet' "
+            "AND EXISTS (SELECT 1 FROM financial_holds h WHERE h.order_id=o.order_id "
+            "AND h.state='active' AND h.expires_at<=?)) "
+        ) if conn.execute("SELECT 1 FROM sqlite_master WHERE name='financial_holds'").fetchone() else ""
+        deadline_args = (now,) if deadline else ()
         dispatch_rows = conn.execute(
             base + "AND ((? AND (p.operation_id IS NULL OR (p.state='prepared' "
             "AND COALESCE(json_extract(p.evidence_json,"
             "'$.unknown_recovery.next_attempt_at'),0)<=?))) "
             "OR (p.state='dispatching' AND (p.lease_until IS NULL OR p.lease_until<=?)) "
-            "OR (p.operation_id IS NULL AND o.purpose='vpn_buy' AND o.payment_rail='wallet' "
-            "AND EXISTS (SELECT 1 FROM financial_holds h WHERE h.order_id=o.order_id "
-            "AND h.state='active' AND h.expires_at<=?))) "
+            + deadline + ") "
             "ORDER BY j.due_at,j.job_key LIMIT ?",
-            (len(_KEY) + 1, _KEY, now, _ready(), now, now, now, limit)).fetchall()
+            (len(_KEY) + 1, _KEY, now, _ready(), now, now, *deadline_args, limit)).fetchall()
         recon_rows = conn.execute(
             base + "AND p.state='needs_reconciliation' "
             "AND json_extract(p.evidence_json,"

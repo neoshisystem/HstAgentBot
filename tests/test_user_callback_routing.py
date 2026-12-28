@@ -352,7 +352,21 @@ def test_post_receipt_user_navigation_callbacks_open_their_pages(
         user_portal.database, "get_user_role",
         lambda *_args, **_kwargs: ("end_user", None),
     )
-    monkeypatch.setattr(user_portal.database, "get_user_wallet_balance", lambda _uid: 42_000)
+    from contextlib import contextmanager
+    import sqlite3
+
+    @contextmanager
+    def legacy_wallet_db():
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE user_wallets(user_id INTEGER, balance_toman INTEGER)")
+            conn.execute("INSERT INTO user_wallets VALUES (?,42000)", (update.effective_user.id,))
+            conn.commit()
+            yield conn
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(user_portal.database, "get_db", legacy_wallet_db)
     monkeypatch.setattr(user_portal.database, "get_card_info", lambda: {})
     monkeypatch.setattr(user_portal.database, "get_user_receipts", lambda *_args, **_kwargs: [])
 

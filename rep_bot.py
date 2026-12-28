@@ -1164,7 +1164,14 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
             + ("می‌توانید کیف پول را بررسی کنید." if wallet else "به فهرست سرویس‌ها برگردید."),
             persona=persona, rows=[wallet] if wallet else [], parent_callback="v52:service",
         )
-    except (ValueError, PermissionError, OSError, sqlite3.Error):
+    except (ValueError, PermissionError, OSError, sqlite3.Error) as exc:
+        from goods_service import InventoryUnavailable
+        from promotion_service import PromotionError
+        if isinstance(exc, InventoryUnavailable):
+            return render_error("موجودی این کالا تمام شده است.", persona=persona, parent_callback="v52:shop:catalog")
+        if isinstance(exc, PromotionError) and str(exc) == "این تعرفه فقط برای اولین خرید واقعی قابل استفاده است.":
+            return render_error(str(exc), persona=persona,
+                                parent_callback="v52:service" if purpose and purpose[0] == "vpn_buy" else "v52:shop")
         return render_error("پیش‌نمایش پرداخت در دسترس نیست. سفارش را دوباره بررسی کنید.",
                             persona=persona, parent_callback="v52:service" if purpose and purpose[0] == "vpn_buy" else "v52:shop")
     return render_page(
