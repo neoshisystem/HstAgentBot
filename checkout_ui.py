@@ -206,7 +206,18 @@ def service_spec_lines(spec: Mapping[str, Any]) -> list[str]:
     """
     if not isinstance(spec, Mapping):
         spec = {}
-    days = _digits(spec.get("days", spec.get("duration_days")))
+    duration = _UNKNOWN_FA
+    if "duration_seconds" in spec:
+        seconds = spec["duration_seconds"]
+        if type(seconds) is int and 0 < seconds < 2**63:
+            for unit, size in (("روز", 86400), ("ساعت", 3600), ("دقیقه", 60), ("ثانیه", 1)):
+                if seconds % size == 0:
+                    duration = f"{seconds // size} {unit}"
+                    break
+    else:
+        days = _digits(spec.get("days", spec.get("duration_days")))
+        if days and int(days) > 0:
+            duration = f"{days} روز"
     volume = _UNKNOWN_FA
     if str(spec.get("quota_mode") or "").lower() == "unlimited":
         volume = _UNLIMITED_FA
@@ -215,11 +226,24 @@ def service_spec_lines(spec: Mapping[str, Any]) -> list[str]:
     elif spec.get("gb") is not None:
         volume = f"{_clean_spec_text(spec.get('gb'))} گیگابایت"
     inbound = spec.get("inbound_name") or spec.get("inbound") or spec.get("protocol")
+    if "inbound_ids" in spec:
+        inbound = None
+        ids = spec["inbound_ids"]
+        protocols = spec.get("inbound_protocols")
+        if isinstance(ids, (tuple, list)) and ids and all(type(i) is int and i > 0 for i in ids):
+            selected = []
+            for inbound_id in ids:
+                protocol = protocols.get(str(inbound_id)) if isinstance(protocols, Mapping) else None
+                label = f"شناسه {inbound_id}"
+                if protocol in ("vless", "vmess"):
+                    label += f" ({protocol.upper()})"
+                selected.append(label)
+            inbound = "، ".join(selected)
     location = spec.get("location") or spec.get("node_name") or spec.get("node")
     delivery = spec.get("delivery_method") or spec.get("delivery") or "لینک اشتراک و کانفیگ پس از تحویل موفق"
     expiry_basis = spec.get("expiry_basis") or "از زمان تحویل موفق سرویس"
     return [
-        f"مدت سرویس: {days + ' روز' if days else _UNKNOWN_FA}",
+        f"مدت سرویس: {duration}",
         f"حجم سرویس: {volume}",
         f"این‌باند/پروتکل: {_clean_spec_text(inbound)}",
         f"لوکیشن/نود: {_clean_spec_text(location)}",
@@ -308,7 +332,7 @@ def preview_buy(
         lines = [f"پلن: {code}", *service_spec_lines(spec), *_quote_lines(amount, quote, edges)]
         if spec.get("panel_name"):
             lines.insert(1, f"پنل: {_clean_spec_text(spec['panel_name'])}")
-        rows = [[button("ادامه به انتخاب روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
+        rows = [[button("روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
         if wallet := wallet_option(ctx, quote):
             rows.append(wallet)
         if coupon := coupon_option(quote):

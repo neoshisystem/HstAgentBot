@@ -150,6 +150,7 @@ async def show_rep_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE,
     """Renders or edits the representative interactive dashboard."""
     user = update.effective_user
     summary = database.get_rep_financial_summary(rep["id"])
+    _, account_count, _ = database.get_rep_accounts_paginated(rep["id"], "all", 1, 1)
     credit_limit = database.get_rep_credit_limit(rep["id"])
     limit_text = f"{credit_limit:,} تومان" if credit_limit > 0 else "نامحدود"
     status_text = "🟢 فعال" if rep.get("is_active", 1) else "🔴 معلق"
@@ -159,7 +160,7 @@ async def show_rep_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"• وضعیت پنل: **{status_text}**\n"
         f"• مانده بدهی جاری: **{summary['balance_toman']:,} تومان**\n"
         f"• سقف اعتبار مجاز: **{limit_text}**\n"
-        f"• تعداد اکانت‌های تحت پوشش: **{summary.get('tx_count', 0)} تراکنش**\n\n"
+        f"• تعداد اکانت‌های تحت پوشش: **{account_count} حساب**\n\n"
         "👇 لطفاً یکی از گزینه‌های زیر را انتخاب فرمایید:"
     )
     keyboard = build_rep_main_keyboard(base_role=_base_role_for(update), enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))

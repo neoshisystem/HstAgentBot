@@ -73,6 +73,9 @@ def purchase_panel(panel, monkeypatch):
 def _checkout():
     preview = _press("v52:buy:20gb_30d")
     assert "پنل: Fixture" in preview.text, preview.text
+    assert "مدت سرویس: 30 روز" in preview.text
+    assert "این‌باند/پروتکل: شناسه 9 (VLESS)" in preview.text
+    assert "لوکیشن/نود: " + "نامشخص" in preview.text
     return _button(preview, "v52:order:")
 
 
@@ -330,5 +333,8 @@ def test_service_catalogue_distinguishes_pool_maintenance_and_mint_without_dispa
         assert any("موجودی پیش‌تخصیص‌یافته" in line for line in lines) is show_pool
         assert any(key.startswith("v52:buy:20gb_30d:9") for key in callbacks) is show_buy
         assert all(len(key.encode()) <= 64 for key in callbacks)
+        for row in rows:
+            if row[0].callback_data.startswith("v52:buy:"):
+                assert len(row) == 1 and row[0].text.startswith("انتخاب ")
     assert purchase_panel.calls == []
     assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0

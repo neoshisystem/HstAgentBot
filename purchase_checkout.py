@@ -115,7 +115,7 @@ def _allocated_count(conn, panel_id):
     ).fetchone()[0]
 
 
-async def _observe(panel_id):
+async def _observe(panel_id, *, protocols=None):
     adapter = database._get_panel_adapter(panel_id)
     observed_at = int(time.time())
     clients = await adapter.list_clients()
@@ -127,7 +127,13 @@ async def _observe(panel_id):
             client.time_mode == "unlimited" or client.expires_at > observed_at
         )):
             visible.add(client.ref[2].casefold())
-    return visible, observed_at, eligible_inbounds(await adapter.list_inbounds())
+    inbounds = await adapter.list_inbounds()
+    enabled = eligible_inbounds(inbounds)
+    if protocols is not None:
+        for row in inbounds:
+            if row["id"] in enabled:
+                protocols.setdefault(row["id"], set()).add(row["protocol"])
+    return visible, observed_at, enabled
 
 
 def _effective_panel_count(conn, panel_id, visible):
@@ -153,7 +159,7 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
     page = max(1, int(page or 1)); page_size = max(1, min(int(page_size or 8), 20))
     needle = str(query or "").strip().casefold()
     is_admin = str(ctx.get("persona") or "") == "admin"
-    entries = []  # (sort_key, line, row_or_None)
+    entries = []  # (sort_key, line, callback_or_None)
     with database.get_db() as conn:
         categories = {}
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_categories'").fetchone():
@@ -196,13 +202,14 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
                     if is_admin:
                         entries.append((plan_sort(plan), label + " — حذف: callback طولانی‌تر از ۶۴ بایت", None))
                     continue
-                entries.append((plan_sort(plan), label, [button(label, callback)]))
+                entries.append((plan_sort(plan), label, callback))
     total = len(entries)
     pages = max(1, (total + page_size - 1) // page_size)
     page = min(page, pages)
     chunk = entries[(page - 1) * page_size: page * page_size]
-    lines = [label for _key, label, _row in chunk]
-    rows = [row for _key, _label, row in chunk if row]
+    lines = [f"{index}. {label}" for index, (_key, label, _callback) in enumerate(chunk, 1)]
+    rows = [[button(f"انتخاب {index}", callback)]
+            for index, (_key, _label, callback) in enumerate(chunk, 1) if callback]
     if total:
         lines.insert(0, f"صفحهٔ {page} از {pages} — {total} گزینه" + (f" — جستجو: {query}" if needle else ""))
     nav = []
@@ -224,7 +231,8 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
     for panel in choices:
         panel_id = panel["id"]
         try:
-            visible, _, enabled = await _observe(panel_id)
+            protocols = {}
+            visible, _, enabled = await _observe(panel_id, protocols=protocols)
         except (ValueError, RuntimeError):
             continue
         inbound_ids = resolve_inbound_ids(panel) or tuple(sorted(enabled)[:1])
@@ -255,7 +263,9 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
                 spec={"plan_code": plan_code, "panel_id": panel_id, "panel_revision": panel["revision"],
                       "panel_name": panel["name"], "seller_key": scope["seller_key"],
                       "buyer_rep_id": scope["buyer_rep_id"], "owner_tg_id": scope["owner_tg_id"],
-                      "quota_bytes": quota_bytes, "duration_seconds": duration, "inbound_ids": list(inbound_ids)},
+                      "quota_bytes": quota_bytes, "duration_seconds": duration, "inbound_ids": list(inbound_ids),
+                      "inbound_protocols": {str(i): next(iter(protocols[i])) for i in inbound_ids
+                                            if len(protocols.get(i, ())) == 1}},
             )
     raise CapacityUnavailable("ظرفیت یا ورودی قابل فروش برای این تعرفه تأیید نشد.")
 
