@@ -281,6 +281,11 @@ def test_gateway_health_and_ready_endpoints():
                 "CREATE TABLE sub_domains(hostname,status);"
             )
             assert (await client.get("/readyz")).status == 200
+            unconfigured = sub_gateway.create_app(db_factory=lambda: conn, canonical_host="")
+            async with TestClient(TestServer(unconfigured)) as unconfigured_client:
+                ready = await unconfigured_client.get("/readyz")
+                assert ready.status == 503
+                assert (await ready.json())["reason"] == "canonical_host_invalid"
         finally:
             await client.close()
     asyncio.run(exercise())

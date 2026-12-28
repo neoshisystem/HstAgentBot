@@ -15,7 +15,7 @@ from aiohttp import web
 
 import config
 import database
-from domain_service import normalize_hostname
+from domain_service import DomainError, normalize_hostname
 import gateway_service
 
 _LOG = logging.getLogger("hstagentbot.subscription_gateway")
@@ -150,7 +150,7 @@ async def handle_ready(request: web.Request) -> web.Response:
     reason = None
     try:
         normalize_hostname(request.app["canonical_host"])
-    except (TypeError, ValueError):
+    except DomainError:
         reason = "canonical_host_invalid"
     if reason is None:
         try:

@@ -428,13 +428,15 @@ def test_unlimited_panel_purchase_does_not_scan_all_clients(purchase_panel):
 
 def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purchase_panel):
     import purchase_checkout
+    from crypto_store import encrypt_secret
     from checkout_identity import accepted_purchase_identity, purchase_dispatch_authorized
     from test_cp0166_auth_finance import EDGE1, EDGE2, REP1, REP2, REP2_TG, _tree
     from test_callback_confirmations import OTHER_BOT
 
     with database.get_db() as conn:
         _tree(conn)
-        conn.execute("UPDATE bot_registry SET rep_id=? WHERE bot_id=?", (REP2, OTHER_BOT))
+        conn.execute("UPDATE bot_registry SET rep_id=?,token_cipher=? WHERE bot_id=?",
+                     (REP2, encrypt_secret("synthetic-owner-delivery", "hstagent/columns/v1"), OTHER_BOT))
         conn.execute("UPDATE rep_edges SET credit_limit_toman=1000000 WHERE id IN (?,?)", (EDGE1, EDGE2))
     ctx = {"actor_tg_id": REP2_TG, "bot_id": OTHER_BOT, "persona": "rep",
            "chat_id": REP2_TG, "chat_type": "private"}
@@ -444,14 +446,50 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
         # Review evidence starts with the same canonical quote as checkout.
         assert (frozen["actor_tg_id"], frozen["bot_id"], frozen["merchant_key"]) == (
             REP2_TG, OTHER_BOT, f"rep:{REP2}")
-    order = asyncio.run(purchase_checkout.create_sale_order(ctx, quote["quote_id"]))
+    wallet = _press(f"v52:wallet:{quote['quote_id']}", actor=REP2_TG, bot=OTHER_BOT, role="rep")
+    confirm = _button(wallet, "v52:ok:")
+    _press(confirm, actor=REP2_TG, bot=OTHER_BOT, role="rep")
+    _press(confirm, actor=REP2_TG, bot=OTHER_BOT, role="rep")
     with database.get_db() as conn:
-        conn.execute("UPDATE payment_orders SET status='accepted' WHERE order_id=?", (order["order_id"],))
-        accepted = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (order["order_id"],)).fetchone()
+        accepted = conn.execute("SELECT * FROM payment_orders WHERE quote_id=?", (quote["quote_id"],)).fetchone()
+        assert accepted["status"] == "accepted"
+        assert conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0] == 1
         binding = accepted_purchase_identity(conn, accepted)
         assert binding == {"payer": REP2_TG, "owner": OWNER, "seller": f"rep:{REP1}",
                            "rep": REP2, "buyer_rep": REP2}
         assert purchase_dispatch_authorized(conn, accepted, binding)
         conn.execute("UPDATE bot_users SET assigned_rep_id=? WHERE telegram_id=?", (REP1, OWNER))
         assert not purchase_dispatch_authorized(conn, accepted, binding)
-    assert purchase_panel.writes == 0
+        conn.execute("UPDATE bot_users SET assigned_rep_id=? WHERE telegram_id=?", (REP2, OWNER))
+
+    now = accepted["created_at"] + 3
+    paid_renewal.process_pending(clock=lambda: now)
+    paid_renewal.process_pending(clock=lambda: now + 1)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert purchase_panel.writes == 1
+    account = _account()
+    assert (account["owner_tg_id"], account["rep_id"], account["seller_key"]) == (OWNER, REP2, f"rep:{REP1}")
+    assert tuple(_select(
+        "SELECT COUNT(*),COUNT(DISTINCT source_key) FROM financial_holds "
+        "WHERE order_id=? AND state='captured'", (accepted["order_id"],),
+    )) == (2, 2)
+    assert _select(
+        "SELECT COUNT(*) FROM financial_ledger WHERE order_id=? AND transaction_type='debit'",
+        (accepted["order_id"],),
+    )[0] == 2
+
+    sent = {}
+
+    async def send_message(**message):
+        assert message["chat_id"] not in sent
+        sent[message["chat_id"]] = message
+        return SimpleNamespace(message_id=76)
+
+    bot = SimpleNamespace(id=OTHER_BOT, token="synthetic-owner-delivery", send_message=send_message)
+    asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 1))
+    asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 2))
+    assert set(sent) == {OWNER, REP2_TG}
+    assert "reply_markup" not in sent[REP2_TG]
+    owner_button = sent[OWNER]["reply_markup"].inline_keyboard[0][0]
+    assert owner_button.callback_data == f"v52:account:{account['id']}"
+    assert purchase_panel.created["subId"] not in sent[OWNER]["text"]

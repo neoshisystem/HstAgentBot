@@ -616,13 +616,13 @@ def show_link(
         if not link:
             raise ProfileUIError("a verified canonical subscription host is unavailable")
         page = render_page(
-            "لینک پروفایل", body_html=render_uri(link),
+            "لینک پروفایل", body_html=render_uri(link) + "\n\nدسترسی عمومی HTTPS از این صفحه بررسی نشده است.",
             persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}{suffix}",
         )
         return {"status": "ok", "profile_id": int(profile_id), "link": link,
                 "text": page.text, "reply_markup": page.reply_markup,
                 # SVC-52: this link is only "ready" when the independent
-                # gateway listener (separate unit, /healthz) is healthy.
+                # gateway is locally ready and externally reachable.
                 "gateway_contract": "independent_listener_health_required"}
 
 

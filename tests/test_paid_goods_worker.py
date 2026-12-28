@@ -454,17 +454,29 @@ def test_delivery_path_lifecycle():
     async def exercise():
         central = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=BOT))
         sender = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=OTHER_BOT))
-        wait = asyncio.Event().wait
-        workers.start(central, [("paid-fulfillment", wait)])
+        central_started, sender_started = asyncio.Event(), asyncio.Event()
+
+        async def cycle(stage, started):
+            workers.stage_result(stage, ok=True)
+            started.set()
+            await asyncio.Future()
+
+        central_jobs = [("paid-fulfillment", lambda: cycle("digital", central_started))]
+        sender_jobs = [("order-notices", lambda: cycle("digital-notices", sender_started))]
+        workers.start(central, central_jobs, stage_contract=True)
         try:
             assert not workers.digital_ready(OTHER_BOT)
-            state = workers.start(sender, [("order-notices", wait)])
+            state = workers.start(sender, sender_jobs, stage_contract=True)
+            assert not workers.digital_ready(OTHER_BOT)
+            await asyncio.wait_for(asyncio.gather(central_started.wait(), sender_started.wait()), timeout=3)
             assert workers.digital_ready(OTHER_BOT)
             assert not workers.digital_ready(BOT)
             state["tasks"][0].cancel()
             assert not workers.digital_ready(OTHER_BOT)
             await workers.stop(sender)
-            workers.start(sender, [("order-notices", wait)])
+            sender_started.clear()
+            workers.start(sender, sender_jobs, stage_contract=True)
+            await asyncio.wait_for(sender_started.wait(), timeout=3)
             assert workers.digital_ready(OTHER_BOT)
             await workers.stop(central)
             assert not workers.digital_ready(OTHER_BOT)
@@ -518,7 +530,15 @@ def test_actual_callback_requires_live_sender_in_same_loop(panel):
     async def exercise():
         central = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=OTHER_BOT))
         sender = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=BOT))
-        wait = asyncio.Event().wait
+        central_started, sender_started = asyncio.Event(), asyncio.Event()
+
+        async def cycle(stage, started):
+            workers.stage_result(stage, ok=True)
+            started.set()
+            await asyncio.Future()
+
+        central_jobs = [("paid-fulfillment", lambda: cycle("digital", central_started))]
+        sender_jobs = [("order-notices", lambda: cycle("digital-notices", sender_started))]
         pages = []
 
         async def edit(text, **kwargs):
@@ -531,11 +551,13 @@ def test_actual_callback_requires_live_sender_in_same_loop(panel):
             callback_query=SimpleNamespace(data=data, edit_message_text=edit, answer=answer, message=None),
             effective_user=SimpleNamespace(id=OWNER), effective_chat=SimpleNamespace(id=OWNER, type="private"))
         ctx = SimpleNamespace(bot=sender.bot, user_data={}, bot_data={"enforce_v52_readiness": True})
-        workers.start(central, [("paid-fulfillment", wait), ("order-notices", wait)])
+        workers.start(central, central_jobs, stage_contract=True)
+        await asyncio.wait_for(central_started.wait(), timeout=3)
         try:
             await rep_bot._dispatch_v52_callback(update, ctx, role="end_user")
             assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
-            workers.start(sender, [("order-notices", wait)])
+            workers.start(sender, sender_jobs, stage_contract=True)
+            await asyncio.wait_for(sender_started.wait(), timeout=3)
             await rep_bot._dispatch_v52_callback(update, ctx, role="end_user")
             assert "انتخاب روش پرداخت" in pages[-1]
             assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 1
