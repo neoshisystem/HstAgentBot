@@ -157,8 +157,7 @@ def test_backfilled_purchase_code_copies_exactly_and_keeps_old_links(db):
         assert not query.edits and code not in query.answers[-1][0]
         copies = [button.copy_text.text for row in card.markup.inline_keyboard for button in row
                   if getattr(button, "copy_text", None)]
-        if copies:
-            assert copies == [code]
+        assert copies == [code]
 
 
 def test_code_collision_exhaustion_rolls_back_backfill_and_format_is_forward_only(db, monkeypatch):
@@ -235,8 +234,7 @@ def test_seller_support_stays_scoped_between_button_and_submission(db, monkeypat
     text, buttons = markup(dispatch(detail))
     assert code in text and order_id not in text
     copies = [b.copy_text.text for b in buttons if getattr(b, "copy_text", None)]
-    if copies:
-        assert copies == [code]
+    assert copies == [code]
     action = next(b.callback_data for b in buttons if (b.callback_data or "").startswith("v52:ssale:"))
     text, form = markup(dispatch(action))
     assert code in text and "بدون توضیح" in text and any(b.callback_data == detail for b in form)

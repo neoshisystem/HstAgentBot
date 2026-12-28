@@ -535,7 +535,7 @@ def build_admin_main_keyboard(*, enforce_readiness: bool = False,
             # Service operations
             [InlineKeyboardButton("پنل‌ها", callback_data="v52:panels"),
              InlineKeyboardButton("تعرفه‌ها", callback_data="v52:plans")],
-            [InlineKeyboardButton("وضعیت فروش سرویس", callback_data="v52:service"),
+            [InlineKeyboardButton("وضعیت فروش سرویس", callback_data="v52:salestatus"),
              InlineKeyboardButton("🏊 استخر آزاد", callback_data="admin:pool")],
             [InlineKeyboardButton("📦 بسته‌های رزرو در انتظار", callback_data="admin:reserves")],
             [InlineKeyboardButton("📦 تخصیص و اسکوپ", callback_data="admin:scope")],

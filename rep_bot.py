@@ -3169,19 +3169,24 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "show_profile":
                 import subscription_ui
                 page = subscription_ui.show_profile(ctx, **params)
+            elif name == "show_sale_status" or (name == "show_service_catalogue" and persona == "admin"):
+                import finance_admin_ui
+
+                if data == "v52:salestatus":
+                    context.user_data.pop("sale_status_query", None)
+                page = finance_admin_ui.service_sale_status(
+                    ctx, page=params.get("page", 1), plan_code=params.get("plan_code"),
+                    query=context.user_data.get("sale_status_query", ""),
+                )
             elif name == "show_service_catalogue" or (name == "show_catalog" and persona == "user"):
                 import purchase_checkout
                 from ui_v52 import render_page
                 vpn_lines, vpn_rows = purchase_checkout.catalogue(ctx, page=params.get("page", 1),
                                                                   query=params.get("query"))
-                if persona == "admin":
-                    vpn_rows = [[item for item in row if str(item.callback_data).split(":")[:2] == ["v52", "service"]]
-                                for row in vpn_rows]
-                    vpn_rows = [row for row in vpn_rows if row]
-                elif vpn_rows and getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
+                if vpn_rows and getattr(context, "bot_data", {}).get("enforce_v52_readiness"):
                     _reset_all_conversation_states(user.id, _bot_id_of(context), context)
                 body = "\n".join(vpn_lines) or "برای این حساب در حال حاضر سرویس قابل خریدی وجود ندارد."
-                title = {"user": "خرید سرویس", "rep": "صدور سرویس", "admin": "وضعیت فروش سرویس"}[persona]
+                title = "صدور سرویس" if persona == "rep" else "خرید سرویس"
                 page = render_page(title, body, persona=persona, rows=vpn_rows,
                                    parent_callback=f"v52:home:{persona}", page_kind="catalog")
             elif name == "show_catalog":
@@ -3197,8 +3202,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         parent_callback=f"v52:home:{persona}")
             elif name == "begin_catalogue_search":
                 from ui_v52 import render_page
-                v52_router.DEFAULT_FSM.set(ctx, "catalogue_search", payload={"persona": persona}, parent_callback="v52:service", now=int(time.time()))
-                page = render_page("🔎 جستجوی سرویس", "نام تعرفه، دسته یا پنل را ارسال کنید.", persona=persona, page_kind="form", parent_callback="v52:service")
+                sale_status = bool(params.get("sale_status")) or persona == "admin"
+                parent = "v52:salestatus" if sale_status else "v52:service"
+                v52_router.DEFAULT_FSM.set(ctx, "catalogue_search", payload={"sale_status": sale_status},
+                                           parent_callback=parent, now=int(time.time()))
+                page = render_page("جستجوی سرویس",
+                                   "نام، کد یا دستهٔ تعرفه را بفرستید." if sale_status else "نام تعرفه، دسته یا پنل را ارسال کنید.",
+                                   persona="admin" if sale_status else persona, page_kind="form", parent_callback=parent)
             elif name == "view_catalog":
                 import goods_ui
                 page = goods_ui.show_catalog(
@@ -3873,7 +3883,9 @@ async def _route_v52_fsm_text(update, context):
         user, chat, getattr(message, "message_thread_id", None),
     )
     persona = _persona_for_role(role)
-    if _v52_route_is_blocked(context, route.name):
+    feature_route = ("v52:salestatus" if route.name == "catalogue_search"
+                     and route.params.get("payload", {}).get("sale_status") else route.name)
+    if _v52_route_is_blocked(context, feature_route):
         await _v52_refuse_closed_draft(context, message, identity, support_draft,
                                        role, persona, route.name, user, chat)
         return True
@@ -3929,6 +3941,14 @@ async def _route_v52_fsm_text(update, context):
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
         if route.name == "catalogue_search":
+            if payload.get("sale_status"):
+                import finance_admin_ui
+
+                page = finance_admin_ui.service_sale_status(ctx, query=text_value[:80])
+                if page.kind != "error":
+                    context.user_data["sale_status_query"] = text_value[:80]
+                await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+                return True
             import purchase_checkout
             from ui_v52 import render_page
             lines, rows = purchase_checkout.catalogue(ctx, page=1, query=text_value)
@@ -5227,7 +5247,7 @@ _NAVIGATION_CALLBACKS = frozenset({
 _NAVIGATION_CALLBACK_PREFIXES = (
     "v52:home:", "v52:back:", "v52:persona:", "v52:tickets",
     "v52:profiles", "v52:finance", "v52:orders", "v52:salesorders", "v52:panels", "v52:bots",
-    "v52:domains", "v52:cards", "v52:plans", "v52:ops", "v52:reconcile:", "v52:abuse:list",
+    "v52:domains", "v52:cards", "v52:plans", "v52:salestatus", "v52:sd:", "v52:ops", "v52:reconcile:", "v52:abuse:list",
 )
 
 # Callbacks that start a fresh workflow: any pending draft from another module

@@ -7,7 +7,7 @@ def route_feature(route, *, persona=None):
     if route in {"v52:service", "v52:service:search", "v52:shop:search"} or route.startswith(("v52:service:page:", "v52:shop:page:")) or (route == "v52:shop" and persona == "user"):
         return "corefinance"
     key = route.removeprefix("v52:").split(":", 1)[0]
-    if key in {"ops", "reconcile", "refund", "refunds", "refundstart", "refund_destination",
+    if key in {"salestatus", "sd", "ops", "reconcile", "refund", "refunds", "refundstart", "refund_destination",
                "refundorder", "orders", "order", "fulfill", "goods_manual_secret", "no", "ok", "receipt"}:
         return None
     if key.startswith(("shop", "goods", "inventory_digital")) or key in {"inventory", "invok", "invno"}:

@@ -416,6 +416,145 @@ def _plan_blockers(plan, bindings, audience) -> list[str]:
     return blockers
 
 
+_SALE_REASON_FA = {
+    "panel_lifecycle_sold_out": "ظرفیت طبق تنظیمات بسته است",
+    "panel_lifecycle_drain": "پنل در حال خروج از سرویس است",
+    "panel_lifecycle_maintenance": "پنل در تعمیر است",
+    "panel_lifecycle_hidden": "پنل پنهان است",
+    "panel_type_unsupported": "نوع پنل پشتیبانی نمی‌شود",
+    "actor_not_eligible_for_panel": "محدودیت مخاطب یا سطح پنل",
+    "plan_custom_amount_required": "مبلغ باید تعیین شود",
+}
+
+
+def _sale_configuration(conn, plan, bindings, audience):
+    """Describe configured sales channels without acting as a buyer."""
+    from eligibility_service import sale_decision
+
+    blockers = _plan_blockers(plan, bindings, audience)
+    result = []
+    all_panels = str(plan.get("panel_scope") or "selected") in {"all", "all_explicit"}
+    for binding in bindings:
+        if not (binding["allowed"] or (all_panels and not binding["explicit"])):
+            continue
+        panel = conn.execute("SELECT access_type FROM panels WHERE id=?", (binding["panel_id"],)).fetchone()
+        for role, flag, label in (("end_user", "for_end_users", "کاربر"),
+                                  ("rep", "for_reps", "نماینده")):
+            if not audience.get(flag):
+                continue
+            decision = sale_decision(conn, panel_id=binding["panel_id"],
+                                     plan_code=plan["plan_code"], actor_type=role, is_root=True)
+            support = decision.get("panel_support") or {}
+            restricted = panel and panel["access_type"] in {"private", "tier_restricted"}
+            if decision["sellable"]:
+                state = ("restricted" if restricted else "direct") if decision["mintable"] else "pool"
+                reason = {
+                    "direct": "مسیر صدور تازه در تنظیمات مجاز است",
+                    "restricted": "صدور مشروط به سطح یا تخصیص مخاطب",
+                    "pool": support.get("reason_fa") or "نیازمند استخر یا تخصیص دستی",
+                }[state]
+            else:
+                state = "blocked"
+                reason = "؛ ".join(dict.fromkeys(
+                    _SALE_REASON_FA.get(reason, "شرایط تعرفه یا پنل برقرار نیست")
+                    for reason in decision["reasons"]
+                ))
+            result.append((binding["name"], label, state, reason))
+    if not any(binding["allowed"] or (all_panels and not binding["explicit"]) for binding in bindings):
+        if "هیچ پنلی برای این تعرفه مجاز نشده است" not in blockers:
+            blockers.append("هیچ پنلی برای این تعرفه مجاز نشده است")
+        label = "بی‌پنل"
+    elif blockers:
+        label = "بسته"
+    else:
+        states = {entry[2] for entry in result}
+        label = next((label for state, label in (
+            ("direct", "صدور تنظیم‌شده"), ("restricted", "مشروط"), ("pool", "استخر/دستی"),
+        ) if state in states), "بسته")
+    return label, blockers, result
+
+
+def _configured_plan(conn, plan):
+    from database import _table_present
+
+    if not _table_present(conn, "plan_panels") or not _table_present(conn, "panels"):
+        return "نامعلوم", ["تنظیمات پنل در دسترس نیست"], []
+    catalog = _catalog()
+    code = plan["plan_code"]
+    return _sale_configuration(conn, plan, catalog.plan_panel_bindings(conn, code),
+                               catalog.plan_audience(conn, code))
+
+
+def service_sale_status(ctx, *, page=1, plan_code=None, query=""):
+    """Private operator preview; only persisted configuration enters the report."""
+    import sqlite3
+    from authorization_policy import require_root
+
+    home = "v52:home:admin"
+    parent = f"v52:salestatus:p:{page}" if plan_code is not None else home
+    try:
+        with _db() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            require_root(conn, ctx)
+            plans = _catalog().plan_catalog(conn, active_only=False)
+            plans.sort(key=lambda p: (int(p.get("sort_order") or 0), str(p["plan_code"])))
+            if plan_code is not None:
+                plan = next((p for p in plans if p["plan_code"] == plan_code), None)
+                if plan is None:
+                    raise ValueError("تعرفه یافت نشد.")
+                state, blockers, paths = _configured_plan(conn, plan)
+                lines = [
+                    f"وضعیت رکورد: {'فعال' if plan['is_active'] else 'غیرفعال'}",
+                    f"وضعیت تنظیماتی: {state}",
+                    f"کد تعرفه: \u2066{plan['plan_code']}\u2069",
+                    f"مخاطب: کاربر {'مجاز' if plan.get('for_end_users', 1) else 'غیرمجاز'}، "
+                    f"نماینده {'مجاز' if plan.get('for_reps', 1) else 'غیرمجاز'}",
+                    f"حجم: {float(plan['gb']):g} گیگابایت | مدت: {int(plan['days'])} روز",
+                    f"قیمت کاربر: {_money(plan['user_price'])} تومان | نماینده: {_money(plan['rep_price'])} تومان",
+                    *blockers,
+                ]
+                lines.extend(f"• {name} / {role}: {reason}" for name, role, _, reason in paths)
+                title, rows = f"وضعیت تعرفهٔ {plan['name']}", []
+            else:
+                needle = str(query or "").strip()[:80].casefold()
+                if needle:
+                    plans = [p for p in plans if any(
+                        needle in str(p.get(key) or "").casefold()
+                        for key in ("name", "plan_code", "category_title")
+                    )]
+                page_size = 8
+                pages = max(1, (len(plans) + page_size - 1) // page_size)
+                page = min(max(1, int(page)), pages)
+                lines = [f"تعرفه‌ها: {len(plans)} | صفحهٔ {page} از {pages}"]
+                if needle:
+                    lines.append(f"جستجو: {needle}")
+                if not plans:
+                    lines.append("تعرفه‌ای پیدا نشد.")
+                rows = []
+                for plan in plans[(page-1)*page_size:page*page_size]:
+                    state, _, _ = _configured_plan(conn, plan)
+                    lines.append(f"• {plan['name']} — {state}")
+                    code = str(plan["plan_code"])
+                    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}", code):
+                        rows.append([button(f"{str(plan['name'])[:22]} · {state}", f"v52:sd:{code}:{page}")])
+                nav = []
+                if page > 1:
+                    nav.append(button("صفحهٔ قبل", f"v52:salestatus:p:{page-1}"))
+                if page < pages:
+                    nav.append(button("صفحهٔ بعد", f"v52:salestatus:p:{page+1}"))
+                if nav:
+                    rows.append(nav)
+                rows.append([button("جستجوی تعرفه", "v52:salestatus:q")])
+                if needle:
+                    rows.append([button("پاک کردن جستجو", "v52:salestatus")])
+                title = "وضعیت فروش سرویس"
+        lines.append("این نما فقط تنظیمات را بررسی می‌کند؛ آمادگی اتصال، ظرفیت زنده و موجودی استخر تأیید نشده‌اند.")
+        return render_page(title, "\n".join(lines), persona="admin", rows=rows, parent_callback=parent)
+    except (TypeError, ValueError, PermissionError, sqlite3.Error):
+        return render_error("وضعیت تعرفه در این گفت‌وگو در دسترس نیست.", persona="admin", parent_callback=parent)
+
+
 def apply_plan_sale_status(ctx, plan_code, sale_status, *, parent_callback=None):
     """Versioned writer for sale_status (SVC-33); CAS on plan revision."""
     try:
@@ -492,21 +631,21 @@ def tariff_hub(ctx, *, parent_callback: str | None = None, page: int = 0):
         current = min(max(int(page or 0), 0), page_count - 1)
         if page_count > 1:
             lines.append(f"صفحهٔ {current + 1} از {page_count}")
-        for plan in plans[current * TARIFF_PAGE_SIZE:(current + 1) * TARIFF_PAGE_SIZE]:
-            dot = "🟢" if int(plan.get("is_active", 1) or 0) else "🔴"
-            emoji = str(plan.get("category_emoji") or "")
-            gb = float(plan['gb'])
-            status = str(plan.get("sale_status") or "active").strip().lower()
-            label = (
-                f"{dot} {emoji} {plan['name']} · "
-                f"{'نامحدود' if gb == 0 else f'{gb:g} گیگ'}/{int(plan['days'])} روز · "
-                f"کاربر {_money(plan['user_price'])} ت"
-                + ("" if status == "active" else f" · {PLAN_SALE_STATUS_FA.get(status, status)}")
-            )
-            if read_only:
-                lines.append(label)
-            else:
-                rows.append([button(label[:60], f"v52:plan:{plan['plan_code']}")])
+        selected = plans[current * TARIFF_PAGE_SIZE:(current + 1) * TARIFF_PAGE_SIZE]
+        with _db() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            for plan in selected:
+                state, _, _ = _configured_plan(conn, plan)
+                active_label = "رکورد فعال" if int(plan.get("is_active", 1) or 0) else "رکورد غیرفعال"
+                gb = float(plan["gb"])
+                volume = "نامحدود" if gb == 0 else f"{gb:g} گیگ"
+                lines.append(
+                    f"• {plan['name']} · {volume}/{int(plan['days'])} روز · "
+                    f"کاربر {_money(plan['user_price'])} ت · {active_label} · {state}"
+                )
+                if not read_only:
+                    rows.append([button(f"{str(plan['name'])[:22]} · {state}", f"v52:plan:{plan['plan_code']}")])
         if page_count > 1 and not read_only:
             nav = []
             if current:

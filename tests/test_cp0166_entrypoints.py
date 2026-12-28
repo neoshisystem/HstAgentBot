@@ -493,3 +493,79 @@ def test_root_dashboard_links_to_private_operation_and_readback_reason(db, monke
             assert not denied.edits and denied.answers[-1][1]
     adapter_calls.assert_not_called()
     assert snapshot() == before
+
+
+def test_admin_sale_status_reports_configuration_without_buyer_or_panel_calls(db, monkeypatch):
+    import database
+    from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT
+    from test_order_history_workflow import snapshot
+    from test_user_callback_routing import make_update
+
+    monkeypatch.setattr(database, "ADMIN_TELEGRAM_ID", ROOT)
+    monkeypatch.setattr(database, "v52_feature_available", lambda *_: False)
+    adapter = MagicMock(side_effect=AssertionError("no panel calls in configuration views"))
+    monkeypatch.setattr(database, "_get_panel_adapter", adapter)
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'admin')", (ROOT,))
+        conn.execute("INSERT INTO user_settings(user_id,active_persona) VALUES(?,'admin')", (ROOT,))
+        conn.executemany(
+            "INSERT INTO panels(id,panel_code,name,panel_type,lifecycle,is_hidden,username_strategy) "
+            "VALUES(?,?,?,'3x-ui',?,?,?)",
+            [(91, "direct-fixture", "پنل مستقیم", "active", 0, "numeric_id_random"),
+             (92, "hidden-fixture", "پنل پنهان", "maintenance", 1, "numeric_id_random"),
+             (93, "pool-fixture", "پنل استخر", "active", 0, "pool_preallocated")],
+        )
+        conn.executemany(
+            "INSERT INTO pricing_plans(plan_code,name,gb,days,rep_price,user_price,sort_order,panel_scope) "
+            "VALUES(?,?,10,30,45000,80000,?,'selected')",
+            [("status-direct", "تعرفه مستقیم", -20), ("status-unmapped", "تعرفه بی‌پنل", -19),
+             ("status-hidden", "تعرفه پنهان", -18), ("status-pool", "تعرفه استخر", -17)],
+        )
+        conn.executemany("INSERT INTO plan_panels(plan_code,panel_id,allowed) VALUES(?,?,1)",
+                         [("status-direct", 91), ("status-hidden", 92), ("status-pool", 93)])
+        conn.execute("UPDATE pricing_plans SET for_reps=0 WHERE plan_code='status-hidden'")
+
+    context = SimpleNamespace(bot=SimpleNamespace(id=BOT), user_data={}, bot_data={"enforce_v52_readiness": True})
+    def press(callback, *, actor=ROOT, bot=BOT, chat_type="private"):
+        update, query, _ = make_update(callback, user_id=actor, chat_type=chat_type)
+        if chat_type == "private":
+            update.effective_chat.id = actor
+        selected = SimpleNamespace(bot=SimpleNamespace(id=bot), user_data=context.user_data, bot_data=context.bot_data)
+        asyncio.run(rep_bot.handle_callback(update, selected))
+        return query
+
+    def page(query):
+        text, options = query.edits[-1]
+        buttons = [button for row in options["reply_markup"].inline_keyboard for button in row]
+        assert all(len(button.callback_data.encode()) <= 64 for button in buttons)
+        return text, {button.callback_data: button.text for button in buttons}
+
+    before = snapshot()
+    _, dashboard = page(press("admin:main"))
+    assert dashboard["v52:salestatus"] == "وضعیت فروش سرویس"
+    text, buttons = page(press("v52:salestatus"))
+    assert "میزکار شخصی مدیر" not in text and "ظرفیت زنده" in text
+    assert "صدور تنظیم‌شده" in text and "بی‌پنل" in text and "استخر/دستی" in text
+    for code, expected in (("status-direct", "80,000"), ("status-unmapped", "هیچ پنلی"),
+                           ("status-hidden", "پنل پنهان"), ("status-pool", "پیش‌تخصیص")):
+        route = next(key for key in buttons if key.startswith(f"v52:sd:{code}:"))
+        detail, detail_buttons = page(press(route))
+        assert expected in detail and "v52:salestatus:p:1" in detail_buttons
+        assert "v52:home:admin" in detail_buttons
+    _, second = page(press("v52:salestatus:p:2"))
+    assert "v52:salestatus:p:1" in second
+
+    assert "نام، کد یا دسته" in page(press("v52:salestatus:q"))[0]
+    update, _, message = make_update(user_id=ROOT)
+    update.callback_query = None
+    update.effective_chat.id = ROOT
+    message.text = "تعرفه بی‌پنل"
+    assert asyncio.run(rep_bot._route_v52_fsm_text(update, context))
+    result = message.replies[-1][0]
+    assert "تعرفه بی‌پنل" in result and "تعرفه مستقیم" not in result
+
+    for options in ({"actor": OWNER}, {"actor": 102}, {"bot": OTHER_BOT}, {"chat_type": "supergroup"}):
+        denied = press("v52:salestatus", **options)
+        assert not denied.edits and denied.answers[-1][1]
+    adapter.assert_not_called()
+    assert snapshot() == before
