@@ -1185,6 +1185,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
     elif action == "receipts":
         from html import escape
         from finance_manager import receipt_status_label
+        from checkout_ui import reference_copy_row
 
         if chat.type != "private" or chat.id != user.id:
             await query.answer("سوابق رسید فقط در گفت‌وگوی خصوصی خودتان نمایش داده می‌شود.", show_alert=True)
@@ -1203,9 +1204,14 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                             "actor_tg_id": user.id, "chat_id": chat.id, "chat_type": chat.type, "bot_id": bot_id,
                         })
                         rows = conn.execute(
-                            "SELECT * FROM payment_receipts WHERE bot_id=? AND merchant_key=? "
-                            f"AND user_id IN ({placeholders(actors)}) ORDER BY created_at DESC,id DESC LIMIT 10",
-                            (bot, merchant, *actors),
+                            "SELECT r.* FROM payment_receipts r WHERE r.merchant_key=? "
+                            f"AND r.user_id IN ({placeholders(actors)}) AND ((r.order_id IS NOT NULL AND r.bot_id=?) OR "
+                            "(?='root' AND r.order_id IS NULL AND r.role='end_user' "
+                            "AND (r.bot_id IS NULL OR r.bot_id=?) "
+                            "AND EXISTS (SELECT 1 FROM receipt_notification_outbox n "
+                            "WHERE n.receipt_id=r.id AND n.source_bot_id=?))) "
+                            "ORDER BY r.created_at DESC,r.id DESC LIMIT 10",
+                            (merchant, *actors, bot, merchant, bot, bot),
                         ).fetchall()
                         rcps = [dict(row) for row in rows]
                     else:
@@ -1225,6 +1231,8 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             date = escape(str(receipt["created_at"])[:16])
             status = escape(receipt_status_label(receipt["status"]))
             lines.append(f"• <code>{code}</code> | <b>{receipt['amount_toman']:,} تومان</b> | {status}\n  تاریخ: {date}")
+            if copy := reference_copy_row(f"کپی {receipt['tracking_code']}", str(receipt["tracking_code"])):
+                rows.append(copy)
             if receipt.get("order_id"):
                 rows.append([InlineKeyboardButton(
                     f"پشتیبانی رسید {receipt['tracking_code']}", callback_data=f"v52:sreceipt:1:{receipt['id']}",

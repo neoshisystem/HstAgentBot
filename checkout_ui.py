@@ -339,6 +339,8 @@ def preview_buy(
             rows.append(wallet)
         if coupon := coupon_option(quote):
             rows.append(coupon)
+        if copy := reference_copy_row("کپی پیش‌فاکتور", public_reference("Q", quote.get("quote_id"))):
+            rows.append(copy)
         return render_page("پیش‌نمایش خرید", "\n".join(lines),
                            persona=persona or _persona(ctx), page_kind="preview",
                            parent_callback=parent_callback, rows=rows)
@@ -404,6 +406,8 @@ def preview_renew(
                 rows.append(wallet)
         if coupon := coupon_option(quote):
             rows.append(coupon)
+        if copy := reference_copy_row("کپی پیش‌فاکتور", public_reference("Q", quote.get("quote_id"))):
+            rows.append(copy)
         return render_page("پیش‌نمایش تمدید", "\n".join(lines),
                            persona=persona or _persona(ctx), page_kind="preview",
                            parent_callback=parent_callback,
@@ -424,7 +428,8 @@ def preview_addon(ctx, account_id: int, *, quote: Mapping[str, Any]):
     return render_page(
         "پیش‌نمایش افزونه", "\n".join(body), persona=_persona(ctx), page_kind="preview",
         parent_callback=f"v52:addon:{account_id}",
-        rows=[[button("ادامه به پرداخت", f"v52:order:{quote['quote_id']}")], wallet_option(ctx, quote)],
+        rows=[[button("ادامه به پرداخت", f"v52:order:{quote['quote_id']}")], wallet_option(ctx, quote),
+              reference_copy_row("کپی پیش‌فاکتور", public_reference("Q", quote.get("quote_id")))],
     )
 
 
@@ -643,6 +648,16 @@ def public_reference(kind, value):
     if raw != canonical:
         return raw
     return kind + "-" + urlsafe_b64encode(identity.bytes).decode("ascii").rstrip("=")
+
+
+def reference_copy_row(label, reference):
+    """Native Telegram copy when available. The same value remains in the body."""
+    import telegram
+
+    copy_button = getattr(telegram, "CopyTextButton", None)
+    if copy_button is None or not reference or len(reference) > 256:
+        return []
+    return [telegram.InlineKeyboardButton(label, copy_text=copy_button(text=reference))]
 
 
 def _decode_public_order(value):
@@ -899,10 +914,8 @@ def _render_order(ctx, order, payment_state, operation_state, delivery_state, pa
         rows.append([button("پشتیبانی سفارش", support_callback)])
     if receipt_id is not None:
         rows.append([button("پشتیبانی رسید", f"v52:sreceipt:{support_page}:{receipt_id}")])
-    import telegram
-    if copy_button := getattr(telegram, "CopyTextButton", None):
-        rows.append([telegram.InlineKeyboardButton("کپی شناسه", copy_text=copy_button(
-            text=public_reference("S", order["order_id"])))])
+    if copy := reference_copy_row("کپی شناسه", public_reference("S", order["order_id"])):
+        rows.append(copy)
     return render_page("وضعیت سفارش", "\n".join(lines), persona=persona, page_kind="order",
                        parent_callback=parent_callback or "v52:orders", rows=rows)
 

@@ -468,7 +468,7 @@ def test_decision_note_from_private_controls_keeps_exact_wallet_snapshot(panel, 
     asyncio.run(rep_bot.handle_callback(update, ctx))
     markup = query.edits[-1][1]["reply_markup"]
     query.data = next(button.callback_data for row in markup.inline_keyboard for button in row
-                      if button.callback_data.startswith("rreview:note:"))
+                      if (button.callback_data or "").startswith("rreview:note:"))
     asyncio.run(rep_bot.handle_callback(update, ctx))
     update.callback_query = None
     message.text = "یادداشت آزمایشی <متن>"
@@ -501,3 +501,137 @@ def test_receipt_support_button_uses_owned_receipt_context(panel):
     assert "نوع: شارژ کیف پول" in _press(route).text
     assert "مجاز نیست" in _press(route, actor=102).text
     assert _select("SELECT COUNT(*) FROM support_tickets")[0] == 0
+
+
+def _legacy_topup():
+    return database.submit_payment_receipt(
+        user_id=OWNER, role="end_user", amount_toman=200, photo_id="offline-topup-photo",
+        recipient_chat_id=ROOT, source_bot_id=BOT,
+    )["id"]
+
+
+def _decision_button(markup, prefix):
+    return next(button.callback_data for row in markup.inline_keyboard for button in row
+                if (button.callback_data or "").startswith(prefix))
+
+
+@pytest.mark.parametrize("decision,credit", [("approve", 200), ("reject", 0)])
+@pytest.mark.parametrize("with_note", [True, False])
+def test_legacy_topup_from_receipt_topic_to_private_notice(panel, monkeypatch, decision, credit, with_note):
+    import admin_panel
+    from bootstrap_v52 import prepare_financial_activation
+    from paid_renewal_delivery import deliver_pending
+
+    with database.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        prepare_financial_activation(conn, offline_cutover=True, now=int(time.time()))
+    receipt_id = _legacy_topup()
+    patch_role(monkeypatch, "super_admin")
+    monkeypatch.setattr(rep_bot, "_is_receipt_topic_context",
+                        lambda chat, thread: chat.type == "supergroup" and thread == 21)
+    update, query, message = make_update(f"admin_{decision}_rcp_{receipt_id}",
+                                         role="super_admin", user_id=ROOT, chat_type="supergroup")
+    update.effective_message.message_thread_id = 21
+    bot = SimpleNamespace(id=BOT, token="offline-telegram-token",
+                          send_message=AsyncMock(return_value=SimpleNamespace(message_id=52)))
+    ctx = SimpleNamespace(bot=bot, bot_data={}, user_data={})
+
+    async def press(value):
+        update.callback_query = query
+        query.data = value
+        await rep_bot.handle_callback(update, ctx)
+
+    async def review():
+        await press(query.data)
+        assert not query.edits
+        assert bot.send_message.await_count == 1
+        private = bot.send_message.await_args.kwargs
+        assert private["chat_id"] == ROOT
+        markup = private["reply_markup"]
+        assert _select("SELECT status FROM payment_receipts")[0] == "pending"
+
+        update.effective_chat.type = "private"
+        update.effective_chat.id = ROOT
+        update.effective_message.message_thread_id = None
+        if decision == "reject":
+            update.callback_query = None
+            message.text = "دلیل داخلی آزمایشی"
+            assert await admin_panel.process_admin_text_input(update, ctx)
+            markup = message.replies[-1][1]["reply_markup"]
+
+        await press(_decision_button(markup, "rreview:note:"))
+        confirm = _decision_button(query.edits[-1][1]["reply_markup"], "rreview:l.")
+        if with_note:
+            update.callback_query = None
+            message.text = "یادداشت مشتری <آزمایشی>"
+            await rep_bot.handle_message(update, ctx)
+            assert "یادداشت مشتری <آزمایشی>" in message.replies[-1][0]
+            confirm = _decision_button(message.replies[-1][1]["reply_markup"], "rreview:l.")
+
+        nonce = confirm.removeprefix("rreview:")
+        assert len(confirm.encode()) <= 64
+        for wrong_actor, wrong_bot in ((OWNER, BOT), (ROOT, OTHER_BOT)):
+            with pytest.raises(PermissionError):
+                receipt_review.confirm(nonce, wrong_actor, wrong_bot)
+        assert _select("SELECT status FROM payment_receipts")[0] == "pending"
+        await press(confirm)
+        await press(confirm)
+
+        receipt = database.get_payment_receipt(receipt_id)
+        assert receipt["status"] == ("approved" if credit else "rejected")
+        if not credit:
+            assert receipt["rejection_reason"] == "دلیل داخلی آزمایشی"
+        with database.get_db() as conn:
+            entries = conn.execute(
+                "SELECT merchant_key,user_id,amount FROM financial_ledger "
+                "WHERE business_key=?", (f"legacy-receipt:{receipt_id}:wallet-credit",),
+            ).fetchall()
+            assert [tuple(row) for row in entries] == ([("root", OWNER, credit)] if credit else [])
+            assert conn.execute("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='receipt_decision'").fetchone()[0] == 1
+            database._credit_user_wallet(conn.cursor(), OWNER, 300, "Fixture later credit",
+                                         ROOT, "Fixture reviewer", business_key="fixture-later-credit")
+
+        assert bot.send_message.await_count == 1
+        await deliver_pending(bot)
+        await deliver_pending(bot)
+        assert bot.send_message.await_count == 2
+        notice = bot.send_message.await_args.kwargs
+        assert notice["chat_id"] == OWNER
+        assert f"واریز به کیف پول: {credit} تومان" in notice["text"]
+        assert f"ماندهٔ کیف پول پس از تصمیم: {credit} تومان" in notice["text"]
+        assert ("یادداشت مشتری <آزمایشی>" in notice["text"]) is with_note
+        assert "دلیل داخلی آزمایشی" not in notice["text"]
+        assert _select("SELECT state FROM delivery_outbox WHERE purpose='receipt_decision'")[0] == "sent"
+
+    asyncio.run(review())
+
+
+@pytest.mark.parametrize("end", ["expire", "cancel"])
+def test_legacy_topup_draft_cannot_post_or_notify_after_expiry_or_cancel(panel, end):
+    receipt_id = _legacy_topup()
+    nonce = _nonce(receipt_id)
+    if end == "expire":
+        with database.get_db() as conn:
+            conn.execute("UPDATE legacy_receipt_confirmations SET expires_at=1 WHERE nonce=?", (nonce,))
+    else:
+        receipt_review._cancel_decision(nonce, ROOT, BOT)
+    before = _snapshot()
+    with pytest.raises(payment_service.ReviewConflict):
+        receipt_review.confirm(nonce, ROOT, BOT)
+    assert _snapshot() == before
+    assert _select("SELECT status FROM payment_receipts")[0] == "pending"
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+
+
+def test_reference_copy_uses_native_button_with_plain_text_fallback(monkeypatch):
+    import telegram
+    from checkout_ui import reference_copy_row
+
+    reference = "RCP-01234567"
+    if getattr(telegram, "CopyTextButton", None) is not None:
+        button, = reference_copy_row("کپی کد رسید", reference)
+        assert button.copy_text.text == reference
+        assert button.callback_data is None
+    monkeypatch.delattr(telegram, "CopyTextButton", raising=False)
+    assert reference_copy_row("کپی کد رسید", reference) == []

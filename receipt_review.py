@@ -12,6 +12,7 @@ import config
 import database
 import payment_service as payments
 import receipt_file_evidence
+from receipt_decision_notice import is_legacy_topup, legacy_source
 from confirmation_service import create_confirmation
 from payment_service import _atomic
 
@@ -40,6 +41,8 @@ def _authorized_receipt(conn, receipt_id, actor, bot_id):
         route = conn.execute("SELECT source_bot_id FROM receipt_notification_outbox WHERE receipt_id=?",
                              (receipt["id"],)).fetchone()
         source = route[0] if route else None
+    if is_legacy_topup(receipt):
+        source = legacy_source(conn, receipt)
     if source is None or source != bot_id:
         raise PermissionError("رسید در محدودهٔ دسترسی این بات و کاربر نیست.")
     if order_id or database._table_present(conn, "bot_registry"):
@@ -128,6 +131,7 @@ def preview(receipt_id, actor, bot_id, action, *, verified_amount=None, bank_evi
             )
             confirmation = {"nonce": nonce}
         confirmation["matches"] = _matches(conn, receipt, owner, actor, bot_id)
+        confirmation["customer_note_allowed"] = bool(receipt.get("order_id")) or is_legacy_topup(receipt)
         if receipt.get("order_id") and action == "approve":
             confirmation["review_title"] = (
                 f"رسید {receipt['tracking_code']} با مبلغ {receipt['amount_toman']:,} تومان\n"
@@ -202,7 +206,12 @@ def confirm(nonce, actor, bot_id, *, note=None):
             conn.execute("UPDATE legacy_receipt_confirmations SET consumed_at=? WHERE nonce=?", (now, nonce))
             receipt = database._review_legacy_receipt(conn, receipt, actor, "Receipt reviewer",
                                                       action=draft["action"], reason=draft["reason"])
-            return receipt, {"status": receipt["status"]}
+            result = {"status": receipt["status"]}
+            if is_legacy_topup(receipt):
+                from receipt_decision_notice import enqueue
+                result["wallet_credit"] = int(receipt["amount_toman"]) if draft["action"] == "approve" else 0
+                enqueue(conn, receipt, result, actor, note)
+            return receipt, result
         confirmation = conn.execute("SELECT * FROM action_confirmations WHERE nonce=?", (nonce,)).fetchone()
         if (confirmation is None or confirmation["target_type"] != "receipt"
                 or confirmation["action"] not in {"receipt.approve", "receipt.reject"}
@@ -233,16 +242,23 @@ _NOTE_VALUE = "receipt_decision_note_value"
 
 
 def _decision_draft(conn, nonce, actor, bot_id):
-    row = conn.execute(
-        "SELECT target_id,action,expires_at,consumed_at FROM action_confirmations "
-        "WHERE nonce=? AND actor_tg_id=? AND bot_id=? AND target_type='receipt' "
-        "AND action IN ('receipt.approve','receipt.reject')", (nonce, actor, bot_id),
-    ).fetchone()
+    if nonce.startswith("l."):
+        row = conn.execute(
+            "SELECT receipt_id,'receipt.'||action,expires_at,consumed_at FROM legacy_receipt_confirmations "
+            "WHERE nonce=? AND actor_tg_id=? AND bot_id=? AND action IN ('approve','reject')",
+            (nonce, actor, bot_id),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT target_id,action,expires_at,consumed_at FROM action_confirmations "
+            "WHERE nonce=? AND actor_tg_id=? AND bot_id=? AND target_type='receipt' "
+            "AND action IN ('receipt.approve','receipt.reject')", (nonce, actor, bot_id),
+        ).fetchone()
     if row is None or row[3] is not None or row[2] <= int(time.time()):
         raise payments.ReviewConflict("مهلت تصمیم گذشته یا تصمیم به این بررسی‌کننده تعلق ندارد.")
     receipt, _ = _authorized_receipt(conn, int(row[0]), actor, bot_id)
-    if receipt["status"] != "pending" or not receipt.get("order_id"):
-        raise payments.ReviewConflict("این رسید در انتظار تصمیم سفارش نیست.")
+    if receipt["status"] != "pending" or (not receipt.get("order_id") and not is_legacy_topup(receipt)):
+        raise payments.ReviewConflict("این رسید دیگر در انتظار تصمیم کیف پول یا سفارش نیست.")
     return str(row[1])
 
 
@@ -288,7 +304,20 @@ def _cancel_decision(nonce, actor, bot_id):
     from confirmation_service import cancel_confirmation
     with database.get_db() as conn, _atomic(conn):
         _decision_draft(conn, nonce, actor, bot_id)
-        cancel_confirmation(conn, nonce=nonce, actor_tg_id=actor, bot_id=bot_id, now=int(time.time()))
+        if nonce.startswith("l."):
+            conn.execute("UPDATE legacy_receipt_confirmations SET consumed_at=? WHERE nonce=?", (int(time.time()), nonce))
+        else:
+            cancel_confirmation(conn, nonce=nonce, actor_tg_id=actor, bot_id=bot_id, now=int(time.time()))
+
+
+def decision_rows(nonce, label, *, allow_note):
+    from telegram import InlineKeyboardButton as Button
+
+    rows = [[Button(label, callback_data=CONFIRM + nonce)]]
+    if allow_note:
+        rows.extend([[Button("افزودن یادداشت", callback_data=CONFIRM + "note:" + nonce)],
+                     [Button("لغو تصمیم", callback_data=CONFIRM + "cancel:" + nonce)]])
+    return rows
 
 
 async def handle_callback(query, user, bot, context, *, in_topic=False, data=None):
@@ -348,7 +377,7 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
         try:
             import receipt_cards
             await receipt_cards.refresh(bot)
-            if not receipt.get("order_id"):
+            if not receipt.get("order_id") and not is_legacy_topup(receipt):
                 from rep_bot import build_actor_navigation_keyboard
                 outcome = "تأیید شد" if receipt["status"] == "approved" else "رد شد"
                 notice = f"رسید {receipt['tracking_code']} {outcome}."
@@ -397,7 +426,7 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
             "action": action, "receipt_id": receipt["id"], "ts": time.time(),
             "return_callback": detail_callback, "review_bot_id": bot.id, "review_actor_id": user.id,
         }
-        instruction = ("دلیل رد را در پیام بعد وارد کنید." if legacy else
+        instruction = ("دلیل داخلی رد را در پیام بعد وارد کنید. یادداشت مشتری در گام بعد اختیاری است." if legacy else
                        "فقط در خصوصی از گردش حساب مقصد، مبلغ تومان، چهار رقم آخر کارت مقصد و شناسهٔ تراکنش را با فاصله وارد کنید. مثال ساختگی ۲۰۰ ۱۲۳۴ ۱۲۳۴۵۶۷۸. برای خروج «لغو» را بفرستید.")
         body = f"{title}\n{warning_lines(matches)}\n{instruction}"
         markup = Markup([back])
@@ -407,15 +436,16 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
         matches = draft["matches"]
         title = draft.get("review_title", title)
         label = "واریز را در حساب مقصد بررسی و تأیید کردم" if not legacy and action == "approve" else "تأیید تصمیم"
-        rows = [[Button(label, callback_data=CONFIRM + draft["nonce"])]]
+        rows = decision_rows(draft["nonce"], label, allow_note=draft["customer_note_allowed"])
         if not legacy:
-            rows.append([Button("افزودن یادداشت", callback_data=CONFIRM + "note:" + draft["nonce"])])
-            rows.append([Button("لغو تصمیم", callback_data=CONFIRM + "cancel:" + draft["nonce"])])
             rows.append([Button("ثبت مبلغ و مدرک بانکی", callback_data=RESOLVE + receipt_id)])
         rows.append(back)
         markup = Markup(rows)
         decision = "تأیید" if action == "approve" else "رد"
         body = f"{title}\n{warning_lines(matches)}\nپس از بررسی حساب مقصد، تصمیم {decision} را ثبت کنید."
+    from checkout_ui import reference_copy_row
+    if copy := reference_copy_row("کپی کد رسید", str(receipt["tracking_code"])):
+        markup = Markup([*markup.inline_keyboard, copy])
     if in_topic:
         try:
             await bot.send_message(chat_id=user.id, text=body, reply_markup=markup)

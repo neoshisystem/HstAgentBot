@@ -3068,8 +3068,8 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
                 label = "تأیید رد رسید"
             await update.message.reply_text(
                 header + "\n" + receipt_review.warning_lines(draft["matches"]),
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                    label, callback_data=receipt_review.CONFIRM + draft["nonce"])]]),
+                reply_markup=InlineKeyboardMarkup(receipt_review.decision_rows(
+                    draft["nonce"], label, allow_note=draft["customer_note_allowed"])),
             )
             context.user_data.pop("admin_state", None)
         except (ValueError, PermissionError) as error:
