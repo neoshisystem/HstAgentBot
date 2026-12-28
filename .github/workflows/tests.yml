@@ -56,6 +56,7 @@ jobs:
           tests/test_v52_s57_ecosystem.py
           tests/test_v52_bridge_callbacks.py::test_service_navigation_and_goods_are_separate_for_each_persona
           tests/test_order_history_workflow.py
+          tests/test_cp0166_runtime_ui.py::test_order_detail_has_registered_actions
           tests/test_receipt_review_workflow.py
           tests/test_paid_purchase_worker.py::test_root_personal_catalogue_explains_and_rep_keeps_paid_entry
           tests/test_paid_purchase_worker.py::test_missing_card_does_not_reserve_a_service_order_and_wallet_stays_selectable

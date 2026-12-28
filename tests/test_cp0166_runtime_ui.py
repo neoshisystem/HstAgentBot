@@ -68,9 +68,16 @@ def test_order_detail_has_registered_actions():
                                      "v52:orders:1", "user")
     callbacks = _callbacks(page)
     assert f"v52:order:{'b' * 32}" in callbacks
-    assert "v52:newticket" in callbacks
-    for callback in callbacks:
-        assert isinstance(v52_router.route_callback(callback), v52_router.Route), callback
+    support = v52_router.route_callback("v52:sorder:1:ord1")
+    assert "v52:sorder:1:ord1" in callbacks
+    assert support.handler == "purchase_support" and support.params == {"page": 1, "order_id": "ord1"}
+    assert "v52:newticket" not in callbacks
+    for row in page.reply_markup.inline_keyboard:
+        for item in row:
+            if item.callback_data is None:
+                assert item.copy_text.text == "ord1"
+            else:
+                assert isinstance(v52_router.route_callback(item.callback_data), v52_router.Route), item.callback_data
 
 
 def test_order_notice_recipients_no_config_for_seller_parent():
