@@ -592,8 +592,10 @@ def test_legacy_topup_from_receipt_topic_to_private_notice(panel, monkeypatch, d
             ).fetchall()
             assert [tuple(row) for row in entries] == ([("root", OWNER, credit)] if credit else [])
             assert conn.execute("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='receipt_decision'").fetchone()[0] == 1
-            database._credit_user_wallet(conn.cursor(), OWNER, 300, "Fixture later credit",
-                                         ROOT, "Fixture reviewer", business_key="fixture-later-credit")
+        assert database.update_user_wallet_manual(
+            OWNER, 300, "Fixture later credit", ROOT, bot_id=BOT,
+            confirmation_version="fixtureLater1234", expected_balance=credit,
+        ) == credit + 300
 
         assert bot.send_message.await_count == 1
         await deliver_pending(bot)
