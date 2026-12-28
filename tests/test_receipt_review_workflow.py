@@ -519,11 +519,13 @@ def _decision_button(markup, prefix):
 @pytest.mark.parametrize("with_note", [True, False])
 def test_legacy_topup_from_receipt_topic_to_private_notice(panel, monkeypatch, decision, credit, with_note):
     import admin_panel
+    import outbox_worker
     from bootstrap_v52 import prepare_financial_activation
     from identity_service import ensure_personal_identity
     from paid_renewal_delivery import deliver_pending
 
     monkeypatch.setattr(database, "ADMIN_TELEGRAM_ID", ROOT)
+    monkeypatch.setattr(outbox_worker, "_LAST_SEND", {})
     with database.get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ensure_personal_identity(conn, ROOT)
