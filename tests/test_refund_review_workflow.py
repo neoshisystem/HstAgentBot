@@ -171,7 +171,8 @@ def test_rejected_request_replays_the_actual_amount_and_reopens_with_new_destina
     ui.begin_reopen(_ctx(),token)
     payload=v52_router.DEFAULT_FSM.peek(_ctx(),now=int(time.time())).payload
     page=ui.reopen(_ctx(),payload,"100 | BANK-CORRECTED-DEST")
-    assert "processing" in page.text
+    assert "در حال بررسی" in page.text
+    assert _select("SELECT state FROM refund_requests")[0] == "processing"
     assert _select("SELECT state FROM wallet_refund_holds")[0]=="active"
     _decide("fixture-refund","settled",reference="BANK-CORRECTED-PAYMENT",destination="BANK-CORRECTED-DEST",amount=100)
 
