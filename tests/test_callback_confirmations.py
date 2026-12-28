@@ -60,7 +60,7 @@ def _press(callback, *, actor=OWNER, bot=BOT, chat_type="private", role="user"):
 
     query = SimpleNamespace(data=callback, edit_message_text=edit, answer=answer, message=None)
     update = SimpleNamespace(
-        callback_query=query, effective_user=SimpleNamespace(id=actor),
+        callback_query=query, effective_message=None, effective_user=SimpleNamespace(id=actor),
         effective_chat=SimpleNamespace(id=actor if chat_type == "private" else -51, type=chat_type),
     )
     context = SimpleNamespace(bot=SimpleNamespace(id=bot), user_data={}, bot_data={})
