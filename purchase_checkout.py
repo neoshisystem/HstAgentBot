@@ -9,7 +9,7 @@ from eligibility_service import can_sell_new, sale_decision
 from operation_service import _atomic
 from order_service import create_order
 from panel_provisioning_service import GIB, resolve_inbound_ids
-from identity_service import active_rep_membership
+from identity_service import _configured_root_id, active_rep_membership
 from pricing_service import price_chain
 from quote_service import _bot_context, create_quote, load_quote_for_actor
 
@@ -20,6 +20,19 @@ UUID_PROTOCOLS = {"vless", "vmess"}
 
 class StockFulfilmentOnly(ValueError):
     """A sale requires its existing stock/manual workflow."""
+
+
+_ROOT_PERSONAL_GUIDANCE = (
+    "این میزکار شخصی مدیر است. صدور برای مشتری به عضویت و رابطهٔ مالی معتبر نمایندگی نیاز دارد. "
+    "مسیر صدور جدید برای مصرف شخصی مدیر هنوز در دسترس نیست."
+)
+
+
+def _is_root_personal_membership(conn, actor_id, membership):
+    return bool(membership and actor_id == _configured_root_id() and conn.execute(
+        "SELECT 1 FROM representatives WHERE id=? AND rep_code='root_admin_rep'",
+        (membership["rep_id"],),
+    ).fetchone())
 
 
 def eligible_inbounds(inbounds):
@@ -73,6 +86,8 @@ def _scope(conn, actor_id, bot_id, plan_code, panel_id=None, *, persona=None, ow
     if not plan["for_reps" if is_rep else "for_end_users"]:
         raise ValueError("این تعرفه برای نقش کاربر در دسترس نیست.")
     if is_rep:
+        if _is_root_personal_membership(conn, actor_id, membership):
+            raise ValueError(_ROOT_PERSONAL_GUIDANCE)
         buyer = {"buyer_rep_id": membership["rep_id"]}
         seller_key = membership["seller_key"]
         eligibility_rep_id, actor_tier = membership["rep_id"], membership["tier"]
@@ -161,6 +176,11 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
     is_admin = str(ctx.get("persona") or "") == "admin"
     entries = []  # (sort_key, line, callback_or_None)
     with database.get_db() as conn:
+        actor_id = ctx.get("actor_tg_id")
+        if (ctx.get("persona") == "rep" and actor_id == _configured_root_id()
+                and ctx.get("chat_type") == "private" and ctx.get("chat_id") == actor_id
+                and _is_root_personal_membership(conn, actor_id, active_rep_membership(conn, actor_id))):
+            return [_ROOT_PERSONAL_GUIDANCE], []
         categories = {}
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_categories'").fetchone():
             categories = {str(r[0]): (int(r[1] or 0), str(r[2] or "")) for r in conn.execute(

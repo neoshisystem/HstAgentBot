@@ -3856,7 +3856,7 @@ async def _route_v52_fsm_text(update, context):
             import purchase_checkout
             from ui_v52 import render_page
             lines, rows = purchase_checkout.catalogue(ctx, page=1, query=text_value)
-            body = "\n".join(lines) if rows else "برای این جستجو سرویس قابل خریدی یافت نشد."
+            body = "\n".join(lines) or "برای این جستجو سرویس قابل خریدی یافت نشد."
             page = render_page("خرید سرویس جدید", body, persona=persona, rows=rows, parent_callback="v52:service", page_kind="catalog")
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True

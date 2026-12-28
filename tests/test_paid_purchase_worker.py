@@ -338,3 +338,31 @@ def test_service_catalogue_distinguishes_pool_maintenance_and_mint_without_dispa
                 assert len(row) == 1 and row[0].text.startswith("انتخاب ")
     assert purchase_panel.calls == []
     assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
+
+
+def test_root_personal_catalogue_explains_and_rep_keeps_paid_entry(purchase_panel):
+    from identity_service import ensure_personal_identity
+    from test_callback_confirmations import ROOT
+    from test_cp0166_auth_finance import REP2_TG, _tree
+
+    with database.get_db() as conn:
+        root_rep = ensure_personal_identity(conn, ROOT)["root_rep_id"]
+        _tree(conn)
+    root_page = _press("v52:service", actor=ROOT, role="rep")
+    assert "میزکار شخصی مدیر" in root_page.text
+    assert "مصرف شخصی مدیر هنوز در دسترس نیست" in root_page.text
+    keys = [button.callback_data for row in root_page.markup.inline_keyboard for button in row]
+    assert "v52:home:rep" in keys
+    assert not any(key.startswith("v52:buy:") for key in keys)
+    direct = _press("v52:buy:20gb_30d:9", actor=ROOT, role="rep")
+    assert "مصرف شخصی مدیر هنوز در دسترس نیست" in direct.text
+    assert purchase_panel.calls == []
+
+    rep_page = _press("v52:service", actor=REP2_TG, role="rep")
+    assert "میزکار شخصی مدیر" not in rep_page.text
+    assert any(button.callback_data == "v52:buy:20gb_30d:9"
+               for row in rep_page.markup.inline_keyboard for button in row)
+    with database.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM rep_edges WHERE child_rep_id=?", (root_rep,)).fetchone()[0] == 0
+        for table in ("quotes", "payment_orders", "capacity_reservations"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
