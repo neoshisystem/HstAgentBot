@@ -265,6 +265,10 @@ def test_two_page_delivery_long_ids_and_cursor():
         assert delivered["payload"] == expected_payload
         assert all(cfg.uri.encode() not in delivered["payload"] for cfg in configs_b)
         _assert_callbacks_bounded(delivered["reply_markup"], secrets)
+        returned = press(_button_callback(delivered["reply_markup"], "بازگشت"))
+        assert returned.configs == page.configs
+    assert not any(b.callback_data.startswith("v52:renew:")
+                   for row in qr_a3.reply_markup.inline_keyboard for b in row)
     assert {email for _kind, email, _cursor in adapter.calls} == {"a@example.invalid"}
 
     # Back from page 2 returns to page 1; back from page-2 QR returns to page 2.

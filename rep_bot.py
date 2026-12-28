@@ -979,7 +979,7 @@ def _begin_ownership_transfer(ctx, account_id: int, persona: str):
     from ui_v52 import render_page, render_error
     if not ctx.get("is_root") or ctx.get("chat_type") != "private":
         return render_error("انتقال مالکیت فقط در گفت‌وگوی خصوصی مدیر کل مجاز است.", persona=persona,
-                            parent_callback=f"v52:sub:{account_id}")
+                            parent_callback=f"v52:account:{account_id}")
     with database.get_db() as conn:
         account = conn.execute(
             "SELECT id,account_code,email,owner_tg_id,revision,deleted_at FROM accounts WHERE id=?",
@@ -990,7 +990,7 @@ def _begin_ownership_transfer(ctx, account_id: int, persona: str):
                             parent_callback="v52:home:admin")
     v52_router.DEFAULT_FSM.set(
         ctx, "ownership_transfer", payload={"account_id": int(account_id)},
-        parent_callback=f"v52:sub:{account_id}", now=int(time.time()),
+        parent_callback=f"v52:account:{account_id}", now=int(time.time()),
     )
     owner = account["owner_tg_id"]
     return render_page(
@@ -1000,7 +1000,7 @@ def _begin_ownership_transfer(ctx, account_id: int, persona: str):
         f"revision: {int(account['revision'])}\n\n"
         "شناسه عددی تلگرام مالک جدید را در پیام بعدی ارسال کنید. "
         "هیچ تغییری تا تأیید نهایی اعمال نمی‌شود.",
-        persona=persona, page_kind="form", parent_callback=f"v52:sub:{account_id}",
+        persona=persona, page_kind="form", parent_callback=f"v52:account:{account_id}",
     )
 
 
@@ -1710,7 +1710,7 @@ def _v52_account_rotation(ctx, persona, row, nonce):
         body += "\nوضعیت قطع نشست‌های قبلی باید جداگانه بررسی شود."
     return render_page(
         "وضعیت چرخش حساب", body, persona=persona, page_kind="result",
-        parent_callback=f"v52:sub:{int(row['target_id'])}",
+        parent_callback=f"v52:account:{int(row['target_id'])}",
         rows=[[button("به‌روزرسانی وضعیت", f"v52:ok:{nonce}")]]
         if state in {"prepared", "dispatching", "needs_reconciliation"} else (),
     )
@@ -1798,9 +1798,15 @@ def _v52_cancel_confirmation(ctx, persona: str, nonce: str):
         actor_id, bot_id = _v52_confirmation_identity(ctx)
         with database.get_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT target_id FROM action_confirmations WHERE nonce=? AND actor_tg_id=? AND bot_id=? "
+                "AND action='profile.create' AND target_type='account_form'", (nonce, actor_id, bot_id),
+            ).fetchone()
             confirmation_service.cancel_confirmation(
                 conn, nonce=nonce, actor_tg_id=actor_id, bot_id=bot_id, now=int(time.time()),
             )
+            if row is not None and int(row[0]) > 0:
+                parent = f"v52:sub:{int(row[0])}"
     except (PermissionError, confirmation_service.ConfirmationError):
         return render_error("لغو برای این درخواست تأیید امکان‌پذیر نیست.",
                             persona=persona, parent_callback=parent)
@@ -2285,13 +2291,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                                    "کانفیگ کامل به‌صورت فایل ارسال شد؛ QR ساخته نشد." if result.status == "document" else
                                    "شماره کانفیگ معتبر نیست.")
                 return True
-            match = re.fullmatch(r"v52:allcfg:([1-9][0-9]{0,17})", data)
+            match = re.fullmatch(r"v52:allcfg:([1-9][0-9]{0,17})(?::(t_[0-9a-f]{16}))?", data)
             if match:
                 import config_delivery_ui
                 try:
                     await config_delivery_ui.deliver_all_configs(
                         ctx, int(match.group(1)), adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
-                        message=query.message)
+                        page_token=match.group(2), message=query.message)
                 except (PermissionError, config_delivery_ui.ConfigDeliveryError):
                     await query.answer("کانفیگ مجاز و قابل تحویل در دسترس نیست.", show_alert=True)
                     return True
@@ -2783,7 +2789,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                                         fsm_parent=back, page_parent=back)
             elif name == "p360_account_card":
                 # The account card, with its Back button rebuilt from the profile it
-                # was opened from. ``v52:sub:<id>`` alone had no registered parent,
+                # was opened from. ``v52:account:<id>`` alone had no registered parent,
                 # so the operator who drilled in from a profile lost the card.
                 import account_card_service
                 import profile_360
@@ -2905,7 +2911,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 rtype = params["rotation_type"]
                 page = account_actions_ui.preview_rotation(
                     ctx, aid, rtype,
-                    parent_callback=f"v52:sub:{aid}",
+                    parent_callback=f"v52:account:{aid}",
                     next_callback=f"v52:rotate:confirm:{rtype}:{aid}",
                 )
             elif name == "show_grants":
@@ -2927,7 +2933,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 }
                 page = account_actions_ui.preview_rotation(
                     ctx, aid, rtype, confirmation=confirmation,
-                    parent_callback=f"v52:sub:{aid}",
+                    parent_callback=f"v52:account:{aid}",
                 )
             elif name == "preview_revoke":
                 import account_forms
@@ -3091,17 +3097,21 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "preview_lifecycle":
                 import panel_admin_ui
                 page = panel_admin_ui.preview_lifecycle(ctx, params["panel_id"], params["lifecycle"])
-            elif name == "open_account_profiles":
+            elif name == "show_account_card":
                 import account_card_service
                 card = await account_card_service.build_account_card(
                     ctx, params["account_id"], adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
                 page = type("V52Page", (), {"text": card.text, "reply_markup": card.reply_markup})()
+            elif name == "open_account_profiles":
+                import subscription_ui
+                _v52_confirmation_identity(ctx)
+                page = subscription_ui.open_account_profiles(ctx, params["account_id"])
             elif name == "list_profiles":
                 import subscription_ui
                 page = subscription_ui.list_profiles(ctx)
             elif name == "show_profile":
                 import subscription_ui
-                page = subscription_ui.show_profile(ctx, params["profile_id"])
+                page = subscription_ui.show_profile(ctx, **params)
             elif name == "show_service_catalogue" or (name == "show_catalog" and persona == "user"):
                 import purchase_checkout
                 from ui_v52 import render_page
@@ -3291,11 +3301,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                                    parent_callback="v52:home:user")
             elif name == "show_link":
                 import subscription_ui
-                page = subscription_ui.show_link(ctx, int(params["profile_id"]))
+                page = subscription_ui.show_link(ctx, **params)
             elif name == "show_qr":
                 from io import BytesIO
                 import subscription_ui
-                page = subscription_ui.show_qr(ctx, int(params["profile_id"]))
+                page = subscription_ui.show_qr(ctx, **params)
                 await query.message.reply_photo(
                     photo=BytesIO(page["image"]), caption="QR لینک پروفایل",
                     reply_markup=page["reply_markup"],
@@ -3331,12 +3341,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 import account_actions_ui
                 page = account_actions_ui.begin_traffic(
                     ctx, int(params["account_id"]),
-                    parent_callback=f"v52:sub:{int(params['account_id'])}")
+                    parent_callback=f"v52:account:{int(params['account_id'])}")
             elif name == "begin_expiry":
                 import account_actions_ui
                 page = account_actions_ui.begin_expiry(
                     ctx, int(params["account_id"]),
-                    parent_callback=f"v52:sub:{int(params['account_id'])}")
+                    parent_callback=f"v52:account:{int(params['account_id'])}")
             elif name == "begin_grant":
                 import access_ui
                 import account_forms
@@ -3403,11 +3413,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 if kind is None:
                     if not kinds:
                         page = checkout_ui.addon_unavailable(
-                            ctx, aid, parent_callback=f"v52:sub:{aid}", persona=persona)
+                            ctx, aid, parent_callback=f"v52:account:{aid}", persona=persona)
                     else:
                         page = checkout_ui.begin_addon(
                             ctx, aid, on_hold=client.time_mode == "on_hold", available_kinds=kinds,
-                            parent_callback=f"v52:sub:{aid}", persona=persona,
+                            parent_callback=f"v52:account:{aid}", persona=persona,
                         )
                 else:
                     if kind not in kinds:
@@ -4111,7 +4121,7 @@ async def _route_v52_fsm_text(update, context):
                 raise PermissionError("انتقال مالکیت فقط در اختیار مدیر کل است.")
             _v52_confirmation_identity(ctx)
             account_id = int(payload.get("account_id", 0))
-            parent = f"v52:sub:{account_id}"
+            parent = f"v52:account:{account_id}"
             if route.name == "ownership_transfer":
                 if not text_value.isdecimal() or int(text_value) <= 0:
                     raise ValueError("شناسه تلگرام مالک جدید باید یک عدد مثبت باشد.")

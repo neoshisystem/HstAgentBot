@@ -809,7 +809,7 @@ def _render_order(ctx, order, payment_state, operation_state, delivery_state, pa
            for state in (payment_state, operation_state, delivery_state)):
         lines.append("برای پیگیری وضعیت نامشخص، شناسهٔ سفارش را به پشتیبانی بدهید.")
     if payment_state == "rejected":
-        lines.append("رسید رد شده است؛ از دکمهٔ «ادامهٔ پرداخت / ارسال رسید» زیر همین صفحه دوباره اقدام کنید.")
+        lines.append("رسید رد شده است؛ از دکمهٔ «ادامهٔ پرداخت» زیر همین صفحه دوباره اقدام کنید.")
     # CP0166 SVC-36: order detail is not a dead end. Every emitted callback is
     # already registered in v52_router and re-authorizes the actor/object in
     # its handler; no cancel/refund button is emitted until a nonce-bound
@@ -819,10 +819,10 @@ def _render_order(ctx, order, payment_state, operation_state, delivery_state, pa
     status = str(order.get("status") or "")
     if (payment_state in {"awaiting_payment", "rejected", "pending"}
             or status == "awaiting_payment") and quote_id:
-        rows.append([button("ادامهٔ پرداخت / ارسال رسید", f"v52:order:{quote_id}")])
+        rows.append([button("ادامهٔ پرداخت", f"v52:order:{quote_id}")])
     if asset is not None and len(asset[1].encode()) <= 64:
         rows.append([button(*asset)])
-    rows.append([button(f"پشتیبانی دربارهٔ این سفارش ({order['order_id']})", "v52:newticket")])
+    rows.append([button("پشتیبانی سفارش", "v52:newticket")])
     return render_page("وضعیت سفارش", "\n".join(lines), persona=persona, page_kind="order",
                        parent_callback=parent_callback or "v52:orders", rows=rows)
 

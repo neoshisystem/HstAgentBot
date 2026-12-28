@@ -34,6 +34,10 @@ jobs:
           tests/test_cp0166_auth_finance.py::test_card_sale_reserves_and_captures_upstream_timely_receipt_late_review
           tests/test_cp0166_auth_finance.py::test_settlement_partial_excess_and_late_receipt
           tests/test_v52_ledger.py
+          tests/test_callback_confirmations.py::test_account_profile_dispatch_keeps_private_account_context
+          tests/test_v52_config_delivery.py
+          tests/test_v52_profile_list_ui.py
+          tests/test_v52_s58_profile_hub.py
           tests/test_account_card_ui.py::test_rep_issuance_plans_are_single_column
           tests/test_cp0166_entrypoints.py::test_entrypoint_rep_seller_home
           tests/test_cp0166_entrypoints.py::test_admin_wallet_wizard_preserves_cutoff_and_holds

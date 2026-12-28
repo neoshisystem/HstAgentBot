@@ -386,18 +386,12 @@ def _step_rows(state: dict) -> list[list[InlineKeyboardButton]]:
     if step.choices:
         selected = state["values"].get(step.key) if step.multi else None
         selected_set = set(selected) if isinstance(selected, (list, tuple, set)) else set()
-        row: list[InlineKeyboardButton] = []
         for position, (label, value) in enumerate(step.choices):
             text = str(label)
             if step.multi:
                 text = (f"{CHECKBOX_ON} {text}" if value in selected_set
                         else f"{CHECKBOX_OFF} {text}")
-            row.append(button(text, f"{WIZARD_CALLBACK_PREFIX}pick:{index}:{position}"))
-            if len(row) == 2:
-                rows.append(row)
-                row = []
-        if row:
-            rows.append(row)
+            rows.append([button(text, f"{WIZARD_CALLBACK_PREFIX}pick:{index}:{position}")])
     extra: list[InlineKeyboardButton] = []
     if step.multi:
         extra.append(button(step.done_label, f"{WIZARD_CALLBACK_PREFIX}done:{index}"))
@@ -405,8 +399,7 @@ def _step_rows(state: dict) -> list[list[InlineKeyboardButton]]:
         extra.append(button(step.generate_label, f"{WIZARD_CALLBACK_PREFIX}gen:{index}"))
     if step.skippable:
         extra.append(button(step.skip_label, f"{WIZARD_CALLBACK_PREFIX}skip:{index}"))
-    if extra:
-        rows.append(extra)
+    rows.extend([item] for item in extra)
     navigation: list[InlineKeyboardButton] = []
     if index > 0:
         navigation.append(button(WIZARD_PREV_LABEL, f"{WIZARD_CALLBACK_PREFIX}prev"))

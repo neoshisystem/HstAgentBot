@@ -773,14 +773,14 @@ def test_the_plain_routes_still_work_without_a_profile_context(monkeypatch, tmp_
     with _profile_db(monkeypatch, tmp_path, filename="s58-drill-plain.sqlite3"):
         # No origin/ref means no context to carry: the plain, registered route stays.
         assert profile_360.account_card_callback(ACCOUNT_ID, CUSTOMER_TG_ID) == \
-            f"v52:sub:{ACCOUNT_ID}"
+            f"v52:account:{ACCOUNT_ID}"
         assert profile_360.ticket_callback(TICKET_ID, CUSTOMER_TG_ID) == \
             f"v52:ticket:{TICKET_ID}"
         # An unknown surface is not a context either.
         assert profile_360.account_card_callback(ACCOUNT_ID, CUSTOMER_TG_ID, "nope", "1") == \
-            f"v52:sub:{ACCOUNT_ID}"
+            f"v52:account:{ACCOUNT_ID}"
 
-        query, _context = _dispatch(monkeypatch, f"v52:sub:{ACCOUNT_ID}")
+        query, _context = _dispatch(monkeypatch, f"v52:account:{ACCOUNT_ID}")
         assert "ACC-77" in _page_text(query)
         # The plain card's Back button is a registered destination, not the
         # long-dead ``v52:accounts:<persona>`` placeholder.
@@ -798,7 +798,7 @@ def test_an_oversized_reference_degrades_instead_of_breaking_the_message(
         oversized = f"v52:p360acc:{ACCOUNT_ID}:{CUSTOMER_TG_ID}:ticket:{long_ref}"
         assert len(oversized.encode("utf-8")) > 64
         assert profile_360.account_card_callback(
-            ACCOUNT_ID, CUSTOMER_TG_ID, "ticket", long_ref) == f"v52:sub:{ACCOUNT_ID}"
+            ACCOUNT_ID, CUSTOMER_TG_ID, "ticket", long_ref) == f"v52:account:{ACCOUNT_ID}"
         assert profile_360.ticket_callback(
             TICKET_ID, CUSTOMER_TG_ID, "ticket", long_ref) == f"v52:ticket:{TICKET_ID}"
         assert profile_360.management_callback(

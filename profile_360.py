@@ -341,7 +341,7 @@ def management_callback(section: str, user_id: int, origin: str = "", ref: str =
 def account_card_callback(account_id: int, user_id: int, origin: str = "", ref: str = "") -> str:
     """Open the account card and remember the 360-degree profile it came from.
 
-    ``v52:sub:<id>`` renders the card with the persona home as its only way back, so
+    ``v52:account:<id>`` renders the card with the persona home as its only way back, so
     an operator who drilled in from a profile lost the card they were working from.
     The contextual form carries the target and the originating surface, and the
     card's own Back button is rebuilt from it. A reference long enough to overflow
@@ -351,7 +351,7 @@ def account_card_callback(account_id: int, user_id: int, origin: str = "", ref: 
     contextual = f"v52:p360acc:{int(account_id)}:{int(user_id)}{suffix}"
     if suffix and _fits_callback(contextual):
         return contextual
-    return f"v52:sub:{int(account_id)}"
+    return f"v52:account:{int(account_id)}"
 
 
 def ticket_callback(ticket_id: Any, user_id: int, origin: str = "", ref: str = "") -> str:

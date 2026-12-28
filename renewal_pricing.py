@@ -63,4 +63,4 @@ def menu(ctx, persona, account_id, *, show_all=False, page=1):
     if not priced:
         text += "\nتعرفهٔ فعالی وجود ندارد."
     return render_page("تمدید سرویس",text,persona=persona,rows=rows,
-                       parent_callback=f"v52:sub:{account_id}" if persona=="rep" else f"v52:home:{persona}")
+                       parent_callback=f"v52:account:{account_id}")

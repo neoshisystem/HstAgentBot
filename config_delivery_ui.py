@@ -302,7 +302,7 @@ async def show_configs(
         # Legacy verbatim cursor from an already-rendered button.
         real_cursor, back_callback = str(cursor), f"v52:cfg:{account_id}"
     else:
-        real_cursor, back_callback = None, f"v52:sub:{account_id}"
+        real_cursor, back_callback = None, f"v52:account:{account_id}"
     current_callback = (
         f"v52:cfg:{account_id}:{page_token}" if page_token else f"v52:cfg:{account_id}"
     )
@@ -316,9 +316,14 @@ async def show_configs(
         callback = f"v52:qr:{account_id}:{identity}"
         if page_token:
             callback += f":{page_token}"
-        rows.append([button(f"QR · {_label(item, index)}", callback)])
+        label = _label(item, index)
+        short_label = label if len(label) <= 24 else f"{label[:20]}… {index + 1}"
+        rows.append([button(f"QR · {short_label}", callback)])
     if items:
-        rows.append([button("دریافت همه کانفیگ‌ها", f"v52:allcfg:{account_id}")])
+        all_callback = f"v52:allcfg:{account_id}"
+        if page_token:
+            all_callback += f":{page_token}"
+        rows.append([button("دریافت همه کانفیگ‌ها", all_callback)])
     if next_cursor:
         token = _mint_page_token(ctx, account_id, str(next_cursor), current_callback)
         rows.append([button("صفحه بعد", f"v52:cfg:{account_id}:{token}")])
@@ -461,6 +466,10 @@ async def deliver_config_qr(
         f"کانفیگ {index + 1}:\n"
         f"```\n{uri}\n```"
     )
+    authorize = authorizer or access_service.authorize_account
+    can_renew = authorize(ctx, aid, "renew")
+    if not can_renew:
+        raw_caption += "\nتمدید این حساب از این چت در دسترس نیست."
     caption = _escape_markdown_v2(raw_caption)
     long_caption = len(caption.encode("utf-16-le")) // 2 > 1024
     if long_caption:
@@ -470,10 +479,10 @@ async def deliver_config_qr(
     rows: list[list[Any]] = [
         [button("🔄 تغییر UUID", f"v52:rotate:cred:{aid}")],
         [button("🔄 بازنشانی لینک", f"v52:rotate:sub:{aid}")],
-        [button("🔋 تمدید سرویس", f"v52:account:{aid}")],
-        [button("⬅️ بازگشت", back_callback),
-         button("🏠 خانه", f"v52:home:{persona}")],
     ]
+    if can_renew:
+        rows.append([button("تمدید سرویس", f"v52:renew:{aid}")])
+    rows.append([button("⬅️ بازگشت", back_callback), button("🏠 خانه", f"v52:home:{persona}")])
     markup = InlineKeyboardMarkup(rows)
     result = QRDelivery(aid, index, uri, uri, image, markup, "ok")
 
@@ -496,17 +505,22 @@ async def deliver_all_configs(
     account_loader: Callable[[int], Mapping[str, Any] | None] | None = None,
     authorizer: Callable[[Any, int, str], bool] | None = None,
     message: Any = None,
+    page_token: str | None = None,
 ) -> dict[str, Any]:
     """Send every config from every page; never truncate configuration data."""
     aid = _positive_account_id(account_id)
     _require_private_destination(ctx, message)
+    back_callback = f"v52:cfg:{aid}"
+    if page_token is not None:
+        _resolve_page_token(ctx, aid, page_token)
+        back_callback += f":{page_token}"
     account, items = await _fetch_all(
         aid, adapter_factory=adapter_factory, account_loader=account_loader,
         authorizer=authorizer, ctx=ctx,
     )
     payload = ("\n".join(_uri(item) for item in items)).encode("utf-8")
     markup = InlineKeyboardMarkup([[
-        button("⬅️ بازگشت", f"v52:cfg:{aid}"),
+        button("⬅️ بازگشت", back_callback),
         button("🏠 خانه", f"v52:home:{_persona(ctx)}"),
     ]])
     if len(payload) > TELEGRAM_TEXT_LIMIT:
