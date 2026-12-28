@@ -130,11 +130,11 @@ def _allocated_count(conn, panel_id):
     ).fetchone()[0]
 
 
-async def _observe(panel_id, *, protocols=None):
+async def _observe(panel_id, *, count_required=True, protocols=None):
     adapter = database._get_panel_adapter(panel_id)
     observed_at = int(time.time())
-    clients = await adapter.list_clients()
-    visible = set()
+    clients = await adapter.list_clients() if count_required else ()
+    visible = set() if count_required else None
     for client in clients:
         if client.ref[1] != panel_id or client.time_mode == "unknown" or client.enabled is None:
             raise CapacityUnavailable("وضعیت ظرفیت پنل قابل تأیید نیست.")
@@ -258,7 +258,7 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
         panel_id = panel["id"]
         try:
             protocols = {}
-            visible, _, enabled = await _observe(panel_id, protocols=protocols)
+            visible, _, enabled = await _observe(panel_id, count_required=bool(panel["max_clients"]), protocols=protocols)
         except (ValueError, RuntimeError):
             continue
         inbound_ids = resolve_inbound_ids(panel) or tuple(sorted(enabled)[:1])
@@ -266,7 +266,7 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
             continue
         with database.get_db() as conn, _atomic(conn):
             bot, plan, (current,), buyer, scope = _scope(conn, actor_id, bot_id, plan_code, panel_id, persona=ctx.get("persona"), owner_tg_id=owner_tg_id)
-            if current["revision"] != panel["revision"]:
+            if (current["revision"], current["max_clients"]) != (panel["revision"], panel["max_clients"]):
                 continue
             inflight = conn.execute(
                 "SELECT COUNT(*) FROM capacity_reservations WHERE panel_id=? AND state='active' AND account_id IS NULL",
@@ -298,27 +298,41 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
 
 async def create_sale_order(ctx, quote_id, *, payment_rail="card_to_card", finalize=None):
     actor_id, bot_id = ctx["actor_tg_id"], ctx["bot_id"]
+    from runtime_workers import require_service_admission
+
+    require_service_admission(ctx, "vpn_buy")
     with database.get_db() as conn:
         frozen = load_quote_for_actor(conn, quote_id, actor_id, bot_id, now=int(time.time()))
         panel_id, plan_code = frozen["panel_id"], frozen["plan_code"]
         if (frozen["purpose"] != "vpn_buy" or panel_id is None
                 or panel_id != frozen["spec"].get("panel_id") or plan_code != frozen["spec"].get("plan_code")):
             raise ValueError("پیش‌نمایش خرید به پنل مقید نشده است. دوباره پیش‌نمایش بگیرید.")
-        allocated = _allocated_count(conn, panel_id)
-    visible, observed_at, enabled = await _observe(panel_id)
+        limits = conn.execute("SELECT max_clients FROM panels WHERE id=?", (panel_id,)).fetchone()
+        if limits is None:
+            raise CapacityUnavailable("پنل خرید در دسترس نیست.")
+        limit = limits["max_clients"]
+        allocated = _allocated_count(conn, panel_id) if limit else None
+    visible, observed_at, enabled = await _observe(panel_id, count_required=bool(limit))
     with database.get_db() as conn, _atomic(conn):
         now = int(time.time())
-        _, _, (panel,), _, _ = _scope(conn, actor_id, bot_id, plan_code, panel_id, persona=ctx.get("persona"), owner_tg_id=frozen["spec"].get("owner_tg_id"))
-        if (panel["revision"] != frozen["spec"].get("panel_revision")
+        bot, _, (panel,), _, scope = _scope(
+            conn, actor_id, bot_id, plan_code, panel_id, persona=ctx.get("persona"),
+            owner_tg_id=frozen["spec"].get("owner_tg_id"),
+        )
+        if (bot["merchant_key"] != frozen["merchant_key"]
+                or any(scope[key] != frozen["spec"].get(key)
+                       for key in ("seller_key", "buyer_rep_id", "owner_tg_id"))):
+            raise ValueError("مالکیت یا فروشنده تغییر کرده است. دوباره پیش‌نمایش بگیرید.")
+        if (panel["max_clients"] != limit or panel["revision"] != frozen["spec"].get("panel_revision")
                 or not set(frozen["spec"]["inbound_ids"]) <= enabled):
             raise CapacityUnavailable("پنل یا ورودی خرید تغییر کرده است. دوباره پیش‌نمایش بگیرید.")
-        if _allocated_count(conn, panel_id) != allocated:
+        if limit and _allocated_count(conn, panel_id) != allocated:
             raise CapacityUnavailable("ظرفیت هنگام بررسی تغییر کرد. دوباره تلاش کنید.")
         try:
             order = create_order(
                 conn, quote_id=quote_id, actor_tg_id=actor_id, bot_id=bot_id, payment_rail=payment_rail,
-                now=now, capacity_snapshot_count=_effective_panel_count(conn, panel_id, visible),
-                capacity_snapshot_at=observed_at,
+                now=now, capacity_snapshot_count=_effective_panel_count(conn, panel_id, visible) if limit else None,
+                capacity_snapshot_at=observed_at if limit else None,
             )
             return finalize(conn, order, now) if finalize is not None else order
         except CapacityFull as exc:

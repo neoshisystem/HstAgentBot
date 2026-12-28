@@ -280,15 +280,24 @@ def create_quote(
     }
 
 
-def load_quote_for_actor(
-    conn: sqlite3.Connection,
-    quote_id: str,
-    actor_tg_id: int,
-    bot_id: int,
-    *,
-    now: int,
-) -> dict:
-    """Load only the exact actor/bot quote and verify its immutable fingerprint."""
+def load_quote_for_actor(conn, quote_id, actor_tg_id, bot_id, *, now):
+    """Load a usable quote, with fresh actor and bot checks."""
+    return _load_quote(conn, quote_id, actor_tg_id, bot_id, now=now, require_current=True)
+
+
+def load_accepted_order_quote(conn, order):
+    """Verify frozen evidence for an existing obligation without reopening admission."""
+    if order["status"] not in {"accepted", "completed"}:
+        raise QuoteError("order has no accepted quote obligation")
+    quote = _load_quote(conn, order["quote_id"], order["actor_tg_id"], order["bot_id"],
+                        now=order["created_at"], require_current=False)
+    if any(quote[key] != order[key] for key in ("merchant_key", "purpose", "amount_toman")):
+        raise QuoteError("order no longer matches its frozen quote")
+    return quote
+
+
+def _load_quote(conn, quote_id, actor_tg_id, bot_id, *, now, require_current):
+    """Verify the exact actor/bot quote snapshot and fingerprint."""
     actor_tg_id = _positive_id(actor_tg_id, "actor_tg_id")
     bot_id = _positive_id(bot_id, "bot_id")
     timestamp = _timestamp(now)
@@ -299,7 +308,7 @@ def load_quote_for_actor(
 
     from telegram_identity import retired
 
-    if retired(conn, actor_tg_id):
+    if require_current and retired(conn, actor_tg_id):
         raise QuoteTenantMismatch("a retired Telegram identity cannot use a quote")
     row = conn.execute(
         "SELECT quote_id,actor_tg_id,bot_id,merchant_key,purpose,account_id,plan_code,"
@@ -313,8 +322,7 @@ def load_quote_for_actor(
         raise QuoteTenantMismatch("quote belongs to another actor or bot")
     if timestamp >= int(row[14]):
         raise QuoteExpired("quote expired at its exact expires_at timestamp")
-    context = _bot_context(conn, bot_id)
-    if context["merchant_key"] != str(row[3]):
+    if require_current and _bot_context(conn, bot_id)["merchant_key"] != str(row[3]):
         raise QuoteTenantMismatch("registered bot tenant changed")
 
     destination = {"account_id": row[5], "plan_code": row[6],

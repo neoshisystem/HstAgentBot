@@ -150,12 +150,6 @@ def reserve_capacity(
     panel_id = _positive_id(panel_id, "panel_id")
     now = _non_negative_int(now, "now")
     max_snapshot_age = _positive_id(max_snapshot_age, "max_snapshot_age")
-    if snapshot_count is None or snapshot_at is None:
-        raise CapacityUnavailable("capacity snapshot is unknown")
-    snapshot_count = _non_negative_int(snapshot_count, "snapshot_count")
-    snapshot_at = _non_negative_int(snapshot_at, "snapshot_at")
-    if snapshot_at > now or now - snapshot_at > max_snapshot_age:
-        raise CapacityUnavailable("capacity snapshot is stale or from the future")
     if account_id is not None:
         account_id = _positive_id(account_id, "account_id")
     ttl_seconds = _positive_id(ttl_seconds, "ttl_seconds")
@@ -178,6 +172,13 @@ def reserve_capacity(
         if not lifecycle_policy(panel["lifecycle"], is_hidden=bool(hidden))["new_sales"]:
             raise CapacityUnavailable("panel lifecycle does not accept new sales")
         limit = _non_negative_int(int(panel["max_clients"]), "max_clients")
+        if limit or snapshot_count is not None or snapshot_at is not None:
+            if snapshot_count is None or snapshot_at is None:
+                raise CapacityUnavailable("capacity snapshot is unknown")
+            snapshot_count = _non_negative_int(snapshot_count, "snapshot_count")
+            snapshot_at = _non_negative_int(snapshot_at, "snapshot_at")
+            if snapshot_at > now or now - snapshot_at > max_snapshot_age:
+                raise CapacityUnavailable("capacity snapshot is stale or from the future")
         if (limit > 0 and snapshot_count >= limit - NEAR_CAPACITY_MARGIN
                 and now - snapshot_at > NEAR_CAPACITY_MAX_SNAPSHOT_AGE):
             raise CapacityUnavailable(

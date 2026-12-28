@@ -268,6 +268,7 @@ def create_card_attempt(
     actor_tg_id: int,
     bot_id: int,
     now: int,
+    require_service_workers: bool = False,
 ) -> dict:
     """Create one UUID attempt; expiry is derived from created_at (no new DB column)."""
     actor_tg_id = _positive(actor_tg_id, "actor_tg_id")
@@ -298,6 +299,9 @@ def create_card_attempt(
         ).fetchone()
         if prior is not None and now < int(prior[5]) + PAYMENT_ATTEMPT_TTL_SECONDS:
             return _open_attempt_result(conn, prior)
+        from runtime_workers import require_service_admission
+
+        require_service_admission({"bot_id": bot_id, "require_service_workers": require_service_workers}, order[7])
         if order[7] == "digital_product_buy":
             from runtime_workers import require_digital_admission
             require_digital_admission(bot_id)

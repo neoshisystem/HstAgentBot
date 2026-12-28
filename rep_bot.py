@@ -680,6 +680,7 @@ def _v52_actor_context(update, context, persona=None, rep=None):
             "chat_type": getattr(chat, "type", None), "persona": persona or "user",
             "rep_id": rep.get("id") if isinstance(rep, dict) else None,
             "is_root": bool(getattr(user, "id", None) == ADMIN_TELEGRAM_ID),
+            "require_service_workers": bool(getattr(context, "bot_data", {}).get("require_service_workers")),
             # The live conversation store and the message the button sits on. A
             # wizard started from a bridge handler must own the SAME ``user_data``
             # the text router reads, or its state is orphaned: the first step renders
@@ -1148,6 +1149,8 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
             if existing["payment_rail"] != "card_to_card" or status in {"completed", "closed_refunded", "expired", "cancelled"}:
                 return checkout_ui.order_detail(ctx, order_id)
         else:
+            if purpose is not None:
+                runtime_workers.require_service_admission(ctx, purpose[0])
             if purpose is not None and purpose[0] == "vpn_buy":
                 from purchase_checkout import create_sale_order
                 def require_card(conn, order, checked_at):
@@ -2941,7 +2944,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         try:
                             attempt = payment_service.create_card_attempt(
                                 conn, order_id=order_id, actor_tg_id=int(user.id),
-                                bot_id=int(ctx["bot_id"]), now=int(time.time())
+                                bot_id=int(ctx["bot_id"]), now=int(time.time()),
+                                require_service_workers=ctx.get("require_service_workers", False),
                             )
                         except (payment_service.NoEligibleCard, payment_service.AttemptExpired):
                             from order_service import expire_unpaid_orders
@@ -8367,7 +8371,8 @@ def _start_application_workers(application, *, central=True):
             ("paid-fulfillment", paid_renewal_worker),
             ("operational-reports", operational_report_worker),
         ])
-    return runtime_workers.start(application, factories)
+    application.bot_data["require_service_workers"] = True
+    return runtime_workers.start(application, factories, stage_contract=True)
 
 
 async def _stop_application_workers(application):
@@ -8495,11 +8500,14 @@ async def paid_renewal_worker():
     import referral_reward_pipeline
 
     while True:
-        for process in (paid_renewal.process_pending, paid_goods.process_pending,
-                        checkout_promotions.process_pending, referral_reward_pipeline.process_pending):
+        for stage, process in (("service", paid_renewal.process_pending), ("digital", paid_goods.process_pending),
+                               ("promotions", checkout_promotions.process_pending),
+                               ("referrals", referral_reward_pipeline.process_pending)):
             try:
                 await runtime_workers.run_in_thread(process)
+                runtime_workers.stage_result(stage, ok=True)
             except Exception as exc:
+                runtime_workers.stage_result(stage, ok=False)
                 logger.warning("Paid fulfillment cycle failed: %s", type(exc).__name__)
         await asyncio.sleep(config.WORKER_FULFILLMENT_INTERVAL_SECONDS)
 
@@ -8511,10 +8519,15 @@ async def paid_renewal_notice_worker(application: Application):
     import support_delivery
 
     while True:
-        for deliver in (paid_renewal_delivery.deliver_pending, goods_delivery.deliver_pending, expiry_delivery.deliver_pending, support_delivery.deliver_pending):
+        for stage, deliver in (("service-notices", paid_renewal_delivery.deliver_pending),
+                               ("digital-notices", goods_delivery.deliver_pending),
+                               ("expiry-notices", expiry_delivery.deliver_pending),
+                               ("support-notices", support_delivery.deliver_pending)):
             try:
                 await deliver(application.bot)
+                runtime_workers.stage_result(stage, ok=True)
             except Exception as exc:
+                runtime_workers.stage_result(stage, ok=False)
                 logger.warning("Paid order delivery failed: %s", type(exc).__name__)
         await asyncio.sleep(config.WORKER_ORDER_NOTICE_INTERVAL_SECONDS)
 

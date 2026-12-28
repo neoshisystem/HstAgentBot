@@ -74,7 +74,7 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 ENTRYPOINT_SCENARIOS = (
     {"id": "root_admin_home", "role": "admin", "entry": "command:/start+callback:v52:home:admin"},
     {"id": "rep_seller_home", "role": "rep", "entry": "command:/start+callback:v52:home:rep"},
-    {"id": "end_user_buy_preview", "role": "user", "entry": "callback:v52:shop"},
+    {"id": "end_user_buy_preview", "role": "user", "entry": "callback:v52:service"},
     {"id": "end_user_order_detail", "role": "user", "entry": "callback:v52:orders:<page>:<order>"},
     {"id": "disabled_menu_help", "role": "user", "entry": "callback:v52:featurehelp:service"},
     {"id": "gateway_health", "role": "operator", "entry": "http:GET /healthz"},

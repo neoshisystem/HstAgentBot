@@ -414,3 +414,44 @@ def test_normalized_create_readback_rejects_ambiguous_fields(purchase_panel, cha
     evidence = json.loads(_select("SELECT evidence_json FROM operation_attempts")[0])
     assert evidence[flag] is True and evidence["http_status"] == 200
     assert purchase_panel.writes == 1
+
+
+def test_unlimited_panel_purchase_does_not_scan_all_clients(purchase_panel):
+    with database.get_db() as conn:
+        conn.execute("UPDATE panels SET max_clients=0 WHERE id=9")
+    now = _approve_purchase()
+    assert not any(url.endswith("/clients/list") for _, url in purchase_panel.calls)
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert purchase_panel.writes == 1
+
+
+def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purchase_panel):
+    import purchase_checkout
+    from checkout_identity import accepted_purchase_identity, purchase_dispatch_authorized
+    from test_cp0166_auth_finance import EDGE1, EDGE2, REP1, REP2, REP2_TG, _tree
+    from test_callback_confirmations import OTHER_BOT
+
+    with database.get_db() as conn:
+        _tree(conn)
+        conn.execute("UPDATE bot_registry SET rep_id=? WHERE bot_id=?", (REP2, OTHER_BOT))
+        conn.execute("UPDATE rep_edges SET credit_limit_toman=1000000 WHERE id IN (?,?)", (EDGE1, EDGE2))
+    ctx = {"actor_tg_id": REP2_TG, "bot_id": OTHER_BOT, "persona": "rep",
+           "chat_id": REP2_TG, "chat_type": "private"}
+    quote = asyncio.run(purchase_checkout.quote(ctx, "20gb_30d", panel_id=9, owner_tg_id=OWNER))
+    with database.get_db() as conn:
+        frozen = conn.execute("SELECT * FROM quotes WHERE quote_id=?", (quote["quote_id"],)).fetchone()
+        # Review evidence starts with the same canonical quote as checkout.
+        assert (frozen["actor_tg_id"], frozen["bot_id"], frozen["merchant_key"]) == (
+            REP2_TG, OTHER_BOT, f"rep:{REP2}")
+    order = asyncio.run(purchase_checkout.create_sale_order(ctx, quote["quote_id"]))
+    with database.get_db() as conn:
+        conn.execute("UPDATE payment_orders SET status='accepted' WHERE order_id=?", (order["order_id"],))
+        accepted = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (order["order_id"],)).fetchone()
+        binding = accepted_purchase_identity(conn, accepted)
+        assert binding == {"payer": REP2_TG, "owner": OWNER, "seller": f"rep:{REP1}",
+                           "rep": REP2, "buyer_rep": REP2}
+        assert purchase_dispatch_authorized(conn, accepted, binding)
+        conn.execute("UPDATE bot_users SET assigned_rep_id=? WHERE telegram_id=?", (REP1, OWNER))
+        assert not purchase_dispatch_authorized(conn, accepted, binding)
+    assert purchase_panel.writes == 0

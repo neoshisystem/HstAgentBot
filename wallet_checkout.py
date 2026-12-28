@@ -128,6 +128,9 @@ async def confirm(ctx, row):
         if latest["expires_at"] <= now:
             raise ValueError("مهلت تأیید پرداخت کیف‌پولی تمام شده است.")
         frozen, _ = _quote(conn, quote_id, actor, bot, now)
+        from runtime_workers import require_service_admission
+
+        require_service_admission(ctx, frozen["purpose"])
         if existing is not None:
             if frozen["purpose"] == "digital_product_buy":
                 from runtime_workers import require_digital_admission

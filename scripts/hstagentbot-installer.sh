@@ -495,11 +495,13 @@ configure_environment() {
             die "--gateway-external requires an explicit external HTTPS SUB_GATEWAY_BASE_URL in $env_file"
     fi
     set_env_value V52_MIGRATIONS_ENABLED "1" "$env_file"
-    set_env_value V52_UI_ENABLED "0" "$env_file"
+    if [[ -z "$(get_env_value V52_UI_ENABLED "$env_file")" ]]; then
+        set_env_value V52_UI_ENABLED "0" "$env_file"
+    fi
     set_env_value BUILD_COMMIT "$REPO_HEAD" "$env_file"
     chmod 0640 "$env_file"
     chown root:"$SERVICE_GROUP" "$env_file"
-    log ".env mode=0640 owner=root:$SERVICE_GROUP; v5.2 migrations enabled; UI pending financial cutover"
+    log ".env mode=0640 owner=root:$SERVICE_GROUP; v5.2 migrations enabled; existing UI cutover setting preserved"
 }
 
 
@@ -778,8 +780,12 @@ UNIT
 gateway_health_check() {
     # Real listener health, not just unit state (SVC-52). Loopback bind is
     # probed directly; an external gateway is the operator's contract.
-    ((GATEWAY_EXTERNAL == 1)) && return 0
-    local bind host port attempt
+    if ((GATEWAY_EXTERNAL == 1)); then
+        yellow "External HTTPS subscription gateway has not been verified by this installer."
+        return 0
+    fi
+    local bind host port attempt canonical_host
+    canonical_host="$(get_env_value SUB_DOMAIN "$INSTALL_DIR/.env")"
     bind="$(get_env_value SUB_GATEWAY_BIND "$INSTALL_DIR/.env")"
     bind="${bind:-127.0.0.1:8088}"
     host="${bind%:*}"; port="${bind##*:}"
@@ -788,11 +794,18 @@ gateway_health_check() {
     for attempt in 1 2 3 4 5 6 7 8 9 10; do
         if curl --silent --fail --max-time 5 "http://$host:$port/healthz" >/dev/null 2>&1; then
             green "Subscription gateway health OK (http://$host:$port/healthz)"
-            return 0
+            if [[ -z "$canonical_host" ]]; then
+                yellow "Subscription gateway readiness pending: configure SUB_DOMAIN."
+                return 0
+            fi
+            if curl --silent --fail --max-time 5 "http://$host:$port/readyz" >/dev/null 2>&1; then
+                green "Subscription gateway local readiness OK; public HTTPS reachability not verified."
+                return 0
+            fi
         fi
         sleep 2
     done
-    die "Subscription gateway listener did not become healthy; inspect journalctl -u $SERVICE_NAME-gateway.service"
+    die "Subscription gateway did not become healthy and ready; inspect journalctl -u $SERVICE_NAME-gateway.service"
 }
 
 apply_permissions() {

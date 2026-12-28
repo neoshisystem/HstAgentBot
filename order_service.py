@@ -297,8 +297,6 @@ def create_order(
                 snapshot_count = panel_spec.get("active_count", panel_spec.get("snapshot_count"))
             if snapshot_at is None and isinstance(panel_spec, Mapping):
                 snapshot_at = panel_spec.get("snapshot_at")
-            if snapshot_count is None or snapshot_at is None:
-                raise OrderCapacityError("fresh panel capacity snapshot is required")
             capacity_result = reserve_capacity(
                 conn,
                 reservation_id=f"cap:{order_id}",

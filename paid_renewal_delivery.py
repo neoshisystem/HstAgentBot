@@ -55,9 +55,58 @@ def _audience_notice(conn, row):
     return {"text": text + "\nکانفیگ و اطلاعات حساب مشتری در این اعلان ارسال نمی‌شود."}
 
 
+def _purchase_account(conn, operation, order, recipient, *, beneficiary=False):
+    from authorization_policy import current
+    from checkout_identity import accepted_purchase_identity
+    from quote_service import QuoteError, _bot_context
+
+    try:
+        identity = accepted_purchase_identity(conn, order)
+        if order["merchant_key"] != _bot_context(conn, order["bot_id"])["merchant_key"]:
+            return None
+        current(conn, recipient, bot_id=order["bot_id"])
+    except (QuoteError, PermissionError):
+        return None
+    if recipient != identity["owner"] or (beneficiary and recipient == identity["payer"]):
+        return None
+    account = conn.execute(
+        "SELECT * FROM accounts WHERE id=? AND panel_id=? AND owner_tg_id=? "
+        "AND seller_key=? AND rep_id IS ? AND deleted_at IS NULL",
+        (operation["account_id"], operation["panel_id"], recipient, identity["seller"], identity["rep"]),
+    ).fetchone()
+    return account["id"] if account is not None and _authorize_row(
+        conn, _actor({"actor_tg_id": recipient}), account, "view_config",
+    ) else None
+
+
+def _beneficiary_notice(conn, row):
+    operation = conn.execute(
+        "SELECT * FROM panel_operations WHERE operation_id=? AND bot_id=? "
+        "AND state='succeeded' AND kind='vpn_buy'", (row["resource_id"], row["bot_id"]),
+    ).fetchone()
+    if operation is None:
+        return None
+    order = conn.execute(
+        "SELECT * FROM payment_orders WHERE order_id=? AND status='completed' "
+        "AND bot_id=? AND actor_tg_id=? AND purpose='vpn_buy'",
+        (operation["order_id"], operation["bot_id"], operation["actor_tg_id"]),
+    ).fetchone()
+    if order is None:
+        return None
+    account_id = _purchase_account(conn, operation, order, row["chat_id"], beneficiary=True)
+    if account_id is None:
+        return None
+    from checkout_ui import display_reference
+
+    reference = display_reference("S", order["order_id"], conn=conn)
+    return {"text": f"سرویس سفارش {reference} برای حساب شما آماده است.", "account_id": account_id}
+
+
 def _notice(conn, row):
     if row["thread_id"] is not None or row["purpose"] != _PURPOSE or row["resource_type"] != "operation":
         return None
+    if row["event_key"] == f"panel-operation:{row['resource_id']}:beneficiary":
+        return _beneficiary_notice(conn, row)
     operation = conn.execute(
         "SELECT p.operation_id,p.state,p.order_id,p.account_id,p.panel_id,"
         "u.rep_id AS actor_rep_id,b.is_primary,b.rep_id AS bot_rep_id "
@@ -94,12 +143,10 @@ def _notice(conn, row):
         return {"text": "عملیات حساب با موفقیت انجام شد." if state == "succeeded" else "عملیات حساب انجام نشد."}
 
     order = conn.execute(
-        "SELECT o.order_id,o.status,o.purpose,o.payment_rail,a.id AS account_id FROM payment_orders o "
-        "LEFT JOIN accounts a ON a.id=? AND a.owner_tg_id=o.actor_tg_id "
-        "AND a.seller_key=o.merchant_key AND a.deleted_at IS NULL "
+        "SELECT o.* FROM payment_orders o "
         "WHERE o.order_id=? AND o.bot_id=? AND o.actor_tg_id=? AND o.merchant_key=? "
         "AND o.purpose IN ('vpn_renew','vpn_addon','vpn_buy')",
-        (operation["account_id"], operation["order_id"], row["bot_id"], row["chat_id"], merchant),
+        (operation["order_id"], row["bot_id"], row["chat_id"], merchant),
     ).fetchone()
     if order is None:
         return None
@@ -119,7 +166,8 @@ def _notice(conn, row):
     if state == "definite_failure":
         return {"text": f"عملیات سفارش {reference} انجام نشد."}
     if order["purpose"] == "vpn_buy":
-        return {"text": f"حساب سفارش {reference} ساخته شد.", "account_id": order["account_id"]}
+        account_id = _purchase_account(conn, operation, order, row["chat_id"])
+        return {"text": f"حساب سفارش {reference} ساخته شد.", "account_id": account_id}
     kind = "افزونهٔ" if order["purpose"] == "vpn_addon" else "تمدید"
     return {"text": f"{kind} سفارش {reference} تکمیل شد."}
 

@@ -481,7 +481,7 @@ def _finish(conn, row, request, *, clock, recovered=None, purchase_client=None, 
             mapping = paid_purchase.success_mapping(conn, row, request, order, client)
             finalize_success(conn, operation_id=op_id, generation=generation, evidence=evidence,
                              account_mapping=mapping, now=now)
-            paid_purchase.assign_account(conn, row, order)
+            paid_purchase.assign_account(conn, row, order, request)
             conn.execute("UPDATE accounts SET revision=revision+1 WHERE id=?", (row["account_id"],))
             _job_state(conn, row["order_id"], "complete", owner=owner)
             return

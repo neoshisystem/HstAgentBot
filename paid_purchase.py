@@ -4,6 +4,7 @@ from __future__ import annotations
 import uuid
 
 from panel_effects import node_application_unverified
+from checkout_identity import accepted_purchase_identity, purchase_dispatch_authorized, purchase_identity
 import database
 from crypto_store import encrypt_secret
 from operation_service import (
@@ -47,7 +48,8 @@ def prepare(conn, order, quote, source, receipt_id, now):
             or len(set(inbounds)) != len(inbounds)):
         raise OperationConflict("purchase has no valid bound panel, terms or capacity reservation")
     op_id = str(uuid.uuid4())
-    seller_key = str(terms.get("seller_key") or order["merchant_key"])
+    identity = purchase_identity(order, terms)
+    seller_key = identity["seller"]
     email = build_client_email(dict(panel), conn=conn, rep_id=terms.get("buyer_rep_id"))
     account_id = conn.execute(
         "INSERT INTO accounts(account_code,email,enable,panel_id,seller_key) VALUES(?,?,0,?,?)",
@@ -55,6 +57,7 @@ def prepare(conn, order, quote, source, receipt_id, now):
     ).lastrowid
     request = {
         "source": source, "receipt_id": receipt_id, "panel_revision": terms["panel_revision"],
+        "checkout_identity": identity,
         "spec": {"operation_id": op_id, "email": email, "quota_mode": "finite" if quota else "unlimited",
                  "quota_bytes": quota or None, "duration_seconds": duration,
                  "on_first_connect": False, "inbound_ids": inbounds, "comment": "",
@@ -122,17 +125,17 @@ async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment)
         order = approved_payment(conn, row, request, fundable=True)
         try:
             bot = _bot_context(conn, row["bot_id"])
+            identity = _bound_identity(conn, order, request) if order is not None else None
         except QuoteError:
             return False
         panel = _panel(conn, row["panel_id"])
-        buyer = conn.execute("SELECT 1 FROM bot_users WHERE telegram_id=? AND is_blocked=0",
-                             (row["actor_tg_id"],)).fetchone()
-        return (order is not None and order["merchant_key"] == bot["merchant_key"] and buyer is not None
+        return (identity is not None and order["merchant_key"] == bot["merchant_key"]
+                and purchase_dispatch_authorized(conn, order, identity)
                 and panel is not None and panel["lifecycle"] == "active"
                 and panel["revision"] == request["panel_revision"]
                 and panel["panel_type"].lower().replace("_", "-") in XUI_TYPES
                 and _reservation(conn, row["order_id"], row["panel_id"]) is not None
-                and _provisional(conn, row, request, order["merchant_key"])
+                and _provisional(conn, row, request, identity["seller"])
                 and conn.execute(
                     "SELECT 1 FROM panel_operations WHERE operation_id=? AND state='dispatching' "
                     "AND generation=? AND lease_until>?", (row["operation_id"], claim["generation"], int(clock())),
@@ -233,34 +236,35 @@ async def verify(conn, row, request, *, diagnostics=None):
     return client
 
 
+def _bound_identity(conn, order, request):
+    identity = accepted_purchase_identity(conn, order)
+    if "checkout_identity" in request and request["checkout_identity"] != identity:
+        raise QuoteError("sealed operation identity does not match the frozen purchase")
+    return identity
+
+
 def success_mapping(conn, row, request, order, client):
-    if not _provisional(conn, row, request, order["merchant_key"]):
+    identity = _bound_identity(conn, order, request)
+    if not _provisional(conn, row, request, identity["seller"]):
         raise OperationConflict("provisional purchase account is no longer available")
     return {"enable": True, "total_gb": (client.quota_bytes or 0) / GIB,
             "expiry_time": client.expires_at * 1000, "sub_id": client.subscription_id}
 
 
-def assign_account(conn, row, order):
-    # CP0166/SVC-04: owner/seller come from the frozen quote spec, so a rep
-    # issuing for an assigned customer delivers ownership to that customer
-    # while the selling rep remains the account's rep.
-    spec = {}
-    quote_row = conn.execute(
-        "SELECT spec_json FROM quotes WHERE quote_id=?", (order["quote_id"],)).fetchone() \
-        if "quote_id" in order.keys() else None
-    if quote_row is not None:
-        import json
-        try:
-            spec = json.loads(quote_row[0] or "{}")
-        except (ValueError, TypeError):
-            spec = {}
-    seller = str(spec.get("seller_key") or order["merchant_key"])
-    owner = spec.get("owner_tg_id") or order["actor_tg_id"]
-    rep_id = spec.get("buyer_rep_id")
-    if rep_id is None and seller.startswith("rep:"):
-        rep_id = int(seller.removeprefix("rep:"))
-    conn.execute("UPDATE accounts SET owner_tg_id=?,rep_id=?,seller_key=? WHERE id=?",
-                 (int(owner), rep_id, seller, row["account_id"]))
+def assign_account(conn, row, order, request):
+    from operation_service import _insert_operation_notice
+
+    identity = _bound_identity(conn, order, request)
+    updated = conn.execute(
+        "UPDATE accounts SET owner_tg_id=?,rep_id=? WHERE id=? AND panel_id=? "
+        "AND seller_key=? AND owner_tg_id IS NULL AND rep_id IS NULL AND deleted_at IS NULL",
+        (identity["owner"], identity["rep"], row["account_id"], row["panel_id"], identity["seller"]),
+    ).rowcount
+    if updated != 1:
+        raise OperationConflict("purchase account binding changed before ownership was recorded")
+    if identity["owner"] != identity["payer"]:
+        _insert_operation_notice(conn, operation_id=row["operation_id"], bot_id=row["bot_id"],
+                                 recipient_tg_id=identity["owner"], outcome="beneficiary")
 
 
 def retire_account(conn, row, now):

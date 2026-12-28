@@ -272,7 +272,15 @@ def test_gateway_health_and_ready_endpoints():
             assert health.status == 200
             assert (await health.json())["independent_of_polling"] is True
             ready = await client.get("/readyz")
-            assert ready.status == 200
+            assert ready.status == 503
+            assert (await ready.json())["reason"] == "subscription_schema_unavailable"
+            conn.executescript(
+                "CREATE TABLE subscription_profiles(profile_id,token_hash,enabled,deleted_at,owner_tg_id);"
+                "CREATE TABLE subscription_profile_accounts(profile_id,account_id,sort_order,added_at);"
+                "CREATE TABLE accounts(id,panel_id,credential_revision);"
+                "CREATE TABLE sub_domains(hostname,status);"
+            )
+            assert (await client.get("/readyz")).status == 200
         finally:
             await client.close()
     asyncio.run(exercise())
@@ -282,7 +290,7 @@ def test_installer_has_gateway_unit_health_and_backup_timer():
     text = open(os.path.join(os.path.dirname(__file__), "..",
                              "scripts", "hstagentbot-installer.sh")).read()
     assert "sub_gateway.py" in text and "-gateway.service" in text
-    assert "/healthz" in text and "--gateway-external" in text
+    assert "/healthz" in text and "/readyz" in text and "--gateway-external" in text
     assert "-backup.timer" in text and "OnCalendar=daily" in text
     assert "SUB_GATEWAY_BIND" in text and "127.0.0.1:8088" in text
 
@@ -492,3 +500,51 @@ def test_requirements_have_compatible_caps():
     for line in text.splitlines():
         if line and not line.startswith("#"):
             assert "<" in line, line
+
+
+def test_service_admission_requires_successful_worker_stage_and_exact_sender():
+    import runtime_workers
+
+    async def exercise():
+        app = SimpleNamespace(bot=SimpleNamespace(id=9001), bot_data={})
+        service_running = asyncio.Event()
+        sender_running = asyncio.Event()
+        fail_stage = asyncio.Event()
+        service_failed = asyncio.Event()
+
+        async def run_service():
+            runtime_workers.stage_result("service", ok=True)
+            runtime_workers.stage_result("digital", ok=True)
+            service_running.set()
+            await fail_stage.wait()
+            runtime_workers.stage_result("service", ok=False)
+            service_failed.set()
+            await asyncio.Future()
+
+        async def run_sender():
+            runtime_workers.stage_result("service-notices", ok=True)
+            runtime_workers.stage_result("digital-notices", ok=True)
+            sender_running.set()
+            await asyncio.Future()
+
+        ctx = {"bot_id": 9001, "require_service_workers": True}
+        runtime_workers.start(app, [("paid-fulfillment", run_service), ("order-notices", run_sender)],
+                              stage_contract=True)
+        try:
+            with pytest.raises(ValueError):
+                runtime_workers.require_service_admission(ctx, "vpn_buy")
+            await asyncio.wait_for(asyncio.gather(service_running.wait(), sender_running.wait()), timeout=3)
+            runtime_workers.require_service_admission(ctx, "vpn_buy")
+            assert runtime_workers.digital_ready(9001)
+            with pytest.raises(ValueError):
+                runtime_workers.require_service_admission({**ctx, "bot_id": 9002}, "vpn_buy")
+            fail_stage.set()
+            await asyncio.wait_for(service_failed.wait(), timeout=3)
+            with pytest.raises(ValueError):
+                runtime_workers.require_service_admission(ctx, "vpn_renew")
+            assert runtime_workers.digital_ready(9001)
+        finally:
+            await runtime_workers.stop(app)
+        assert not runtime_workers.digital_ready(9001)
+
+    asyncio.run(exercise())

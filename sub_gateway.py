@@ -15,6 +15,7 @@ from aiohttp import web
 
 import config
 import database
+from domain_service import normalize_hostname
 import gateway_service
 
 _LOG = logging.getLogger("hstagentbot.subscription_gateway")
@@ -144,17 +145,30 @@ async def handle_health(request: web.Request) -> web.Response:
 
 
 async def handle_ready(request: web.Request) -> web.Response:
-    """Readiness: listener up AND the canonical DB is readable."""
+    """Check local configuration and the schema needed to serve a request."""
+    headers = {"Cache-Control": "no-store"}
+    reason = None
     try:
-        with _connection(request.app["db_factory"]) as conn:
-            conn.execute("SELECT 1").fetchone()
-    except Exception:
-        return web.json_response({"status": "not_ready", "reason": "database_unreadable"},
-                                 status=503, headers={"Cache-Control": "no-store",
-                                                      "Retry-After": "30"})
+        normalize_hostname(request.app["canonical_host"])
+    except (TypeError, ValueError):
+        reason = "canonical_host_invalid"
+    if reason is None:
+        try:
+            with _connection(request.app["db_factory"]) as conn:
+                conn.execute(
+                    "SELECT p.token_hash,p.enabled,p.deleted_at,p.owner_tg_id,m.sort_order,"
+                    "m.added_at,a.panel_id,a.credential_revision,d.hostname,d.status "
+                    "FROM subscription_profiles p "
+                    "JOIN subscription_profile_accounts m ON m.profile_id=p.profile_id "
+                    "JOIN accounts a ON a.id=m.account_id CROSS JOIN sub_domains d LIMIT 0"
+                )
+        except Exception:
+            reason = "subscription_schema_unavailable"
+    if reason is not None:
+        return web.json_response({"status": "not_ready", "reason": reason}, status=503,
+                                 headers={**headers, "Retry-After": "30"})
     return web.json_response({"status": "ready", "service": "subscription-gateway"},
-                             headers={"Cache-Control": "no-store"})
-
+                             headers=headers)
 
 def _remote_ip(request: web.Request) -> str:
     remote = request.remote or ""
