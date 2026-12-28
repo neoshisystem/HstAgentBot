@@ -7,7 +7,7 @@ import checkout_ui
 import rep_bot
 import support_service
 import database
-from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT, _press, _button, db
+from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT, _press, _button, _select, db
 from test_paid_goods_worker import product, _stage, _deliver
 from test_paid_renewal_worker import panel
 from test_wallet_checkout_worker import _fund, _confirm_button, _quote_amount, _now

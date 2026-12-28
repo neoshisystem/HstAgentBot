@@ -195,7 +195,7 @@ def test_wallet_purchase_captures_seller_chain_and_assigns_capacity(purchase_pan
     assert _select("SELECT COUNT(*) FROM financial_holds WHERE state='active'")[0] == 2
     assert _select("SELECT state FROM capacity_reservations")[0] == "active"
     assert _capture_count() == 0
-    paid_renewal.process_pending(clock=_now)
+    paid_renewal.process_pending(clock=lambda: _now() - 2)
     assert _state() == ("complete", "completed", "succeeded")
     assert _select("SELECT state FROM capacity_reservations")[0] == "allocated"
     assert purchase_panel.writes == 1 and _capture_count() == 2
@@ -280,7 +280,7 @@ def test_wallet_purchase_recovers_single_panel_write_from_readback(purchase_pane
     pricing = _press("v52:buy:20gb_30d")
     _fund(_quote_amount())
     _press(_confirm_button(pricing))
-    now = _now()
+    now = _now() - 2
     purchase_panel.interrupt = True
     with pytest.raises(ProcessInterrupted):
         paid_renewal.process_pending(clock=lambda: now)

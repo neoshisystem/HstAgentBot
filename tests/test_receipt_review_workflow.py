@@ -499,4 +499,5 @@ def test_receipt_support_button_uses_owned_receipt_context(panel):
     route = _button(detail, "v52:sreceipt:")
     assert route.endswith(f":{receipt_id}")
     assert "نوع: شارژ کیف پول" in _press(route).text
-    assert "رسید در محدوده" in _press(route, actor=102).text
+    assert "مجاز نیست" in _press(route, actor=102).text
+    assert _select("SELECT COUNT(*) FROM support_tickets")[0] == 0
