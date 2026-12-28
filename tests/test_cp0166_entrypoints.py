@@ -428,9 +428,9 @@ def test_root_dashboard_links_to_private_operation_and_readback_reason(db, monke
         conn.execute("INSERT INTO panels(id,panel_code,name,panel_type,raw_url) "
                      "VALUES(9,'offline','Offline','3x-ui','https://fixture.invalid')")
         conn.execute("INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter) "
-                     "VALUES(202,'fixture-rep','Fixture',102,'all')")
-        conn.execute("UPDATE bot_users SET role='rep',rep_id=202 WHERE telegram_id=102")
-        conn.execute("UPDATE bot_registry SET rep_id=202 WHERE bot_id=?", (OTHER_BOT,))
+                     "VALUES(186202,'fixture-rep','Fixture',102,'all')")
+        conn.execute("UPDATE bot_users SET role='rep',rep_id=186202 WHERE telegram_id=102")
+        conn.execute("UPDATE bot_registry SET rep_id=186202 WHERE bot_id=?", (OTHER_BOT,))
         seed(conn, order_id, OWNER)
         provision(conn)
         code = conn.execute("SELECT code FROM purchase_references WHERE quote_id=?", (order_id,)).fetchone()[0]
@@ -482,7 +482,7 @@ def test_root_dashboard_links_to_private_operation_and_readback_reason(db, monke
     assert "دلیل مستند" in text
     actor_context = rep_bot._v52_actor_context(update, context, "admin")
     draft = v52_router.DEFAULT_FSM.peek(actor_context, now=now)
-    assert draft.name == "unknown_decision"
+    assert draft.state == "unknown_decision"
     assert draft.payload == {"operation_id": operation_id, "decision": "requeue"}
     press(detail)
     assert v52_router.DEFAULT_FSM.peek(actor_context, now=now) is None
