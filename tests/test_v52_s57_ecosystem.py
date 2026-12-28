@@ -668,7 +668,7 @@ def test_the_admin_refund_flow_creates_a_request_and_a_wallet_hold(monkeypatch, 
             {"order_id": "s57-order-1", "user_tg_id": 6601, "merchant_key": "root",
              "amount_toman": 300000},
             "6037-9911-2233-4455")
-        assert result.kind == "result" and "processing" in result.text
+        assert result.kind == "result" and "در حال بررسی" in result.text
         with database.get_db() as conn:
             request = conn.execute(
                 "SELECT state,amount_toman FROM refund_requests WHERE refund_id=?",

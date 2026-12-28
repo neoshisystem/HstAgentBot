@@ -83,6 +83,12 @@ def ledger_summary(entry):
         return "برداشت برای خرید" if entry.get("ledger_scope") == "wallet" else "ثبت هزینهٔ خرید روی یال", ""
     if entry.get("reversal_of") is not None:
         return "برگشت ثبت مالی", ""
+    if order and key.startswith("receipt:") and key.endswith(":wallet-credit"):
+        return "شارژ کیف پول از رسید سفارش", ""
+    if order and key.startswith("payment:") and key.endswith(":additional-wallet-credit"):
+        return "واریز تکمیلی سفارش", ""
+    if order and key == f"order:{order}:card-compensation":
+        return "برگشت وجه سفارش به کیف پول", ""
     if key.startswith("refund:") and key.endswith(":wallet-debit"):
         return "برداشت بابت عودت بانکی", ""
     if entry.get("transaction_type") == "opening_anchor" or entry.get("is_opening_anchor"):
