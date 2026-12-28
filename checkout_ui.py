@@ -1124,8 +1124,9 @@ def audience_orders_page(ctx, page=1, *, persona=None):
             is_root = actor == int(getattr(config, "ADMIN_TELEGRAM_ID", 0) or 0)
             if membership is None and not is_root:
                 raise PermissionError("عضویت فعال نمایندگی برای مشاهدهٔ فروش‌ها تأیید نشد.")
-            seller_expr = ("COALESCE(CASE WHEN json_valid(q.spec_json) THEN "
-                           "json_extract(q.spec_json,'$.seller_key'),json_extract(q.spec_json,'$.spec.seller_key')) END,o.merchant_key)")
+            seller_expr = ("COALESCE(CASE WHEN json_valid(q.spec_json) THEN COALESCE("
+                           "NULLIF(json_extract(q.spec_json,'$.seller_key'),''),"
+                           "NULLIF(json_extract(q.spec_json,'$.spec.seller_key'),'')) END,o.merchant_key)")
             if is_root:
                 where, params = "1=1", ()
             else:
