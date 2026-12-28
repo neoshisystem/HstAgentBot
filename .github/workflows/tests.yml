@@ -34,7 +34,8 @@ jobs:
           tests/test_cp0166_auth_finance.py::test_card_sale_reserves_and_captures_upstream_timely_receipt_late_review
           tests/test_cp0166_auth_finance.py::test_settlement_partial_excess_and_late_receipt
           tests/test_v52_ledger.py
-          tests/test_callback_confirmations.py::test_account_profile_dispatch_keeps_private_account_context
+          tests/test_callback_confirmations.py
+          tests/test_v52_profile_member_ui.py
           tests/test_v52_config_delivery.py
           tests/test_v52_profile_list_ui.py
           tests/test_v52_s58_profile_hub.py

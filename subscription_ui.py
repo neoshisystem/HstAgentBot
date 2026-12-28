@@ -465,7 +465,7 @@ def preview_remove(
             raise
     page = render_page(
         "پیش‌نمایش حذف عضویت", f"حساب {int(account_id)} فقط از این پروفایل جدا می‌شود.",
-        persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}{suffix}",
+        persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}",
         page_kind="preview", rows=[[
             button("تأیید", confirmation["callback_ok"]), button("لغو", confirmation["callback_no"]),
         ]],
@@ -617,7 +617,7 @@ def show_link(
             raise ProfileUIError("a verified canonical subscription host is unavailable")
         page = render_page(
             "لینک پروفایل", body_html=render_uri(link),
-            persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}",
+            persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}{suffix}",
         )
         return {"status": "ok", "profile_id": int(profile_id), "link": link,
                 "text": page.text, "reply_markup": page.reply_markup,
