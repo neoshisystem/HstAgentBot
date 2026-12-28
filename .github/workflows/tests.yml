@@ -60,6 +60,9 @@ jobs:
           tests/test_order_history_workflow.py
           tests/test_cp0166_runtime_ui.py::test_order_detail_has_registered_actions
           tests/test_receipt_review_workflow.py
+          tests/test_refund_review_workflow.py::test_finance_pages_show_scoped_purchase_code_and_current_refundable_amount
+          tests/test_refund_review_workflow.py::test_old_long_refund_ids_are_reachable_beyond_the_first_page
+          tests/test_finance_workflows.py::test_additional_payment_from_callback_text_confirmation_and_replay
           tests/test_e002_receipt_evidence.py
           tests/test_v52_bugfix_s55.py::test_approve_handler_rewrites_the_photo_caption
           tests/test_paid_purchase_worker.py::test_root_personal_catalogue_explains_and_rep_keeps_paid_entry

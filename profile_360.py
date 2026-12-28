@@ -639,7 +639,11 @@ def _tickets_page(user_id: int, origin: str, ref: str, *, abuse: bool = False):
     return "\n".join(lines), rows
 
 
-def _transactions_page(user_id: int, origin: str, ref: str, rep_row=None):
+def _transactions_page(user_id: int, origin: str, ref: str, rep_row=None, *, show_order_refs=False):
+    import finance_manager
+    from checkout_ui import reference_copy_row
+
+    references = []
     rows_raw = []
     try:
         from telegram_identity import family, placeholders
@@ -647,46 +651,56 @@ def _transactions_page(user_id: int, origin: str, ref: str, rep_row=None):
         with database.get_db() as conn:
             users = family(conn, user_id)
             rows_raw = conn.execute(
-                "SELECT transaction_type, amount, description, created_at "
+                "SELECT * "
                 f"FROM financial_ledger WHERE (user_id IN ({placeholders(users)}) OR (? > 0 AND rep_id=?)) "
                 "ORDER BY id DESC LIMIT 10",
                 (*users, int(rep_row["id"]) if rep_row else 0,
                  int(rep_row["id"]) if rep_row else 0),
             ).fetchall()
+            references = [finance_manager.financial_order_code(conn, dict(row).get("order_id"))
+                          if show_order_refs else None for row in rows_raw]
     except Exception:
         logger.debug("Ledger list failed for %s", user_id, exc_info=True)
     receipts = []
+    receipt_refs = []
     try:
         with database.get_db() as conn:
             receipts = conn.execute(
-                "SELECT tracking_code, amount_toman, status, created_at "
+                "SELECT * "
                 "FROM payment_receipts WHERE user_id=? ORDER BY id DESC LIMIT 5",
                 (int(user_id),),
             ).fetchall()
+            receipt_refs = [finance_manager.financial_order_code(conn, dict(row).get("order_id"))
+                            if show_order_refs else None for row in receipts]
     except Exception:
         logger.debug("Receipt list failed for %s", user_id, exc_info=True)
 
     lines = [f"🧾 **سوابق واریزی‌ها و تراکنش‌های کاربر** (`{user_id}`):", ""]
     lines.append("🔟 **۱۰ تراکنش آخر:**")
     if rows_raw:
-        for row in rows_raw:
-            sign = "➕" if row["transaction_type"] == "credit" else "➖"
-            lines.append(f"   • {sign} **{int(row['amount'] or 0):,} ت** | "
-                         f"{escape_markdown(str(row['description'] or '—')[:40])} | "
+        for row, code in zip(rows_raw, references):
+            label, note = finance_manager.ledger_summary(dict(row))
+            reference = finance_manager.financial_order_label(code) if show_order_refs else ""
+            description = f" | شرح: {escape_markdown(note[:140 if show_order_refs else 40])}" if note else ""
+            lines.append(f"   • {label} **{int(row['amount'] or 0):,} ت** | "
+                         f"{reference}{description} | "
                          f"`{escape_markdown_code(str(row['created_at'] or '')[:16])}`")
     else:
         lines.append("   • تراکنشی ثبت نشده است.")
     lines.append("")
     lines.append("🧾 **۵ فیش آخر:**")
     if receipts:
-        for row in receipts:
-            lines.append(f"   • `{escape_markdown_code(str(row['tracking_code']))}` | "
+        for row, code in zip(receipts, receipt_refs):
+            reference = (finance_manager.financial_order_label(code) if show_order_refs and dict(row).get("order_id")
+                         else escape_markdown_code(str(row["tracking_code"])))
+            lines.append(f"   • `{reference}` | "
                          f"**{int(row['amount_toman'] or 0):,} ت** | "
-                         f"{escape_markdown(str(row['status']))}")
+                         f"{finance_manager.receipt_status_label(row['status'])}")
     else:
         lines.append("   • فیشی ثبت نشده است.")
-    rows = [[InlineKeyboardButton("🔙 بازگشت به پروفایل ۳۶۰ درجه",
-                                  callback_data=profile_callback("view", user_id, origin, ref))]]
+    rows = [row for code in dict.fromkeys([*references, *receipt_refs]) if (row := reference_copy_row(f"کپی {code}", code))]
+    rows.append([InlineKeyboardButton("🔙 بازگشت به پروفایل ۳۶۰ درجه",
+                                  callback_data=profile_callback("view", user_id, origin, ref))])
     return "\n".join(lines), rows
 
 
@@ -1190,7 +1204,7 @@ async def handle_profile_callback(update, context, *, role: str, rep) -> bool:
     elif section == "abuse":
         text, rows = _tickets_page(user_id, origin, ref, abuse=True)
     elif section == "tx":
-        text, rows = _transactions_page(user_id, origin, ref, _rep_row_for(user_id))
+        text, rows = _transactions_page(user_id, origin, ref, _rep_row_for(user_id), show_order_refs=is_root)
     elif section == "subs":
         text, rows = _subs_page(user_id, origin, ref, _rep_row_for(user_id),
                                 allow_management=allow_management)

@@ -195,6 +195,13 @@ def test_additional_payment_from_callback_text_confirmation_and_replay(finance,m
     asyncio.run(rep_bot.handle_callback(update,ctx))
     message.text="75 | BANK-SECOND-FIXTURE | 4111111111111111 | Verified separate bank transfer"
     assert asyncio.run(rep_bot._route_v52_fsm_text(update,ctx))
+    from checkout_ui import public_reference
+
+    preview, kwargs = message.replies[-1]
+    code = public_reference("S", order["order_id"])
+    assert code in preview and order["order_id"] not in preview and "4111111111111111" not in preview
+    assert [b.copy_text.text for row in kwargs["reply_markup"].inline_keyboard for b in row
+            if getattr(b, "copy_text", None)] == [code]
     query.data=next(b.callback_data for row in message.replies[-1][1]["reply_markup"].inline_keyboard for b in row if b.callback_data.startswith("v52:extraok:"))
     asyncio.run(rep_bot.handle_callback(update,ctx))
     asyncio.run(rep_bot.handle_callback(update,ctx))

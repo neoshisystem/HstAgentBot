@@ -2467,13 +2467,19 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         return
 
     elif action == "recent_tx":
+        import finance_manager
+
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
         entries, total, total_pages = database.get_financial_ledger_paginated(
             rep_id=None, page=page, page_size=10
         )
         lines = [f"📑 **تاریخچه تراکنش‌های سیستم ({total} مورد) — صفحه {page}/{total_pages}:**\n"]
-        for tx in entries:
-            sign = "🔺 بدهکار" if tx["transaction_type"] == "debit" else "🟢 بستانکار"
+        from checkout_ui import reference_copy_row
+
+        with database.get_db() as conn:
+            references = [finance_manager.financial_order_code(conn, tx.get("order_id")) for tx in entries]
+        for tx, code in zip(entries, references):
+            label, note = finance_manager.ledger_summary(tx)
             if tx.get("rep_id") is not None:
                 rep_name = escape_markdown(tx.get("rep_name") or "بدون نام")
                 rep_code = escape_markdown(tx.get("rep_code") or "بدون کد")
@@ -2486,18 +2492,22 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             else:
                 actor_name = escape_markdown(tx.get("actor_name") or tx.get("actor_id"))
                 identity = f"عامل: {actor_name} (ID {tx.get('actor_id')})"
-            description = escape_markdown(tx.get("description") or "")
+            reference = finance_manager.financial_order_label(code)
+            description = f" | شرح: {escape_markdown(note[:140])}" if note else ""
             lines.append(
-                f"• {sign} | {identity}\n"
+                f"• {label} | {identity}\n"
                 f"  `{tx['created_at'][:16]}` | **{tx['amount']:,} تومان**\n"
-                f"  {description} | مانده: `{tx['balance_after']:,}`"
+                f"  {reference}{description} | مانده: `{tx['balance_after']:,}`"
             )
         nav = []
         if page > 1:
             nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"admin:recent_tx:{page-1}"))
         if page < total_pages:
             nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"admin:recent_tx:{page+1}"))
-        extra = [nav] if nav else []
+        extra = [row for code in dict.fromkeys(references)
+                 if (row := reference_copy_row(f"کپی {code}", code))]
+        if nav:
+            extra.append(nav)
         keyboard = build_back_to_admin_keyboard(extra, parent_cb="admin:finance")
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer("تاریخچه تراکنش‌ها")

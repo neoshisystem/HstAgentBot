@@ -2,6 +2,7 @@
 import html
 import json
 import time
+from datetime import datetime, timezone
 
 import database
 import refund_service as refunds
@@ -9,6 +10,8 @@ import v52_router
 from confirmation_service import create_confirmation
 from crypto_store import decrypt_secret, encrypt_secret
 from finance_workflows import _private
+from finance_manager import financial_order_code, financial_order_label, refund_state_label
+from checkout_ui import reference_copy_row
 from ui_v52 import render_page, button
 
 
@@ -19,21 +22,31 @@ def _target(conn,token,kind):
     return dict(row)
 
 
+def _case_time(value):
+    if type(value) is int:
+        return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return "زمان ثبت نشده"
+
+
 def append_cases(conn,lines,rows,page):
     offset=page*10
     requests=conn.execute("SELECT * FROM refund_requests ORDER BY created_at DESC,refund_id DESC LIMIT 10 OFFSET ?",(offset,)).fetchall()
     claims=conn.execute("SELECT * FROM scheduled_jobs WHERE kind='financial_debt_claim' ORDER BY due_at DESC,job_key DESC LIMIT 10 OFFSET ?",(offset,)).fetchall()
     lines.append("\nدرخواست‌های عودت و وضعیت واقعی آن‌ها")
-    for request in requests:
-        token=refunds.review_target(conn,"refund",request["refund_id"])["token"]
-        lines.append(f"• {html.escape(request['refund_id'])} · {request['amount_toman']:,} تومان · {request['state']}")
-        rows.append([button("جزئیات عودت "+str(request["refund_id"])[:24],"v52:rf:"+token)])
+    for index, request in enumerate(requests, offset + 1):
+        token = refunds.review_target(conn, "refund", request["refund_id"])["token"]
+        code = financial_order_code(conn, request["order_id"])
+        lines.append(f"• پرونده {index} | {financial_order_label(code)} | {request['amount_toman']:,} تومان | "
+                     f"{refund_state_label(request['state'])} | {_case_time(request['created_at'])}")
+        rows.append([button(f"عودت {index} · {code or 'جزئیات'}", "v52:rf:" + token)])
     lines.append("\nمطالبه‌های برگشت مالی")
-    for claim in claims:
-        data=json.loads(claim["result_json"])
-        token=refunds.review_target(conn,"claim",claim["job_key"])["token"]
-        lines.append(f"• {data['amount_toman']:,} تومان · {claim['state']}")
-        rows.append([button("بررسی مطالبهٔ "+str(data["order_id"])[:16],"v52:claim:"+token)])
+    for index, claim in enumerate(claims, offset + 1):
+        data = json.loads(claim["result_json"])
+        token = refunds.review_target(conn, "claim", claim["job_key"])["token"]
+        code = financial_order_code(conn, data.get("order_id"))
+        lines.append(f"• مطالبه {index} | {financial_order_label(code)} | {data['amount_toman']:,} تومان | "
+                     f"{refund_state_label(claim['state'])} | {_case_time(claim['due_at'])}")
+        rows.append([button(f"مطالبه {index} · {code or 'جزئیات'}", "v52:claim:" + token)])
     count=conn.execute("SELECT COUNT(*) FROM refund_requests").fetchone()[0]
     claim_count=conn.execute("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='financial_debt_claim'").fetchone()[0]
     navigation=[]
@@ -56,8 +69,11 @@ def detail(ctx, *, token=None, refund_id=None):
         token=refunds.review_target(conn,"refund",refund_id)["token"]
         bank=json.loads(decrypt_secret(row["bank_details_cipher"],"hstagent/columns/v1"))
         hold=conn.execute("SELECT state FROM wallet_refund_holds WHERE hold_key=?",(row["wallet_hold_key"],)).fetchone()
-    text=(f"پرونده {html.escape(refund_id)}\nمبلغ {row['amount_toman']:,} تومان\nوضعیت {row['state']}\n"
-          f"وضعیت مبلغ مسدود {hold[0] if hold else 'missing'}\nمقصد <code>{html.escape(bank['destination'])}</code>\n"
+        code = financial_order_code(conn, row["order_id"])
+    text=(f"سفارش: {financial_order_label(code)}\nزمان پرونده: {_case_time(row['created_at'])}\n"
+          f"مبلغ {row['amount_toman']:,} تومان\nوضعیت {refund_state_label(row['state'])}\n"
+          f"وضعیت مبلغ محفوظ: {refund_state_label(hold[0] if hold else 'missing')}\n"
+          f"مقصد <code>{html.escape(bank['destination'])}</code>\n"
           "پرداخت بانکی بیرون از بات انجام می‌شود؛ اینجا فقط نتیجهٔ مستند را ثبت کنید.")
     rows=[]
     if row["state"] in {"processing","unknown"}:
@@ -65,6 +81,8 @@ def detail(ctx, *, token=None, refund_id=None):
             rows.append([button(label,f"v52:rfdec:{token}:{decision}")])
     elif row["state"]=="rejected":
         rows.append([button("اصلاح مقصد و درخواست دوباره","v52:rfreopen:"+token)])
+    if copy := reference_copy_row("کپی کد خرید", code):
+        rows.append(copy)
     return render_page("بررسی عودت وجه",text,persona="admin",rows=rows,parent_callback="v52:refunds")
 
 
@@ -76,12 +94,15 @@ def claim_detail(ctx,token):
         if job is None:
             raise ValueError("مطالبه یافت نشد.")
         data=json.loads(job["result_json"])
+        code = financial_order_code(conn, data.get("order_id"))
     rows=[]
     if job["state"]=="operator_review":
         rows=[[button("وصول از ماندهٔ آزاد",f"v52:claimdec:{token}:collect")],
               [button("بستن مستند بدون وصول",f"v52:claimdec:{token}:waive")]]
-    return render_page("مطالبهٔ برگشت مالی",f"سفارش {html.escape(data['order_id'])}\n"
-        f"ماندهٔ مطالبه {data['amount_toman']:,} تومان\nوضعیت {job['state']}\n"
+    if copy := reference_copy_row("کپی کد خرید", code):
+        rows.append(copy)
+    return render_page("مطالبهٔ برگشت مالی", f"سفارش: {financial_order_label(code)}\n"
+        f"ماندهٔ مطالبه {data['amount_toman']:,} تومان\nوضعیت {refund_state_label(job['state'])}\n"
         "وصول فقط از ماندهٔ آزاد همان کیف پول انجام می‌شود. بستن بدون وصول، سند برداشت نمی‌سازد.",
         persona="admin",rows=rows,parent_callback="v52:refunds")
 
@@ -163,7 +184,7 @@ def confirm(ctx,nonce):
             from reversal_review import resolve_claim
             result=resolve_claim(conn,job_key=sealed["resource_key"],actor_id=ctx["actor_tg_id"],bot_id=ctx["bot_id"],
                 nonce=nonce,now=int(time.time()),**sealed["data"])
-    return render_page("نتیجهٔ بررسی",f"وضعیت ثبت‌شده {result['state']}\n"+("این تصمیم قبلاً ثبت شده بود." if result.get("replayed") else "تصمیم و حسابرسی با هم ثبت شدند."),
+    return render_page("نتیجهٔ بررسی",f"وضعیت ثبت‌شده {refund_state_label(result['state'])}\n"+("این تصمیم قبلاً ثبت شده بود." if result.get("replayed") else "تصمیم و حسابرسی با هم ثبت شدند."),
                        persona="admin",page_kind="result",parent_callback="v52:refunds")
 
 
