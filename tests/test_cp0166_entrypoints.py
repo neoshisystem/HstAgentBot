@@ -375,13 +375,13 @@ def test_admin_wallet_wizard_preserves_cutoff_and_holds(db, monkeypatch):
         conn.execute(
             "INSERT INTO quotes(quote_id,actor_tg_id,bot_id,merchant_key,purpose,amount_toman,"
             "spec_json,price_edges_json,policy_version,created_at,expires_at,fingerprint) "
-            "VALUES('hold-q',?,?,'root','vpn_buy',70000,'{}','[]','v1.0',100,200,'hold-q')",
+            "VALUES('hold-q',?,?,'root','vpn_buy',70000,'{}','[]','v1.0',100,1900,'hold-q')",
             (ROOT, BOT),
         )
         conn.execute(
             "INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,purpose,"
             "payment_rail,amount_toman,status,created_at,expires_at) "
-            "VALUES('hold-o','hold-q',?,?,'root','vpn_buy','wallet',70000,'accepted',100,200)", (ROOT, BOT),
+            "VALUES('hold-o','hold-q',?,?,'root','vpn_buy','wallet',70000,'accepted',100,1900)", (ROOT, BOT),
         )
     with database.get_db() as conn:
         reserve_holds(conn, order_id="hold-o", holds={f"wallet:root:{ROOT}": 70000}, now=101)
