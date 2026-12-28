@@ -2708,12 +2708,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 )
             elif name == "purchase_support":
                 import support_workflows
+                from quote_service import QuoteError
                 try:
                     page = support_workflows.begin_purchase(ctx, **params)
-                except PermissionError:
+                except (PermissionError, QuoteError):
                     from ui_v52 import render_error
 
-                    page = render_error("این خرید در محدودهٔ حساب شما نیست.", persona=persona,
+                    page = render_error("پیگیری این خرید برای حساب شما مجاز نیست.", persona=persona,
                                         parent_callback="v52:orders")
             elif name == "begin_new_ticket":
                 import support_ui
@@ -3801,6 +3802,7 @@ async def _submit_v52_order_receipt(update, context, role):
         return True
     try:
         import payment_service
+        from checkout_ui import receipt_reference
         from receipt_file_evidence import fingerprint_photo
         fingerprint = None if message.media_group_id else await fingerprint_photo(context.bot, image)
         with database.get_db() as conn:
@@ -3808,6 +3810,9 @@ async def _submit_v52_order_receipt(update, context, role):
                 actor_tg_id=int(user.id), bot_id=int(context.bot.id), amount_toman=int(amount),
                 receipt_photo_id=str(image.file_id), now=int(time.time()),
                 media_group_id=message.media_group_id, photo_fingerprint=fingerprint)
+            receipt = conn.execute("SELECT order_id,tracking_code FROM payment_receipts WHERE id=?",
+                                   (result["receipt_id"],)).fetchone()
+            reference = receipt_reference(dict(receipt), conn=conn)
     except Exception:
         logger.exception("Order-bound v5.2 receipt submission failed")
         await message.reply_text(
@@ -3818,10 +3823,16 @@ async def _submit_v52_order_receipt(update, context, role):
     for key in ("v52_payment_attempt_id", "v52_payment_order_id", "v52_payment_amount", "v52_payment_pending"):
         state.pop(key, None)
     notice = "رسید قبلاً ثبت شده بود؛ ثبت تکراری انجام نشد." if result.get("replayed") else "رسید به سفارش متصل و برای بررسی ثبت شد."
+    from checkout_ui import reference_copy_row, _label_fa, _ORDER_STATES_FA
+    from purchase_references import display
+
+    navigation = build_receipt_navigation_keyboard(role)
+    if copy := reference_copy_row("کپی کد خرید", reference):
+        navigation = InlineKeyboardMarkup([copy, *navigation.inline_keyboard])
     await message.reply_text(
-        f"✅ {notice}\nشناسه رسید: {result.get('receipt_id')}\n"
-        f"وضعیت سفارش: {result.get('order_status', 'pending_review')}",
-        reply_markup=build_receipt_navigation_keyboard(role),
+        f"✅ {notice}\nکد خرید: {display(reference)}\n"
+        f"وضعیت سفارش: {_label_fa(result.get('order_status', 'pending_review'), _ORDER_STATES_FA)}",
+        reply_markup=navigation,
     )
     try:
         await process_receipt_notification_outbox(context.bot, limit=10)

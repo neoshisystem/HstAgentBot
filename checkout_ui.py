@@ -554,7 +554,7 @@ def choose_rail(
         normalized = "card" if selected == "card_to_card" else selected
         return render_page(
             "تأیید روش پرداخت",
-            f"سفارش: {order_id}\nروش: {_label_fa(normalized, _RAILS_FA)}\nمبلغ کامل: {amount:,} تومان\n"
+            f"سفارش: {display_reference('S', order_id)}\nروش: {_label_fa(normalized, _RAILS_FA)}\nمبلغ کامل: {amount:,} تومان\n"
             "انتخاب روش به‌تنهایی پرداخت یا تحویل را انجام نمی‌دهد.",
             persona=persona or _persona(ctx), page_kind="preview",
             parent_callback=parent_callback,
@@ -595,7 +595,7 @@ def preview_receipt(
             raise ValueError("payer card details are incomplete")
         bank = str(card.get("bank_name") or card.get("bank") or "—")
         lines = [
-            f"سفارش: {order.get('order_id')}",
+            f"سفارش: {display_reference('S', order.get('order_id'))}",
             f"مبلغ کامل: {amount:,} تومان",
             f"بانک: {bank}",
             f"شماره کارت مقصد: {number}",
@@ -606,7 +606,8 @@ def preview_receipt(
             "اطلاعات پرداخت کارت‌به‌کارت", "\n".join(lines),
             persona=persona or _persona(ctx), page_kind="payment",
             parent_callback=parent_callback,
-            rows=[[button("ارسال رسید", f"v52:receipt:{attempt.get('attempt_id', '')}")]],
+            rows=[[button("ارسال رسید", f"v52:receipt:{attempt.get('attempt_id', '')}")],
+                  reference_copy_row("کپی کد خرید", public_reference("S", order.get("order_id")))],
         )
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
