@@ -3771,7 +3771,8 @@ def _register_money_wizards() -> None:
         new_balance = database.update_user_wallet_manual(
             target, amount, "شارژ / کسر دستی توسط ادمین کل",
             actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin",
-            bot_id=actor.get("bot_id"))
+            bot_id=actor.get("bot_id"), confirmation_version=actor.get("confirmation_version"),
+            expected_balance=values.get("current_balance"))
         return (f"کیف پول کاربر {target} بروزرسانی شد.\n"
                 f"میزان {'افزایش' if amount >= 0 else 'کاهش'}: {_wz_money(abs(amount))}\n"
                 f"مانده جدید: {_wz_money(new_balance)}")

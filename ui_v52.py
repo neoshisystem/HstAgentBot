@@ -643,6 +643,8 @@ def wizard_back(state: dict, *, now: Any = None) -> str:
     state["step"] = max(0, min(index, len(flow.steps)) - 1)
     state["touched_at"] = _wizard_now(now)
     state["pending"] = None
+    if state["flow"] == "admin_charge_user":
+        state["version"] = secrets.token_urlsafe(12)
     return "step"
 
 
@@ -653,7 +655,10 @@ def wizard_confirm(state: dict, actor: dict, *, now: Any = None) -> str:
         raise ValueError("wizard flow is not registered")
     if int(state["step"]) < len(flow.steps):
         raise ValueError("wizard is not complete")
-    return str(flow.commit(dict(state["values"]), dict(actor or {})))
+    operator = dict(actor or {})
+    if state["flow"] == "admin_charge_user":
+        operator["confirmation_version"] = state.get("version")
+    return str(flow.commit(dict(state["values"]), operator))
 
 
 def wizard_parse_callback(data: str) -> tuple[str, tuple] | None:

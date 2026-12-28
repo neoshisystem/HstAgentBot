@@ -252,10 +252,55 @@ def _record_rep_ledger_entry(cur, rep_id, account_code, email, plan_code, tx_typ
     return new_balance
 
 
-def _credit_user_wallet(cur, user_id, amount, description, actor_id, actor_name):
+def _financial_cutover_recorded(conn):
+    return _table_present(conn, "system_settings") and conn.execute(
+        "SELECT 1 FROM system_settings WHERE key IN "
+        "('v52.bootstrap.financial_cutoff','v52.bootstrap.financial_admission') LIMIT 1",
+    ).fetchone() is not None
+
+
+def _post_root_wallet_adjustment(conn, user_id, delta, description, actor_id, business_key,
+                                 *, expected_balance=None):
+    from financial_service import post_entry, _wallet_balance, _sync_projection_cache, wallet_available_for_refund
+    from telegram_identity import current
+
+    user_id = current(conn, user_id)
+    direction = "credit" if delta > 0 else "debit"
+    prior = conn.execute(
+        "SELECT balance_after, user_id, actor_id, transaction_type, amount, description, "
+        "merchant_key, ledger_scope, rep_id, edge_id, order_id, operation_id, reversal_of "
+        "FROM financial_ledger WHERE business_key=?", (business_key,),
+    ).fetchone()
+    if prior is not None:
+        if tuple(prior)[1:] != (
+            user_id, actor_id, direction, abs(delta), description,
+            "root", "wallet", None, None, None, None, None,
+        ):
+            raise ValueError("این تأیید قبلاً برای ثبت دیگری مصرف شده است.")
+        return int(prior[0])
+
+    balance = _wallet_balance(conn, "root", user_id)
+    cached = conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=?", (user_id,)).fetchone()
+    if (int(cached[0]) if cached is not None else 0) != balance:
+        raise ValueError("ماندهٔ کیف پول به تطبیق مالی نیاز دارد.")
+    if expected_balance is not None and balance != expected_balance:
+        raise ValueError("مانده تغییر کرده است. پیش‌نمایش را دوباره باز کنید.")
+    if delta < 0 and -delta > wallet_available_for_refund(conn, "root", user_id):
+        raise ValueError("ماندهٔ قابل برداشت برای این کسر کافی نیست.")
+    post_entry(conn, rep_id=None, user_id=user_id, transaction_type=direction,
+               amount=abs(delta), balance_after=balance + delta, description=description,
+               actor_id=actor_id, business_key=business_key, merchant_key="root", ledger_scope="wallet")
+    return _sync_projection_cache(conn, ledger_scope="wallet", merchant_key="root", user_id=user_id)
+
+
+def _credit_user_wallet(cur, user_id, amount, description, actor_id, actor_name, *, business_key=None):
     amount = int(amount)
     if amount <= 0:
         raise ValueError("Wallet credit amount must be a positive integer")
+    if _financial_cutover_recorded(cur.connection):
+        if not business_key:
+            raise ValueError("پس از گذار مالی، ثبت اعتبار به مرجع پایدار نیاز دارد.")
+        return _post_root_wallet_adjustment(cur.connection, user_id, amount, description, actor_id, business_key)
     cur.execute("""
         INSERT INTO user_wallets (user_id, balance_toman, updated_at)
         VALUES (?, ?, CURRENT_TIMESTAMP)
@@ -5387,6 +5432,7 @@ def resolve_rep_action_intent(
                 "استرداد پس از تطبیق مدیریتی؛ صدور خارجی انجام نشده است",
                 int(actor_id),
                 str(actor_name or "Super Admin"),
+                business_key=f"legacy-user-refund:{key}",
             )
             new_status = "refunded"
             audit_action = "resolve_rep_action_intent_refund"
@@ -5639,7 +5685,8 @@ def refund_user_wallet_and_release_operation_lock(
                 raise ValueError("Operation lock ownership mismatch; refund was not applied")
 
         new_balance = _credit_user_wallet(
-            cur, user_id, amount, description, actor_id, actor_name
+            cur, user_id, amount, description, actor_id, actor_name,
+            business_key=f"legacy-user-refund:{intent_id}" if intent_id is not None else None,
         )
         cur.execute(
             "DELETE FROM operation_locks WHERE lock_key = ? AND token = ?",
@@ -6122,6 +6169,8 @@ def _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, *, action, re
         return dict(_receipt_row(cur, receipt["id"]))
     if action != "approve":
         raise ValueError("Unsupported legacy receipt decision")
+    if receipt["role"] == "rep" and _financial_cutover_recorded(conn):
+        raise ValueError("تسویهٔ نماینده پس از گذار مالی به مسیر تأیید مالی نیاز دارد.")
     amount = int(receipt["amount_toman"])
     if amount <= 0:
         raise ValueError("Receipt has an invalid amount")
@@ -6150,7 +6199,7 @@ def _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, *, action, re
         _credit_user_wallet(
             cur, receipt["user_id"], amount,
             f"شارژ کیف پول با فیش {receipt['tracking_code']}",
-            int(admin_tg_id), admin_name,
+            int(admin_tg_id), admin_name, business_key=f"legacy-receipt:{receipt['id']}:wallet-credit",
         )
     else:
         raise ValueError("Receipt role is invalid")
@@ -6438,7 +6487,8 @@ def search_bot_users(query: str) -> list:
         return [dict(r) for r in rows]
 
 def update_user_wallet_manual(user_id: int, delta_amount: int, description: str, actor_id: int,
-                              actor_name: str = "Admin", *, bot_id=None) -> int:
+                              actor_name: str = "Admin", *, bot_id=None,
+                              confirmation_version=None, expected_balance=None) -> int:
     """Apply a manual wallet adjustment without permitting an accidental negative balance."""
     delta_amount = int(delta_amount)
     if delta_amount == 0:
@@ -6446,10 +6496,30 @@ def update_user_wallet_manual(user_id: int, delta_amount: int, description: str,
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        row = cur.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
-        current = int(row["balance_toman"] or 0) if row else 0
         from authorization_policy import current as authorize
         authorize(conn, actor_id, root=True, bot_id=bot_id)
+        if _financial_cutover_recorded(conn):
+            import re
+            from telegram_identity import retired
+
+            if type(bot_id) is not int or not conn.execute(
+                "SELECT 1 FROM bot_registry WHERE bot_id=? AND status='active' AND is_primary=1 AND rep_id IS NULL",
+                (bot_id,),
+            ).fetchone():
+                raise PermissionError("تأیید کیف پول فقط از بات اصلی مجاز است.")
+            if type(user_id) is not int or user_id <= 0 or retired(conn, user_id) or not conn.execute(
+                "SELECT 1 FROM bot_users WHERE telegram_id=?", (user_id,),
+            ).fetchone():
+                raise ValueError("کاربر کیف پول معتبر نیست.")
+            if not isinstance(confirmation_version, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16}", confirmation_version):
+                raise ValueError("تأیید معتبر نیست. فرم کیف پول را دوباره از پنل باز کنید.")
+            return _post_root_wallet_adjustment(
+                conn, user_id, delta_amount, description, actor_id,
+                f"admin-wallet:{bot_id}:{actor_id}:{confirmation_version}",
+                expected_balance=expected_balance,
+            )
+        row = cur.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
+        current = int(row["balance_toman"] or 0) if row else 0
         new_balance = current + delta_amount
         if new_balance < 0:
             raise ValueError("Insufficient wallet balance for this deduction")

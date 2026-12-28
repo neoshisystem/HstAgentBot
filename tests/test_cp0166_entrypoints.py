@@ -310,3 +310,96 @@ def test_admin_new_account_text_never_allocates_or_locks(db, monkeypatch):
     message.reply_text.assert_awaited_once()
     assert "صدور مستقیم از پیام متنی بسته است" in message.reply_text.await_args.args[0]
     assert message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+
+
+def test_admin_wallet_wizard_preserves_cutoff_and_holds(db, monkeypatch):
+    import pytest
+    import database
+    from bootstrap_v52 import prepare_financial_activation, require_financial_activation
+    from financial_service import reserve_holds
+    from identity_service import ensure_personal_identity
+    from report_service import reconcile_balances
+    from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT
+
+    monkeypatch.setattr(database, "ADMIN_TELEGRAM_ID", ROOT)
+    with database.get_db() as conn:
+        ensure_personal_identity(conn, ROOT)
+    assert database.update_user_wallet_manual(OWNER, 1000, "legacy fixture", ROOT) == 1000
+    with database.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        prepare_financial_activation(conn, offline_cutover=True, now=100)
+        conn.execute("UPDATE user_settings SET active_persona='admin' WHERE user_id=?", (ROOT,))
+        conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(778899,'end_user')")
+
+    chat = SimpleNamespace(id=ROOT, type="private")
+    actor = SimpleNamespace(id=ROOT, full_name="Synthetic", username="synthetic")
+    edit = AsyncMock()
+    bot = SimpleNamespace(id=BOT, edit_message_text=edit)
+    context = SimpleNamespace(bot=bot, user_data={}, bot_data={})
+    prompt = SimpleNamespace(message_id=21, message_thread_id=None, chat=chat, text="",
+                             photo=None, document=None, caption=None, reply_text=AsyncMock(),
+                             edit_text=edit, edit_message_text=edit)
+
+    def press(callback):
+        query = SimpleNamespace(data=callback, message=prompt, answer=AsyncMock(), edit_message_text=edit)
+        update = SimpleNamespace(effective_user=actor, effective_chat=chat, effective_message=prompt,
+                                 message=prompt, callback_query=query)
+        asyncio.run(rep_bot.handle_callback(update, context))
+
+    def preview(target, delta):
+        press(f"admin:prompt_charge_user:{target}")
+        message = SimpleNamespace(text=str(delta), message_thread_id=None, delete=AsyncMock(),
+                                  reply_text=AsyncMock(), reply_to_message=None)
+        update = SimpleNamespace(effective_user=actor, effective_chat=chat, effective_message=message,
+                                 message=message, callback_query=None)
+        asyncio.run(rep_bot.handle_message(update, context))
+        return next(b.callback_data for row in edit.call_args.kwargs["reply_markup"].inline_keyboard
+                    for b in row if b.callback_data.startswith("v52:wz:confirm:"))
+
+    confirmation = preview(ROOT, 80000)
+    press(confirmation)
+    press(confirmation)
+    args = {"bot_id": BOT, "confirmation_version": confirmation.rsplit(":", 1)[1], "expected_balance": 0}
+    assert database.update_user_wallet_manual(ROOT, 80000, "شارژ / کسر دستی توسط ادمین کل", ROOT, **args) == 80000
+    with pytest.raises(ValueError):
+        database.update_user_wallet_manual(ROOT, 1, "شارژ / کسر دستی توسط ادمین کل", ROOT, **args)
+    with pytest.raises(PermissionError):
+        database.update_user_wallet_manual(ROOT, 1, "synthetic", OWNER, **args)
+    with pytest.raises(PermissionError):
+        database.update_user_wallet_manual(ROOT, 1, "synthetic", ROOT, **{**args, "bot_id": OTHER_BOT})
+    with pytest.raises(ValueError):
+        database.update_user_wallet_manual(778900, 1, "synthetic", ROOT, **args)
+    press(preview(778899, 1200))
+
+    with database.get_db() as conn:
+        conn.execute(
+            "INSERT INTO quotes(quote_id,actor_tg_id,bot_id,merchant_key,purpose,amount_toman,"
+            "spec_json,price_edges_json,policy_version,created_at,expires_at,fingerprint) "
+            "VALUES('hold-q',?,?,'root','vpn_buy',70000,'{}','[]','v1.0',100,200,'hold-q')",
+            (ROOT, BOT),
+        )
+        conn.execute(
+            "INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,purpose,"
+            "payment_rail,amount_toman,status,created_at,expires_at) "
+            "VALUES('hold-o','hold-q',?,?,'root','vpn_buy','wallet',70000,'accepted',100,200)", (ROOT, BOT),
+        )
+    with database.get_db() as conn:
+        reserve_holds(conn, order_id="hold-o", holds={f"wallet:root:{ROOT}": 70000}, now=101)
+    press(preview(ROOT, -10001))
+    assert "ماندهٔ قابل برداشت" in edit.call_args.args[0]
+    assert database.get_user_wallet_balance(ROOT) == 80000
+    press(preview(ROOT, -10000))
+    with database.get_db() as conn:
+        assert database.get_user_wallet_balance(ROOT) == 70000
+        assert database.get_user_wallet_balance(OWNER) == 1000
+        assert database.get_user_wallet_balance(778899) == 1200
+        posted = conn.execute(
+            "SELECT transaction_type,amount,merchant_key,ledger_scope FROM financial_ledger "
+            "WHERE business_key LIKE 'admin-wallet:%' ORDER BY id"
+        ).fetchall()
+        assert list(map(tuple, posted)) == [
+            ("credit", 80000, "root", "wallet"), ("credit", 1200, "root", "wallet"),
+            ("debit", 10000, "root", "wallet"),
+        ]
+        assert reconcile_balances(conn=conn)["state"] == "matched"
+        require_financial_activation(conn)

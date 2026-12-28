@@ -36,6 +36,9 @@ jobs:
           tests/test_v52_ledger.py
           tests/test_account_card_ui.py::test_rep_issuance_plans_are_single_column
           tests/test_cp0166_entrypoints.py::test_entrypoint_rep_seller_home
+          tests/test_cp0166_entrypoints.py::test_admin_wallet_wizard_preserves_cutoff_and_holds
+          tests/test_v52_bootstrap.py
+          tests/test_v52_installer_script.py
           tests/test_cp0166_entrypoints.py::test_admin_new_account_text_never_allocates_or_locks
           tests/test_paid_goods_worker.py::test_user_digital_catalogue_preview_back_does_not_order
           tests/test_session44_checkout.py::test_r016_real_user_buy_button
