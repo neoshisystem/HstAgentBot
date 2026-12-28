@@ -70,10 +70,10 @@ def purchase_panel(panel, monkeypatch):
     return adapter
 
 
-def _checkout():
+def _checkout(*, duration_days=30):
     preview = _press("v52:buy:20gb_30d")
     assert "پنل: Fixture" in preview.text, preview.text
-    assert "مدت سرویس: 30 روز" in preview.text
+    assert f"مدت سرویس: {duration_days} روز" in preview.text
     assert "این‌باند/پروتکل: شناسه 9 (VLESS)" in preview.text
     assert "لوکیشن/نود: " + "نامشخص" in preview.text
     return _button(preview, "v52:order:")
@@ -153,7 +153,7 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
     assert _button(order_card, "v52:oa:") == f"v52:oa:1:{order_id}"
 
     # The new account is visible on the panel; its allocated reservation must not count twice.
-    assert "انتخاب روش پرداخت" in _press(_checkout()).text
+    assert "انتخاب روش پرداخت" in _press(_checkout(duration_days=90)).text
     assert tuple(_select("SELECT COUNT(*),SUM(state='active') FROM capacity_reservations")) == (2, 1)
 
 
