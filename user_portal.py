@@ -1183,22 +1183,55 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
     # 4.1 User Receipts
     elif action == "receipts":
-        rcps = database.get_user_receipts(user.id, limit=10)
-        lines = ["📑 **سوابق پرداخت‌ها و فیش‌های واریزی شما:**\n"]
+        from html import escape
+        from finance_manager import receipt_status_label
+
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("سوابق رسید فقط در گفت‌وگوی خصوصی خودتان نمایش داده می‌شود.", show_alert=True)
+            return
+        bot_id = getattr(getattr(context, "bot", None), "id", None)
+        if bot_id:
+            from checkout_ui import order_scope
+            from telegram_identity import placeholders
+            try:
+                with database.get_db() as conn:
+                    conn.execute("BEGIN")
+                    if database._table_present(conn, "bot_registry") and conn.execute(
+                        "SELECT 1 FROM bot_registry LIMIT 1"
+                    ).fetchone():
+                        bot, merchant, actors = order_scope(conn, {
+                            "actor_tg_id": user.id, "chat_id": chat.id, "chat_type": chat.type, "bot_id": bot_id,
+                        })
+                        rows = conn.execute(
+                            "SELECT * FROM payment_receipts WHERE bot_id=? AND merchant_key=? "
+                            f"AND user_id IN ({placeholders(actors)}) ORDER BY created_at DESC,id DESC LIMIT 10",
+                            (bot, merchant, *actors),
+                        ).fetchall()
+                        rcps = [dict(row) for row in rows]
+                    else:
+                        rcps = database.get_user_receipts(user.id, limit=10)
+            except (ValueError, PermissionError, OSError, sqlite3.Error):
+                await query.answer("سوابق رسید در این بات قابل بررسی نیست.", show_alert=True)
+                return
+        else:
+            # Transport-less legacy callers still use the pre-registry reader.
+            rcps = database.get_user_receipts(user.id, limit=10)
+        lines = ["📑 <b>سوابق پرداخت‌ها و فیش‌های واریزی شما:</b>"]
+        rows = []
         if not rcps:
             lines.append("• تاکنون هیچ تراکنش واریزی ثبت نکرده‌اید.")
-        else:
-            for r in rcps:
-                status_icon = "⏳ در انتظار تایید" if r["status"] == "pending" else ("✅ تایید شده" if r["status"] == "approved" else "❌ رد شده")
-                lines.append(
-                    f"• `{r['tracking_code']}` | **{r['amount_toman']:,} ت** | {status_icon}\n"
-                    f"  تاریخ: `{r['created_at'][:16]}`"
-                )
-                if r.get("rejection_reason") and r["status"] == "rejected":
-                    lines.append(f"  علت رد: _{r['rejection_reason']}_")
-
-        keyboard = build_back_to_user_keyboard([[InlineKeyboardButton("➕ شارژ مجدد کیف پول", callback_data="user_deposit_start")]], back_callback="user:wallet")
-        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+        for receipt in rcps:
+            code = escape(str(receipt["tracking_code"]))
+            date = escape(str(receipt["created_at"])[:16])
+            status = escape(receipt_status_label(receipt["status"]))
+            lines.append(f"• <code>{code}</code> | <b>{receipt['amount_toman']:,} تومان</b> | {status}\n  تاریخ: {date}")
+            if receipt.get("order_id"):
+                rows.append([InlineKeyboardButton(
+                    f"پشتیبانی رسید {receipt['tracking_code']}", callback_data=f"v52:sreceipt:1:{receipt['id']}",
+                )])
+        rows.append([InlineKeyboardButton("شارژ کیف پول", callback_data="user_deposit_start")])
+        keyboard = build_back_to_user_keyboard(rows, back_callback="user:wallet")
+        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=keyboard)
         await query.answer("سوابق پرداخت")
 
     # 5. Account activation and existing-access prompt

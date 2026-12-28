@@ -453,3 +453,50 @@ def test_settlement_posts_partial_to_current_debt_and_excess_to_wallet(panel):
             "SELECT ledger_scope,amount FROM financial_ledger WHERE order_id=? "
             "ORDER BY ledger_scope", (order["order_id"],)).fetchall()
     assert [tuple(row) for row in rows] == [("edge", 100), ("wallet", 100)]
+
+
+@pytest.mark.parametrize("decision,credit", [("approve", 200), ("reject", 0)])
+def test_decision_note_from_private_controls_keeps_exact_wallet_snapshot(panel, monkeypatch, decision, credit):
+    from crypto_store import decrypt_secret
+    from receipt_decision_notice import resolve
+
+    receipt_id, _, _ = _receipt()
+    patch_role(monkeypatch, "super_admin")
+    update, query, message = make_update(f"admin_{decision}_rcp_{receipt_id}", role="super_admin", user_id=ROOT)
+    update.effective_chat.id = ROOT
+    ctx = SimpleNamespace(bot=SimpleNamespace(id=BOT), bot_data={}, user_data={})
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    markup = query.edits[-1][1]["reply_markup"]
+    query.data = next(button.callback_data for row in markup.inline_keyboard for button in row
+                      if button.callback_data.startswith("rreview:note:"))
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    update.callback_query = None
+    message.text = "یادداشت آزمایشی <متن>"
+    asyncio.run(rep_bot.handle_message(update, ctx))
+    confirm = message.replies[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data
+    update.callback_query = query
+    query.data = confirm
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    asyncio.run(rep_bot.handle_callback(update, ctx))
+    with database.get_db() as conn:
+        events = conn.execute("SELECT * FROM delivery_outbox WHERE purpose='receipt_decision'").fetchall()
+        assert len(events) == 1
+        row = dict(events[0])
+        row["resource_id"] = decrypt_secret(row["resource_id"], "hstagent/columns/v1")
+        notice = resolve(conn, row)["text"]
+        assert f"واریز به کیف پول: {credit} تومان" in notice
+        assert f"ماندهٔ کیف پول پس از تصمیم: {credit} تومان" in notice
+        assert "یادداشت آزمایشی <متن>" in notice
+        assert resolve(conn, {**row, "chat_id": 102}) is None
+        assert resolve(conn, {**row, "bot_id": OTHER_BOT}) is None
+        assert conn.execute("SELECT COUNT(*) FROM financial_ledger").fetchone()[0] == int(credit > 0)
+
+
+def test_receipt_support_button_uses_owned_receipt_context(panel):
+    from test_callback_confirmations import _press, _button
+    receipt_id, order, _ = _receipt()
+    detail = _press(f"v52:orders:1:{order['order_id']}")
+    route = _button(detail, "v52:sreceipt:")
+    assert route.endswith(f":{receipt_id}")
+    assert "نوع: شارژ کیف پول" in _press(route).text
+    assert "رسید در محدوده" in _press(route, actor=102).text

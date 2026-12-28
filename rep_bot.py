@@ -2697,6 +2697,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     ctx, group=str(params.get("group") or "open"), page=int(params.get("page") or 1),
                     parent_callback="v52:home:" + persona,
                 )
+            elif name == "purchase_support":
+                import support_workflows
+                page = support_workflows.begin_purchase(ctx, **params)
             elif name == "begin_new_ticket":
                 import support_ui
                 v52_router.DEFAULT_FSM.set(
@@ -5174,6 +5177,7 @@ CONVERSATION_STATE_KEYS = (
     "user_state", "admin_state", "rep_state", "fsm_state",
     "deposit_role", "deposit_amount", "deposit_form_state",
     "active_receipt_code", "transfer_confirm", "referral_pending",
+    "receipt_decision_note_prompt", "receipt_decision_note_value",
     "v52_payment_attempt_id", "v52_payment_order_id", "v52_payment_amount", "v52_payment_pending",
     # The step-by-step wizard is a conversation state like any other: leaving it
     # live would let it swallow the next message of whatever workflow the actor
@@ -5200,7 +5204,7 @@ _WORKFLOW_START_PREFIXES = (
     "v52:pnew:", "v52:prename:", "v52:gset:", "v52:grevoke:", "v52:link:",
     "user:deposit_start", "user:buy_service", "user:do_buy", "user:do_renew",
     "user:renew_plans", "rep:deposit_start", "rep:issue_acc", "rep:renew",
-    "v52:newticket", "v52:abuse", "v52:support:",
+    "v52:newticket", "v52:sorder:", "v52:sreceipt:", "v52:abuse", "v52:support:",
     "admin:prompt_", "rep:prompt_", "v52:panelnew", "v52:panelconfig:",
     "v52:domain:", "v52:domainnew", "v52:bot:", "v52:inventory:", "v52:poolimport:",
     "v52:shop:new",
@@ -6705,6 +6709,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authz.allowed(update, context):
         await update.message.reply_text(authz.DENIED, reply_markup=build_actor_navigation_keyboard(role))
         return
+    if context.user_data.get("receipt_decision_note_prompt"):
+        import receipt_review
+        if await receipt_review.handle_note_text(update, context):
+            return
     # A live step-by-step wizard owns the next text message. It is consulted before
     # the draft FSM and the legacy per-module forms because it is the most recently
     # started conversation state, and it keeps the chat on a single screen.

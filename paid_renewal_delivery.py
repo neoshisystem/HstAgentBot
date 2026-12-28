@@ -118,14 +118,23 @@ def _notice(conn, row):
     return {"text": f"{kind} سفارش {order['order_id']} تکمیل شد."}
 
 
+def _resolve(conn, row):
+    from receipt_decision_notice import PURPOSE, resolve
+    if row["purpose"] == PURPOSE:
+        return resolve(conn, row)
+    if row["purpose"] == _AUDIENCE_PURPOSE:
+        return _audience_notice(conn, row)
+    return _notice(conn, row)
+
+
 def _allowed(conn, row):
-    return (_audience_notice(conn, row) if row["purpose"] == _AUDIENCE_PURPOSE else _notice(conn, row)) is not None
+    return _resolve(conn, row) is not None
 
 
 def _resource(conn, row):
-    notice = _audience_notice(conn, row) if row["purpose"] == _AUDIENCE_PURPOSE else _notice(conn, row)
+    notice = _resolve(conn, row)
     if notice is None:
-        raise ValueError("panel notice route changed")
+        raise ValueError("notice route changed")
     return notice
 
 
@@ -135,7 +144,8 @@ def _deliver(bot_id, send, now, limit):
             return
         selected = int(now())
         rows = conn.execute(
-            "SELECT id FROM delivery_outbox WHERE bot_id=? AND ((purpose=? AND resource_type='operation') OR (purpose=? AND resource_type='order')) "
+            "SELECT id FROM delivery_outbox WHERE bot_id=? AND ((purpose=? AND resource_type='operation') OR (purpose=? AND resource_type='order') "
+            "OR (purpose='receipt_decision' AND resource_type='receipt_decision_audit')) "
             "AND ((state='pending' AND next_attempt_at<=?) OR (state='sending' AND lease_until<=?)) "
             "ORDER BY next_attempt_at,id LIMIT ?", (bot_id, _PURPOSE, _AUDIENCE_PURPOSE, selected, selected, limit),
         ).fetchall()

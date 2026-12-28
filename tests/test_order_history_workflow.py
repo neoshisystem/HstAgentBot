@@ -1,5 +1,11 @@
 """Read-only private order history through actual Telegram callbacks."""
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import checkout_ui
+import rep_bot
+import support_service
 import database
 from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT, _press, _button, db
 from test_paid_goods_worker import product, _stage, _deliver
@@ -73,7 +79,7 @@ def test_checkout_and_history_distinguish_hold_capture_and_delivery(product):
     queued = _press(detail)
     assert "وضعیت پرداخت: پرداخت‌شده" in queued.text
     assert "وضعیت تحویل: در انتظار" in queued.text
-    assert not any(b.callback_data.startswith("user:dga:") for row in queued.markup.inline_keyboard for b in row)
+    assert not any((b.callback_data or "").startswith("user:dga:") for row in queued.markup.inline_keyboard for b in row)
     assert before == snapshot()
 
     async def send(**kwargs):
@@ -91,3 +97,31 @@ def test_checkout_and_history_distinguish_hold_capture_and_delivery(product):
     assert detail in routes
     assert not _purchase_page(asset, bot=OTHER_BOT)[1]
     assert before == snapshot()
+
+
+def test_owned_order_support_carries_context_and_keeps_private_back(db):
+    from uuid import UUID
+
+    key = str(UUID(int=7890))
+    with database.get_db() as conn:
+        seed(conn, key, OWNER)
+    reference = checkout_ui.public_reference("S", key)
+    assert len(reference) == 24 and key != reference
+    detail = _press(f"v52:orders:1:{key}")
+    route = _button(detail, "v52:sorder:")
+    denied = _press(route, actor=102)
+    assert reference not in denied.text
+    assert _select("SELECT COUNT(*) FROM support_tickets")[0] == 0
+    preview = _press(route)
+    assert reference in preview.text and "100 تومان" in preview.text
+    assert _button(preview, "v52:orders:1:") == f"v52:orders:1:{key}"
+    message = SimpleNamespace(text="پیگیری آزمایشی", reply_text=AsyncMock(), message_thread_id=None)
+    user = SimpleNamespace(id=OWNER)
+    chat = SimpleNamespace(id=OWNER, type="private")
+    update = SimpleNamespace(message=message, effective_user=user, effective_chat=chat)
+    context = SimpleNamespace(bot=SimpleNamespace(id=BOT), user_data={}, bot_data={})
+    assert asyncio.run(rep_bot._route_v52_fsm_text(update, context))
+    assert "تیکت ثبت شد" in message.reply_text.await_args.args[0]
+    ticket_id = _select("SELECT ticket_id FROM support_tickets")[0]
+    messages = support_service.list_ticket_messages({"actor_tg_id": OWNER, "bot_id": BOT}, ticket_id)
+    assert reference in messages[0]["body"] and "پیگیری آزمایشی" in messages[0]["body"]

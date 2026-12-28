@@ -403,6 +403,7 @@ def create_ticket(
     ctx: Any, account_id: int | None = None, body: str = "", *,
     ticket_type: str = "disorder", attachment_file_id: str | None = None,
     attachment_bot_id: int | None = None, panel_reader=None, now: int | None = None,
+    purchase=None,
 ) -> dict:
     """Create a support ticket even when the panel snapshot is unavailable.
 
@@ -442,6 +443,10 @@ def create_ticket(
 
     with database.get_db() as conn, _atomic(conn):
         _validate_bot(conn, bot_id)
+        if purchase is not None:
+            from checkout_ui import purchase_support_context
+            _, subject = purchase_support_context(conn, ctx, **purchase)
+            body = subject + "\n\n" + str(body or "").strip()
         ticket_id = _next_ticket_code(conn)
         sender_is_rep = _sender_is_rep(conn, ctx)
         if exact_id:

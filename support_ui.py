@@ -106,6 +106,7 @@ def begin_ticket(
     service=None,
     now: int | None = None,
     parent_callback: str | None = None,
+    purchase=None,
 ):
     """Prepare a seller-scoped ticket; an unavailable panel snapshot never blocks it."""
     try:
@@ -134,6 +135,7 @@ def begin_ticket(
         result = service.create_ticket(
             ctx, aid, str(body or ""), ticket_type=selected,
             attachment_file_id=attachment_file_id, panel_reader=panel_reader, now=now,
+            **({"purchase": purchase} if purchase is not None else {}),
         )
         snapshot = result.get("snapshot") if isinstance(result, Mapping) else None
         unavailable = isinstance(snapshot, Mapping) and snapshot.get("unavailable") is True

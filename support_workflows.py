@@ -112,6 +112,28 @@ async def observation(ctx, account_id):
     return result
 
 
+def begin_purchase(ctx, page, *, order_id=None, receipt_id=None):
+    import checkout_ui
+    import support_ui
+    import v52_router
+
+    with database.get_db() as conn:
+        conn.execute("BEGIN")
+        confirmed_order, description = checkout_ui.purchase_support_context(
+            conn, ctx, order_id=order_id, receipt_id=receipt_id,
+        )
+    parent = f"v52:orders:{page}:{confirmed_order}"
+    v52_router.DEFAULT_FSM.set(
+        ctx, "support_ticket_body",
+        payload={"kind": "purchase", "purchase": {"order_id": order_id, "receipt_id": receipt_id},
+                 "parent": parent}, parent_callback=parent, now=int(time.time()),
+    )
+    return render_page(
+        "پشتیبانی خرید", description + "\n\nشرح مشکل یا تصویر را در همین گفت‌وگو بفرستید.",
+        persona=support_ui._persona(ctx), page_kind="form", parent_callback=parent,
+    )
+
+
 async def submit(ctx, state, payload, *, body="", file_id=None):
     """Persist photo or text through the same authorized service path."""
     if support._value(ctx, "chat_type", "private") != "private":
@@ -127,6 +149,11 @@ async def submit(ctx, state, payload, *, body="", file_id=None):
         parent = ("v52:abuse:view:" if payload.get("kind") == "abuse" else "v52:ticket:") + str(payload["ticket_id"])
         return render_page("پاسخ ثبت شد", f"شناسه پیام: {result['message_id']}",
                            persona=support_ui._persona(ctx), parent_callback=parent)
+    if payload.get("kind") == "purchase":
+        return await runtime_workers.run_in_thread(lambda: support_ui.begin_ticket(
+            ctx, 0, body=body, attachment_file_id=file_id, ticket_type="finance", submit=True,
+            parent_callback=payload["parent"], purchase=payload["purchase"],
+        ))
     if payload.get("kind") == "abuse":
         return await runtime_workers.run_in_thread(lambda: support_ui.begin_abuse(
             ctx, body, attachment_file_id=file_id, parent_callback="v52:tickets"))

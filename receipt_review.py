@@ -189,7 +189,7 @@ def resolve_amount(conn, *, receipt_id, reviewer_tg_id, bot_id, nonce, now):
         return result
 
 
-def confirm(nonce, actor, bot_id):
+def confirm(nonce, actor, bot_id, *, note=None):
     now = int(time.time())
     with database.get_db() as conn, _atomic(conn):
         if nonce.startswith("l."):
@@ -223,7 +223,72 @@ def confirm(nonce, actor, bot_id):
         else:
             raise PermissionError("unsupported receipt decision")
         receipt = dict(conn.execute("SELECT * FROM payment_receipts WHERE id=?", (receipt_id,)).fetchone())
+        from receipt_decision_notice import enqueue
+        enqueue(conn, receipt, result, actor, note)
         return receipt, result
+
+
+_NOTE_PROMPT = "receipt_decision_note_prompt"
+_NOTE_VALUE = "receipt_decision_note_value"
+
+
+def _decision_draft(conn, nonce, actor, bot_id):
+    row = conn.execute(
+        "SELECT target_id,action,expires_at,consumed_at FROM action_confirmations "
+        "WHERE nonce=? AND actor_tg_id=? AND bot_id=? AND target_type='receipt' "
+        "AND action IN ('receipt.approve','receipt.reject')", (nonce, actor, bot_id),
+    ).fetchone()
+    if row is None or row[3] is not None or row[2] <= int(time.time()):
+        raise payments.ReviewConflict("مهلت تصمیم گذشته یا تصمیم به این بررسی‌کننده تعلق ندارد.")
+    receipt, _ = _authorized_receipt(conn, int(row[0]), actor, bot_id)
+    if receipt["status"] != "pending" or not receipt.get("order_id"):
+        raise payments.ReviewConflict("این رسید در انتظار تصمیم سفارش نیست.")
+    return str(row[1])
+
+
+async def handle_note_text(update, context):
+    binding = context.user_data.get(_NOTE_PROMPT)
+    if not binding:
+        return False
+    user, chat = update.effective_user, update.effective_chat
+    bot_id = getattr(getattr(context, "bot", None), "id", None)
+    nonce, actor, source_bot = binding
+    if chat.type != "private" or chat.id != user.id or (actor, source_bot) != (user.id, bot_id):
+        return False
+    from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Markup
+    from receipt_decision_notice import normalize_note
+
+    message = update.message
+    try:
+        with database.get_db() as conn:
+            action = _decision_draft(conn, nonce, actor, source_bot)
+        note = normalize_note(message.text)
+    except (PermissionError, payments.ReviewConflict):
+        context.user_data.pop(_NOTE_PROMPT, None)
+        await message.reply_text("تصمیم قبلی دیگر معتبر نیست. رسید را دوباره باز کنید.")
+        return True
+    except ValueError as exc:
+        await message.reply_text(str(exc))
+        return True
+    context.user_data.pop(_NOTE_PROMPT, None)
+    if note.casefold() in {"لغو", "انصراف", "cancel"}:
+        _cancel_decision(nonce, actor, source_bot)
+        await message.reply_text("تصمیم لغو شد.")
+        return True
+    context.user_data[_NOTE_VALUE] = (*binding, note)
+    decision = "تأیید" if action == "receipt.approve" else "رد"
+    markup = Markup([[Button(f"تأیید نهایی {decision}", callback_data=CONFIRM + nonce)],
+                     [Button("لغو", callback_data=CONFIRM + "cancel:" + nonce)]])
+    await message.reply_text(f"یادداشت برای گیرندهٔ رسید:\n{note or 'بدون یادداشت'}",
+                             reply_markup=markup, parse_mode=None)
+    return True
+
+
+def _cancel_decision(nonce, actor, bot_id):
+    from confirmation_service import cancel_confirmation
+    with database.get_db() as conn, _atomic(conn):
+        _decision_draft(conn, nonce, actor, bot_id)
+        cancel_confirmation(conn, nonce=nonce, actor_tg_id=actor, bot_id=bot_id, now=int(time.time()))
 
 
 async def handle_callback(query, user, bot, context, *, in_topic=False, data=None):
@@ -236,8 +301,35 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
         if in_topic:
             await query.answer("تأیید را در گفت‌وگوی خصوصی همین بات انجام دهید.", show_alert=True)
             return True
+        private_chat = getattr(getattr(query, "message", None), "chat", None)
+        if private_chat is not None and getattr(private_chat, "id", user.id) != user.id:
+            await query.answer("تصمیم فقط در گفت‌وگوی خصوصی همین حساب مجاز است.", show_alert=True)
+            return True
+        value = data.removeprefix(CONFIRM)
+        if value.startswith(("note:", "cancel:")):
+            operation, nonce = value.split(":", 1)
+            context.user_data.pop(_NOTE_PROMPT, None)
+            context.user_data.pop(_NOTE_VALUE, None)
+            if operation == "cancel":
+                _cancel_decision(nonce, user.id, bot.id)
+                await message_edit.update_body(query, text="تصمیم رسید لغو شد.", reply_markup=None)
+            else:
+                with database.get_db() as conn:
+                    _decision_draft(conn, nonce, user.id, bot.id)
+                context.user_data[_NOTE_PROMPT] = (nonce, user.id, bot.id)
+                await message_edit.update_body(
+                    query, text="یادداشت اختیاری را در پیام بعد بفرستید. اطلاعات بانکی و رمز وارد نکنید.",
+                    reply_markup=Markup([[Button("ادامه بدون یادداشت", callback_data=CONFIRM + nonce)],
+                                         [Button("لغو", callback_data=CONFIRM + "cancel:" + nonce)]]),
+                )
+            await query.answer()
+            return True
+        note = context.user_data.get(_NOTE_VALUE)
+        context.user_data.pop(_NOTE_PROMPT, None)
+        context.user_data.pop(_NOTE_VALUE, None)
+        note = note[3] if note and note[:3] == (value, user.id, bot.id) else None
         try:
-            receipt, _ = confirm(data.removeprefix(CONFIRM), user.id, bot.id)
+            receipt, _ = confirm(value, user.id, bot.id, note=note)
         except (PermissionError, payments.PaymentError, ValueError):
             await query.answer("تصمیم اجرا نشد؛ وضعیت یا مجوز جاری رسید را بررسی کنید.", show_alert=True)
             return True
@@ -317,6 +409,8 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
         label = "واریز را در حساب مقصد بررسی و تأیید کردم" if not legacy and action == "approve" else "تأیید تصمیم"
         rows = [[Button(label, callback_data=CONFIRM + draft["nonce"])]]
         if not legacy:
+            rows.append([Button("افزودن یادداشت", callback_data=CONFIRM + "note:" + draft["nonce"])])
+            rows.append([Button("لغو تصمیم", callback_data=CONFIRM + "cancel:" + draft["nonce"])])
             rows.append([Button("ثبت مبلغ و مدرک بانکی", callback_data=RESOLVE + receipt_id)])
         rows.append(back)
         markup = Markup(rows)

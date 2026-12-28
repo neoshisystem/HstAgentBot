@@ -5,7 +5,9 @@ quote/order/payment services remain the only sources of executable state.
 """
 from __future__ import annotations
 
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Collection, Mapping
+from uuid import UUID
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -257,7 +259,7 @@ def _quote_lines(amount: int, quote: Mapping[str, Any], edges: list) -> list[str
     # keys, margins) is never rendered to the buyer. Only the frozen final
     # amount and the buyer's own coupon are buyer-visible.
     lines = [f"مبلغ نهایی: {amount:,} تومان"]
-    lines.append(f"شناسهٔ پیش‌فاکتور: {quote.get('quote_id') or 'شناسه در جریان تسویه'}")
+    lines.append(f"شناسهٔ پیش‌فاکتور: {public_reference('Q', quote.get('quote_id')) or 'شناسه در جریان تسویه'}")
     spec = quote.get("spec") or (quote.get("snapshot") or {}).get("spec", {})
     coupon = quote.get("coupon") or spec.get("coupon")
     if isinstance(coupon, Mapping):
@@ -630,6 +632,70 @@ def order_scope(conn, ctx):
     return bot, _bot_context(conn, bot)["merchant_key"], family(conn, actor)
 
 
+def public_reference(kind, value):
+    """Losslessly encode canonical order/quote identifiers; keep legacy IDs readable."""
+    raw = str(value or "")
+    try:
+        identity = UUID(raw)
+    except ValueError:
+        return raw
+    canonical = str(identity) if kind == "S" else identity.hex
+    if raw != canonical:
+        return raw
+    return kind + "-" + urlsafe_b64encode(identity.bytes).decode("ascii").rstrip("=")
+
+
+def _decode_public_order(value):
+    raw = str(value or "")
+    if len(raw) == 24 and raw.startswith("S-"):
+        try:
+            canonical = str(UUID(bytes=urlsafe_b64decode(raw[2:] + "==")))
+        except ValueError:
+            return raw
+        if public_reference("S", canonical) == raw:
+            return canonical
+    return raw
+
+
+def purchase_support_context(conn, ctx, *, order_id=None, receipt_id=None):
+    """Resolve a support subject from the same private buyer/tenant scope as order history."""
+    from telegram_identity import placeholders
+
+    bot, merchant, actors = order_scope(conn, ctx)
+    marks = placeholders(actors)
+    receipt = None
+    order_id = _decode_public_order(order_id)
+    if receipt_id is not None:
+        receipt = conn.execute(
+            f"SELECT order_id,tracking_code,amount_toman,status FROM payment_receipts "
+            f"WHERE id=? AND bot_id=? AND merchant_key=? AND user_id IN ({marks})",
+            (receipt_id, bot, merchant, *actors),
+        ).fetchone()
+        if receipt is None or not receipt["order_id"]:
+            raise PermissionError("رسید در محدودهٔ حساب شما پیدا نشد.")
+        order_id = receipt["order_id"]
+    order = conn.execute(
+        f"SELECT order_id,purpose,amount_toman,status,created_at FROM payment_orders "
+        f"WHERE order_id=? AND bot_id=? AND merchant_key=? AND actor_tg_id IN ({marks})",
+        (order_id, bot, merchant, *actors),
+    ).fetchone()
+    if order is None:
+        raise PermissionError("سفارش در محدودهٔ حساب شما پیدا نشد.")
+    reference = public_reference("S", order["order_id"])
+    amount = order["amount_toman"] if receipt is None else receipt["amount_toman"]
+    if receipt is None:
+        subject = f"سفارش {reference}"
+        status = _label_fa(order["status"], _ORDER_STATES_FA)
+    else:
+        from finance_manager import receipt_status_label
+        subject = f"رسید {receipt['tracking_code']} · سفارش {reference}"
+        status = receipt_status_label(receipt["status"])
+    date = datetime.fromtimestamp(order["created_at"], tz=timezone.utc).astimezone(_TEHRAN)
+    body = (f"{subject}\nنوع: {_label_fa(order['purpose'], _ORDER_PURPOSES_FA)}"
+            f"\nمبلغ: {amount:,} تومان\nوضعیت: {status}\nزمان سفارش: {date:%Y-%m-%d %H:%M}")
+    return str(order["order_id"]), body
+
+
 def _order_payment_state(conn, order):
     from order_service import _quote_holds
     import json
@@ -790,14 +856,20 @@ def order_detail(ctx, order_id, page=1, *, snapshot=None):
                     pass
             elif _delivered_service_account(conn, order, bot, actors):
                 asset = ("سرویس تحویل‌شده", f"v52:oa:{page}:{order_id}")
-        return _render_order(ctx, snapshot, payment, operation, delivery, parent, _persona(ctx), asset=asset)
+            receipt = conn.execute(
+                f"SELECT id FROM payment_receipts WHERE order_id=? AND bot_id=? AND merchant_key=? "
+                f"AND user_id IN ({placeholders(actors)}) ORDER BY id DESC LIMIT 1",
+                (order_id, bot, merchant, *actors),
+            ).fetchone()
+        return _render_order(ctx, snapshot, payment, operation, delivery, parent, _persona(ctx),
+                             asset=asset, support_page=page, receipt_id=receipt[0] if receipt else None)
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(service_errors_fa.translate(exc), persona=_persona(ctx), parent_callback=parent)
 
 
-def _render_order(ctx, order, payment_state, operation_state, delivery_state, parent_callback, persona, *, asset=None):
+def _render_order(ctx, order, payment_state, operation_state, delivery_state, parent_callback, persona, *, asset=None, support_page=1, receipt_id=None):
     lines = [
-        f"سفارش: {order['order_id']}",
+        f"سفارش: {public_reference('S', order['order_id'])}",
         f"نوع: {_label_fa(order.get('purpose'), _ORDER_PURPOSES_FA)}",
         f"مبلغ: {_money(order.get('amount_toman')):,} تومان",
         f"وضعیت سفارش: {_label_fa(order.get('status'), _ORDER_STATES_FA)}",
@@ -807,7 +879,7 @@ def _render_order(ctx, order, payment_state, operation_state, delivery_state, pa
     ]
     if any(state in {"unknown", "needs_reconciliation", "operator_review", "delivery_unknown", "exception"}
            for state in (payment_state, operation_state, delivery_state)):
-        lines.append("برای پیگیری وضعیت نامشخص، شناسهٔ سفارش را به پشتیبانی بدهید.")
+        lines.append("برای پیگیری وضعیت، دکمهٔ پشتیبانی سفارش را بزنید.")
     if payment_state == "rejected":
         lines.append("رسید رد شده است؛ از دکمهٔ «ادامهٔ پرداخت» زیر همین صفحه دوباره اقدام کنید.")
     # CP0166 SVC-36: order detail is not a dead end. Every emitted callback is
@@ -822,7 +894,15 @@ def _render_order(ctx, order, payment_state, operation_state, delivery_state, pa
         rows.append([button("ادامهٔ پرداخت", f"v52:order:{quote_id}")])
     if asset is not None and len(asset[1].encode()) <= 64:
         rows.append([button(*asset)])
-    rows.append([button("پشتیبانی سفارش", "v52:newticket")])
+    support_callback = f"v52:sorder:{support_page}:{public_reference('S', order['order_id'])}"
+    if len(support_callback.encode()) <= 64:
+        rows.append([button("پشتیبانی سفارش", support_callback)])
+    if receipt_id is not None:
+        rows.append([button("پشتیبانی رسید", f"v52:sreceipt:{support_page}:{receipt_id}")])
+    import telegram
+    if copy_button := getattr(telegram, "CopyTextButton", None):
+        rows.append([telegram.InlineKeyboardButton("کپی شناسه", copy_text=copy_button(
+            text=public_reference("S", order["order_id"])))])
     return render_page("وضعیت سفارش", "\n".join(lines), persona=persona, page_kind="order",
                        parent_callback=parent_callback or "v52:orders", rows=rows)
 

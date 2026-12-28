@@ -12,7 +12,7 @@ def route_feature(route, *, persona=None):
         return None
     if key.startswith(("shop", "goods", "inventory_digital")) or key in {"inventory", "invok", "invno"}:
         return "digital"
-    if key.startswith(("support", "ticket", "abuse")) or key in {"newticket", "close", "reopen", "escalate", "p360tkt"}:
+    if key.startswith(("support", "ticket", "abuse")) or key in {"newticket", "sorder", "sreceipt", "close", "reopen", "escalate", "p360tkt"}:
         return "support"
     if key.startswith("domain"):
         return "subgateway"
