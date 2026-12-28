@@ -27,6 +27,14 @@ WARNING = "⚠️ فایل دقیقاً یکسان در سابقهٔ مجاز پ
 LIMITATION = "تطابق یا نبود تطابق فایل، واریز را تأیید نمی‌کند. حساب مقصد همان رسید را بررسی کنید."
 
 
+def _queued_legacy_topup(conn, receipt):
+    # Unmigrated installations have neither a bot registry nor a delivery outbox.
+    # Once the new schema is present, an absent registry identity must fail closed.
+    return is_legacy_topup(receipt) and (
+        database._table_present(conn, "bot_registry") or database._table_present(conn, "payment_orders")
+    )
+
+
 def _authorized_receipt(conn, receipt_id, actor, bot_id):
     row = database._receipt_row(conn.cursor(), receipt_id)
     if row is None:
@@ -41,7 +49,7 @@ def _authorized_receipt(conn, receipt_id, actor, bot_id):
         route = conn.execute("SELECT source_bot_id FROM receipt_notification_outbox WHERE receipt_id=?",
                              (receipt["id"],)).fetchone()
         source = route[0] if route else None
-    if is_legacy_topup(receipt):
+    if _queued_legacy_topup(conn, receipt):
         source = legacy_source(conn, receipt)
     if source is None or source != bot_id:
         raise PermissionError("رسید در محدودهٔ دسترسی این بات و کاربر نیست.")
@@ -131,7 +139,7 @@ def preview(receipt_id, actor, bot_id, action, *, verified_amount=None, bank_evi
             )
             confirmation = {"nonce": nonce}
         confirmation["matches"] = _matches(conn, receipt, owner, actor, bot_id)
-        confirmation["customer_note_allowed"] = bool(receipt.get("order_id")) or is_legacy_topup(receipt)
+        confirmation["customer_note_allowed"] = bool(receipt.get("order_id")) or _queued_legacy_topup(conn, receipt)
         if receipt.get("order_id") and action == "approve":
             confirmation["review_title"] = (
                 f"رسید {receipt['tracking_code']} با مبلغ {receipt['amount_toman']:,} تومان\n"
@@ -208,9 +216,15 @@ def confirm(nonce, actor, bot_id, *, note=None):
                                                       action=draft["action"], reason=draft["reason"])
             result = {"status": receipt["status"]}
             if is_legacy_topup(receipt):
-                from receipt_decision_notice import enqueue
                 result["wallet_credit"] = int(receipt["amount_toman"]) if draft["action"] == "approve" else 0
-                enqueue(conn, receipt, result, actor, note)
+                if _queued_legacy_topup(conn, receipt):
+                    from receipt_decision_notice import enqueue
+                    enqueue(conn, receipt, result, actor, note)
+                    result["decision_notice_queued"] = True
+                else:
+                    wallet = conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=?",
+                                          (receipt["user_id"],)).fetchone()
+                    result["wallet_balance"] = int(wallet[0]) if wallet is not None else 0
             return receipt, result
         confirmation = conn.execute("SELECT * FROM action_confirmations WHERE nonce=?", (nonce,)).fetchone()
         if (confirmation is None or confirmation["target_type"] != "receipt"
@@ -257,7 +271,7 @@ def _decision_draft(conn, nonce, actor, bot_id):
     if row is None or row[3] is not None or row[2] <= int(time.time()):
         raise payments.ReviewConflict("مهلت تصمیم گذشته یا تصمیم به این بررسی‌کننده تعلق ندارد.")
     receipt, _ = _authorized_receipt(conn, int(row[0]), actor, bot_id)
-    if receipt["status"] != "pending" or (not receipt.get("order_id") and not is_legacy_topup(receipt)):
+    if receipt["status"] != "pending" or (not receipt.get("order_id") and not _queued_legacy_topup(conn, receipt)):
         raise payments.ReviewConflict("این رسید دیگر در انتظار تصمیم کیف پول یا سفارش نیست.")
     return str(row[1])
 
@@ -358,7 +372,7 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
         context.user_data.pop(_NOTE_VALUE, None)
         note = note[3] if note and note[:3] == (value, user.id, bot.id) else None
         try:
-            receipt, _ = confirm(value, user.id, bot.id, note=note)
+            receipt, result = confirm(value, user.id, bot.id, note=note)
         except (PermissionError, payments.PaymentError, ValueError):
             await query.answer("تصمیم اجرا نشد؛ وضعیت یا مجوز جاری رسید را بررسی کنید.", show_alert=True)
             return True
@@ -377,11 +391,14 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
         try:
             import receipt_cards
             await receipt_cards.refresh(bot)
-            if not receipt.get("order_id") and not is_legacy_topup(receipt):
+            if not receipt.get("order_id") and not result.get("decision_notice_queued"):
                 from rep_bot import build_actor_navigation_keyboard
                 outcome = "تأیید شد" if receipt["status"] == "approved" else "رد شد"
                 notice = f"رسید {receipt['tracking_code']} {outcome}."
-                if receipt["status"] == "rejected":
+                if is_legacy_topup(receipt):
+                    notice += (f"\nواریز به کیف پول: {result['wallet_credit']:,} تومان"
+                               f"\nماندهٔ کیف پول پس از تصمیم: {result['wallet_balance']:,} تومان")
+                elif receipt["status"] == "rejected":
                     notice += f"\nعلت: {receipt['rejection_reason']}"
                 await bot.send_message(chat_id=receipt["user_id"], text=notice,
                                        reply_markup=build_actor_navigation_keyboard(receipt["role"]))
