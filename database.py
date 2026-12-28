@@ -5432,7 +5432,6 @@ def resolve_rep_action_intent(
                 "استرداد پس از تطبیق مدیریتی؛ صدور خارجی انجام نشده است",
                 int(actor_id),
                 str(actor_name or "Super Admin"),
-                business_key=f"legacy-user-refund:{key}",
             )
             new_status = "refunded"
             audit_action = "resolve_rep_action_intent_refund"
@@ -5587,6 +5586,7 @@ def resolve_user_action_intent(
                 "استرداد پس از تطبیق مدیریتی؛ عملیات خارجی انجام نشده است",
                 int(actor_id),
                 str(actor_name or "Super Admin"),
+                business_key=f"legacy-user-refund:{key}",
             )
             new_status = "refunded"
             audit_action = "resolve_user_action_intent_refund"
