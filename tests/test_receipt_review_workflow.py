@@ -520,11 +520,15 @@ def _decision_button(markup, prefix):
 def test_legacy_topup_from_receipt_topic_to_private_notice(panel, monkeypatch, decision, credit, with_note):
     import admin_panel
     from bootstrap_v52 import prepare_financial_activation
+    from identity_service import ensure_personal_identity
     from paid_renewal_delivery import deliver_pending
 
+    monkeypatch.setattr(database, "ADMIN_TELEGRAM_ID", ROOT)
     with database.get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        ensure_personal_identity(conn, ROOT)
         prepare_financial_activation(conn, offline_cutover=True, now=int(time.time()))
+        conn.execute("UPDATE user_settings SET active_persona='admin' WHERE user_id=?", (ROOT,))
     receipt_id = _legacy_topup()
     patch_role(monkeypatch, "super_admin")
     monkeypatch.setattr(rep_bot, "_is_receipt_topic_context",
