@@ -100,8 +100,8 @@ def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: 
     """Build the representative workspace with v5.2 sales, profiles and support."""
     if enforce_readiness or _v52_ui_enabled():
         rows = [
-            [InlineKeyboardButton("سرویس‌های من", callback_data="rep:acc_list:all:1"),
-             InlineKeyboardButton("صدور سرویس", callback_data="v52:service")],
+            [InlineKeyboardButton("سرویس‌های من", callback_data="rep:acc_list:all:1")],
+            [InlineKeyboardButton("صدور سرویس", callback_data="v52:service")],
             [InlineKeyboardButton("👤 پروفایل‌ها", callback_data="v52:profiles"),
              InlineKeyboardButton("فروشگاه کالا", callback_data="v52:shop")],
             [InlineKeyboardButton("سفارش‌های فروش", callback_data="v52:salesorders"),
@@ -110,7 +110,7 @@ def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: 
             # --- بخش‌های عملیاتی: ادغام‌شده با منوی قدیمی (نه حذف‌شده) ---
             [InlineKeyboardButton("🔍 جستجو و استعلام اکانت", callback_data="rep:prompt_search"),
              InlineKeyboardButton("💰 کیف پول و صورت‌حساب", callback_data="rep:wallet")],
-            [InlineKeyboardButton("⏳ صف بسته‌های رزرو من", callback_data="rep:reserves"),
+            [InlineKeyboardButton("رزروها", callback_data="rep:reserves"),
              InlineKeyboardButton("آمار سرویس", callback_data="rep:stats")],
             [InlineKeyboardButton("شبکهٔ من", callback_data="rep:my_network")],
             [InlineKeyboardButton("🏷 تعرفه‌های همکاری", callback_data="rep:pricing")],

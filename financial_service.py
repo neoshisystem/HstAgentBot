@@ -291,6 +291,33 @@ def _require_transaction(conn: sqlite3.Connection) -> None:
         raise FinancialError("financial posting must run inside the caller transaction")
 
 
+def _validate_new_posting_source(conn, *, merchant_key, ledger_scope, rep_id, user_id, edge_id):
+    # Test the merchant namespace independently of its projection. A historical
+    # obligation may settle after a merchant or edge was deactivated.
+    _, _, merchant_rep_id, _ = _source(f"wallet:{merchant_key}:1")
+    if merchant_rep_id:
+        merchant = conn.execute(
+            "SELECT rep_code FROM representatives WHERE id=?", (merchant_rep_id,),
+        ).fetchone()
+        if merchant is None or merchant[0] == "root_admin_rep":
+            raise FinancialSourceError("posting merchant is not a commercial representative")
+
+    if ledger_scope == "wallet":
+        # Some writers (e.g. cashback credit) omit the redundant rep_id.
+        if user_id is None or edge_id is not None or rep_id not in (None, merchant_rep_id):
+            raise FinancialSourceError("wallet posting source does not match merchant and user")
+        return
+
+    if user_id is not None or edge_id is None or rep_id is None:
+        raise FinancialSourceError("edge posting requires an edge and its child representative")
+    edge = conn.execute(
+        "SELECT e.parent_key,e.child_rep_id,r.rep_code FROM rep_edges e "
+        "JOIN representatives r ON r.id=e.child_rep_id WHERE e.id=?", (edge_id,),
+    ).fetchone()
+    if edge is None or edge[0] != merchant_key or edge[1] != rep_id or edge[2] == "root_admin_rep":
+        raise FinancialSourceError("edge posting source does not match its parent and child")
+
+
 def post_entry(
     conn: sqlite3.Connection,
     *,
@@ -357,6 +384,10 @@ def post_entry(
             raise LedgerConflict("business_key already belongs to a different ledger posting")
         return int(prior[0])
 
+    _validate_new_posting_source(
+        conn, merchant_key=merchant_key, ledger_scope=ledger_scope,
+        rep_id=rep_id, user_id=user_id, edge_id=edge_id,
+    )
     if reversal_of is None:
         # Keep the W07.4 canonical posting contract exact for ordinary capture rows.
         cur = conn.execute(

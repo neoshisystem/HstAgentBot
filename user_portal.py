@@ -184,10 +184,10 @@ def build_user_portal_keyboard(base_role: str | None = None, *, enforce_readines
     """Build a focused consumer workspace after the v5.2 rollout."""
     if enforce_readiness or _v52_ui_enabled():
         rows = [
-            [InlineKeyboardButton("سرویس‌های من", callback_data="user:services"),
-             InlineKeyboardButton("خرید سرویس", callback_data="v52:service")],
-            [InlineKeyboardButton("سفارش‌های من", callback_data="v52:orders"),
-             InlineKeyboardButton("فروشگاه کالا", callback_data="user:goods_hub")],
+            [InlineKeyboardButton("سرویس‌های من", callback_data="user:services")],
+            [InlineKeyboardButton("خرید سرویس", callback_data="v52:service")],
+            [InlineKeyboardButton("سفارش‌های من", callback_data="v52:orders")],
+            [InlineKeyboardButton("فروشگاه کالا", callback_data="user:goods_hub")],
             [InlineKeyboardButton("کیف پول", callback_data="user:wallet"),
              InlineKeyboardButton("پشتیبانی", callback_data="user:support_hub")],
             [InlineKeyboardButton("معرفی", callback_data="user:referral")],

@@ -608,3 +608,44 @@ def test_provisioning_rejects_invalid_duration(db, days):
         assert conn.execute(
             "SELECT COUNT(*) FROM accounts WHERE email='bad-days@example.invalid'"
         ).fetchone()[0] == 0
+
+
+def test_new_posting_requires_canonical_source_and_historical_replay_is_stable(db):
+    from financial_service import FinancialSourceError, LedgerConflict
+    from identity_service import ensure_personal_identity
+
+    with database.get_db() as conn:
+        pseudo = ensure_personal_identity(conn, ROOT)["root_rep_id"]
+        _tree(conn)
+        conn.execute(
+            "INSERT INTO financial_ledger(user_id,transaction_type,amount,balance_after,"
+            "description,actor_id,business_key,merchant_key,ledger_scope) "
+            "VALUES(?,'credit',50,50,'synthetic history',?,'source-history','user','wallet')",
+            (OWNER, ROOT),
+        )
+        historical = conn.execute("SELECT id FROM financial_ledger WHERE business_key='source-history'").fetchone()[0]
+        valid = dict(rep_id=None, user_id=OWNER, transaction_type="credit", amount=50,
+                     balance_after=50, description="synthetic history", actor_id=ROOT,
+                     merchant_key="root", ledger_scope="wallet")
+        before = list(conn.iterdump())
+        assert post_entry(conn, **{**valid, "merchant_key": "user"}, business_key="source-history") == historical
+        with pytest.raises(LedgerConflict):
+            post_entry(conn, **valid, business_key="source-history")
+        for changes in (
+            {"merchant_key": "user"}, {"merchant_key": f"rep:{pseudo}"},
+            {"merchant_key": "rep:998877"}, {"merchant_key": f"rep:{REP1}", "rep_id": REP2},
+            {"rep_id": REP1}, {"user_id": None}, {"edge_id": EDGE1}, {"actor_id": 0},
+            {"ledger_scope": "edge", "edge_id": EDGE1, "rep_id": REP2, "user_id": None},
+            {"ledger_scope": "edge", "edge_id": EDGE2, "rep_id": REP2, "user_id": None},
+        ):
+            with pytest.raises(ValueError):
+                post_entry(conn, **{**valid, **changes}, business_key="source-rejected")
+        assert list(conn.iterdump()) == before
+
+        post_entry(conn, **valid, business_key="source-root")
+        post_entry(conn, **{**valid, "merchant_key": f"rep:{REP1}", "rep_id": REP1},
+                   business_key="source-rep-wallet")
+        conn.execute("UPDATE rep_edges SET active=0 WHERE id=?", (EDGE2,))
+        post_entry(conn, **{**valid, "ledger_scope": "edge", "edge_id": EDGE2, "rep_id": REP2,
+                           "merchant_key": f"rep:{REP1}", "user_id": None},
+                   business_key="source-inactive-edge")

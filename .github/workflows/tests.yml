@@ -30,6 +30,10 @@ jobs:
         if: github.ref == 'refs/heads/cp0166-service-lifecycle'
         run: >
           python -m pytest -q
+          tests/test_cp0166_auth_finance.py::test_new_posting_requires_canonical_source_and_historical_replay_is_stable
+          tests/test_cp0166_auth_finance.py::test_card_sale_reserves_and_captures_upstream_timely_receipt_late_review
+          tests/test_cp0166_auth_finance.py::test_settlement_partial_excess_and_late_receipt
+          tests/test_v52_ledger.py
           tests/test_account_card_ui.py::test_rep_issuance_plans_are_single_column
           tests/test_cp0166_entrypoints.py::test_entrypoint_rep_seller_home
           tests/test_cp0166_entrypoints.py::test_admin_new_account_text_never_allocates_or_locks

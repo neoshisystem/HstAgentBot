@@ -212,6 +212,9 @@ def test_service_navigation_and_goods_are_separate_for_each_persona(lab, monkeyp
         update, context = _event("v52:home:" + persona)
         _, home = press(update, context, "v52:home:" + persona)
         assert "v52:service" in home
+        markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+        if persona in ("user", "rep"):
+            assert [b.callback_data for row in markup.inline_keyboard if len(row) == 1 for b in row].count("v52:service") == 1
         if persona == "user":
             body, actions = press(update, context, "user:services")
             assert "v52:service" in actions and "user:buy_service" not in actions
