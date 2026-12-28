@@ -43,12 +43,15 @@ def _audience_notice(conn, row):
     if _actor_order_audience(conn, ctx, order) != audience:
         return None
     purpose = _label_fa(order["purpose"], _ORDER_PURPOSES_FA)
+    from checkout_ui import display_reference
+
+    reference = display_reference("S", order["order_id"], conn=conn)
     if audience == "parent_stats":
-        text = f"آمار فروش زیرمجموعه: {purpose} · سفارش {order['order_id']} · نتیجه: {'تکمیل شده' if outcome=='completed' else 'نیازمند پیگیری'}"
+        text = f"آمار فروش زیرمجموعه: {purpose} · سفارش {reference} · نتیجه: {'تکمیل شده' if outcome=='completed' else 'نیازمند پیگیری'}"
     elif audience == "root_failure":
-        text = f"خطای سفارش {order['order_id']} ({purpose}) نیازمند پیگیری مدیر اصلی است."
+        text = f"خطای سفارش {reference} ({purpose}) نیازمند پیگیری مدیر اصلی است."
     else:
-        text = f"فروش شما: {purpose} · سفارش {order['order_id']} · مبلغ {int(order['amount_toman']):,} تومان · نتیجه: {'تکمیل شده' if outcome=='completed' else 'انجام نشد/نیازمند پیگیری'}"
+        text = f"فروش شما: {purpose} · سفارش {reference} · مبلغ {int(order['amount_toman']):,} تومان · نتیجه: {'تکمیل شده' if outcome=='completed' else 'انجام نشد/نیازمند پیگیری'}"
     return {"text": text + "\nکانفیگ و اطلاعات حساب مشتری در این اعلان ارسال نمی‌شود."}
 
 
@@ -100,22 +103,25 @@ def _notice(conn, row):
     ).fetchone()
     if order is None:
         return None
+    from checkout_ui import display_reference
+
+    reference = display_reference("S", order["order_id"], conn=conn)
     if unknown:
         if order["status"] != "accepted":
             return None
-        return {"text": f"سفارش {order['order_id']} در حال بررسی است؛ نتیجهٔ قطعی پس از تطبیق با پنل اعلام می‌شود."}
+        return {"text": f"سفارش {reference} در حال بررسی است؛ نتیجهٔ قطعی پس از تطبیق با پنل اعلام می‌شود."}
     if order["status"] not in _ORDER_STATES[state]:
         return None
     if order["status"] == "closed_refunded":
-        return {"text": f"مبلغ سفارش {order['order_id']} به کیف پول شما نزد همان فروشنده برگشت."}
+        return {"text": f"مبلغ سفارش {reference} به کیف پول شما نزد همان فروشنده برگشت."}
     if order["status"] == "cancelled" and order["payment_rail"] == "wallet":
-        return {"text": f"سفارش {order['order_id']} انجام نشد و رزرو کیف پول آزاد شد."}
+        return {"text": f"سفارش {reference} انجام نشد و رزرو کیف پول آزاد شد."}
     if state == "definite_failure":
-        return {"text": f"عملیات سفارش {order['order_id']} انجام نشد."}
+        return {"text": f"عملیات سفارش {reference} انجام نشد."}
     if order["purpose"] == "vpn_buy":
-        return {"text": f"حساب سفارش {order['order_id']} ساخته شد.", "account_id": order["account_id"]}
+        return {"text": f"حساب سفارش {reference} ساخته شد.", "account_id": order["account_id"]}
     kind = "افزونهٔ" if order["purpose"] == "vpn_addon" else "تمدید"
-    return {"text": f"{kind} سفارش {order['order_id']} تکمیل شد."}
+    return {"text": f"{kind} سفارش {reference} تکمیل شد."}
 
 
 def _resolve(conn, row):

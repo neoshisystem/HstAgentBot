@@ -197,6 +197,8 @@ def format_admin_receipt_card(receipt: dict, user_full_name: str = "", username:
     caption after a decision: approving a receipt must actually change the text
     from «⏳ در انتظار بررسی» to «✅ تایید شده», not only its keyboard.
     """
+    from checkout_ui import receipt_reference
+
     role_fa = "نماینده فروش" if receipt.get("role") == "rep" else "کاربر نهایی"
     username_display = f"@{username}" if username else "ندارد"
     note = receipt.get("receipt_note") or "بدون توضیحات"
@@ -211,7 +213,7 @@ def format_admin_receipt_card(receipt: dict, user_full_name: str = "", username:
 
     return (
         f"{header}\n\n"
-        f"• کد پیگیری: `{receipt.get('tracking_code')}`\n"
+        f"• کد پیگیری: `{receipt_reference(receipt)}`\n"
         f"• نقش واریزکننده: **{role_fa}**\n"
         f"• شناسه عددی تلگرام: `{receipt.get('user_id')}`\n"
         f"• نام فرستنده: **{user_full_name}** ({username_display})\n"

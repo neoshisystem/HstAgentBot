@@ -264,6 +264,10 @@ def create_order(
         if rail == "wallet" and amount > 0 and not holds:
             raise OrderError("wallet quote has no immutable financial hold sources")
 
+        from purchase_references import allocate, ensure_schema
+
+        ensure_schema(conn)
+        allocate(conn, quote_id)
         order_id = str(uuid.uuid4())
         conn.execute(
             "INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,"

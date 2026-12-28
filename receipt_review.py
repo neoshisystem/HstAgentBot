@@ -141,8 +141,11 @@ def preview(receipt_id, actor, bot_id, action, *, verified_amount=None, bank_evi
         confirmation["matches"] = _matches(conn, receipt, owner, actor, bot_id)
         confirmation["customer_note_allowed"] = bool(receipt.get("order_id")) or _queued_legacy_topup(conn, receipt)
         if receipt.get("order_id") and action == "approve":
+            from checkout_ui import receipt_reference
+            from purchase_references import display
+
             confirmation["review_title"] = (
-                f"رسید {receipt['tracking_code']} با مبلغ {receipt['amount_toman']:,} تومان\n"
+                f"رسید {display(receipt_reference(receipt, conn=conn))} با مبلغ {receipt['amount_toman']:,} تومان\n"
                 f"کارت مقصد ثبت‌شده •••• {suffix}"
             )
         return confirmation
@@ -409,6 +412,8 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
     prefix = next((item for item in (APPROVE, REJECT, RESOLVE, DETAIL) if data.startswith(item)), None)
     if prefix is None:
         return False
+    from checkout_ui import receipt_reference
+    from purchase_references import display
     with database.get_db() as conn:
         conn.execute("BEGIN")
         receipt, owner = _authorized_receipt(conn, data.removeprefix(prefix), user.id, bot.id)
@@ -419,7 +424,8 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
     legacy = not receipt.get("order_id")
     detail_callback = DETAIL + receipt_id
     back = [Button("بازگشت به رسید", callback_data=detail_callback)]
-    title = f"رسید {receipt['tracking_code']} با مبلغ {receipt['amount_toman']:,} تومان\n{destination}"
+    code = receipt_reference(receipt)
+    title = f"رسید {display(code)} با مبلغ {receipt['amount_toman']:,} تومان\n{destination}"
     if prefix == DETAIL or not pending:
         status = finance_manager.receipt_status_label(receipt["status"])
         body = f"{title}\nوضعیت رسید: {status}\n{warning_lines(matches)}"
@@ -451,7 +457,8 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
         action = "approve" if prefix == APPROVE else "reject"
         draft = preview(receipt["id"], user.id, bot.id, action)
         matches = draft["matches"]
-        title = draft.get("review_title", title)
+        if not legacy and action == "approve":
+            title = draft["review_title"]
         label = "واریز را در حساب مقصد بررسی و تأیید کردم" if not legacy and action == "approve" else "تأیید تصمیم"
         rows = decision_rows(draft["nonce"], label, allow_note=draft["customer_note_allowed"])
         if not legacy:
@@ -461,7 +468,7 @@ async def handle_callback(query, user, bot, context, *, in_topic=False, data=Non
         decision = "تأیید" if action == "approve" else "رد"
         body = f"{title}\n{warning_lines(matches)}\nپس از بررسی حساب مقصد، تصمیم {decision} را ثبت کنید."
     from checkout_ui import reference_copy_row
-    if copy := reference_copy_row("کپی کد رسید", str(receipt["tracking_code"])):
+    if copy := reference_copy_row("کپی کد رسید", code):
         markup = Markup([*markup.inline_keyboard, copy])
     if in_topic:
         try:

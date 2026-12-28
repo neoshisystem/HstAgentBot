@@ -83,6 +83,9 @@ def show_operations(
                                    ("escalation_reason","دلیل escalation"),("reason","دلیل")):
                     if safe.get(key) is not None:
                         lines.append(html.escape(f"{label}: {safe.get(key)}"))
+                incident = safe.get("radar_tracking_id")
+                if isinstance(incident, str) and re.fullmatch(r"[a-f0-9]{32}", incident):
+                    lines.append(f"رخداد رادار: /radarreview {incident}")
                 if state == "needs_reconciliation":
                     lines.append("تصمیم اپراتور فقط با دلیل ثبت‌شده انجام می‌شود؛ compensate پول را خودکار جابه‌جا نمی‌کند و پروندهٔ مالی عودت می‌سازد.")
                     rows.append([button("✅ اعمال شده", f"v52:opsdecide:{operation_id}:applied"),

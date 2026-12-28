@@ -246,19 +246,27 @@ def create_quote(
         product_id=product_id, panel_id=panel_id,
     )
 
-    conn.execute(
-        "INSERT INTO quotes(quote_id,actor_tg_id,bot_id,merchant_key,purpose,account_id,"
-        "plan_code,product_id,panel_id,amount_toman,spec_json,price_edges_json,"
-        "policy_version,created_at,expires_at,fingerprint) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            quote_id, actor_tg_id, bot_id, merchant_key, purpose, account_id,
-            plan_code, product_id, panel_id, amount_toman, spec_json,
-            price_edges_json, policy_version, created_at, expires_at, fingerprint,
-        ),
-    )
+    from purchase_references import allocate, atomic, ensure_schema
+
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    with atomic(conn):
+        ensure_schema(conn)
+        conn.execute(
+            "INSERT INTO quotes(quote_id,actor_tg_id,bot_id,merchant_key,purpose,account_id,"
+            "plan_code,product_id,panel_id,amount_toman,spec_json,price_edges_json,"
+            "policy_version,created_at,expires_at,fingerprint) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                quote_id, actor_tg_id, bot_id, merchant_key, purpose, account_id,
+                plan_code, product_id, panel_id, amount_toman, spec_json,
+                price_edges_json, policy_version, created_at, expires_at, fingerprint,
+            ),
+        )
+        public_code = allocate(conn, quote_id)
     return {
         "quote_id": quote_id,
+        "public_code": public_code,
         "actor_tg_id": actor_tg_id,
         "bot_id": bot_id,
         "merchant_key": merchant_key,

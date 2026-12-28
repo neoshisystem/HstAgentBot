@@ -54,6 +54,14 @@ def operation_page(ctx, operation_id=None, *, page=1, page_size=20):
                 first = recovery.get("first_unknown_at") or record["created_at"]
                 record["unknown_age_seconds"] = max(
                     0, int(time.time()) - int(first))
+            if operation_id and record["kind"] == "vpn_buy":
+                from radar_incidents import purchase_readback_detail
+
+                incident = purchase_readback_detail(
+                    conn, ctx["bot_id"], operation_id=record["operation_id"],
+                )
+                if incident is not None:
+                    record["radar_tracking_id"] = incident[0]
             operations.append(record)
         return {"operations":operations,"total":total,"page":page,"total_pages":pages}
 

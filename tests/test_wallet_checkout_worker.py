@@ -384,6 +384,15 @@ def test_escalated_purchase_requires_exact_normalized_readback_without_second_wr
     later = now + unknown_policy().escalate_after_seconds + 31
     paid_renewal.process_pending(clock=lambda: later)
     assert _state() == ("operator_review", "accepted", "needs_reconciliation")
+    from radar_incidents import purchase_readback_detail
+    from financial_service import read_wallet_display
+
+    assert read_wallet_display(BOT, OWNER) == {"total": amount, "available": 0, "held": amount}
+    with database.get_db() as conn:
+        radar = purchase_readback_detail(conn, BOT, operation_id=operation_id)
+        assert radar[1] == public_reference("S", operation["order_id"], conn=conn)
+        assert radar[2]["connection_mismatch"] is True and radar[2]["http_status"] == 200
+        assert purchase_readback_detail(conn, OTHER_BOT, operation_id=operation_id) is None
     assert _capture_count() == 0
     assert _select("SELECT state FROM financial_holds")[0] == "active"
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE event_key LIKE 'panel-operation:%:succeeded'")[0] == 0

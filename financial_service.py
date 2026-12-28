@@ -157,6 +157,37 @@ def wallet_display(conn, merchant_key, user_id):
     return {"total": balance + legacy, "available": max(balance - held, 0), "held": held + legacy}
 
 
+def read_wallet_display(bot_id, actor_id):
+    """The same bot-scoped snapshot for portal, commands and representative desks."""
+    import database
+    from quote_service import _bot_context
+
+    with database.get_db() as conn:
+        conn.execute("BEGIN")
+        registered = database._table_present(conn, "bot_registry") and conn.execute(
+            "SELECT 1 FROM bot_registry LIMIT 1"
+        ).fetchone()
+        merchant = _bot_context(conn, bot_id)["merchant_key"] if registered else "root"
+        return wallet_display(conn, merchant, actor_id)
+
+
+def wallet_display_lines(wallet):
+    if wallet is None:
+        return "ماندهٔ کیف پول فعلاً قابل بررسی نیست."
+    return (f"کل دارایی: {wallet['total']:,} تومان\n"
+            f"قابل برداشت: {wallet['available']:,} تومان\n"
+            f"مبلغ محفوظ: {wallet['held']:,} تومان")
+
+
+def wallet_display_for_context(context, actor_id):
+    from quote_service import QuoteError
+
+    try:
+        return read_wallet_display(getattr(getattr(context, "bot", None), "id", None), actor_id)
+    except (sqlite3.Error, OSError, ValueError, PermissionError, FinancialError, QuoteError):
+        return None
+
+
 def available_balance(conn: sqlite3.Connection, source_key: str) -> int | None:
     """Return spendable ledger balance; None means unbounded credit.
 

@@ -376,6 +376,14 @@ def _radar_private_review(conn, actor, tracking_id, action=""):
         return "رخداد در این بات یافت نشد.", []
     episode, acknowledged, customers, cursor, fingerprint = result
     text = radar_incidents.render(episode)
+    purchase = radar_incidents.purchase_readback_detail(conn, actor["bot_id"], tracking_id=tracking_id)
+    if purchase is not None:
+        from purchase_references import display
+
+        _, reference, diagnostic = purchase
+        if reference:
+            text += f"\nکد خرید: {display(reference)}"
+        text += "\nنتیجهٔ بازخوانی: " + ", ".join(f"{key}={value}" for key, value in diagnostic.items())
     code, _, site = fingerprint.partition(":")
     module, _, line = site.rpartition(":")
     if code in _RADAR_EXCEPTION_CODES:
@@ -1302,7 +1310,7 @@ def _v52_begin_digital_import(ctx, product_id: int):
 
 def _v52_orders_page(ctx, persona: str, page=1):
     """Read this buyer's history and the existing reviewer queue in this bot."""
-    from checkout_ui import order_scope, _ORDER_STATES_FA, _ORDER_PURPOSES_FA
+    from checkout_ui import order_scope, public_reference, display_reference, _ORDER_STATES_FA, _ORDER_PURPOSES_FA
     from payment_service import _reviewer_authorized
     from telegram_identity import placeholders
     from ui_v52 import button, render_page
@@ -1342,8 +1350,9 @@ def _v52_orders_page(ctx, persona: str, page=1):
         state = _ORDER_STATES_FA.get(row["status"], "نامشخص")
         line = f"{purpose} · {row['amount_toman']:,} تومان · {state}"
         if re.fullmatch(r"[A-Za-z0-9_-]{1,36}", key):
-            actions.append([button(f"{line} · {key[:8]}", f"v52:orders:{page}:{key}")])
-        body += f"\n• {key[:12]} · {line}"
+            reference = public_reference("S", key)
+            actions.append([button(f"{reference} · {state}", f"v52:orders:{page}:{key}")])
+        body += f"\n• {display_reference('S', key)} · {line}"
     if not rows:
         body += "\nسفارشی برای این حساب ثبت نشده است."
     nav = []
@@ -4638,10 +4647,16 @@ async def wallet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             edge_id = None
         keyboard = finance_manager.build_wallet_menu_keyboard(summary['balance_toman'], is_rep=True, edge_id=edge_id)
     else:
-        balance = database.get_user_wallet_balance(user.id)
+        from financial_service import wallet_display_for_context, wallet_display_lines
+
+        wallet = wallet_display_for_context(context, user.id)
+        if wallet is None:
+            await update.message.reply_text(wallet_display_lines(None))
+            return
+        balance = wallet["available"]
         msg = (
             f"💳 **کیف پول کاربری شما**\n\n"
-            f"• موجودی فعال: **{balance:,} تومان**\n\n"
+            f"{wallet_display_lines(wallet)}\n\n"
             "می‌توانید موجودی کیف پول خود را از طریق کارت‌به‌کارت افزایش دهید تا خریدها و تمدیدهای شما به صورت آنی و بدون وقفه پردازش شوند."
         )
         keyboard = finance_manager.build_wallet_menu_keyboard(balance, is_rep=False)

@@ -101,7 +101,10 @@ def resolve(conn, row):
         if _bot_context(conn, int(row["bot_id"]))["merchant_key"] != details["merchant"]:
             return None
         status = "تأیید شد" if receipt["status"] == "approved" else "رد شد"
-        text = (f"رسید {receipt['tracking_code']} {status}.\nمبلغ رسید: {details['amount']:,} تومان"
+        from checkout_ui import receipt_reference
+        from purchase_references import display
+
+        text = (f"رسید {display(receipt_reference(receipt, conn=conn))} {status}.\nمبلغ رسید: {details['amount']:,} تومان"
                 f"\nواریز به کیف پول: {details['wallet_credit']:,} تومان"
                 f"\nماندهٔ کیف پول پس از تصمیم: {details['wallet_balance']:,} تومان")
         if details["note"]:

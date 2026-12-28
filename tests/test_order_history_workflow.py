@@ -125,3 +125,51 @@ def test_owned_order_support_carries_context_and_keeps_private_back(db):
     ticket_id = _select("SELECT ticket_id FROM support_tickets")[0]
     messages = support_service.list_ticket_messages({"actor_tg_id": OWNER, "bot_id": BOT}, ticket_id)
     assert reference in messages[0]["body"] and "پیگیری آزمایشی" in messages[0]["body"]
+
+
+def test_backfilled_purchase_code_copies_exactly_and_keeps_old_links(db):
+    from uuid import UUID
+    from purchase_references import provision
+
+    key = str(UUID(int=245892))
+    with database.get_db() as conn:
+        seed(conn, key, OWNER)
+        old_code = checkout_ui._legacy_reference("S", key)
+        provision(conn)
+        code = checkout_ui.public_reference("S", key, conn=conn)
+        provision(conn)
+        assert checkout_ui.public_reference("S", key, conn=conn) == code
+    assert len(code) == 7 and code.startswith("SV-")
+    for token in (key, old_code, code):
+        card = _press(f"v52:orders:1:{token}")
+        assert f"\u2066{code}\u2069" in card.text
+        support = _button(card, "v52:sorder:")
+        assert support.endswith(code) and len(support.encode()) <= 64
+        assert code in _press(support).text
+        assert code not in _press(support, actor=102).text
+        assert code not in _press(support, bot=OTHER_BOT).text
+        copies = [button.copy_text.text for row in card.markup.inline_keyboard for button in row
+                  if getattr(button, "copy_text", None)]
+        if copies:
+            assert copies == [code]
+
+
+def test_code_collision_exhaustion_rolls_back_backfill_and_format_is_forward_only(db, monkeypatch):
+    from purchase_references import ReferenceUnavailable, provision
+    import pytest
+
+    with database.get_db() as conn:
+        seed(conn, "older-ref", OWNER)
+        monkeypatch.setattr("purchase_references.secrets.choice", lambda _: "4")
+        provision(conn)
+        assert conn.execute("SELECT code FROM purchase_references").fetchone()[0] == "SV-4444"
+        seed(conn, "newer-ref", OWNER)
+        before = list(conn.iterdump())
+        with pytest.raises(ReferenceUnavailable):
+            provision(conn)
+        assert before == list(conn.iterdump())
+        monkeypatch.setenv("HST_PURCHASE_REFERENCE_LENGTH", "6")
+        provision(conn)
+        assert [tuple(row) for row in conn.execute(
+            "SELECT quote_id,code FROM purchase_references ORDER BY quote_id"
+        )] == [("newer-ref", "SV-444"), ("older-ref", "SV-4444")]

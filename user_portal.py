@@ -22,6 +22,7 @@ from telegram.ext import ContextTypes
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import database
+from financial_service import wallet_display_for_context, wallet_display_lines
 from v52_ui_policy import available_menu_rows
 import nlp_matcher
 import finance_manager
@@ -255,12 +256,12 @@ async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, e
             await update.message.reply_text(msg)
         return
 
-    wallet_bal = database.get_user_wallet_balance(user.id)
+    wallet = wallet_display_for_context(context, user.id)
     linked_accs = database.get_user_linked_accounts(user.id)
 
     text = (
         f"👋 **سلام {user.first_name} گرامی، به پورتال هوشمند خوش آمدید.**\n\n"
-        f"• موجودی کیف پول شما: **{wallet_bal:,} تومان**\n"
+        f"{wallet_display_lines(wallet)}\n"
         f"• تعداد سرویس‌های متصل: **{len(linked_accs)} سرویس**\n\n"
         "👇 لطفاً بخش مورد نظر خود را انتخاب نمایید:"
     )
@@ -670,7 +671,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
     elif action == "buy_service":
         import pricing_service
         show_all = len(parts) > 2 and parts[2] == "all"
-        wallet_bal = database.get_user_wallet_balance(user.id)
+        wallet = wallet_display_for_context(context, user.id)
+        if wallet is None:
+            await query.answer("ماندهٔ کیف پول فعلاً قابل بررسی نیست.", show_alert=True)
+            return
+        wallet_bal = wallet["available"]
         # Every price shown here is the actor's own effective tier price, computed by
         # the same resolver the intent guard re-checks at confirmation time, so a VIP
         # user sees and pays the VIP rate instead of the untiered list price. The plan
@@ -745,7 +750,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             await query.answer("⛔️ این درخواست خرید منقضی شده یا قبلاً استفاده شده است؛ منوی خرید را دوباره باز کنید.", show_alert=True)
             return
 
-        wallet_bal = database.get_user_wallet_balance(user.id)
+        wallet = wallet_display_for_context(context, user.id)
+        if wallet is None:
+            await query.answer("ماندهٔ کیف پول فعلاً قابل بررسی نیست.", show_alert=True)
+            return
+        wallet_bal = wallet["available"]
         price = int(intent["amount"])
         if wallet_bal < price:
             deficit = price - wallet_bal
@@ -1003,13 +1012,13 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 failure_text = (
                     f"❌ سرویس صادر نشد (درخواست هرگز به پنل ارسال نشد).\n"
                     f"• مبلغ **{price:,} تومان** کامل به کیف پول شما بازگشت داده شد.\n"
-                    f"• موجودی جدید: **{database.get_user_wallet_balance(user.id):,} تومان**"
+                    + wallet_display_lines(wallet_display_for_context(context, user.id))
                 )
             else:
                 failure_text = (
                     f"❌ صدور سرویس توسط پنل رد شد.\n"
                     f"• مبلغ **{price:,} تومان** به کیف پول بازگشت داده شد.\n"
-                    f"• موجودی جدید: **{database.get_user_wallet_balance(user.id):,} تومان**"
+                    + wallet_display_lines(wallet_display_for_context(context, user.id))
                 )
             await query.message.reply_text(
                 failure_text,
@@ -1185,7 +1194,8 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
     elif action == "receipts":
         from html import escape
         from finance_manager import receipt_status_label
-        from checkout_ui import reference_copy_row
+        from checkout_ui import receipt_reference, reference_copy_row
+        from purchase_references import display
 
         if chat.type != "private" or chat.id != user.id:
             await query.answer("سوابق رسید فقط در گفت‌وگوی خصوصی خودتان نمایش داده می‌شود.", show_alert=True)
@@ -1227,15 +1237,16 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         if not rcps:
             lines.append("• تاکنون هیچ تراکنش واریزی ثبت نکرده‌اید.")
         for receipt in rcps:
-            code = escape(str(receipt["tracking_code"]))
+            reference = receipt_reference(dict(receipt))
+            code = escape(display(reference))
             date = escape(str(receipt["created_at"])[:16])
             status = escape(receipt_status_label(receipt["status"]))
             lines.append(f"• <code>{code}</code> | <b>{receipt['amount_toman']:,} تومان</b> | {status}\n  تاریخ: {date}")
-            if copy := reference_copy_row(f"کپی {receipt['tracking_code']}", str(receipt["tracking_code"])):
+            if copy := reference_copy_row("کپی کد", reference):
                 rows.append(copy)
             if receipt.get("order_id"):
                 rows.append([InlineKeyboardButton(
-                    f"پشتیبانی رسید {receipt['tracking_code']}", callback_data=f"v52:sreceipt:1:{receipt['id']}",
+                    "پشتیبانی رسید", callback_data=f"v52:sreceipt:1:{receipt['id']}",
                 )])
         rows.append([InlineKeyboardButton("شارژ کیف پول", callback_data="user_deposit_start")])
         keyboard = build_back_to_user_keyboard(rows, back_callback="user:wallet")
@@ -1438,7 +1449,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             return
         acc_code = owned_account["account_code"]
         import pricing_service
-        wallet_bal = database.get_user_wallet_balance(user.id)
+        wallet = wallet_display_for_context(context, user.id)
+        if wallet is None:
+            await query.answer("ماندهٔ کیف پول فعلاً قابل بررسی نیست.", show_alert=True)
+            return
+        wallet_bal = wallet["available"]
         with database.get_db() as conn:
             plans = pricing_service.plan_catalog(conn, audience="end_user")
             priced = {plan["plan_code"]: pricing_service.resolve_effective_plan_price(
@@ -1596,13 +1611,13 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 renew_failure = (
                     f"❌ تمدید انجام نشد (درخواست هرگز به پنل ارسال نشد).\n"
                     f"• مبلغ **{price:,} تومان** کامل به کیف پول شما بازگشت داده شد.\n"
-                    f"• موجودی جدید: **{database.get_user_wallet_balance(user.id):,} تومان**"
+                    + wallet_display_lines(wallet_display_for_context(context, user.id))
                 )
             else:
                 renew_failure = (
                     f"❌ پنل تمدید را رد کرد.\n"
                     f"• مبلغ **{price:,} تومان** به کیف پول بازگشت داده شد.\n"
-                    f"• موجودی جدید: **{database.get_user_wallet_balance(user.id):,} تومان**"
+                    + wallet_display_lines(wallet_display_for_context(context, user.id))
                 )
             await query.message.reply_text(
                 renew_failure,

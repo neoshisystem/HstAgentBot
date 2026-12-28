@@ -259,7 +259,7 @@ def _quote_lines(amount: int, quote: Mapping[str, Any], edges: list) -> list[str
     # keys, margins) is never rendered to the buyer. Only the frozen final
     # amount and the buyer's own coupon are buyer-visible.
     lines = [f"مبلغ نهایی: {amount:,} تومان"]
-    lines.append(f"شناسهٔ پیش‌فاکتور: {public_reference('Q', quote.get('quote_id')) or 'شناسه در جریان تسویه'}")
+    lines.append(f"شناسهٔ پیش‌فاکتور: {display_reference('Q', quote.get('quote_id')) or 'شناسه در جریان تسویه'}")
     spec = quote.get("spec") or (quote.get("snapshot") or {}).get("spec", {})
     coupon = quote.get("coupon") or spec.get("coupon")
     if isinstance(coupon, Mapping):
@@ -637,7 +637,7 @@ def order_scope(conn, ctx):
     return bot, _bot_context(conn, bot)["merchant_key"], family(conn, actor)
 
 
-def public_reference(kind, value):
+def _legacy_reference(kind, value):
     """Losslessly encode canonical order/quote identifiers; keep legacy IDs readable."""
     raw = str(value or "")
     try:
@@ -648,6 +648,38 @@ def public_reference(kind, value):
     if raw != canonical:
         return raw
     return kind + "-" + urlsafe_b64encode(identity.bytes).decode("ascii").rstrip("=")
+
+
+def public_reference(kind, value, *, conn=None):
+    from purchase_references import find
+
+    fallback = _legacy_reference(kind, value)
+    if not fallback or not fallback.startswith(kind + "-") or len(fallback) != 24:
+        return fallback
+    if conn is not None:
+        return find(conn, kind, value) or fallback
+    import database
+
+    with database.get_db() as read:
+        return find(read, kind, value) or fallback
+
+
+def display_reference(kind, value, *, conn=None):
+    from purchase_references import display
+
+    return display(public_reference(kind, value, conn=conn))
+
+
+def resolve_order_reference(conn, value, bot, merchant):
+    from purchase_references import resolve_order
+
+    return resolve_order(conn, _decode_public_order(value), bot=bot, merchant=merchant)
+
+
+def receipt_reference(receipt, *, conn=None):
+    if receipt.get("order_id"):
+        return public_reference("S", receipt["order_id"], conn=conn)
+    return str(receipt.get("tracking_code") or "")
 
 
 def reference_copy_row(label, reference):
@@ -667,7 +699,7 @@ def _decode_public_order(value):
             canonical = str(UUID(bytes=urlsafe_b64decode(raw[2:] + "==")))
         except ValueError:
             return raw
-        if public_reference("S", canonical) == raw:
+        if _legacy_reference("S", canonical) == raw:
             return canonical
     return raw
 
@@ -679,7 +711,7 @@ def purchase_support_context(conn, ctx, *, order_id=None, receipt_id=None):
     bot, merchant, actors = order_scope(conn, ctx)
     marks = placeholders(actors)
     receipt = None
-    order_id = _decode_public_order(order_id)
+    order_id = resolve_order_reference(conn, order_id, bot, merchant)
     if receipt_id is not None:
         receipt = conn.execute(
             f"SELECT order_id,tracking_code,amount_toman,status FROM payment_receipts "
@@ -703,7 +735,7 @@ def purchase_support_context(conn, ctx, *, order_id=None, receipt_id=None):
         status = _label_fa(order["status"], _ORDER_STATES_FA)
     else:
         from finance_manager import receipt_status_label
-        subject = f"رسید {receipt['tracking_code']} · سفارش {reference}"
+        subject = f"رسید سفارش {reference}"
         status = receipt_status_label(receipt["status"])
     date = datetime.fromtimestamp(order["created_at"], tz=timezone.utc).astimezone(_TEHRAN)
     body = (f"{subject}\nنوع: {_label_fa(order['purpose'], _ORDER_PURPOSES_FA)}"
@@ -794,6 +826,7 @@ def delivered_account_for_order(ctx, order_id):
     with database.get_db() as conn:
         conn.execute("BEGIN")
         bot, merchant, actors = order_scope(conn, ctx)
+        order_id = resolve_order_reference(conn, order_id, bot, merchant)
         order = conn.execute(
             "SELECT * FROM payment_orders WHERE order_id=? AND bot_id=? AND merchant_key=? "
             f"AND actor_tg_id IN ({placeholders(actors)})",
@@ -814,6 +847,7 @@ def order_detail(ctx, order_id, page=1, *, snapshot=None):
         with database.get_db() as conn:
             conn.execute("BEGIN")
             bot, merchant, actors = order_scope(conn, ctx)
+            order_id = resolve_order_reference(conn, order_id, bot, merchant)
             order = conn.execute(
                 f"SELECT * FROM payment_orders WHERE order_id=? AND bot_id=? AND merchant_key=? "
                 f"AND actor_tg_id IN ({placeholders(actors)})", (order_id, bot, merchant, *actors),
@@ -884,7 +918,7 @@ def order_detail(ctx, order_id, page=1, *, snapshot=None):
 
 def _render_order(ctx, order, payment_state, operation_state, delivery_state, parent_callback, persona, *, asset=None, support_page=1, receipt_id=None):
     lines = [
-        f"سفارش: {public_reference('S', order['order_id'])}",
+        f"سفارش: {display_reference('S', order['order_id'])}",
         f"نوع: {_label_fa(order.get('purpose'), _ORDER_PURPOSES_FA)}",
         f"مبلغ: {_money(order.get('amount_toman')):,} تومان",
         f"وضعیت سفارش: {_label_fa(order.get('status'), _ORDER_STATES_FA)}",
@@ -1114,9 +1148,10 @@ def audience_orders_page(ctx, page=1, *, persona=None):
             role = "فروشنده" if audience == "seller" else "والد/آمار" if audience == "parent_stats" else "پیگیری خطا"
             amount = f" · {_money(order['amount_toman']):,} تومان" if audience != "parent_stats" else ""
             line = f"{_label_fa(order['purpose'], _ORDER_PURPOSES_FA)}{amount} · {_label_fa(order['status'], _ORDER_STATES_FA)} · {role}"
-            lines.append(f"• {str(order['order_id'])[:12]} · {line}")
+            reference = public_reference("S", order["order_id"])
+            lines.append(f"• {display_reference('S', order['order_id'])} · {line}")
             if re.fullmatch(r"[A-Za-z0-9_-]{1,36}", str(order["order_id"])):
-                rows.append([button(f"{line} · {str(order['order_id'])[:8]}", f"v52:salesorders:{window['page']}:{order['order_id']}")])
+                rows.append([button(f"{reference} · {_label_fa(order['status'], _ORDER_STATES_FA)}", f"v52:salesorders:{window['page']}:{order['order_id']}")])
         if not chunk:
             lines.append("فروش مرتبطی برای این حساب ثبت نشده است.")
         nav = []
@@ -1152,7 +1187,7 @@ def audience_order_detail(ctx, order_id, page=1, *, persona=None):
             operation = op[0] if op else fulfillment[0] if fulfillment else "unknown"
             snapshot = dict(order)
         role = "فروشندهٔ مستقیم" if audience == "seller" else "والد (فقط آمار)" if audience == "parent_stats" else "پیگیری خطای مدیر اصلی"
-        lines = [f"سفارش: {snapshot['order_id']}", f"نقش شما: {role}",
+        lines = [f"سفارش: {display_reference('S', snapshot['order_id'])}", f"نقش شما: {role}",
                  f"نوع: {_label_fa(snapshot.get('purpose'), _ORDER_PURPOSES_FA)}",
                  f"وضعیت سفارش: {_label_fa(snapshot.get('status'), _ORDER_STATES_FA)}",
                  f"وضعیت پرداخت: {_label_fa(payment, _PAYMENT_STATES_FA)}",

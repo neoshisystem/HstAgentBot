@@ -704,6 +704,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # 5. Wallet & Financial View
     elif action in ("wallet", "finance"):
+        from financial_service import wallet_display_for_context, wallet_display_lines
+
+        wallet = wallet_display_for_context(context, user.id)
         summary = database.get_rep_financial_summary(rep["id"])
         credit_limit = database.get_rep_credit_limit(rep["id"])
         limit_text = f"{credit_limit:,} تومان" if credit_limit > 0 else "نامحدود"
@@ -711,6 +714,7 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
         lines = [
             f"💰 **کیف پول و تراز مالی: {rep['name']}**\n",
+            wallet_display_lines(wallet),
             f"• **مانده بدهی جاری:** **{summary['balance_toman']:,} تومان**\n",
             f"• **سقف اعتبار مجاز:** **{limit_text}**\n",
             f"• مجموع فاکتورهای صادره: `{summary['total_debits']:,} تومان`\n",

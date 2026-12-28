@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import sqlite3
 import time
 import uuid
 
@@ -635,6 +636,14 @@ def _reconcile(conn, row, request, *, clock, owner=None):
             record_unknown_probe(conn, operation_id=op_id, generation=generation,
                                  now=now, classification="unknown",
                                  reason="purchase_effect_unverified", diff=diagnostics)
+            if diagnostics:
+                from radar_incidents import record_purchase_readback
+
+                try:
+                    with _atomic(conn):
+                        record_purchase_readback(conn, row, diagnostics, now)
+                except (sqlite3.Error, ValueError) as exc:
+                    logger.warning("Purchase Radar observation unavailable: %s", type(exc).__name__)
             _schedule_job(conn, row, owner, now)
         return
     baseline = json.loads(row["expected_effect_json"]).get("baseline")
