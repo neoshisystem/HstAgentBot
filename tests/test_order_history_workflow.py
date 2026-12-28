@@ -147,7 +147,14 @@ def test_backfilled_purchase_code_copies_exactly_and_keeps_old_links(db):
         assert support.endswith(code) and len(support.encode()) <= 64
         assert code in _press(support).text
         assert code not in _press(support, actor=102).text
-        assert code not in _press(support, bot=OTHER_BOT).text
+        from test_user_callback_routing import make_update
+
+        update, query, _ = make_update(support, user_id=OWNER)
+        update.effective_chat.id = OWNER
+        context = SimpleNamespace(bot=SimpleNamespace(id=OTHER_BOT), user_data={}, bot_data={})
+        assert asyncio.run(rep_bot._dispatch_v52_callback(update, context, role="user"))
+        assert query.answers and query.answers[-1][1]
+        assert not query.edits and code not in query.answers[-1][0]
         copies = [button.copy_text.text for row in card.markup.inline_keyboard for button in row
                   if getattr(button, "copy_text", None)]
         if copies:
