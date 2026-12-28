@@ -7357,6 +7357,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                       and getattr(context, "bot_data", {}).get("enforce_v52_readiness"))
     if not service_browse and (_is_navigation_callback(data) or _is_workflow_start_callback(data)):
         _reset_all_conversation_states(user.id, _bot_id_of(context), context)
+    if data == "admin:main" and role != "super_admin" and authz.allowed(update, context, root=True):
+        await _return_to_root_admin(update, context)
+        return
     if data.startswith("v52:"):
         await _dispatch_v52_callback(update, context, role=role, rep=rep)
         return

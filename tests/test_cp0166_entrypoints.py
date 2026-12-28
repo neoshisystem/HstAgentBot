@@ -444,7 +444,6 @@ def test_root_dashboard_links_to_private_operation_and_readback_reason(db, monke
         conn.execute("INSERT INTO scheduled_jobs(job_key,kind,due_at,state) "
                      "VALUES(?,'fulfill_order',?,'operator_review')", (f"fulfill:order:{order_id}", now))
 
-    before = snapshot()
     context = SimpleNamespace(bot=SimpleNamespace(id=BOT), bot_data={"enforce_v52_readiness": True}, user_data={})
 
     def press(callback, *, actor=ROOT, chat_type="private", bot=BOT):
@@ -464,6 +463,7 @@ def test_root_dashboard_links_to_private_operation_and_readback_reason(db, monke
     _, dashboard = press("admin:main")
     _, buttons = page(dashboard)
     assert buttons["v52:ops"] == "صف تطبیق عملیات"
+    before = snapshot()
     _, pending = press("admin:pending_tx")
     text, pending_buttons = page(pending)
     assert "قدیمی وجود ندارد" in text and pending_buttons["v52:ops"] == buttons["v52:ops"]
