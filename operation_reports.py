@@ -7,6 +7,7 @@ import config
 import database
 from report_service import read_snapshot
 from panel_effects import node_application_unverified
+from purchase_references import find
 
 
 def operation_page(ctx, operation_id=None, *, page=1, page_size=20):
@@ -37,6 +38,8 @@ def operation_page(ctx, operation_id=None, *, page=1, page_size=20):
         operations = []
         for row in rows:
             record = dict(row)
+            if record["order_id"] and record["bot_id"] == ctx["bot_id"]:
+                record["order_reference"] = find(conn, "S", record["order_id"])
             evidence = record.pop("evidence_json")
             record["node_apply_unverified"] = node_application_unverified(evidence)
             recovery = {}

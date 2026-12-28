@@ -41,6 +41,7 @@ jobs:
           tests/test_v52_s58_profile_hub.py
           tests/test_account_card_ui.py::test_rep_issuance_plans_are_single_column
           tests/test_cp0166_entrypoints.py::test_entrypoint_rep_seller_home
+          tests/test_cp0166_entrypoints.py::test_root_dashboard_links_to_private_operation_and_readback_reason
           tests/test_cp0166_entrypoints.py::test_admin_wallet_wizard_preserves_cutoff_and_holds
           tests/test_v52_bootstrap.py
           tests/test_v52_installer_script.py

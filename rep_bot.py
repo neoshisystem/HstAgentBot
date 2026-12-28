@@ -5227,7 +5227,7 @@ _NAVIGATION_CALLBACKS = frozenset({
 _NAVIGATION_CALLBACK_PREFIXES = (
     "v52:home:", "v52:back:", "v52:persona:", "v52:tickets",
     "v52:profiles", "v52:finance", "v52:orders", "v52:panels", "v52:bots",
-    "v52:domains", "v52:cards", "v52:plans", "v52:ops", "v52:abuse:list",
+    "v52:domains", "v52:cards", "v52:plans", "v52:ops", "v52:reconcile:", "v52:abuse:list",
 )
 
 # Callbacks that start a fresh workflow: any pending draft from another module

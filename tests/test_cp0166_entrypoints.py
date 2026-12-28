@@ -403,3 +403,93 @@ def test_admin_wallet_wizard_preserves_cutoff_and_holds(db, monkeypatch):
         ]
         assert reconcile_balances(conn=conn)["state"] == "matched"
         require_financial_activation(conn)
+
+
+def test_root_dashboard_links_to_private_operation_and_readback_reason(db, monkeypatch):
+    import time
+    from uuid import UUID
+
+    import database
+    import v52_router
+    from purchase_references import provision
+    from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT
+    from test_order_history_workflow import seed, snapshot
+    from test_user_callback_routing import make_update
+
+    monkeypatch.setattr(database, "ADMIN_TELEGRAM_ID", ROOT)
+    monkeypatch.setattr(database, "v52_feature_available", lambda *_: True)
+    adapter_calls = MagicMock(side_effect=AssertionError("navigation must not access a panel"))
+    monkeypatch.setattr(database, "_get_panel_adapter", adapter_calls)
+    order_id = str(UUID(int=186))
+    operation_id = str(UUID(int=187))
+    now = int(time.time())
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'admin')", (ROOT,))
+        conn.execute("INSERT INTO panels(id,panel_code,name,panel_type,raw_url) "
+                     "VALUES(9,'offline','Offline','3x-ui','https://fixture.invalid')")
+        conn.execute("INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter) "
+                     "VALUES(202,'fixture-rep','Fixture',102,'all')")
+        conn.execute("UPDATE bot_users SET role='rep',rep_id=202 WHERE telegram_id=102")
+        conn.execute("UPDATE bot_registry SET rep_id=202 WHERE bot_id=?", (OTHER_BOT,))
+        seed(conn, order_id, OWNER)
+        provision(conn)
+        code = conn.execute("SELECT code FROM purchase_references WHERE quote_id=?", (order_id,)).fetchone()[0]
+        conn.execute(
+            "INSERT INTO panel_operations(operation_id,order_id,actor_tg_id,bot_id,panel_id,kind,"
+            "request_cipher,expected_effect_json,state,lock_key,lock_token,idempotency_key,generation,"
+            "created_at,updated_at) VALUES(?,?,?,?,9,'vpn_buy','FIXTURE_PRIVATE','{}',"
+            "'needs_reconciliation','fixture-lock','fixture-token','fixture-key',1,?,?)",
+            (operation_id, order_id, OWNER, BOT, now, now),
+        )
+        conn.execute("INSERT INTO scheduled_jobs(job_key,kind,due_at,state) "
+                     "VALUES(?,'fulfill_order',?,'operator_review')", (f"fulfill:order:{order_id}", now))
+
+    before = snapshot()
+    context = SimpleNamespace(bot=SimpleNamespace(id=BOT), bot_data={"enforce_v52_readiness": True}, user_data={})
+
+    def press(callback, *, actor=ROOT, chat_type="private", bot=BOT):
+        update, query, _ = make_update(callback, user_id=actor, chat_type=chat_type)
+        if chat_type == "private":
+            update.effective_chat.id = actor
+        context.bot.id = bot
+        asyncio.run(rep_bot.handle_callback(update, context))
+        return update, query
+
+    def page(query):
+        text, options = query.edits[-1]
+        buttons = [button for row in options["reply_markup"].inline_keyboard for button in row]
+        assert all(len(button.callback_data.encode()) <= 64 for button in buttons if button.callback_data)
+        return text, {button.callback_data: button.text for button in buttons}
+
+    _, dashboard = press("admin:main")
+    _, buttons = page(dashboard)
+    assert buttons["v52:ops"] == "صف تطبیق عملیات"
+    _, pending = press("admin:pending_tx")
+    text, pending_buttons = page(pending)
+    assert "قدیمی وجود ندارد" in text and pending_buttons["v52:ops"] == buttons["v52:ops"]
+
+    _, queue = press("v52:ops")
+    listing, queue_buttons = page(queue)
+    assert code in listing and "FIXTURE_PRIVATE" not in listing
+    detail = next(value for value in queue_buttons if value == f"v52:reconcile:{operation_id}")
+    _, opened = press(detail)
+    text, detail_buttons = page(opened)
+    assert code in text and "FIXTURE_PRIVATE" not in text
+    assert "v52:ops" in detail_buttons
+    requeue = next(value for value in detail_buttons if value.endswith(":requeue"))
+    update, form = press(requeue)
+    text, _ = page(form)
+    assert "دلیل مستند" in text
+    actor_context = rep_bot._v52_actor_context(update, context, "admin")
+    draft = v52_router.DEFAULT_FSM.peek(actor_context, now=now)
+    assert draft.name == "unknown_decision"
+    assert draft.payload == {"operation_id": operation_id, "decision": "requeue"}
+    press(detail)
+    assert v52_router.DEFAULT_FSM.peek(actor_context, now=now) is None
+
+    for callback in ("v52:ops", detail, requeue):
+        for options in ({"actor": OWNER}, {"actor": 102}, {"chat_type": "supergroup"}, {"bot": OTHER_BOT}):
+            _, denied = press(callback, **options)
+            assert not denied.edits and denied.answers[-1][1]
+    adapter_calls.assert_not_called()
+    assert snapshot() == before

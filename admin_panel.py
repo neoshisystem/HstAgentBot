@@ -377,13 +377,13 @@ def _pending_intent_confirm_card(intent: dict, action: str):
     return text, rows
 
 
-def build_pending_transactions_page(user_id: int | None = None):
-    """Queue of every transaction still holding a customer's money."""
+def build_pending_transactions_page(user_id: int | None = None, *, show_operations=False):
+    """List legacy transaction intents; service operations have a separate queue."""
     rows_data = database.list_unresolved_user_action_intents(limit=30, user_id=user_id)
     lines = ["⏳ **تراکنش‌های معلق و قفل‌شده:**\n"]
     buttons = []
     if not rows_data:
-        lines.append("✅ در حال حاضر هیچ تراکنش معلق یا قفل‌شده‌ای وجود ندارد.")
+        lines.append("✅ در این فهرست تراکنش معلق یا قفل‌شدهٔ قدیمی وجود ندارد.")
     else:
         total = sum(int(item.get("amount") or 0) for item in rows_data)
         lines.append(f"• تعداد: **{len(rows_data)}** | مجموع مبلغ قفل‌شده: **{total:,} تومان**\n")
@@ -400,6 +400,9 @@ def build_pending_transactions_page(user_id: int | None = None):
                 f"{item.get('full_name') or item.get('username') or '—'}"[:60],
                 callback_data=f"admin:pending_tx:{item['intent_id']}",
             )])
+    if show_operations:
+        lines.append("\nبرای پیگیری خرید یا عملیات سرویس با نتیجهٔ نامعلوم، صف تطبیق عملیات را باز کنید.")
+        buttons.append(_operations_queue_row())
     return "\n".join(lines), buttons
 
 
@@ -508,7 +511,24 @@ async def _dispatch_v52_from_admin(update, context):
 
 # --- Keyboards ---
 
-def build_admin_main_keyboard(*, enforce_readiness: bool = False) -> InlineKeyboardMarkup:
+def _operations_queue_row():
+    return [InlineKeyboardButton("صف تطبیق عملیات", callback_data="v52:ops")]
+
+
+def _operations_queue_available(update, context):
+    from authorization_policy import allowed
+
+    if not allowed(update, context, root=True):
+        return False
+    with database.get_db() as conn:
+        return database._table_present(conn, "panel_operations") and conn.execute(
+            "SELECT 1 FROM bot_registry WHERE bot_id=? AND status='active' AND is_primary=1 AND rep_id IS NULL",
+            (context.bot.id,),
+        ).fetchone() is not None
+
+
+def build_admin_main_keyboard(*, enforce_readiness: bool = False,
+                              show_operations: bool = False) -> InlineKeyboardMarkup:
     """Return the focused v5.2 admin workspace after rollout."""
     if enforce_readiness or _v52_admin_enabled():
         return InlineKeyboardMarkup(available_menu_rows([
@@ -519,6 +539,7 @@ def build_admin_main_keyboard(*, enforce_readiness: bool = False) -> InlineKeybo
              InlineKeyboardButton("🏊 استخر آزاد", callback_data="admin:pool")],
             [InlineKeyboardButton("📦 بسته‌های رزرو در انتظار", callback_data="admin:reserves")],
             [InlineKeyboardButton("📦 تخصیص و اسکوپ", callback_data="admin:scope")],
+            *([_operations_queue_row()] if show_operations else []),
             [InlineKeyboardButton("🔄 همگام‌سازی و آمار", callback_data="admin:sync"),
              InlineKeyboardButton("پایش سرویس", callback_data="admin:audit")],
             # Finance and membership
@@ -554,6 +575,7 @@ def build_admin_main_keyboard(*, enforce_readiness: bool = False) -> InlineKeybo
         [InlineKeyboardButton("📦 بسته‌های رزرو در انتظار", callback_data="admin:reserves"),
          InlineKeyboardButton("🛠 تنظیمات پیشرفته سامانه", callback_data="admin:settings")],
         [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
+        *([_operations_queue_row()] if show_operations else []),
         [InlineKeyboardButton("💾 پشتیبان‌گیری سریع دیتابیس", callback_data="admin:backup")],
     ]
     # The persona switcher is a navigation guarantee, not a v5.2-only feature: the
@@ -689,7 +711,10 @@ async def show_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYP
         "👇 بخش مورد نظر را از دکمه‌های زیر انتخاب کنید:"
     )
     
-    keyboard = build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
+    keyboard = build_admin_main_keyboard(
+        enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")),
+        show_operations=_operations_queue_available(update, context),
+    )
     if edit_message and update.callback_query:
         # The dashboard is reached from a receipt, and a receipt is a PHOTO
         # message. Editing its text is illegal, and the old `except BadRequest:
@@ -1191,6 +1216,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             [InlineKeyboardButton("🎁 کدهای تخفیف و کوپن‌ها", callback_data="v52:coupons")],
             [InlineKeyboardButton("↩️ لغو و عودت وجه سفارش", callback_data="v52:refunds")],
             [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
+            *([_operations_queue_row()] if _operations_queue_available(update, context) else []),
             [InlineKeyboardButton("📑 تاریخچه کل فیش‌ها و تراکنش‌ها", callback_data="admin:recent_tx:all")]
         ]
         keyboard = build_back_to_admin_keyboard(extra_btns)
@@ -1648,7 +1674,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
     }:
         intent_id = sub_action
         if action == "pending_tx" and not intent_id:
-            text, rows = build_pending_transactions_page()
+            text, rows = build_pending_transactions_page(show_operations=_operations_queue_available(update, context))
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN,
                                           reply_markup=build_back_to_admin_keyboard(rows))
             await query.answer("تراکنش‌های معلق")
@@ -1657,7 +1683,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         intent = database.get_unresolved_user_action_intent(intent_id)
         if not intent:
             await query.answer("این تراکنش دیگر معلق نیست؛ فهرست تازه شد.", show_alert=True)
-            text, rows = build_pending_transactions_page()
+            text, rows = build_pending_transactions_page(show_operations=_operations_queue_available(update, context))
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN,
                                           reply_markup=build_back_to_admin_keyboard(rows))
             return
@@ -1753,7 +1779,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         else:
             headline = f"✅ تراکنش `{intent_id}` به‌عنوان تحویل‌شده نهایی و قفل آن آزاد شد."
 
-        text, rows = build_pending_transactions_page()
+        text, rows = build_pending_transactions_page(show_operations=_operations_queue_available(update, context))
         await query.edit_message_text(
             f"{headline}\n\n{text}", parse_mode=ParseMode.MARKDOWN,
             reply_markup=build_back_to_admin_keyboard(rows),
