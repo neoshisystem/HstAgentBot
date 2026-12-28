@@ -406,6 +406,7 @@ def submit_receipt(
             if int(prior_receipt[1]) == amount_toman and str(prior_receipt[2] or "") == photo:
                 return {
                     "receipt_id": int(prior_receipt[0]), "attempt_id": attempt_id,
+                    "order_id": str(attempt[1]),
                     "status": str(prior_receipt[3]), "replayed": True,
                 }
             raise PaymentError("attempt already owns a different receipt")
@@ -505,7 +506,7 @@ def submit_receipt(
             (receipt_id, mirror_chat_id, mirror_thread_id),
         )
         return {
-            "receipt_id": receipt_id, "tracking_code": tracking_code,
+            "receipt_id": receipt_id, "tracking_code": tracking_code, "order_id": str(attempt[1]),
             "attempt_id": attempt_id, "status": "pending", "replayed": False,
             "order_status": conn.execute("SELECT status FROM payment_orders WHERE order_id=?",
                                          (attempt[1],)).fetchone()[0],

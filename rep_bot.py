@@ -3810,9 +3810,7 @@ async def _submit_v52_order_receipt(update, context, role):
                 actor_tg_id=int(user.id), bot_id=int(context.bot.id), amount_toman=int(amount),
                 receipt_photo_id=str(image.file_id), now=int(time.time()),
                 media_group_id=message.media_group_id, photo_fingerprint=fingerprint)
-            receipt = conn.execute("SELECT order_id,tracking_code FROM payment_receipts WHERE id=?",
-                                   (result["receipt_id"],)).fetchone()
-            reference = receipt_reference(dict(receipt), conn=conn)
+            reference = receipt_reference(result, conn=conn) if result.get("order_id") else ""
     except Exception:
         logger.exception("Order-bound v5.2 receipt submission failed")
         await message.reply_text(
@@ -3830,7 +3828,7 @@ async def _submit_v52_order_receipt(update, context, role):
     if copy := reference_copy_row("کپی کد خرید", reference):
         navigation = InlineKeyboardMarkup([copy, *navigation.inline_keyboard])
     await message.reply_text(
-        f"✅ {notice}\nکد خرید: {display(reference)}\n"
+        f"✅ {notice}\n" + (f"کد خرید: {display(reference)}\n" if reference else "") +
         f"وضعیت سفارش: {_label_fa(result.get('order_status', 'pending_review'), _ORDER_STATES_FA)}",
         reply_markup=navigation,
     )
@@ -4668,7 +4666,8 @@ async def wallet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         wallet = wallet_display_for_context(context, user.id)
         if wallet is None:
-            await update.message.reply_text(wallet_display_lines(None))
+            await update.message.reply_text(wallet_display_lines(None),
+                                            reply_markup=finance_manager.build_wallet_menu_keyboard(0, is_rep=False))
             return
         balance = wallet["available"]
         msg = (

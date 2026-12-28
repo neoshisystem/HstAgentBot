@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import database
+from checkout_ui import display_reference
 import paid_renewal
 import paid_renewal_delivery
 import rep_bot
@@ -335,7 +336,7 @@ def test_notice_uses_matching_bot_and_is_never_resent_after_ambiguous_response(p
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now))
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 90))
     order_id = _select("SELECT order_id FROM payment_orders")[0]
-    assert messages == [(OWNER, f"تمدید سفارش {order_id} تکمیل شد.")]
+    assert messages == [(OWNER, f"تمدید سفارش {display_reference('S', order_id)} تکمیل شد.")]
     assert tuple(_select("SELECT state,message_id FROM delivery_outbox")) == (
         ("delivery_unknown", None) if times_out else ("sent", 73)
     )

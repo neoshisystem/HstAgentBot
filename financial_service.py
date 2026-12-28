@@ -133,7 +133,7 @@ def wallet_display(conn, merchant_key, user_id):
     user_id = identities.current(conn, user_id)
     source = f"wallet:{merchant_key}:{user_id}"
     _source(source)
-    from database import _table_present
+    from database import _financial_cutover_recorded, _table_present
     legacy = 0
     if merchant_key == "root" and _table_present(conn, "user_action_intents"):
         family = identities.family(conn, user_id)
@@ -150,6 +150,15 @@ def wallet_display(conn, merchant_key, user_id):
         return {"total": balance + legacy, "available": balance, "held": legacy}
 
     balance = _wallet_balance(conn, merchant_key, user_id)
+    if merchant_key == "root" and not _financial_cutover_recorded(conn):
+        family = identities.family(conn, user_id)
+        canonical = conn.execute(
+            f"SELECT 1 FROM financial_ledger WHERE ledger_scope='wallet' AND merchant_key='root' "
+            f"AND user_id IN ({identities.placeholders(family)}) LIMIT 1", family,
+        ).fetchone()
+        if canonical is None:
+            cached = conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=?", (user_id,)).fetchone()
+            balance = int(cached[0]) if cached else 0
     held = _active_holds(conn, source) + int(conn.execute(
         "SELECT COALESCE(SUM(amount_toman),0) FROM wallet_refund_holds "
         "WHERE merchant_key=? AND user_tg_id=? AND state='active'", (merchant_key, user_id),
