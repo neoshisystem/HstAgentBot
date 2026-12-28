@@ -420,10 +420,13 @@ def create_ticket(
     selected_type = str(ticket_type or "").strip().lower()
     if selected_type not in _TICKET_TYPES:
         raise SupportError("unsupported support ticket type")
+    sale = isinstance(purchase, Mapping) and purchase.get("sale") is True
+    if sale and (exact_id != 0 or purchase.get("receipt_id") is not None):
+        raise SupportError("sale tickets cannot link an account or receipt")
     if exact_id == 0:
         if selected_type == "disorder":
             selected_type = "general"
-        if not str(body or "").strip() and not attachment_file_id:
+        if not sale and not str(body or "").strip() and not attachment_file_id:
             raise SupportError("a ticket must contain text or an attachment")
     elif not authorize_account(ctx, exact_id, "view_stats"):
         raise PermissionError("actor cannot open a ticket for this account")
@@ -444,9 +447,14 @@ def create_ticket(
     with database.get_db() as conn, _atomic(conn):
         _validate_bot(conn, bot_id)
         if purchase is not None:
-            from checkout_ui import purchase_support_context
-            _, subject = purchase_support_context(conn, ctx, **purchase)
-            body = subject + "\n\n" + str(body or "").strip()
+            from checkout_ui import purchase_support_context, sale_support_context
+
+            if sale:
+                _, subject = sale_support_context(conn, ctx, purchase["order_id"])
+            else:
+                _, subject = purchase_support_context(conn, ctx, **purchase)
+            note = str(body or "").strip()
+            body = subject + ("\n\n" + note if note else "")
         ticket_id = _next_ticket_code(conn)
         sender_is_rep = _sender_is_rep(conn, ctx)
         if exact_id:

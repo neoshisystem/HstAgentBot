@@ -1110,6 +1110,7 @@ def audience_orders_page(ctx, page=1, *, persona=None):
     import database, re
     from authorization_policy import current
     from identity_service import active_rep_membership
+    from purchase_references import display, find
     parent_callback = "v52:orders"
     try:
         actor = _actor(ctx); bot = _positive(_get(ctx, "bot_id"), "bot_id")
@@ -1139,20 +1140,19 @@ def audience_orders_page(ctx, page=1, *, persona=None):
             for order in rows:
                 audience = _actor_order_audience(conn, ctx, order)
                 if audience in {"seller", "parent_stats", "root_failure"} and int(order["actor_tg_id"]) != actor:
-                    visible.append((order, audience))
+                    visible.append((order, audience, find(conn, "S", order["order_id"])))
             window = order_page_window(len(visible), page, page_size=page_size)
             chunk = visible[window["offset"]:window["offset"] + page_size]
         lines = [f"فروش‌های مرتبط: {window['total']} · صفحهٔ {window['page']} از {window['pages']}",
                  "این نما کانفیگ، لینک اشتراک و شناسهٔ حساب مشتری را نشان نمی‌دهد."]
         rows = []
-        for order, audience in chunk:
+        for order, audience, reference in chunk:
             role = "فروشنده" if audience == "seller" else "والد/آمار" if audience == "parent_stats" else "پیگیری خطا"
             amount = f" · {_money(order['amount_toman']):,} تومان" if audience != "parent_stats" else ""
             line = f"{_label_fa(order['purpose'], _ORDER_PURPOSES_FA)}{amount} · {_label_fa(order['status'], _ORDER_STATES_FA)} · {role}"
-            reference = public_reference("S", order["order_id"])
-            lines.append(f"• {display_reference('S', order['order_id'])} · {line}")
+            lines.append(f"• {display(reference) or 'کد در دسترس نیست'} · {line}")
             if re.fullmatch(r"[A-Za-z0-9_-]{1,36}", str(order["order_id"])):
-                rows.append([button(f"{reference} · {_label_fa(order['status'], _ORDER_STATES_FA)}", f"v52:salesorders:{window['page']}:{order['order_id']}")])
+                rows.append([button(f"{reference or 'جزئیات'} · {_label_fa(order['status'], _ORDER_STATES_FA)}", f"v52:salesorders:{window['page']}:{order['order_id']}")])
         if not chunk:
             lines.append("فروش مرتبطی برای این حساب ثبت نشده است.")
         nav = []
@@ -1163,6 +1163,39 @@ def audience_orders_page(ctx, page=1, *, persona=None):
                            page_kind="order", parent_callback=parent_callback, rows=rows)
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
+
+
+def _sale_support_allowed(conn, ctx, order, audience):
+    from quote_service import QuoteError, _bot_context
+
+    bot = _get(ctx, "bot_id")
+    if audience != "seller" or order["bot_id"] != bot:
+        return False
+    try:
+        return _bot_context(conn, bot)["merchant_key"] == order["merchant_key"]
+    except QuoteError:
+        return False
+
+
+def sale_support_context(conn, ctx, order_id):
+    """Allow an exact seller to ask root about their own sale in the source bot."""
+    from authorization_policy import current
+    from purchase_references import find
+
+    actor, bot = _actor(ctx), _positive(_get(ctx, "bot_id"), "bot_id")
+    if _get(ctx, "chat_type") != "private" or _get(ctx, "chat_id") != actor:
+        raise PermissionError("پیگیری فروش فقط در گفت‌وگوی خصوصی مجاز است.")
+    current(conn, actor, bot_id=bot)
+    order = conn.execute("SELECT * FROM payment_orders WHERE order_id=? AND bot_id=?",
+                         (order_id, bot)).fetchone()
+    if order is None or not _sale_support_allowed(conn, ctx, order, _actor_order_audience(conn, ctx, order)):
+        raise PermissionError("پیگیری این فروش برای حساب شما مجاز نیست.")
+    reference = find(conn, "S", order["order_id"])
+    if reference is None:
+        raise PermissionError("کد عمومی این فروش در دسترس نیست.")
+    status = _label_fa(order["status"], _ORDER_STATES_FA)
+    purpose = _label_fa(order["purpose"], _ORDER_PURPOSES_FA)
+    return str(order["order_id"]), f"پیگیری فروش {reference}\nنوع: {purpose}\nوضعیت: {status}"
 
 
 def audience_order_detail(ctx, order_id, page=1, *, persona=None):
@@ -1186,9 +1219,13 @@ def audience_order_detail(ctx, order_id, page=1, *, persona=None):
             op = conn.execute("SELECT state FROM panel_operations WHERE order_id=? ORDER BY created_at DESC,operation_id DESC LIMIT 1", (str(order_id),)).fetchone()
             fulfillment = conn.execute("SELECT state FROM goods_fulfillments WHERE order_id=?", (str(order_id),)).fetchone() if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goods_fulfillments'").fetchone() else None
             operation = op[0] if op else fulfillment[0] if fulfillment else "unknown"
+            from purchase_references import find, display
+
+            reference = find(conn, "S", order["order_id"])
+            can_contact_sale = bool(reference) and _sale_support_allowed(conn, ctx, order, audience)
             snapshot = dict(order)
         role = "فروشندهٔ مستقیم" if audience == "seller" else "والد (فقط آمار)" if audience == "parent_stats" else "پیگیری خطای مدیر اصلی"
-        lines = [f"سفارش: {display_reference('S', snapshot['order_id'])}", f"نقش شما: {role}",
+        lines = [f"سفارش: {display(reference) if reference else 'کد در دسترس نیست'}", f"نقش شما: {role}",
                  f"نوع: {_label_fa(snapshot.get('purpose'), _ORDER_PURPOSES_FA)}",
                  f"وضعیت سفارش: {_label_fa(snapshot.get('status'), _ORDER_STATES_FA)}",
                  f"وضعیت پرداخت: {_label_fa(payment, _PAYMENT_STATES_FA)}",
@@ -1196,9 +1233,15 @@ def audience_order_detail(ctx, order_id, page=1, *, persona=None):
         if audience != "parent_stats":
             lines.insert(3, f"مبلغ: {_money(snapshot.get('amount_toman')):,} تومان")
         lines.append("کانفیگ، لینک اشتراک، شناسهٔ حساب و اطلاعات مشتری در این نما نمایش داده نمی‌شود.")
+        rows = []
+        if copy := reference_copy_row("کپی کد خرید", reference):
+            rows.append(copy)
+        if can_contact_sale:
+            rows.append([button("پیگیری این فروش", f"v52:ssale:{max(1, int(page or 1))}:{snapshot['order_id']}")])
+        else:
+            rows.append([button("پشتیبانی عمومی", "v52:newticket")])
         return render_page("جزئیات فروش", "\n".join(lines), persona=persona or _persona(ctx), page_kind="order",
-                           parent_callback=parent_callback,
-                           rows=[[button("پشتیبانی دربارهٔ این سفارش", "v52:newticket")]])
+                           parent_callback=parent_callback, rows=rows)
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(service_errors_fa.translate(exc), persona=persona or _persona(ctx), parent_callback=parent_callback)
 

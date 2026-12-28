@@ -180,3 +180,116 @@ def test_code_collision_exhaustion_rolls_back_backfill_and_format_is_forward_onl
         assert [tuple(row) for row in conn.execute(
             "SELECT quote_id,code FROM purchase_references ORDER BY quote_id"
         )] == [("newer-ref", "SV-444"), ("older-ref", "SV-4444")]
+
+
+def test_seller_support_stays_scoped_between_button_and_submission(db, monkeypatch):
+    import time
+    from uuid import UUID
+
+    import v52_router
+    from purchase_references import provision
+    from test_user_callback_routing import make_update
+
+    seller = 102
+    rep_id = 192202
+    order_id = str(UUID(int=192))
+    monkeypatch.setattr(database, "v52_feature_available", lambda *_: True)
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter) "
+                     "VALUES(?,'seller-support','Fixture Seller',?,'all')", (rep_id, seller))
+        conn.execute("UPDATE bot_users SET role='rep',rep_id=? WHERE telegram_id=?", (rep_id, seller))
+        conn.execute("INSERT INTO user_settings(user_id,active_persona) VALUES(?,'rep') "
+                     "ON CONFLICT(user_id) DO UPDATE SET active_persona='rep'", (seller,))
+        conn.execute("UPDATE bot_registry SET rep_id=? WHERE bot_id=?", (rep_id, OTHER_BOT))
+        seed(conn, order_id, OWNER, OTHER_BOT, f"rep:{rep_id}")
+        provision(conn)
+        code = checkout_ui.public_reference("S", order_id, conn=conn)
+
+    context = SimpleNamespace(bot=SimpleNamespace(id=OTHER_BOT), user_data={}, bot_data={"enforce_v52_readiness": True})
+    def dispatch(data, actor=seller, *, bot=OTHER_BOT, chat_type="private"):
+        update, query, _ = make_update(data, user_id=actor, chat_type=chat_type)
+        if chat_type == "private":
+            update.effective_chat.id = actor
+        current = SimpleNamespace(bot=SimpleNamespace(id=bot), user_data=context.user_data, bot_data=context.bot_data)
+        asyncio.run(rep_bot.handle_callback(update, current))
+        return query
+
+    def markup(query):
+        text, options = query.edits[-1]
+        buttons = [b for row in options["reply_markup"].inline_keyboard for b in row]
+        assert all(len(b.callback_data.encode()) <= 64 for b in buttons if b.callback_data)
+        return text, buttons
+
+    def send(text):
+        update, _, message = make_update(user_id=seller)
+        update.callback_query = None
+        update.effective_chat.id = seller
+        message.text = text
+        assert asyncio.run(rep_bot._route_v52_fsm_text(update, context))
+        return message.replies[-1][0]
+
+    key = {"bot_id": OTHER_BOT, "actor_tg_id": seller, "chat_id": seller}
+    baseline = snapshot()
+    _, listing = markup(dispatch("v52:salesorders"))
+    detail = next(b.callback_data for b in listing if b.callback_data == f"v52:salesorders:1:{order_id}")
+    text, buttons = markup(dispatch(detail))
+    assert code in text and order_id not in text
+    copies = [b.copy_text.text for b in buttons if getattr(b, "copy_text", None)]
+    if copies:
+        assert copies == [code]
+    action = next(b.callback_data for b in buttons if (b.callback_data or "").startswith("v52:ssale:"))
+    text, form = markup(dispatch(action))
+    assert code in text and "بدون توضیح" in text and any(b.callback_data == detail for b in form)
+    from test_callback_confirmations import _press as press_bridge
+
+    parent = press_bridge(detail, actor=ROOT, bot=BOT, role="super_admin")
+    assert code in parent.text and "والد (فقط آمار)" in parent.text
+    assert any(button.text == "پشتیبانی عمومی" for row in parent.markup.inline_keyboard for button in row)
+    assert not any((button.callback_data or "").startswith("v52:ssale:")
+                   for row in parent.markup.inline_keyboard for button in row)
+    dispatch(detail)
+    assert v52_router.DEFAULT_FSM.peek(key, now=int(time.time())) is None
+    dispatch(action)
+    assert "جزئیات فروش" in send("لغو")
+    assert snapshot() == baseline
+
+    for options in ({"actor": OWNER}, {"bot": BOT}, {"chat_type": "supergroup"}):
+        denied = dispatch(action, **options)
+        assert code not in str(denied.edits + denied.answers)
+    assert snapshot() == baseline
+
+    dispatch(action)
+    with database.get_db() as conn:
+        conn.execute("UPDATE representatives SET is_active=0 WHERE id=?", (rep_id,))
+    assert "تیکت ثبت شد" not in send("متن آزمایشی")
+    assert _select("SELECT count(*) FROM support_tickets")[0] == 0
+    with database.get_db() as conn:
+        conn.execute("UPDATE representatives SET is_active=1 WHERE id=?", (rep_id,))
+
+    dispatch(action)
+    assert "تیکت ثبت شد" in send("بدون توضیح")
+    ticket = _select("SELECT ticket_id,sender_tg_id,bot_id,account_id FROM support_tickets")
+    assert tuple(ticket)[1:] == (seller, OTHER_BOT, None)
+    messages = support_service.list_ticket_messages(key, ticket["ticket_id"])
+    assert code in messages[0]["body"] and order_id not in messages[0]["body"]
+    assert _select("SELECT status FROM payment_orders")[0] == "accepted"
+    assert _select("SELECT count(*) FROM financial_ledger")[0] == 0
+
+
+def test_empty_services_uses_the_displayed_button_and_readiness(db, monkeypatch):
+    from test_user_callback_routing import make_update
+
+    monkeypatch.setattr(database, "get_user_linked_accounts", lambda *_: [])
+    monkeypatch.setattr("v52_ui_policy.service_panel_configured", lambda: True)
+    for ready in (True, False):
+        monkeypatch.setattr(database, "v52_feature_available", lambda *_: ready)
+        update, query, _ = make_update("user:services", user_id=OWNER)
+        update.effective_chat.id = OWNER
+        context = SimpleNamespace(bot=SimpleNamespace(id=BOT), user_data={}, bot_data={"enforce_v52_readiness": True})
+        asyncio.run(rep_bot.handle_callback(update, context))
+        text, options = query.edits[-1]
+        buttons = [b for row in options["reply_markup"].inline_keyboard for b in row]
+        purchase = next(b for b in buttons if b.text.startswith("خرید سرویس"))
+        assert purchase.text in text and "اتصال حساب" in text
+        assert "خرید سرویس جدید" not in text and "اتصال اکانت" not in text
+        assert purchase.callback_data == ("v52:service" if ready else "v52:featurehelp:service")

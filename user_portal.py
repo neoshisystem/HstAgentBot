@@ -465,16 +465,16 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 [[InlineKeyboardButton("پروفایل اشتراک", callback_data="v52:profiles")]], persona="user",
             )
         if not accs:
+            extra_btns = [[InlineKeyboardButton("خرید سرویس", callback_data=purchase_path)]]
+            if canonical:
+                extra_btns = available_menu_rows(extra_btns, persona="user")
+            purchase = extra_btns[0][0]
             lines = [
                 "📱 **سرویس‌های من:**\n",
-                "در حال حاضر هیچ سرویسی به تلگرام شما متصل نیست!\n",
-                "• اگر قبلاً سرویسی خریده‌اید، با دکمه «اتصال اکانت به تلگرام» آن را اضافه کنید.",
-                "• اگر سرویس جدید می‌خواهید، از دکمه «خرید سرویس جدید» استفاده نمایید."
-            ]
-            extra_btns = [
-                [
-                    InlineKeyboardButton("خرید سرویس", callback_data=purchase_path)
-                ]
+                "هنوز سرویسی به حساب تلگرام شما متصل نیست.\n",
+                "برای بررسی دسترسی به سرویس قبلی، «اتصال حساب» را بزنید.",
+                (f"برای دیدن دلیل، «{purchase.text}» را بزنید." if purchase.callback_data != purchase_path
+                 else f"برای دیدن تعرفه‌های قابل خرید، «{purchase.text}» را بزنید."),
             ]
             keyboard = build_back_to_user_keyboard(extra_btns + service_tools)
             await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)

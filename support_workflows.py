@@ -112,24 +112,34 @@ async def observation(ctx, account_id):
     return result
 
 
-def begin_purchase(ctx, page, *, order_id=None, receipt_id=None):
+def begin_purchase(ctx, page, *, order_id=None, receipt_id=None, sale=False):
     import checkout_ui
     import support_ui
     import v52_router
 
     with database.get_db() as conn:
         conn.execute("BEGIN")
-        confirmed_order, description = checkout_ui.purchase_support_context(
-            conn, ctx, order_id=order_id, receipt_id=receipt_id,
-        )
-    parent = f"v52:orders:{page}:{confirmed_order}"
+        if sale:
+            confirmed_order, description = checkout_ui.sale_support_context(conn, ctx, order_id)
+        else:
+            confirmed_order, description = checkout_ui.purchase_support_context(
+                conn, ctx, order_id=order_id, receipt_id=receipt_id,
+            )
+    desk = "salesorders" if sale else "orders"
+    parent = f"v52:{desk}:{page}:{confirmed_order}"
+    purchase = {"order_id": confirmed_order if sale else order_id, "receipt_id": receipt_id}
+    if sale:
+        purchase["sale"] = True
     v52_router.DEFAULT_FSM.set(
         ctx, "support_ticket_body",
-        payload={"kind": "purchase", "purchase": {"order_id": order_id, "receipt_id": receipt_id},
-                 "parent": parent}, parent_callback=parent, now=int(time.time()),
+        payload={"kind": "purchase", "purchase": purchase, "parent": parent, "page": page},
+        parent_callback=parent, now=int(time.time()),
     )
+    instruction = "شرح مشکل یا تصویر را در همین گفت‌وگو بفرستید."
+    if sale:
+        instruction += "\nبرای ثبت بدون متن، «بدون توضیح» را بفرستید. برای خروج، «لغو» یا بازگشت را بزنید."
     return render_page(
-        "پشتیبانی خرید", description + "\n\nشرح مشکل یا تصویر را در همین گفت‌وگو بفرستید.",
+        "پشتیبانی فروش" if sale else "پشتیبانی خرید", description + "\n\n" + instruction,
         persona=support_ui._persona(ctx), page_kind="form", parent_callback=parent,
     )
 
@@ -150,6 +160,14 @@ async def submit(ctx, state, payload, *, body="", file_id=None):
         return render_page("پاسخ ثبت شد", f"شناسه پیام: {result['message_id']}",
                            persona=support_ui._persona(ctx), parent_callback=parent)
     if payload.get("kind") == "purchase":
+        purchase = payload["purchase"]
+        if purchase.get("sale") is True and file_id is None:
+            if str(body).strip() == "لغو":
+                from checkout_ui import audience_order_detail
+
+                return audience_order_detail(ctx, purchase["order_id"], payload["page"])
+            if str(body).strip() == "بدون توضیح":
+                body = ""
         return await runtime_workers.run_in_thread(lambda: support_ui.begin_ticket(
             ctx, 0, body=body, attachment_file_id=file_id, ticket_type="finance", submit=True,
             parent_callback=payload["parent"], purchase=payload["purchase"],

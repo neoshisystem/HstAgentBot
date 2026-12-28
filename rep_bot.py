@@ -2715,7 +2715,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     from ui_v52 import render_error
 
                     page = render_error("پیگیری این خرید برای حساب شما مجاز نیست.", persona=persona,
-                                        parent_callback="v52:orders")
+                                        parent_callback="v52:salesorders" if params.get("sale") else "v52:orders")
             elif name == "begin_new_ticket":
                 import support_ui
                 v52_router.DEFAULT_FSM.set(
@@ -5226,7 +5226,7 @@ _NAVIGATION_CALLBACKS = frozenset({
 })
 _NAVIGATION_CALLBACK_PREFIXES = (
     "v52:home:", "v52:back:", "v52:persona:", "v52:tickets",
-    "v52:profiles", "v52:finance", "v52:orders", "v52:panels", "v52:bots",
+    "v52:profiles", "v52:finance", "v52:orders", "v52:salesorders", "v52:panels", "v52:bots",
     "v52:domains", "v52:cards", "v52:plans", "v52:ops", "v52:reconcile:", "v52:abuse:list",
 )
 
@@ -5236,7 +5236,7 @@ _WORKFLOW_START_PREFIXES = (
     "v52:pnew:", "v52:prename:", "v52:gset:", "v52:grevoke:", "v52:link:",
     "user:deposit_start", "user:buy_service", "user:do_buy", "user:do_renew",
     "user:renew_plans", "rep:deposit_start", "rep:issue_acc", "rep:renew",
-    "v52:newticket", "v52:sorder:", "v52:sreceipt:", "v52:abuse", "v52:support:",
+    "v52:newticket", "v52:sorder:", "v52:sreceipt:", "v52:ssale:", "v52:abuse", "v52:support:",
     "admin:prompt_", "rep:prompt_", "v52:panelnew", "v52:panelconfig:",
     "v52:domain:", "v52:domainnew", "v52:bot:", "v52:inventory:", "v52:poolimport:",
     "v52:shop:new",

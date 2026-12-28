@@ -293,6 +293,8 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     (re.compile(r"^v52:refundorder:([A-Za-z0-9._:-]{1,36})$"), "preview_order_refund", "root", lambda m: {"order_id": m[1]}),
     (re.compile(r"^v52:refundstart:([A-Za-z0-9._:-]{1,36})$"), "begin_refund_destination", "root DM", lambda m: {"order_id": m[1]}),
     (re.compile(r"^v52:tickets:(open|answered|closed|all)(?::([1-9][0-9]{0,5}))?$"), "list_tickets", "actor", lambda m: {"group": m[1], "page": int(m[2] or 1)}),
+    (re.compile(r"^v52:ssale:([1-9][0-9]{0,7}):([A-Za-z0-9_-]{1,36})$"), "purchase_support", "actor DM",
+     lambda m: {"page": int(m[1]), "order_id": m[2], "sale": True}),
     (re.compile(r"^v52:sorder:([1-9][0-9]{0,7}):([A-Za-z0-9_-]{1,36})$"), "purchase_support", "actor DM",
      lambda m: {"page": int(m[1]), "order_id": m[2]}),
     (re.compile(r"^v52:sreceipt:([1-9][0-9]{0,7}):([1-9][0-9]{0,17})$"), "purchase_support", "actor DM",
