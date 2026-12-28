@@ -2708,7 +2708,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 )
             elif name == "purchase_support":
                 import support_workflows
-                page = support_workflows.begin_purchase(ctx, **params)
+                try:
+                    page = support_workflows.begin_purchase(ctx, **params)
+                except PermissionError:
+                    from ui_v52 import render_error
+
+                    page = render_error("این خرید در محدودهٔ حساب شما نیست.", persona=persona,
+                                        parent_callback="v52:orders")
             elif name == "begin_new_ticket":
                 import support_ui
                 v52_router.DEFAULT_FSM.set(

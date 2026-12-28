@@ -728,7 +728,7 @@ def purchase_support_context(conn, ctx, *, order_id=None, receipt_id=None):
     ).fetchone()
     if order is None:
         raise PermissionError("سفارش در محدودهٔ حساب شما پیدا نشد.")
-    reference = public_reference("S", order["order_id"])
+    reference = display_reference("S", order["order_id"], conn=conn)
     amount = order["amount_toman"] if receipt is None else receipt["amount_toman"]
     if receipt is None:
         subject = f"سفارش {reference}"
