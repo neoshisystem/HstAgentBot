@@ -359,3 +359,51 @@ def test_digital_accepted_recovery(product, monkeypatch, fault, caplog):
     assert _capture_count() == 1
     assert _select("SELECT status FROM digital_inventory")[0] == "sold"
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='digital_goods'")[0] == 1
+
+
+def test_escalated_purchase_requires_exact_normalized_readback_without_second_write(purchase_panel):
+    import json
+    from operation_service import unknown_policy
+    from reconciliation_service import ReconciliationError, operator_decide
+
+    purchase_panel.normalized_record = True
+    purchase_panel.readback_changes = {"uuid": "wrong-synthetic-identity"}
+    pricing = _press("v52:buy:20gb_30d")
+    amount = _quote_amount()
+    _fund(amount)
+    _press(_confirm_button(pricing))
+    now = _now() - 2
+    paid_renewal.process_pending(clock=lambda: now)
+    operation = _select("SELECT * FROM panel_operations WHERE kind='vpn_buy'")
+    operation_id = operation["operation_id"]
+    evidence = json.loads(_select("SELECT evidence_json FROM operation_attempts")[0])
+    assert evidence["stage"] == "create_readback" and evidence["http_status"] == 200
+    assert evidence["connection_mismatch"] is True
+    assert "wrong-synthetic-identity" not in str(evidence)
+
+    later = now + unknown_policy().escalate_after_seconds + 31
+    paid_renewal.process_pending(clock=lambda: later)
+    assert _state() == ("operator_review", "accepted", "needs_reconciliation")
+    assert _capture_count() == 0
+    assert _select("SELECT state FROM financial_holds")[0] == "active"
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+    with database.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        args = dict(operation_id=operation_id, decision="requeue", reason="Synthetic exact readback", now=later+1)
+        with pytest.raises(ReconciliationError):
+            operator_decide(conn, actor_id=ROOT, bot_id=OTHER_BOT, **args)
+        with pytest.raises(PermissionError):
+            operator_decide(conn, actor_id=OWNER, bot_id=BOT, **args)
+        operator_decide(conn, actor_id=ROOT, bot_id=BOT, **args)
+
+    purchase_panel.readback_changes = {}
+    for offset in (1, 60, 120):
+        paid_renewal.process_pending(clock=lambda: later + offset)
+    assert _state() == ("complete", "completed", "succeeded")
+    terminal = _select("SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,))
+    assert terminal["request_cipher"] == operation["request_cipher"]
+    assert terminal["generation"] == operation["generation"]
+    assert tuple(_select("SELECT owner_tg_id,enable FROM accounts WHERE id=?", (terminal["account_id"],))) == (OWNER, 1)
+    assert _select("SELECT state FROM financial_holds")[0] == "captured"
+    assert _capture_count() == purchase_panel.writes == 1
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 1

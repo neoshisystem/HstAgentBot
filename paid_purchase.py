@@ -87,6 +87,30 @@ def same_panel(conn, row, request):
             and panel["panel_type"].lower().replace("_", "-") in XUI_TYPES)
 
 
+_CREATE_STAGES = {"collision_pre_read", "create_write", "create_readback"}
+_CREATE_REASONS = {
+    "create_collision_lookup_unavailable", "create_transport_unknown", "create_record_absent",
+    "create_lookup_unavailable", "create_record_malformed", "create_record_mismatch",
+    "create_inbound_proof_unavailable", "create_scope_changed",
+}
+_CREATE_FLAGS = (
+    "identity_mismatch", "enable_mismatch", "volume_mismatch", "expiry_mismatch",
+    "comment_mismatch", "inbounds_mismatch", "connection_mismatch", "subscription_invalid",
+)
+
+
+def _safe_create_evidence(evidence):
+    safe = {key: evidence[key] for key in _CREATE_FLAGS if type(evidence.get(key)) is bool}
+    stage, reason, status = (evidence.get(key) for key in ("stage", "reason", "http_status"))
+    if isinstance(stage, str) and stage in _CREATE_STAGES:
+        safe["stage"] = stage
+    if isinstance(reason, str) and reason in _CREATE_REASONS:
+        safe["reason"] = reason
+    if type(status) is int and 100 <= status <= 599:
+        safe["http_status"] = status
+    return safe
+
+
 async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment):
     from order_payment import wallet_purchase_deadline_passed
 
@@ -163,6 +187,11 @@ async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment)
             evidence["node_results"] = nodes
             evidence["expected_nodes"] = [n["node_id"] for n in nodes]
         return MutationResult("unknown", evidence)
+    diagnostic = _safe_create_evidence(effect.evidence)
+    if (effect.state == "unknown" and diagnostic.get("stage") == "collision_pre_read"
+            and effect.evidence.get("network_call_made") is False):
+        result = not_written("purchase_collision_lookup_unavailable")
+        return MutationResult("unknown", {**result.evidence, **diagnostic})
     if effect.state == "definite_failure" and \
             effect.evidence.get("network_call_made") is False:
         if effect.evidence.get("retryable") is True or \
@@ -170,16 +199,24 @@ async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment)
             return not_written("adapter_proved_no_purchase_write")
         return definite("adapter_proved_no_purchase_write")
     if effect.state == "success" and effect.expected_effect.get("client_created") is True:
-        return MutationResult("success", {}, {"client_created": True})
-    return MutationResult("unknown", {"reason": "purchase_effect_unverified"})
+        return MutationResult("success", diagnostic, {"client_created": True})
+    return MutationResult("unknown", {"reason": "purchase_effect_unverified", **diagnostic})
 
 
-async def verify(conn, row, request):
+async def verify(conn, row, request, *, diagnostics=None):
     if "expires_at" not in request["spec"] or not same_panel(conn, row, request):
+        if diagnostics is not None:
+            diagnostics["reason"] = "create_scope_changed"
         return None
     panel_id = row["panel_id"]
     adapter = database._get_panel_adapter(panel_id)
-    client = await adapter.read_created_client(request["spec"])
+    read_with_evidence = getattr(adapter, "read_created_client_with_evidence", None)
+    if read_with_evidence is None:
+        client = await adapter.read_created_client(request["spec"])
+    else:
+        client, evidence = await read_with_evidence(request["spec"])
+        if diagnostics is not None:
+            diagnostics.update(_safe_create_evidence(evidence))
     if not client or client.ref != (row["account_id"], panel_id,
                                     request["spec"]["email"]) \
             or not client.subscription_id:

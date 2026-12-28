@@ -110,7 +110,7 @@ def test_multi_inbound_create_pending_node_does_not_deliver(monkeypatch):
     from test_v52_xui_mutations import adapter, create_spec, Session as MutationSession, Response as MutationResponse
     _, attempts = _guard_offline(monkeypatch)
     spec = create_spec(); spec["inbound_ids"] = [7, 8]
-    transport = MutationSession(MutationResponse(404,{"success":False}),
+    transport = MutationSession(MutationResponse(200,{"success":False,"msg":"Obtain (record not found)"}),
         MutationResponse(200,{"success":True,"obj":{"nodePending":True,"nodeResults":[
             {"nodeId":7,"status":"applied"},{"nodeId":8,"status":"pending"}]}}))
     result=asyncio.run(adapter(transport).create_client(spec))
@@ -122,7 +122,7 @@ def test_multi_inbound_create_pending_node_does_not_deliver(monkeypatch):
 def test_delete_pending_even_if_master_would_show_absent(monkeypatch):
     _, attempts = _guard_offline(monkeypatch)
     s=Session(Response({"success":True,"obj":client()}),Response({"success":True,"obj":{"deleteOutcome":"pending","deletePendingReason":"child_delete_pending"}}),
-              Response({"success":False},404))
+              Response({"success":False,"msg":"Obtain (record not found)"},200))
     result=asyncio.run(make(s).delete_client("a@example.test","op-delete"))
     assert result.state=="unknown" and result.evidence["node_apply_unverified"] is True
     assert len(s.calls)==2 and attempts==[]
@@ -131,7 +131,7 @@ def test_delete_pending_even_if_master_would_show_absent(monkeypatch):
 def test_delete_verified_absent_requires_local_readback(monkeypatch):
     _, attempts = _guard_offline(monkeypatch)
     s=Session(Response({"success":True,"obj":client()}),Response({"success":True,"obj":{"deleteOutcome":"verified_absent"}}),
-              Response({"success":False},404))
+              Response({"success":False,"msg":"Obtain (record not found)"},200))
     result=asyncio.run(make(s).delete_client("a@example.test","op-delete"))
     assert result.state=="success" and len(s.calls)==3 and attempts==[]
 

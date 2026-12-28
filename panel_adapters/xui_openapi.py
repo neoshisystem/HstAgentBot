@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import hashlib
 import inspect
 import json
+import re
 import time
 from typing import Any, Callable, Mapping
 from urllib.parse import quote, unquote, urlsplit
@@ -391,11 +392,35 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         return value // 1000
 
     @staticmethod
+    def _connection_id(wire: Mapping[str, Any], *, record: bool) -> str | None:
+        """The normalized API has a numeric row ID; inbound settings do not."""
+        if "id" in wire and record and type(wire["id"]) is int:
+            if wire["id"] <= 0:
+                return None
+            value = wire.get("uuid")
+            try:
+                UUID(value)
+            except (TypeError, ValueError, AttributeError):
+                return None
+            return value
+        aliases = [wire[key] for key in ("id", "uuid") if key in wire]
+        if (not aliases or any(not isinstance(value, str) or not value.strip() for value in aliases)
+                or any(value != aliases[0] for value in aliases)):
+            return None
+        return aliases[0]
+
+    @staticmethod
     def _credential_revision(wire: Mapping[str, Any]) -> str | None:
         fields = {
             key: wire[key] for key in sorted(XUIOpenAPIAdapter._CREDENTIAL_FIELDS)
             if key in wire
         }
+        if "id" in fields or "uuid" in fields:
+            connection_id = XUIOpenAPIAdapter._connection_id(wire, record=True)
+            if connection_id is None:
+                return None
+            fields["id"] = connection_id
+            fields.pop("uuid", None)
         if not fields:
             return None
         try:
@@ -480,29 +505,19 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
     # live panel: ``inbounds/get/999999`` and ``clients/get/<unknown>`` both return
     # ``{"success": false, "msg": "Obtain (record not found)"}`` with status 200,
     # whereas ``totally/bogus/route`` returns 404.
-    _MISSING_RECORD_MARKERS = ("record not found", "not found", "no such")
-
-    @classmethod
-    def _is_missing_record(cls, result: "_HttpResult") -> bool:
-        """True when the panel authoritatively reported that the record is absent.
-
-        Classifying this as ``unavailable`` made every create abort at the
-        collision pre-read with ``unknown``, so the purchase locked the customer's
-        money without ever attempting the write.
-        """
-        payload = getattr(result, "payload", None)
-        if not isinstance(payload, Mapping) or payload.get("success") is not False:
-            return False
-        message = str(payload.get("msg") or "").strip().lower()
-        return any(marker in message for marker in cls._MISSING_RECORD_MARKERS)
+    @staticmethod
+    def _is_missing_record(result: "_HttpResult") -> bool:
+        payload = result.payload
+        return (result.status_code == 200 and isinstance(payload, Mapping)
+                and payload.get("success") is False
+                and payload.get("msg") == "Obtain (record not found)"
+                and payload.get("obj") is None)
 
     async def _get_wire_client(self, email: str) -> tuple[str, Mapping[str, Any] | None, _HttpResult | None]:
         try:
             result = await self._request("GET", f"clients/get/{quote(email, safe='')}")
         except AdapterUnavailable:
             return "unavailable", None, None
-        if result.status_code == 404:
-            return "not_found", None, result
         if result.status_code >= 500 or result.status_code < 200 or result.status_code >= 300:
             return "unavailable", None, result
         if not self._api_ok(result):
@@ -518,7 +533,9 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if isinstance(obj, Mapping) and isinstance(obj.get("client"), Mapping):
             envelope = obj
             obj = dict(envelope["client"])
-            if "inboundIds" not in obj and "inboundIds" in envelope:
+            if "inboundIds" in envelope:
+                if "inboundIds" in obj and obj["inboundIds"] != envelope["inboundIds"]:
+                    return "unavailable", None, result
                 obj["inboundIds"] = envelope["inboundIds"]
         if not isinstance(obj, Mapping) or obj.get("email") != email:
             return "unavailable", None, result
@@ -690,8 +707,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
     def _editable_payload(self, wire: Mapping[str, Any]) -> dict[str, Any]:
         payload = {key: deepcopy(wire[key]) for key in self._EDITABLE_FIELDS if key in wire}
         # The central API response may expose uuid; its update input is id.
-        if "id" not in payload and isinstance(payload.get("uuid"), str):
-            payload["id"] = payload["uuid"]
+        if "id" in wire or "uuid" in wire:
+            connection_id = self._connection_id(wire, record=True)
+            if connection_id is None:
+                raise AdapterUnavailable("client snapshot has ambiguous connection identity")
+            payload["id"] = connection_id
         payload.pop("uuid", None)
         missing = sorted(self._REQUIRED_UPDATE_FIELDS - payload.keys())
         if missing:
@@ -801,7 +821,9 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if not isinstance(rows, list):
             return False
         by_id = {row.get("id"): row for row in rows if isinstance(row, Mapping) and isinstance(row.get("id"), int)}
-        if any(inbound_id not in by_id for inbound_id in inbound_ids):
+        if any(sum(1 for row in rows if isinstance(row, Mapping)
+                   and type(row.get("id")) is int and row["id"] == inbound_id) != 1
+               for inbound_id in inbound_ids):
             return False
         for inbound_id in inbound_ids:
             inbound = by_id[inbound_id]
@@ -816,8 +838,9 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 return False
             client = matched[0]
             for field_name, expected in candidate.items():
-                aliases = (field_name, "uuid") if field_name == "id" else (field_name,)
-                if not any(alias in client and client.get(alias) == expected for alias in aliases):
+                observed = (self._connection_id(client, record=False) if field_name == "id"
+                            else client.get(field_name))
+                if observed != expected:
                     return False
         return True
 
@@ -840,7 +863,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if not isinstance(current, str) or not current:
                 return None
         elif kind == "cred":
-            current = wire.get("id") or wire.get("uuid")
+            current = self._connection_id(wire, record=True)
             try:
                 UUID(current)
             except (TypeError, ValueError, AttributeError):
@@ -885,7 +908,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 or any(isinstance(i, bool) or not isinstance(i, int) or i <= 0 for i in inbound_ids)):
             return MutationResult("unknown", {"stage": "pre_read", "reason": "inbound_scope_unavailable"})
         if require_uuid_inbounds:
-            current = wire.get("id") or wire.get("uuid")
+            current = self._connection_id(wire, record=True)
             if (set(stable_candidate) != {"id"} or not isinstance(current, str)
                     or not await self._verify_inbound_credentials(
                         identifier, inbound_ids, {"id": current}, uuid_protocols_only=True,
@@ -908,8 +931,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if read_state != "found" or read_wire is None:
             return MutationResult("unknown", {"stage": "client_readback", "lookup": read_state})
         central_match = all(
-            read_wire.get(field_name) == expected
-            or (field_name == "id" and read_wire.get("uuid") == expected)
+            (self._connection_id(read_wire, record=True) if field_name == "id"
+             else read_wire.get(field_name)) == expected
             for field_name, expected in stable_candidate.items()
         )
         try:
@@ -1477,14 +1500,16 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
 
         # Never let 3X-UI's documented re-add behavior reuse another client's
         # stored ID/passwords on the requested external identifier.
-        lookup, existing, _ = await self._get_wire_client(email)
+        lookup, _, lookup_response = await self._get_wire_client(email)
         if lookup == "found":
             return MutationResult("definite_failure", {
                 "reason": "external_identifier_conflict",
                 "network_call_made": False,
             })
         if lookup != "not_found":
-            return MutationResult("unknown", {"stage": "collision_pre_read", "lookup": lookup})
+            return MutationResult("unknown", {"stage": "collision_pre_read", "reason": "create_collision_lookup_unavailable",
+                                              "http_status": lookup_response.status_code if lookup_response else None,
+                                              "network_call_made": False, "retryable": True})
 
         now_s = int(self._clock())
         expires_at = spec.get("expires_at", now_s + duration)
@@ -1537,7 +1562,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 json_body={"client": client, "inboundIds": list(inbound_ids)},
             )
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "create_write", "external_identifier": email})
+            return MutationResult("unknown", {"stage": "create_write", "reason": "create_transport_unknown"})
         if self._node_apply_unverified(sent, spec.get("expected_node_ids")):
             return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if not self._api_ok(sent):
@@ -1546,50 +1571,69 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 "partial_application_possible": True,
             })
 
+        diagnostics = {}
         actual = await self._read_created_client(
-            email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled,
+            email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled, diagnostics,
         )
         return MutationResult(
             "success" if actual is not None else "unknown",
-            {"stage": "create_readback", "client_matches": actual is not None},
+            diagnostics,
             {"client_created": actual is not None, "inbound_ids": list(inbound_ids)},
         )
 
     async def read_created_client(self, spec: ClientCreateSpec) -> CanonicalClient | None:
-        """Read only the exact client and credentials from a frozen create target."""
-        candidate = self._normalize_credential_candidate(spec["candidate_credentials"])
-        return await self._read_created_client(
-            spec["email"], spec["inbound_ids"], candidate, spec["quota_bytes"] or 0,
-            spec["expires_at"], spec["comment"], True,
-        )
+        client, _ = await self.read_created_client_with_evidence(spec)
+        return client
 
-    async def _read_created_client(self, email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled):
-        state, wire, _ = await self._get_wire_client(email)
+    async def read_created_client_with_evidence(self, spec: ClientCreateSpec):
+        """Read only the exact frozen target and return value-free diagnostics."""
+        candidate = self._normalize_credential_candidate(spec["candidate_credentials"])
+        diagnostics = {}
+        client = await self._read_created_client(
+            spec["email"], spec["inbound_ids"], candidate, spec["quota_bytes"] or 0,
+            spec["expires_at"], spec["comment"], True, diagnostics,
+        )
+        return client, diagnostics
+
+    async def _read_created_client(self, email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled,
+                                   diagnostics):
+        state, wire, read = await self._get_wire_client(email)
+        diagnostics.update(stage="create_readback", http_status=read.status_code if read else None)
         if state != "found" or wire is None:
+            diagnostics["reason"] = "create_record_absent" if state == "not_found" else "create_lookup_unavailable"
             return None
         try:
             actual = self._canonical(wire)
         except AdapterUnavailable:
+            diagnostics["reason"] = "create_record_malformed"
             return None
         quota_mode, quota_bytes = normalize_volume(total_bytes, zero_is_unlimited=True)
         inbound_readback = wire.get("inboundIds")
-        if (actual.ref[2] != email or actual.enabled is not enabled
-                or (actual.quota_mode, actual.quota_bytes) != (quota_mode, quota_bytes)
-                or (actual.time_mode, actual.expires_at) != ("dated", expires_at)
-                or wire.get("expiryTime") != expires_at * 1000 or wire.get("comment") != comment
-                or not isinstance(inbound_readback, list)
-                or any(type(item) is not int for item in inbound_readback)
-                or sorted(inbound_readback) != sorted(inbound_ids)):
+        flags = {
+            "identity_mismatch": actual.ref[2] != email,
+            "enable_mismatch": actual.enabled is not enabled,
+            "volume_mismatch": (actual.quota_mode, actual.quota_bytes) != (quota_mode, quota_bytes),
+            "expiry_mismatch": ((actual.time_mode, actual.expires_at) != ("dated", expires_at)
+                                or wire.get("expiryTime") != expires_at * 1000),
+            "comment_mismatch": wire.get("comment") != comment,
+            "inbounds_mismatch": (not isinstance(inbound_readback, list)
+                                  or any(type(item) is not int for item in inbound_readback)
+                                  or sorted(inbound_readback) != sorted(inbound_ids)),
+            "connection_mismatch": any(
+                (self._connection_id(wire, record=True) if name == "id" else wire.get(name)) != value
+                for name, value in candidate.items()
+            ),
+            "subscription_invalid": re.fullmatch(r"[A-Za-z0-9_-]{1,128}", actual.subscription_id or "") is None,
+        }
+        if any(flags.values()):
+            diagnostics.update(reason="create_record_mismatch", **flags)
             return None
-        for name, value in candidate.items():
-            aliases = (name, "uuid") if name == "id" else (name,)
-            observed = [wire[key] for key in aliases if key in wire]
-            if not observed or any(item != value for item in observed):
-                return None
         if not await self._verify_inbound_credentials(
             email, list(inbound_ids), candidate, uuid_protocols_only=False,
         ):
+            diagnostics["reason"] = "create_inbound_proof_unavailable"
             return None
+        diagnostics["client_matches"] = True
         return actual
 
     async def set_client_enabled(self, identifier: str, enabled: bool, operation_id: str) -> MutationResult:

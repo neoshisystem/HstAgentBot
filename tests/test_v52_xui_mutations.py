@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from panel_adapters.xui_openapi import XUIOpenAPIAdapter
 
 
@@ -62,7 +64,7 @@ def create_spec():
 def test_create_collision_enable_delete():
     expiry = (1_700_000_000 + 86400) * 1000
     create = Session(
-        Response(404, {"success": False}),
+        Response(200, {"success": False, "msg": "Obtain (record not found)"}),
         Response(200, {"success": True}),
         Response(200, {"success": True, "obj": wire(
             quota=10, expiry=expiry, client_id="uuid-create", inbound_ids=[7]
@@ -96,7 +98,7 @@ def test_create_collision_enable_delete():
     delete = Session(
         Response(200, {"success": True, "obj": wire()}),
         Response(200, {"success": True}),
-        Response(404, {"success": False}),
+        Response(200, {"success": False, "msg": "Obtain (record not found)"}),
     )
     result = asyncio.run(adapter(delete).delete_client("a@example.test", "op-d"))
     assert result.state == "success"
@@ -112,7 +114,7 @@ def test_create_rejects_existing_identifier_before_mutation():
 
 
 def test_create_timeout_after_dispatch_is_unknown():
-    s = Session(Response(404, {"success": False}), TimeoutError("simulated lost response"))
+    s = Session(Response(200, {"success": False, "msg": "Obtain (record not found)"}), TimeoutError("simulated lost response"))
     result = asyncio.run(adapter(s).create_client(create_spec()))
     assert result.state == "unknown"
     assert len(s.calls) == 2
@@ -125,3 +127,17 @@ def test_mutation_partial_is_unknown():
     )
     result = asyncio.run(adapter(s).set_client_enabled("a@example.test", True, "op-x"))
     assert result.state == "unknown"
+
+
+@pytest.mark.parametrize("status,message", [
+    (404, "Obtain (record not found)"),
+    (200, "route not found"),
+    (403, "Obtain (record not found)"),
+])
+def test_unproven_create_absence_never_sends_a_write(status, message):
+    session = Session(Response(status, {"success": False, "msg": message}))
+    result = asyncio.run(adapter(session).create_client(create_spec()))
+    assert result.state == "unknown"
+    assert result.evidence["network_call_made"] is False
+    assert result.evidence["http_status"] == status
+    assert [call[0] for call in session.calls] == ["GET"]

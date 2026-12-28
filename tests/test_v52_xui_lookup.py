@@ -32,7 +32,7 @@ def test_lookup_distinguishes_absent_and_unavailable(monkeypatch):
     email = "alice+tag/one@example.test"
     client = {"email": email, "enable": True, "totalGB": 1024, "expiryTime": 1_800_000_000_000,
               "subId": "sub-1", "traffic": {"up": 10, "down": 20}, "inboundIds": [1]}
-    s = Session(Response(200, {"success": True, "obj": client}), Response(404, {"success": False}),
+    s = Session(Response(200, {"success": True, "obj": client}), Response(200, {"success": False, "msg": "Obtain (record not found)"}),
                 Response(503, {}), Response(200, {"success": True, "obj": "broken"}), TimeoutError("timeout"))
     a = make(s)
     found = asyncio.run(a.get_client(email))

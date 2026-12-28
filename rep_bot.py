@@ -3895,7 +3895,8 @@ async def _route_v52_fsm_text(update, context):
             from ui_v52 import render_page, button as _button
             with database.get_db() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                result = reconciliation_service.operator_decide(conn, operation_id=str(payload["operation_id"]), actor_id=ctx["actor_tg_id"], decision=str(payload["decision"]), reason=text_value, now=int(time.time()))
+                result = reconciliation_service.operator_decide(conn, operation_id=str(payload["operation_id"]), actor_id=ctx["actor_tg_id"], decision=str(payload["decision"]), reason=text_value,
+                                                                now=int(time.time()), bot_id=ctx["bot_id"])
                 conn.commit()
             rows = [[_button("بازگشت به صف تطبیق", "v52:ops")]]
             if result.get("finance_task_key"):

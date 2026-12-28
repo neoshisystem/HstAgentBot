@@ -63,6 +63,11 @@ jobs:
           tests/test_paid_purchase_worker.py::test_root_personal_catalogue_explains_and_rep_keeps_paid_entry
           tests/test_paid_purchase_worker.py::test_missing_card_does_not_reserve_a_service_order_and_wallet_stays_selectable
           tests/test_wallet_checkout_worker.py
+          tests/test_paid_purchase_worker.py
+          tests/test_v52_xui_mutations.py
+          tests/test_v52_xui_lookup.py
+          tests/test_v52_xui_admin.py
+          tests/test_v52_xui_credentials.py
           tests/test_paid_goods_worker.py
           tests/test_checkout_promotions_workflow.py
           tests/test_cp0166_operations.py

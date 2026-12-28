@@ -477,7 +477,7 @@ def requeue_unsent(conn, *, operation_id, generation, now, reason,
 
 
 def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
-                    account_mapping=None):
+                    account_mapping=None, bot_id=None):
     """Recorded operator exit from escalated UNKNOWN (SVC-12/13/16).
 
     ``applied``/``not_applied`` finalize through the existing evidence-bound
@@ -530,6 +530,23 @@ def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
                 "finance_wiring_required": False, "finance_task_key": task_key,
                 "money_moved": False}
     if decision == "requeue":
+        purchase = row["kind"] == "vpn_buy" and bool(row["order_id"])
+        if purchase:
+            from authorization_policy import current
+
+            if not conn.in_transaction:
+                raise ReconciliationError("purchase probe requires a transaction")
+            if type(bot_id) is not int or row["bot_id"] != bot_id:
+                raise ReconciliationError("purchase probe requires the original bot")
+            current(conn, actor_id, bot_id=bot_id, root=True)
+            changed = conn.execute(
+                "UPDATE scheduled_jobs SET state='pending',due_at=?,lease_token=NULL,lease_until=NULL "
+                "WHERE kind='fulfill_order' AND job_key=? AND state='operator_review'",
+                (now, f"fulfill:order:{row['order_id']}"),
+            ).rowcount
+            if changed != 1:
+                raise ReconciliationError("purchase job is not awaiting operator review")
+
         def mutate(rec, evidence, _row):
             rec.update(audit)
             rec.pop("escalated_at", None)
@@ -538,6 +555,8 @@ def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
             rec["first_unknown_at"] = now
             rec["next_probe_at"] = now
             rec["classification"] = "operator_requeued"
+            if purchase:
+                rec["operator_readback_only"] = True
             return True
         _merge_recovery(conn, operation_id, generation, now, mutate)
         return {"state": "needs_reconciliation", "operation_id": operation_id,

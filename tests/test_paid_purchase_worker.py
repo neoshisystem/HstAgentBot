@@ -26,6 +26,8 @@ class PurchasePanel:
         self.interrupt = False
         self.missing_effect = False
         self.partial = False
+        self.normalized_record = False
+        self.readback_changes = {}
 
     @staticmethod
     def response(obj=None, status=200):
@@ -41,7 +43,17 @@ class PurchasePanel:
                                    "settings": {"clients": clients}}])
         if method == "GET" and "/clients/get/" in url:
             client = self.clients.get(unquote(url.rsplit("/", 1)[1]))
-            return self.response(deepcopy(client), status=200 if client else 404)
+            if client is None:
+                return SimpleNamespace(status_code=200, json=lambda: {
+                    "success": False, "msg": "Obtain (record not found)", "obj": None,
+                })
+            snapshot = deepcopy(client)
+            if self.normalized_record and client is self.created:
+                inbounds = snapshot.pop("inboundIds")
+                snapshot.update(uuid=snapshot["id"], id=431)
+                snapshot.update(self.readback_changes)
+                return self.response({"client": snapshot, "inboundIds": inbounds})
+            return self.response(snapshot)
         if method == "POST" and url.endswith("/clients/add"):
             payload = deepcopy(kwargs["json"])
             if self.missing_effect:
@@ -381,3 +393,24 @@ def test_missing_card_does_not_reserve_a_service_order_and_wallet_stays_selectab
     assert _button(page, "v52:service") == "v52:service"
     assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
     assert _select("SELECT COUNT(*) FROM capacity_reservations")[0] == 0
+
+
+@pytest.mark.parametrize("changes,flag", [
+    ({"id": True}, "connection_mismatch"),
+    ({"id": 0}, "connection_mismatch"),
+    ({"id": "conflicting-legacy-id"}, "connection_mismatch"),
+    ({"uuid": None}, "connection_mismatch"),
+    ({"uuid": "not-a-uuid"}, "connection_mismatch"),
+    ({"subId": " "}, "subscription_invalid"),
+    ({"expiryTime": 123}, "expiry_mismatch"),
+    ({"totalGB": 123}, "volume_mismatch"),
+])
+def test_normalized_create_readback_rejects_ambiguous_fields(purchase_panel, changes, flag):
+    purchase_panel.normalized_record = True
+    purchase_panel.readback_changes = changes
+    now = _approve_purchase()
+    paid_renewal.process_pending(clock=lambda: now)
+    _assert_pending()
+    evidence = json.loads(_select("SELECT evidence_json FROM operation_attempts")[0])
+    assert evidence[flag] is True and evidence["http_status"] == 200
+    assert purchase_panel.writes == 1

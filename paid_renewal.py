@@ -438,7 +438,8 @@ def _finish(conn, row, request, *, clock, recovered=None, purchase_client=None, 
     purchase = row["kind"] == "vpn_buy"
     with _atomic(conn):
         current = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
-        if current["generation"] != generation:
+        if (current["generation"] != generation
+                or purchase and current["request_cipher"] != row["request_cipher"]):
             return
         now = int(clock())
         if recovered is not None:
@@ -525,6 +526,8 @@ def _schedule_job(conn, row, owner, now):
 
 def _handle_unsent(conn, row, *, clock, owner):
     """Requeue provably-unsent work with backoff/cap; operator cases escalate."""
+    if recovery_state(row["evidence_json"]).get("operator_readback_only") is True:
+        return False
     now, op_id, generation = int(clock()), row["operation_id"], row["generation"]
     verdict = attempt_classification(conn, op_id, generation)
     evidence = verdict.get("evidence") or {}
@@ -605,13 +608,14 @@ def _node_probe(conn, row, request, *, clock, owner):
 
 def _reconcile(conn, row, request, *, clock, owner=None):
     now, op_id, generation = int(clock()), row["operation_id"], row["generation"]
+    readback_only = recovery_state(row["evidence_json"]).get("operator_readback_only") is True
     if _handle_unsent(conn, row, clock=clock, owner=owner):
         return
     if node_application_unverified(row["evidence_json"]):
         _node_probe(conn, row, request, clock=clock, owner=owner)
         return
     if row["kind"] == "vpn_buy":
-        if "expires_at" not in request.get("spec", {}):
+        if not readback_only and "expires_at" not in request.get("spec", {}):
             # Expiry anchor is persisted before any panel I/O; its absence
             # proves the create was never sent (SVC-13).
             record_unknown_probe(conn, operation_id=op_id, generation=generation,
@@ -622,14 +626,15 @@ def _reconcile(conn, row, request, *, clock, owner=None):
                            authoritative_proof="purchase_anchor_absent")
             _schedule_job(conn, row, owner, now)
             return
-        recovered = asyncio.run(paid_purchase.verify(conn, row, request))
+        diagnostics = {}
+        recovered = asyncio.run(paid_purchase.verify(conn, row, request, diagnostics=diagnostics))
         if recovered is not None:
             _finish(conn, row, request, clock=clock, recovered=recovered,
                     owner=owner)
         else:
             record_unknown_probe(conn, operation_id=op_id, generation=generation,
                                  now=now, classification="unknown",
-                                 reason="purchase_effect_unverified")
+                                 reason="purchase_effect_unverified", diff=diagnostics)
             _schedule_job(conn, row, owner, now)
         return
     baseline = json.loads(row["expected_effect_json"]).get("baseline")
