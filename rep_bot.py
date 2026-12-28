@@ -6813,8 +6813,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                         reply_markup=build_actor_navigation_keyboard(role))
         return
 
-    # 1. Action: New Account Allocation (Admin / Rep only)
-    if intent == "new_account" and role in ("super_admin", "rep"):
+    if intent == "new_account" and role == "super_admin":
+        await update.message.reply_text(
+            "صدور مستقیم از پیام متنی بسته است. برای بررسی فروش به مدیریت برگردید. "
+            "صدور جدید برای مصرف شخصی مدیر هنوز در دسترس نیست.",
+            reply_markup=build_actor_navigation_keyboard(role),
+        )
+        return
+
+    # Representative issuance keeps its existing actor-bound confirmation.
+    if intent == "new_account" and role == "rep":
         gb = float(params.get("gb", 20.0))
         days = int(params.get("days", 30))
         comment = params.get("comment", "")
@@ -6825,18 +6833,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        target_rep_id = rep["id"] if rep else None
-        is_exempt = role == "super_admin" or target_rep_id is None
+        if not rep:
+            await update.message.reply_text(authz.DENIED, reply_markup=build_actor_navigation_keyboard(role))
+            return
         plan_code = f"{int(gb)}gb_{int(days)}d"
         plan = database.get_plan(plan_code)
-        if not is_exempt and not plan:
+        if not plan:
             await update.message.reply_text(
                 "❌ این ترکیب حجم/مدت، تعرفه مصوب نمایندگی ندارد. لطفاً از فهرست پلن‌های تاییدشده برای صدور استفاده کنید.",
                 reply_markup=build_actor_navigation_keyboard(role),
             )
             return
         charge = int(plan["rep_price"]) if plan else 0
-        if not is_exempt and charge <= 0:
+        if charge <= 0:
             await update.message.reply_text(
                 "❌ قیمت صدور اکانت معتبر نیست؛ با مدیریت تماس بگیرید.",
                 reply_markup=build_actor_navigation_keyboard(role),
@@ -6845,199 +6854,42 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # Representative NLP issuance is handed off to the same durable,
         # actor-bound rep_action_intents flow used by the dashboard.
-        if role == "rep":
-            try:
-                intent_id = database.create_rep_action_intent(
-                    rep_id=rep["id"], actor_tg_id=user.id,
-                    plan_code=plan["plan_code"], plan_name=plan["name"],
-                    gb=plan["gb"], days=plan["days"], amount=charge,
-                )
-                if comment:
-                    database.set_rep_action_intent_customer_name(
-                        intent_id, rep["id"], user.id, comment
-                    )
-            except Exception:
-                logger.exception("Could not create durable NLP representative issuance intent")
-                await update.message.reply_text(
-                    "❌ ثبت درخواست صدور ممکن نشد؛ لطفاً از پنل نمایندگی دوباره اقدام کنید.",
-                    reply_markup=build_actor_navigation_keyboard(role),
-                )
-                return
-
-            confirm_keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton(
-                    f"✅ تأیید صدور با هزینه {charge:,} تومان",
-                    callback_data=f"rep:issue_acc_direct:{intent_id}:noname"
-                )],
-                [InlineKeyboardButton("❌ انصراف", callback_data="rep:new_acc_plans")]
-            ])
-            await update.message.reply_text(
-                f"🆕 **درخواست صدور ثبت شد**\n\n"
-                f"• پلن: **{plan['name']}** ({plan['gb']} گیگ / {plan['days']} روز)\n"
-                f"• هزینه: **{charge:,} تومان**\n"
-                f"• نام مشتری: {comment or 'ثبت نشده'}\n\n"
-                "با تأیید دکمه زیر، پیش‌پرداخت و قفل پایدار به‌صورت اتمیک ثبت و سپس پنل فراخوانی می‌شود.",
-                parse_mode=ParseMode.MARKDOWN,
-                reply_markup=confirm_keyboard,
-            )
-            return
-
-        lock_key = f"new-account:{role}:{user.id}:{plan_code}"
-        lock_token = database.acquire_operation_lock(lock_key, ttl_seconds=None)
-        if not lock_token:
-            await update.message.reply_text(
-                "⏳ درخواست صدور دیگری در حال پردازش است یا نتیجه قبلی نیازمند بررسی است؛ لطفاً دوباره اجرا نکنید.",
-                reply_markup=build_actor_navigation_keyboard(role),
-            )
-            return
-
-        new_bal = None
-        if not is_exempt:
-            try:
-                new_bal = database.record_ledger_entry(
-                    rep_id=target_rep_id, account_code="", email="", plan_code=plan_code,
-                    tx_type="debit", amount=charge,
-                    description=f"پیش‌پرداخت صدور اکانت {int(gb)}G/{days}D (در انتظار تأیید پنل)",
-                    actor_id=user.id, actor_name=user.full_name or user.username
-                )
-            except ValueError as exc:
-                database.release_operation_lock(lock_key, lock_token)
-                await update.message.reply_text(
-                    f"⛔️ صدور اکانت انجام نشد: {exc}",
-                    reply_markup=build_actor_navigation_keyboard(role),
-                )
-                return
-
-        scope_for_alloc = rep["scope_filter"] if rep else "all"
         try:
-            alloc_res = await asyncio.to_thread(
-                xui_manager.allocate_pool_client, gb, days,
-                comment=comment, scope=scope_for_alloc
+            intent_id = database.create_rep_action_intent(
+                rep_id=rep["id"], actor_tg_id=user.id,
+                plan_code=plan["plan_code"], plan_name=plan["name"],
+                gb=plan["gb"], days=plan["days"], amount=charge,
             )
+            if comment:
+                database.set_rep_action_intent_customer_name(
+                    intent_id, rep["id"], user.id, comment
+                )
         except Exception:
-            logger.exception("New account allocation outcome is unknown for %s", user.id)
+            logger.exception("Could not create durable NLP representative issuance intent")
             await update.message.reply_text(
-                "⚠️ پاسخ پنل نامشخص است؛ مبلغ/اعتبار در وضعیت محفوظ باقی مانده و بررسی دستی لازم است. لطفاً درخواست صدور دیگری نفرستید.",
+                "❌ ثبت درخواست صدور ممکن نشد؛ لطفاً از پنل نمایندگی دوباره اقدام کنید.",
                 reply_markup=build_actor_navigation_keyboard(role),
             )
             return
 
-        if classify_xui_result(alloc_res) == XUIResult.SUCCESS:
-            email = alloc_res.get("email")
-            if not email:
-                logger.error("X-UI reports account allocation success without email: %r", alloc_res)
-                await update.message.reply_text(
-                    "⚠️ پنل موفقیت را گزارش کرد اما شناسه اکانت ناقص است؛ مبلغ برای تطبیق محفوظ ماند.",
-                    reply_markup=build_actor_navigation_keyboard(role),
-                )
-                return
-            sub_id = alloc_res.get("sub_id")
-            try:
-                code = xui_manager.extract_account_identifier(email) or email
-                database.upsert_account_record(
-                    rep_id=target_rep_id, email=email, account_code=code,
-                    customer_name=comment, sub_id=sub_id, enable=1,
-                    total_gb=gb, expiry_time=alloc_res.get("data", {}).get("expiry_time", 0)
-                )
-            except Exception:
-                logger.exception("X-UI allocated %s but local account persistence failed", email)
-                await update.message.reply_text(
-                    "⚠️ اکانت در پنل ایجاد شد اما ثبت محلی کامل نشد؛ مبلغ محفوظ است و تطبیق پنل/دیتابیس لازم است.",
-                    reply_markup=build_actor_navigation_keyboard(role),
-                )
-                return
-
-            deliv_text = alloc_res.get("deliverable", "")
-            if is_exempt:
-                deliv_text += "\n\n👑 **عملیات مستقیم مدیریت کل (معاف از صورت‌حساب نمایندگی)**"
-                try:
-                    database.log_audit(
-                        rep_id=None, account_code=code, email=email,
-                        action="admin_allocate_new_account", actor_id=user.id,
-                        actor_name=user.full_name or user.username,
-                        details={"gb": gb, "days": days, "comment": comment, "exempt": True},
-                        result_status="success"
-                    )
-                except Exception:
-                    logger.exception("Audit log failed for admin allocation %s", email)
-            else:
-                try:
-                    database.log_audit(
-                        rep_id=target_rep_id, account_code=code, email=email,
-                        action="allocate_new_account", actor_id=user.id,
-                        actor_name=user.full_name or user.username,
-                        details={"gb": gb, "days": days, "comment": comment, "charge": charge, "balance_after": new_bal},
-                        result_status="success"
-                    )
-                except Exception:
-                    logger.exception("Audit log failed for representative allocation %s", email)
-                deliv_text += f"\n\n💳 **فاکتور صدور:** `{charge:,} تومان` | **مانده بدهی:** `{new_bal:,} تومان`"
-
-            database.release_operation_lock(lock_key, lock_token)
-            keyboard = _build_account_keyboard(code, user_id=user.id, is_enabled=True, role=role)
-            sub_url = alloc_res.get("sub_url")
-            qr_file = None
-            if sub_url:
-                try:
-                    qr_file = f"/tmp/qr_new_{code}.png"
-                    await asyncio.to_thread(xui_manager.generate_qr, sub_url, qr_file)
-                except Exception:
-                    logger.exception("Failed to generate QR for new account %s", code)
-                    qr_file = None
-
-            try:
-                if qr_file and os.path.exists(qr_file):
-                    with open(qr_file, "rb") as photo:
-                        await update.message.reply_photo(
-                            photo=photo, caption=deliv_text,
-                            parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard
-                        )
-                    os.remove(qr_file)
-                else:
-                    await update.message.reply_text(
-                        deliv_text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard
-                    )
-            except Exception:
-                logger.exception("Failed to deliver new account information to Telegram for %s", email)
-
-            await asyncio.to_thread(
-                send_admin_log,
-                f"🆕 **صدور اکانت جدید توسط:** {user.full_name}\n"
-                f"• اکانت: `{email}` ({comment or 'ثبت‌نشده'})\n"
-                f"• پکیج: {gb} گیگ / {days} روز\n"
-                f"• وضعیت: {'مدیریت (معاف)' if is_exempt else f'{charge:,} تومان'}"
-            )
-            return
-
-        if classify_xui_result(alloc_res) == XUIResult.FAILURE:
-            if not is_exempt:
-                try:
-                    database.register_rep_payment(
-                        target_rep_id, charge,
-                        f"استرداد پیش‌پرداخت به دلیل شکست قطعی صدور {plan_code}",
-                        actor_id=user.id, actor_name=user.full_name or user.username
-                    )
-                except Exception:
-                    logger.exception("Failed to reverse representative account precharge")
-                    await update.message.reply_text(
-                        "⚠️ پنل صدور را رد کرد اما استرداد مالی ثبت نشد؛ مدیریت باید بررسی کند.",
-                        reply_markup=build_actor_navigation_keyboard(role),
-                    )
-                    return
-            database.release_operation_lock(lock_key, lock_token)
-            await update.message.reply_text(
-                f"❌ پنل صدور اکانت را رد کرد؛ {'پیش‌پرداخت مسترد شد.' if not is_exempt else 'هزینه‌ای ثبت نشد.'} "
-                f"{alloc_res.get('message', '')}",
-                reply_markup=build_actor_navigation_keyboard(role),
-            )
-            return
-
-        logger.error("Ambiguous X-UI allocation response for %s: %r", user.id, alloc_res)
+        confirm_keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                f"✅ تأیید صدور با هزینه {charge:,} تومان",
+                callback_data=f"rep:issue_acc_direct:{intent_id}:noname"
+            )],
+            [InlineKeyboardButton("❌ انصراف", callback_data="rep:new_acc_plans")]
+        ])
         await update.message.reply_text(
-            "⚠️ پاسخ پنل برای تأیید یا رد صدور کافی نیست؛ مبلغ/اعتبار محفوظ است و بررسی دستی لازم است.",
-            reply_markup=build_actor_navigation_keyboard(role),
+            f"🆕 **درخواست صدور ثبت شد**\n\n"
+            f"• پلن: **{plan['name']}** ({plan['gb']} گیگ / {plan['days']} روز)\n"
+            f"• هزینه: **{charge:,} تومان**\n"
+            f"• نام مشتری: {comment or 'ثبت نشده'}\n\n"
+            "با تأیید دکمه زیر، پیش‌پرداخت و قفل پایدار به‌صورت اتمیک ثبت و سپس پنل فراخوانی می‌شود.",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=confirm_keyboard,
         )
         return
+
     # 2. Extract account code from reply or message
     account_code = nlp_matcher.extract_account_code(reply_text, msg_text)
 

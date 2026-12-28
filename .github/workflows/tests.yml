@@ -32,6 +32,7 @@ jobs:
           python -m pytest -q
           tests/test_account_card_ui.py::test_rep_issuance_plans_are_single_column
           tests/test_cp0166_entrypoints.py::test_entrypoint_rep_seller_home
+          tests/test_cp0166_entrypoints.py::test_admin_new_account_text_never_allocates_or_locks
           tests/test_paid_goods_worker.py::test_user_digital_catalogue_preview_back_does_not_order
           tests/test_session44_checkout.py::test_r016_real_user_buy_button
           tests/test_support_workflow.py::test_ticket_portal_keeps_status_catalog_filter_and_page

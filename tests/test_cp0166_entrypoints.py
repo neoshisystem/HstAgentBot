@@ -280,3 +280,33 @@ def test_start_command_tenant_desk_matrix(db, monkeypatch):
     start(REP1_TG, sibling_bot)  # rep desk never opens in a sibling tenant
     start(OWNER, own_bot)
     assert opened == ["admin", "user", "rep", "user", "user"]
+
+
+def test_admin_new_account_text_never_allocates_or_locks(db, monkeypatch):
+    from test_callback_confirmations import BOT, ROOT
+
+    monkeypatch.setattr(rep_bot.database, "ADMIN_TELEGRAM_ID", ROOT)
+    monkeypatch.setattr(rep_bot.admin_panel, "process_admin_text_input", AsyncMock(return_value=False))
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("administrator text reached a mutation path")
+
+    monkeypatch.setattr(rep_bot.xui_manager, "allocate_pool_client", unexpected)
+    monkeypatch.setattr(rep_bot.database, "acquire_operation_lock", unexpected)
+    monkeypatch.setattr(rep_bot.database, "create_rep_action_intent", unexpected)
+    message = SimpleNamespace(
+        text="اکانت جدید 20 گیگ 30 روز", message_thread_id=None,
+        reply_to_message=None, reply_text=AsyncMock(),
+    )
+    update = SimpleNamespace(
+        message=message, effective_message=message, callback_query=None,
+        effective_user=SimpleNamespace(id=ROOT, full_name="Synthetic", username="synthetic"),
+        effective_chat=SimpleNamespace(id=ROOT, type="private"),
+    )
+    context = SimpleNamespace(bot=SimpleNamespace(id=BOT), user_data={}, bot_data={})
+    intent, params = rep_bot.nlp_matcher.detect_intent(message.text)
+    assert intent == "new_account" and (params["gb"], params["days"]) == (20, 30)
+    asyncio.run(rep_bot.handle_message(update, context))
+    message.reply_text.assert_awaited_once()
+    assert "صدور مستقیم از پیام متنی بسته است" in message.reply_text.await_args.args[0]
+    assert message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
