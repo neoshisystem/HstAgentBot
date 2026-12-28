@@ -164,7 +164,7 @@ def test_c01_caller_supplied_representative_never_authorizes_navigation(lab, cas
 
 _PRIMARY_AFFORDANCES = {
     "admin": {"panels": "v52:panels", "bots": "v52:bots", "domains": "v52:domains",
-              "cards": "v52:cards", "plans": "v52:plans", "shop": "v52:shop", "service": "v52:service",
+              "cards": "v52:cards", "plans": "v52:plans", "shop": "v52:shop", "salestatus": "v52:salestatus",
               "tickets": "v52:tickets", "ticketsettings": "v52:ticketsettings",
               "abuse_admin": "v52:abuse:list", "tiers": "v52:tiers",
               "forums": "v52:forums:root", "coupons": "v52:coupons"},
@@ -575,13 +575,15 @@ def test_enforced_all_closed_primary_capabilities_remain_visible(lab, monkeypatc
     asyncio.run(rep_bot.handle_callback(update, context))
     markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
     buttons = _observed_primary_buttons(persona, markup)
-    gated = {key: route for key, route in _PRIMARY_AFFORDANCES[persona].items() if key != "orders"}
+    gated = {key: route for key, route in _PRIMARY_AFFORDANCES[persona].items() if key not in {"orders", "salestatus"}}
     expected = {"v52:featurehelp:" + key for key in gated}
     assert {route for route in buttons if route.startswith("v52:featurehelp:")} == expected
     assert all("غیرفعال" in buttons[route] for route in expected)
     assert not set(gated.values()) & set(buttons)
     if persona == "user":
         assert buttons["v52:orders"] == "سفارش‌های من"
+    if persona == "admin":
+        assert buttons["v52:salestatus"] == "وضعیت فروش سرویس"
     assert "user:buy_service" not in buttons
     assert all(len(route.encode()) <= 64 for route in buttons)
 

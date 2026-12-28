@@ -211,7 +211,8 @@ def test_service_navigation_and_goods_are_separate_for_each_persona(lab, monkeyp
     for persona in ("user", "rep", "admin"):
         update, context = _event("v52:home:" + persona)
         _, home = press(update, context, "v52:home:" + persona)
-        assert "v52:service" in home
+        service_route = "v52:salestatus" if persona == "admin" else "v52:service"
+        assert service_route in home
         markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
         if persona in ("user", "rep"):
             assert [b.callback_data for row in markup.inline_keyboard if len(row) == 1 for b in row].count("v52:service") == 1
@@ -220,11 +221,14 @@ def test_service_navigation_and_goods_are_separate_for_each_persona(lab, monkeyp
             assert "v52:service" in actions and "user:buy_service" not in actions
             _, hub = press(update, context, "user:goods_hub")
             assert {"v52:shop:catalog", "user:digital_goods:1"} <= set(hub)
-        body, actions = press(update, context, "v52:service")
-        assert "SERVICE-ONLY" in body and "v52:home:" + persona in actions
+        body, actions = press(update, context, service_route)
+        assert ("SERVICE-ONLY" in body) is (persona != "admin")
+        if persona == "admin":
+            assert "وضعیت فروش سرویس" in body
+        assert "v52:home:" + persona in actions
         assert ("v52:buy:synthetic:1" in actions) is (persona != "admin")
         if persona != "user":
             before = list(seen)
             body, _ = press(update, context, "v52:shop")
             assert "SERVICE-ONLY" not in body and seen == before
-    assert seen == ["user", "rep", "admin"]
+    assert seen == ["user", "rep"]
