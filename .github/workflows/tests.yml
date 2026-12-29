@@ -71,6 +71,7 @@ jobs:
           tests/test_wallet_checkout_worker.py
           tests/test_paid_purchase_worker.py
           tests/test_paid_renewal_worker.py
+          tests/test_historical_reporting_workflow.py::test_root_renewal_menu_uses_customer_tier_not_admin_tier
           tests/test_cp0166_remaining.py
           tests/test_v52_xui_renew.py
           tests/test_v52_xui_addon.py

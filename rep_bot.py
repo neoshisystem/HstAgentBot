@@ -5925,6 +5925,7 @@ async def _create_v52_renewal_checkout(
             spec={
                 "purpose": "vpn_renew", "payer_tg_id": payer_tg_id,
                 "account_checkout": pricing["account_checkout"],
+                "price_subject_tg_id": pricing["price_subject_tg_id"],
                 "seller_key": pricing["account_checkout"]["funding_seller"],
                 "before": before, "after": public_after,
                 "renewal_method": method, "days": int(days),

@@ -10,7 +10,7 @@ from operation_service import _atomic
 from identity_service import active_rep_membership
 from pricing_service import PricingError, amount_chain
 from quote_service import create_quote
-from checkout_identity import account_checkout_identity
+from checkout_identity import account_checkout_identity, bind_customer_price
 from renewal_calculator import calculate_addon
 
 
@@ -128,8 +128,9 @@ async def quote(ctx, account_id, kind, quantity):
             else:
                 chain = amount_chain(
                     conn, seller_key=account["seller_key"],
-                    buyer_tg_id=ctx["actor_tg_id"],
+                    buyer_tg_id=scope["owner"] or scope["payer"],
                     rep_base_toman=rep_base, user_base_toman=user_base)
+                chain = bind_customer_price(chain, scope)
         except PricingError as exc:
             raise ValueError(f"قیمت افزونه معتبر نیست: {exc}") from exc
         amount = chain["amount_toman"]

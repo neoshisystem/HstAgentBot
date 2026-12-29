@@ -96,3 +96,19 @@ def validate_account_checkout(conn, account, quote, *, rail):
         raise PermissionError("مالکیت یا پرداخت‌کنندهٔ سفارش تغییر کرده است.")
     if rail != "wallet" and current["buyer_rep"] is not None:
         raise PermissionError("برای تمدید یا افزونهٔ نمایندگی از مسیر اعتبار نمایندگی استفاده کنید.")
+
+
+def bind_customer_price(result, scope):
+    """Keep the beneficiary's retail price and bind the final wallet to the sponsor."""
+    priced_customer = scope["owner"] or scope["payer"]
+    if scope["buyer_rep"] is not None or priced_customer == scope["payer"] or not result["price_edges"]:
+        return result
+    from order_payment import wallet_edge
+
+    edges = list(result["price_edges"])
+    expected = wallet_edge(scope["tenant"], priced_customer, result["amount_toman"])
+    if any(edges[-1].get(key) != value for key, value in expected.items()):
+        raise QuoteError("retail price has no matching customer wallet edge")
+    funding = wallet_edge(scope["tenant"], scope["payer"], result["amount_toman"])
+    edges[-1] = {**edges[-1], **funding}
+    return {**result, "buyer_key": funding["buyer_key"], "price_edges": edges}

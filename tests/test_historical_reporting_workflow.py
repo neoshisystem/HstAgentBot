@@ -286,7 +286,12 @@ def test_root_renewal_menu_uses_customer_tier_not_admin_tier(panel):
     assert "77,777" in next(b.text for r in menu.markup.inline_keyboard for b in r if b.callback_data==callback)
     preview = _press(callback,actor=ROOT,role="super_admin")
     assert "77,777 تومان" in preview.text,preview.text
-    assert json.loads(_select("SELECT spec_json FROM quotes ORDER BY rowid DESC LIMIT 1")[0])["spec"]["payer_tg_id"] == OWNER
+    quote = _select("SELECT spec_json,price_edges_json FROM quotes ORDER BY rowid DESC LIMIT 1")
+    spec = json.loads(quote["spec_json"])["spec"]
+    assert spec["price_subject_tg_id"] == OWNER
+    assert spec["account_checkout"]["owner"] == OWNER
+    assert spec["payer_tg_id"] == ROOT
+    assert json.loads(quote["price_edges_json"])[-1]["source_key"] == f"wallet:root:{ROOT}"
 
 
 def test_managed_report_connection_is_in_one_read_transaction(panel,monkeypatch):

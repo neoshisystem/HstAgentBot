@@ -4,7 +4,7 @@ from pricing_service import PricingError, price_chain
 
 def price_for_renewal(conn, *, binding, actor_tg_id, bot_id, role, plan_code,
                       root_personal=False, now=None):
-    from checkout_identity import account_checkout_identity
+    from checkout_identity import account_checkout_identity, bind_customer_price
 
     account = conn.execute("SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL",
                            (int(binding["id"]),)).fetchone()
@@ -12,11 +12,16 @@ def price_for_renewal(conn, *, binding, actor_tg_id, bot_id, role, plan_code,
         raise ValueError("حساب برای تمدید در دسترس نیست.")
     scope = account_checkout_identity(conn, actor_id=actor_tg_id, bot_id=bot_id,
                                       account=account, as_rep=str(role).lower() == "rep" and not root_personal)
+    # A manager can sponsor a customer's renewal using their own funds.
+    # The customer's tier still determines their service price.
+    priced_customer = scope["owner"] or actor_tg_id
     buyer = ({"buyer_rep_id": scope["buyer_rep"]} if scope["buyer_rep"] is not None
-             else {"buyer_tg_id": actor_tg_id})
+             else {"buyer_tg_id": priced_customer})
     result = price_chain(conn, plan_code=plan_code, seller_key=scope["funding_seller"], **buyer,
                          purpose="personal_use" if root_personal else "vpn_renew", now=now)
-    return {**result, "payer_tg_id": actor_tg_id, "account_checkout": scope}
+    result = bind_customer_price(result, scope)
+    return {**result, "payer_tg_id": actor_tg_id, "account_checkout": scope,
+            "price_subject_tg_id": priced_customer if scope["buyer_rep"] is None else None}
 
 
 def menu(ctx, persona, account_id, *, show_all=False, page=1):
