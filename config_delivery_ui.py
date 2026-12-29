@@ -502,7 +502,9 @@ async def deliver_config_qr(
     if not can_renew:
         caption += "\nتمدید این حساب از این چت در دسترس نیست."
     if len(caption.encode("utf-16-le")) // 2 > 1024:
-        caption = "QR کانفیگ؛ برای متن کامل از بازگشت و دریافت همه استفاده کنید."
+        caption = "QR کانفیگ؛ برای متن کامل، «دریافت همه کانفیگ‌ها» را بزنید."
+        all_configs = f"v52:allcfg:{aid}" + (f":{page_token}" if page_token else "")
+        markup = InlineKeyboardMarkup([[button("دریافت همه کانفیگ‌ها", all_configs)], *rows])
     if message is not None:
         await _send_private(ctx, aid, message.reply_photo, photo=BytesIO(image), caption=caption,
                             reply_markup=markup, parse_mode="HTML")

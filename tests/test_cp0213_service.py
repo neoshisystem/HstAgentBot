@@ -145,7 +145,7 @@ def test_qr_value_error_and_foreign_page_token_are_safe(panel, monkeypatch, capl
     async def exercise():
         desk = Desk()
         qr = button(await desk.page("v52:cfg:303"), "v52:qr:")
-        def fail(_):
+        def fail(uri, qr_factory=None):
             raise ValueError("PRIVATE_TEST_URI")
         monkeypatch.setattr(config_delivery_ui, "_qr_bytes", fail)
         bad = await desk.tap(qr)
@@ -160,6 +160,8 @@ def test_qr_value_error_and_foreign_page_token_are_safe(panel, monkeypatch, capl
 
 @pytest.mark.parametrize("cap,used,available", [(0,0,False),(2,0,True),(2,2,False)])
 def test_root_rep_detail_quota_round_trip(db, monkeypatch, cap, used, available):
+    import v52_router
+    monkeypatch.setattr(v52_router, "DEFAULT_FSM", v52_router.DraftFSM())
     monkeypatch.setattr(database, "get_user_role", lambda *_: ("super_admin", None))
     with database.get_db() as conn:
         conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'end_user')", (ROOT,))
@@ -186,6 +188,11 @@ def test_root_rep_detail_quota_round_trip(db, monkeypatch, cap, used, available)
         again = await desk.page(button(entries, "admin:rep_detail:"))
         form = await desk.tap(button(again, "v52:repquota:"))
         assert f"استفاده‌شده: {used}" in form.edit_message_text.await_args.args[0]
+        back = button(form.edit_message_text.await_args.kwargs["reply_markup"], "v52:repedit:")
+        ctx = {"actor_tg_id": ROOT, "bot_id": BOT, "chat_id": ROOT, "chat_type": "private"}
+        assert v52_router.DEFAULT_FSM.peek(ctx, now=1).state == "rep_lifecycle"
+        assert button(await desk.page(back), "v52:repquota:") == "v52:repquota:601"
+        assert v52_router.DEFAULT_FSM.peek(ctx, now=1) is None
     asyncio.run(read())
     assert state() == before
 

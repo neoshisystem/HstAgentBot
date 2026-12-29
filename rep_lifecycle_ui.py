@@ -41,6 +41,11 @@ def edit(ctx,rep_id):
         _bot_active(conn,ctx)
         rep=_record(conn,rep_id)
         state=tree._financial_state(conn,rep_id)
+    # Back from this exact quota form must not consume the next unrelated message.
+    draft = v52_router.DEFAULT_FSM.peek(ctx, now=int(time.time()))
+    if (draft and draft.state == "rep_lifecycle" and draft.payload.get("action") == "quota"
+            and draft.payload.get("rep_id") == rep_id):
+        v52_router.DEFAULT_FSM.clear(ctx)
     body=f"نماینده: {rep_id}\nسقف اعتبار: {rep['credit_limit_toman']:,} تومان\nتعهد نیازمند بررسی: {'بله' if state['requires_reconciliation'] else 'خیر'}"
     from rep_admin_ui import sub_rep_status
     body += "\n" + sub_rep_status(rep_id)[0]
