@@ -294,7 +294,8 @@ prepare_candidate() {
     [[ ! -e "$INSTALL_DIR/.env" ]] || die "Candidate contains a runtime environment file"
     verify_source_contract
     "$SYSTEM_PYTHON" -m venv "$VENV_DIR"
-    "$VENV_DIR/bin/python" -m pip install --no-deps -r "$INSTALL_DIR/requirements.lock" -r "$INSTALL_DIR/requirements-test.lock"
+    "$VENV_DIR/bin/python" -m pip install --require-hashes --no-deps -r "$INSTALL_DIR/requirements.lock" -r "$INSTALL_DIR/requirements-test.lock"
+    "$VENV_DIR/bin/python" -m pip check
     run_project_tests
     INSTALL_DIR="$target"
 }
