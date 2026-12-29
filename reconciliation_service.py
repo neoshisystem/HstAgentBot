@@ -479,6 +479,19 @@ def requeue_unsent(conn, *, operation_id, generation, now, reason,
 _PAID_RECOVERY = {"vpn_buy", "vpn_renew", "vpn_addon"}
 
 
+def supports_operator_readback(conn, row):
+    if not row["order_id"]:
+        return row["kind"] in {"rotate_subscription_url", "rotate_connection_credentials"}
+    if row["kind"] not in _PAID_RECOVERY:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM scheduled_jobs j JOIN payment_orders o ON o.order_id=? "
+        "WHERE j.job_key=? AND j.kind='fulfill_order' AND j.state='operator_review' "
+        "AND o.status='accepted' AND o.bot_id=? AND o.purpose=?",
+        (row["order_id"], f"fulfill:order:{row['order_id']}", row["bot_id"], row["kind"]),
+    ).fetchone() is not None
+
+
 def decision_binding(conn, *, operation_id, actor_id, bot_id, chat_id, chat_type, decision, now):
     from authorization_policy import require_recovery_root
     import hashlib
@@ -493,15 +506,8 @@ def decision_binding(conn, *, operation_id, actor_id, bot_id, chat_id, chat_type
         raise ReconciliationError("عملیات هنوز در چرخهٔ بررسی خودکار است.")
     if decision not in {"requeue", "applied", "not_applied", "compensate"}:
         raise ReconciliationError("تصمیم معتبر نیست.")
-    if decision == "requeue":
-        job = conn.execute(
-            "SELECT 1 FROM scheduled_jobs j JOIN payment_orders o ON o.order_id=? "
-            "WHERE j.job_key=? AND j.kind='fulfill_order' AND j.state='operator_review' "
-            "AND o.status='accepted' AND o.bot_id=? AND o.purpose=?",
-            (row["order_id"], f"fulfill:order:{row['order_id']}", bot_id, row["kind"]),
-        ).fetchone() if row["order_id"] and row["kind"] in _PAID_RECOVERY else None
-        if not job:
-            raise ReconciliationError("بازخوانی صف برای این نوع یا وضعیت عملیات در دسترس نیست.")
+    if decision == "requeue" and not supports_operator_readback(conn, row):
+        raise ReconciliationError("بازخوانی صف برای این نوع یا وضعیت عملیات در دسترس نیست.")
     if decision == "not_applied" and row["order_id"] and row["kind"] not in _PAID_RECOVERY:
         raise ReconciliationError("این نوع سفارش مسیر گواهی مالی ندارد.")
     if decision == "applied" and row["order_id"]:
@@ -567,13 +573,14 @@ def _operator_apply(conn, row, actor_id, decision, reason, now, actual_effect):
                 "finance_wiring_required": False, "finance_task_key": task_key,
                 "money_moved": False}
     if decision == "requeue":
-        changed = conn.execute(
-            "UPDATE scheduled_jobs SET state='pending',due_at=?,lease_token=NULL,lease_until=NULL "
-            "WHERE kind='fulfill_order' AND job_key=? AND state='operator_review'",
-            (now, f"fulfill:order:{row['order_id']}"),
-        ).rowcount
-        if changed != 1:
-            raise ReconciliationError("وظیفهٔ بازخوانی هم‌زمان تغییر کرد.")
+        if row["order_id"]:
+            changed = conn.execute(
+                "UPDATE scheduled_jobs SET state='pending',due_at=?,lease_token=NULL,lease_until=NULL "
+                "WHERE kind='fulfill_order' AND job_key=? AND state='operator_review'",
+                (now, f"fulfill:order:{row['order_id']}"),
+            ).rowcount
+            if changed != 1:
+                raise ReconciliationError("وظیفهٔ بازخوانی هم‌زمان تغییر کرد.")
 
         def mutate(rec, evidence, _row):
             rec.update(audit)

@@ -348,6 +348,8 @@ def _expire_prepared(conn, row, kind, *, clock):
 
 
 def _handle_unsent(conn, row, *, clock):
+    if recovery_state(row["evidence_json"]).get("operator_readback_only") is True:
+        return False
     now, op_id, generation = int(clock()), row["operation_id"], row["generation"]
     verdict = attempt_classification(conn, op_id, generation)
     if verdict["classification"] in ("unsent", "unsent_retryable"):

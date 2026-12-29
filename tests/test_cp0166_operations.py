@@ -454,3 +454,22 @@ def test_zero_noop_requires_changed_target_and_valid_zero_and_enable():
                      {**target, "enabled": not before["enabled"]}):
         assert not directional_effect_match(before, target, observed, usage_intent="reset",
                                             zero_noop=True)["matched"]
+
+
+def test_rotation_operator_readback_preserves_generation_and_never_redispatches(monkeypatch):
+    import rotation_service
+
+    monkeypatch.setattr("authorization_policy.require_recovery_root", lambda *args, **kwargs: None)
+    conn = _db()
+    _unknown_op(conn)
+    conn.execute("UPDATE panel_operations SET kind='rotate_subscription_url'")
+    record_unknown_probe(conn, operation_id="op-1", generation=1, now=5000,
+                         classification="conflict", reason="synthetic drift",
+                         policy=UnknownPolicy(escalate_after_seconds=60))
+    stamp = _decision_stamp(conn, "requeue")
+    assert operator_decide(conn, operation_id="op-1", actor_id=999, decision="requeue",
+                           reason="synthetic rotation observation", now=5001, **stamp)["requeued"]
+    saved = _row(conn)
+    assert (saved["state"], saved["generation"]) == ("needs_reconciliation", 1)
+    assert not rotation_service._handle_unsent(conn, saved, clock=lambda: 5002)
+    assert conn.execute("SELECT COUNT(*) FROM scheduled_jobs").fetchone()[0] == 0
