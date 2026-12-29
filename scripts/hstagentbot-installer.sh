@@ -33,6 +33,8 @@ OLD_HEAD=""
 GATEWAY_CHECK="not verified"
 FEATURE_CHECKS="not evaluated"
 UNIT_DIR="/etc/systemd/system"
+RUN_UNITS="/run/systemd/system"
+BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
 
 red() { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -243,7 +245,13 @@ stop_installed_service() {
             [[ "$unit_load" == "not-found" ]] || die "Cannot check service state before cutover"
         case "$unit_load" in
             not-found) ;;
-            loaded|masked) systemctl stop "$unit" || die "Cannot stop service before cutover" ;;
+            loaded|masked)
+                systemctl stop "$unit" || die "Cannot stop service before cutover"
+                local state
+                state="$(systemctl show "$unit" --property=ActiveState --value)" ||
+                    die "Cannot confirm stop for $unit"
+                [[ "$state" == inactive || "$state" == failed ]] || die "Unit still running: $unit"
+                ;;
             *) die "Unknown service state before cutover: $unit_load" ;;
         esac
     done
@@ -270,8 +278,9 @@ prepare_candidate() {
     local target="$INSTALL_DIR" available
     select_python
     [[ -d "$(dirname "$target")" ]] || install -d -m 0755 "$(dirname "$target")"
-    available="$(df -Pk "$(dirname "$target")" | awk 'END {print $4}')"
-    [[ "$available" =~ ^[0-9]+$ && "$available" -ge 1048576 ]] ||
+    df -h -- "$(dirname "$target")"
+    available="$(df -B1 --output=avail -- "$(dirname "$target")" | awk 'END {print $1}')"
+    [[ "$available" =~ ^[0-9]+$ && "$available" -ge 1073741824 ]] ||
         die "At least 1 GiB of free space is required for staging"
     CANDIDATE_DIR="$(mktemp -d "$(dirname "$target")/.hstagentbot-stage.XXXXXXXX")"
     git init -q "$CANDIDATE_DIR/source"
@@ -613,7 +622,7 @@ run_project_tests() {
     run_migration_smoke_test
 }
 resolve_database_path() {
-    (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python" -c "import database, os; print(os.path.abspath(database.DB_PATH))")
+    (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python" -B -c "import database, os; print(os.path.abspath(database.DB_PATH))")
 }
 backup_existing_database() {
     step 9 "Back up existing SQLite database, apply migrations and seed v5.2"
@@ -622,7 +631,8 @@ backup_existing_database() {
     if [[ -f "$db_path" ]]; then
         (
             cd "$INSTALL_DIR"
-            DB_PATH="$db_path" "$VENV_DIR/bin/python" - <<'PYBACKUP'
+            mkdir -p -m 0700 "$RECOVERY_DIR/backup-tmp"
+            TMPDIR="$RECOVERY_DIR/backup-tmp" DB_PATH="$db_path" "$VENV_DIR/bin/python" - <<'PYBACKUP'
 from pathlib import Path
 import backup
 from secret_migration import verify_key_for_database
@@ -908,7 +918,12 @@ Gateway: $([[ "$GATEWAY_EXTERNAL" -eq 1 ]] && printf 'external (operator contrac
 Backup timer: $SERVICE_NAME-backup.timer (daily, Persistent)
 Service user: $SERVICE_USER (/usr/sbin/nologin)
 Base tests: $([[ "$SKIP_TESTS" -eq 1 ]] && printf 'SKIPPED' || printf 'PASS')
-Main DB migrations: V52_MIGRATIONS_ENABLED=1\nUI requested: $(get_env_value V52_UI_ENABLED "$INSTALL_DIR/.env")\nWorker health: unverified by installer (systemd active only)\n$FEATURE_CHECKS\nGateway verification: $GATEWAY_CHECK\nCutover journal: $RECOVERY_DIR
+Main DB migrations: V52_MIGRATIONS_ENABLED=1
+UI requested: $(get_env_value V52_UI_ENABLED "$INSTALL_DIR/.env")
+Worker health: unverified by installer (systemd active only)
+$FEATURE_CHECKS
+Gateway verification: $GATEWAY_CHECK
+Cutover journal: $RECOVERY_DIR
 REPORT
     chmod 0644 "$INSTALL_DIR/INSTALL_REPORT.txt"
     chown root:root "$INSTALL_DIR/INSTALL_REPORT.txt"
@@ -962,11 +977,223 @@ with sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=5
 PYSQLITE
 }
 
+# Plan additional peak bytes against the actual free space *after* staging.
+# Charge shared devices only once, but sum all simultaneous allocations.
+resolve_archive_path_for_plan() {
+    if [[ -n "$1" ]]; then resolve_archive_path; else printf '%s/backups\n' "$INSTALL_DIR"; fi
+}
+
+check_peak_space() {
+    local db="${1:-$INSTALL_DIR/data/agent_bot.db}" archives="$2"
+    "$SYSTEM_PYTHON" -B - "$CANDIDATE_DIR" "$INSTALL_DIR" "$db" "$archives" "$UNIT_DIR" <<'PYSPACE'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+MiB = 1024 * 1024
+
+def existing(path):
+    while not path.exists():
+        if path.parent == path:
+            raise SystemExit("Cannot identify the filesystem for installation")
+        path = path.parent
+    return path
+
+def size(path):
+    return path.stat().st_size if path.is_file() else 0
+
+def allocated(path):
+    return int(subprocess.check_output(["du", "-s", "-B1", "--", str(path)], text=True).split()[0])
+
+def plan(stage, install, db, archives, units):
+    needs = {}
+    def charge(path, purpose, amount):
+        parent = existing(path.resolve())
+        device = parent.stat().st_dev
+        row = needs.setdefault(device, [parent, [], 0])
+        row[1].append(purpose)
+        row[2] += amount
+
+    source = stage / "source"
+    staged = allocated(stage)
+    checkout = allocated(source)
+    # WAL frames can extend the logical database beyond the main file.
+    data = max(16 * MiB, size(db) + size(Path(str(db) + "-wal")))
+    payload = data + sum(size(p) for p in source.glob("*.py")) + size(install / "data/docs_registry.json")
+    print(f"Staged bytes={staged}, checkout={checkout}, DB+WAL budget={data}", flush=True)
+    charge(stage, "recovery, migration verification, private backup scratch", 3 * data + 3 * payload)
+    charge(install, "checkout and Git objects", 2 * checkout)
+    charge(db.parent, "SQLite migration, WAL and rollback", 3 * data)
+    # Compressed plaintext and base64 encrypted envelope coexist until verification.
+    charge(archives / "pre-migration", "encrypted archive and staging", 4 * payload)
+    charge(units, "systemd and cutover guards", 2 * MiB)
+    return needs
+
+def verify(needs):
+    failed = False
+    for path, purposes, estimate in needs.values():
+        required = estimate + max(64 * MiB, (estimate + 4) // 5)
+        available = int(subprocess.check_output(
+            ["df", "-B1", "--output=avail", "--", str(path)], text=True).splitlines()[-1])
+        print(f"{', '.join(purposes)}: peak additional bytes={required}, available={available}", flush=True)
+        subprocess.run(["df", "-h", "--", str(path)], check=True)
+        if available < required:
+            print(f"Free at least {required - available} more bytes on the filesystem above, then retry.", flush=True)
+            failed = True
+    if failed:
+        raise SystemExit("Insufficient space. Services were not stopped.")
+
+if __name__ == "__main__":
+    verify(plan(*map(Path, sys.argv[1:])))
+PYSPACE
+}
+
+resolve_archive_path() {
+    (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python" -B -c 'import config, os; print(os.path.abspath(config.BACKUP_DIR))')
+}
+
+set_cutover_paths() {
+    local stage
+    stage="$(dirname "$RECOVERY_DIR")"
+    CUTOVER_ID="hst-${stage##*.}"
+    PERMIT_DIR="$RUN_UNITS/$CUTOVER_ID.permits"
+}
+
+# The drop-ins survive a reboot, but their per-unit permits live only in /run.
+# RefuseManualStart also blocks a direct restart during an authorized start.
+guard_path() {
+    printf '%s/%s.d/zzzz-hst-cutover.conf\n' "$UNIT_DIR" "$1"
+}
+
+check_guard() {
+    local unit="$1" properties
+    properties="$(systemctl show "$unit" -p LoadState -p RefuseManualStart -p DropInPaths -p Restart)" ||
+        grep -Fxq 'LoadState=not-found' <<<"$properties" || return 1
+    if grep -Fxq 'LoadState=not-found' <<<"$properties"; then
+        [[ ! -e "$UNIT_DIR/$unit" ]]
+        return
+    fi
+    grep -Fxq 'LoadState=loaded' <<<"$properties" &&
+        grep -Fxq 'RefuseManualStart=yes' <<<"$properties" &&
+        [[ "$(sed -n 's/^DropInPaths=//p' <<<"$properties" | awk '{print $NF}')" == "$(guard_path "$unit")" ]] &&
+        grep -Fxq "AssertPathExists=$PERMIT_DIR/$unit" "$(guard_path "$unit")" &&
+        { [[ "$unit" == *.timer ]] || grep -Fxq 'Restart=no' <<<"$properties"; }
+}
+
+verify_guards() {
+    local unit
+    while IFS= read -r unit; do
+        check_guard "$unit" || { red "Cannot verify the cutover guard for $unit"; return 1; }
+    done < <(service_units)
+}
+
+arm_guards() {
+    local unit file
+    while IFS= read -r unit; do
+        file="$(guard_path "$unit")"
+        mkdir -p -- "$(dirname "$file")"
+        {
+            printf '[Unit]\nRefuseManualStart=yes\nAssertPathExists=%s/%s\n' "$PERMIT_DIR" "$unit"
+            if [[ "$unit" == *.service ]]; then printf '[Service]\nRestart=no\n'; fi
+        } > "$file.tmp"
+        mv -T "$file.tmp" "$file"
+    done < <(service_units)
+    sync -f "$UNIT_DIR"
+    systemctl daemon-reload
+    verify_guards
+    phase stopping
+}
+
+revoke_permits() {
+    local unit
+    while IFS= read -r unit; do
+        rm -f -- "$PERMIT_DIR/$unit" "$RUN_UNITS/${unit}-$CUTOVER_ID.target" || return 1
+    done < <(service_units)
+}
+
+guarded_start() {
+    local unit="$1" target="$1-$CUTOVER_ID.target" rc=0
+    case "$PHASE" in start_attempted|old_start_attempted) ;; *) return 1 ;; esac
+    [[ "$(cat "$RECOVERY_DIR/boot_id")" == "$(cat "$BOOT_ID_FILE")" ]] || return 1
+    check_guard "$unit" || return 1
+    if systemctl is-active --quiet "$unit"; then
+        [[ "$PHASE" == old_start_attempted ]]
+        return
+    fi
+    # Only this dependency transaction can start a manually locked unit.
+    mkdir -p -m 0755 "$RUN_UNITS" || return 1
+    mkdir -p -m 0700 "$PERMIT_DIR" || return 1
+    # Bind the temporary target to the installer's still-open lock descriptor.
+    printf '[Unit]\nDescription=HST guarded start\nAssertPathExists=/proc/%s/fd/9\nRequires=%s\nAfter=%s\nStopWhenUnneeded=yes\n' \
+        "$$" "$unit" "$unit" > "$RUN_UNITS/$target" || return 1
+    systemctl daemon-reload || return 1
+    : > "$PERMIT_DIR/$unit" || return 1
+    systemctl start "$target" || rc=$?
+    revoke_permits || return 1
+    systemctl daemon-reload || return 1
+    ((rc == 0)) && systemctl is-active --quiet "$unit"
+}
+
+finish_cutover() {
+    local unit file
+    # This durable decision is final. Cleanup can resume after interruption
+    # without restoring data or replaying a one-shot backup.
+    case "$PHASE" in committed|restored|arming) ;; *) return 1 ;; esac
+    [[ -f "$RECOVERY_DIR/old_head" && -s "$RECOVERY_DIR/external" && -f "$RECOVERY_DIR/active" ]] || return 1
+    revoke_permits || return 1
+    while IFS= read -r unit; do
+        file="$(guard_path "$unit")"
+        rm -f -- "$file" "$file.tmp" || return 1
+    done < <(service_units)
+    sync -f "$UNIT_DIR" || return 1
+    systemctl daemon-reload || return 1
+    if [[ "$PHASE" != arming ]]; then
+        if [[ "$PHASE" == committed && -z "$(cat "$RECOVERY_DIR/old_head")" ]]; then
+            systemctl enable "$SERVICE_NAME.service" "$SERVICE_NAME-backup.timer" || return 1
+            if [[ "$(cat "$RECOVERY_DIR/external")" == 0 ]]; then
+                systemctl enable "$SERVICE_NAME-gateway.service" || return 1
+            fi
+            systemctl start "$SERVICE_NAME-backup.timer" || return 1
+            systemctl is-active --quiet "$SERVICE_NAME-backup.timer" || return 1
+        elif grep -Fxq "$SERVICE_NAME-backup.timer" "$RECOVERY_DIR/active"; then
+            systemctl start "$SERVICE_NAME-backup.timer" || return 1
+            systemctl is-active --quiet "$SERVICE_NAME-backup.timer" || return 1
+        fi
+    fi
+    sync -f "$UNIT_DIR" || return 1
+    rm -f -- "$INSTALL_DIR.installer-state" || return 1
+    sync -f "$(dirname "$INSTALL_DIR")" || return 1
+    if [[ "$PHASE" == committed ]]; then
+        rm -f -- "$RECOVERY_DIR/database.sqlite3"
+        phase complete
+    else
+        phase rolled_back
+    fi
+}
+
+unit_enablement() {
+    local result load
+    load="$(systemctl show "$1" --property=LoadState --value)" || [[ "$load" == not-found ]] || return 1
+    if [[ "$load" == not-found && ! -e "$UNIT_DIR/$1" ]]; then
+        printf 'not-found\n'
+        return 0
+    fi
+    [[ "$load" == loaded ]] || return 1
+    result="$(systemctl is-enabled "$1" 2>/dev/null)" || [[ -n "$result" ]] || return 1
+    case "$result" in
+        enabled|disabled|static|indirect|not-found|enabled-runtime) printf '%s\n' "$result" ;;
+        *) return 1 ;;
+    esac
+}
+
 snapshot_configuration() {
-    local unit name
+    local unit name guard
     RECOVERY_DIR="$CANDIDATE_DIR/recovery"
     install -d -m 0700 "$RECOVERY_DIR" "$RECOVERY_DIR/files" "$RECOVERY_DIR/units"
-    cat /proc/sys/kernel/random/boot_id > "$RECOVERY_DIR/boot_id"
+    set_cutover_paths
+    cat "$BOOT_ID_FILE" > "$RECOVERY_DIR/boot_id"
+    printf '%s\n' "$GATEWAY_EXTERNAL" > "$RECOVERY_DIR/external"
     printf '%s\n' "$INSTALL_DIR" > "$RECOVERY_DIR/install_path"
     printf '%s\n' "$SERVICE_NAME" > "$RECOVERY_DIR/service_name"
     printf '%s\n' "$OLD_HEAD" > "$RECOVERY_DIR/old_head"
@@ -977,24 +1204,38 @@ snapshot_configuration() {
         [[ ! -e "$INSTALL_DIR/$name" ]] || cp -a "$INSTALL_DIR/$name" "$RECOVERY_DIR/files/"
     done
     while IFS= read -r unit; do
+        guard="$(guard_path "$unit")"
+        [[ ! -L "$UNIT_DIR/$unit.d" && ! -e "$guard" && ! -L "$guard" &&
+            ! -e "$guard.tmp" && ! -L "$guard.tmp" ]] || die "Existing cutover guard needs operator review: $unit"
+        unit_enablement "$unit" > "$RECOVERY_DIR/$unit.enabled" || die "Cannot verify enablement of $unit"
+        if ((FRESH_INSTALL)) || [[ "$GATEWAY_EXTERNAL" == 1 && "$unit" == "$SERVICE_NAME-gateway.service" ]]; then
+            grep -Fxq not-found "$RECOVERY_DIR/$unit.enabled" || die "Existing unit conflicts with the selected install mode: $unit"
+        fi
         [[ ! -L "$UNIT_DIR/$unit" ]] || die "Symlinked systemd unit needs manual review"
         [[ ! -e "$UNIT_DIR/$unit" ]] || cp -a "$UNIT_DIR/$unit" "$RECOVERY_DIR/units/"
         if systemctl is-active --quiet "$unit"; then
             printf '%s\n' "$unit" >> "$RECOVERY_DIR/active"
+        else
+            case "$?" in
+                3|4) ;;
+                *) die "Cannot determine current state of $unit" ;;
+            esac
         fi
     done < <(service_units)
-    phase stopping
-    printf '%s\n' "$RECOVERY_DIR" > "${INSTALL_DIR}.installer-state.tmp"
-    mv -f "${INSTALL_DIR}.installer-state.tmp" "${INSTALL_DIR}.installer-state"
+    local marker_tmp
+    marker_tmp="$(mktemp "$INSTALL_DIR.installer-state.XXXXXX")"
+    printf '%s\n' "$RECOVERY_DIR" > "$marker_tmp"
+    phase arming
+    mv -T "$marker_tmp" "$INSTALL_DIR.installer-state"
     sync -f "$(dirname "$INSTALL_DIR")"
+    arm_guards
 }
 
 snapshot_database() {
     local location="$1"
-    if [[ -f "$location" ]]; then
-        sqlite_snapshot "$location" "$RECOVERY_DIR/database.sqlite3"
-        printf '%s\n' "$location" > "$RECOVERY_DIR/db_path"
-    fi
+    [[ -f "$location" && ! -L "$location" ]] || die "Database disappeared before snapshot"
+    sqlite_snapshot "$location" "$RECOVERY_DIR/database.sqlite3"
+    printf '%s\n' "$location" > "$RECOVERY_DIR/db_path"
 }
 
 restore_file() {
@@ -1006,10 +1247,13 @@ restore_file() {
 rollback_prestart() {
     local unit name old
     old="$(cat "$RECOVERY_DIR/old_head")" || return 1
+    [[ "$(cat "$RECOVERY_DIR/boot_id")" == "$(cat "$BOOT_ID_FILE")" ]] || return 1
+    revoke_permits || return 1
     # Never recover across the worker start boundary; an attempted start can
     # already have produced effects even when systemctl returns an error.
     case "$PHASE" in
         stopping|cutover|migrating)
+            verify_guards || return 1
             (stop_installed_service) || return 1
             ;;
         old_start_attempted) ;;
@@ -1029,25 +1273,32 @@ rollback_prestart() {
         while IFS= read -r unit; do
             restore_file "$RECOVERY_DIR/units/$unit" "$UNIT_DIR/$unit" || return 1
         done < <(service_units)
-        if [[ -f "$RECOVERY_DIR/db_path" ]]; then
+        if [[ "$PHASE" == migrating ]]; then
+            [[ -s "$RECOVERY_DIR/db_path" && -s "$RECOVERY_DIR/database.sqlite3" ]] || return 1
             sqlite_snapshot "$RECOVERY_DIR/database.sqlite3" "$(cat "$RECOVERY_DIR/db_path")" || return 1
+            sync -f "$(cat "$RECOVERY_DIR/db_path")" || return 1
         fi
+        sync -f "$INSTALL_DIR" || return 1
+        sync -f "$UNIT_DIR" || return 1
         systemctl daemon-reload || return 1
     fi
+    # The installer never enables or disables units before commit.
+    while IFS= read -r unit; do
+        [[ "$(unit_enablement "$unit")" == "$(cat "$RECOVERY_DIR/$unit.enabled")" ]] || return 1
+    done < <(service_units)
+    verify_guards || return 1
     # An old unit might write immediately after restart. A later recovery may
     # retry starting those units, but must never restore the DB again.
     if [[ "$PHASE" != old_start_attempted ]]; then
         phase old_start_attempted || return 1
     fi
-    # Restart only the units that had been running. The backup timer starts last.
-    for unit in "$SERVICE_NAME.service" "$SERVICE_NAME-gateway.service" \
-                "$SERVICE_NAME-backup.timer"; do
+    for unit in "$SERVICE_NAME.service" "$SERVICE_NAME-gateway.service"; do
         if grep -Fxq "$unit" "$RECOVERY_DIR/active"; then
-            systemctl start "$unit" || return 1
+            guarded_start "$unit" || return 1
         fi
     done
-    phase rolled_back || return 1
-    rm -f -- "${INSTALL_DIR}.installer-state" || return 1
+    phase restored || return 1
+    finish_cutover || return 1
     log "Pre-start rollback completed. Journal: $RECOVERY_DIR"
 }
 
@@ -1055,11 +1306,19 @@ install_exit() {
     local rc="$1"
     trap - EXIT
     if ((rc)); then
+        if [[ "$PHASE" != preflight ]]; then
+            red "Installation interrupted at $PHASE. Keep the journal: $RECOVERY_DIR"
+            yellow "Do not restart services manually. Use --recover with the same install directory and service name."
+        fi
         case "$PHASE" in
+            arming)
+                finish_cutover || red "Guard cleanup interrupted. Use --recover."
+                ;;
             stopping|cutover|migrating)
                 rollback_prestart || red "Rollback incomplete. Services require review. Journal: $RECOVERY_DIR"
                 ;;
             start_attempted)
+                revoke_permits || red "Could not revoke startup permits"
                 (stop_installed_service) || yellow "Confirm candidate services have stopped."
                 red "Start was attempted. Database retained. Inspect the journal before restarting: $RECOVERY_DIR"
                 ;;
@@ -1081,7 +1340,15 @@ recover_installation() {
         "$(cat "$RECOVERY_DIR/install_path")" == "$INSTALL_DIR" &&
         "$(cat "$RECOVERY_DIR/service_name")" == "$SERVICE_NAME" ]] || die "Recovery journal identity mismatch"
     PHASE="$(cat "$RECOVERY_DIR/phase")"
-    [[ -s "$RECOVERY_DIR/boot_id" && "$(cat "$RECOVERY_DIR/boot_id")" == "$(cat /proc/sys/kernel/random/boot_id)" ]] ||
+    set_cutover_paths
+    case "$PHASE" in
+        committed|restored|arming) finish_cutover; return ;;
+        start_attempted)
+            revoke_permits
+            die "A service may have written data. Keep services guarded and request review of $RECOVERY_DIR"
+            ;;
+    esac
+    [[ -s "$RECOVERY_DIR/boot_id" && "$(cat "$RECOVERY_DIR/boot_id")" == "$(cat "$BOOT_ID_FILE")" ]] ||
         die "Host rebooted after cutover began; review the recorded services and DB before recovery"
     select_python
     rollback_prestart || die "Automatic recovery unavailable; inspect $RECOVERY_DIR"
@@ -1122,11 +1389,13 @@ main() {
     trap 'install_exit "$?"' EXIT
     prepare_candidate
     ensure_service_account
-    local old_db=""
+    local old_db="" planned_archive=""
     if (( ! FRESH_INSTALL )); then
         old_db="$(resolve_database_path)"
         [[ -f "$old_db" && ! -L "$old_db" ]] || die "Existing checkout has no regular configured database"
     fi
+    planned_archive="$(resolve_archive_path_for_plan "$old_db")"
+    check_peak_space "$old_db" "$planned_archive"
     snapshot_configuration
     stop_installed_service
     if [[ -n "$old_db" ]]; then snapshot_database "$old_db"; fi
@@ -1137,34 +1406,42 @@ main() {
         die "Candidate resolves to a different DB path; original data retained"
     fi
     prepare_runtime_paths
+    [[ "$(resolve_archive_path)" == "$planned_archive" ]] || die "Backup location changed since preflight"
+    if ((FRESH_INSTALL)); then
+        [[ "$(resolve_database_path)" == "$INSTALL_DIR/data/agent_bot.db" && ! -e "$INSTALL_DIR/data/agent_bot.db" ]] ||
+            die "Unexpected existing or custom database on fresh installation; review before proceeding"
+    fi
     phase migrating
     backup_existing_database
     sqlite_snapshot "$(resolve_database_path)" "$RECOVERY_DIR/verified-migration.sqlite3"
     rm -f "$RECOVERY_DIR/verified-migration.sqlite3"
     apply_permissions
-    chmod 0755 "$CANDIDATE_DIR"
+    # Only the venv needs to be traversable by the service account.
+    chmod 0700 "$CANDIDATE_DIR/source"
+    chmod 0711 "$CANDIDATE_DIR"
     evaluate_readiness
     write_systemd_unit
     write_gateway_and_backup_units
+    verify_guards
+    sync -f "$INSTALL_DIR"
+    sync -f "$UNIT_DIR"
+    sync -f "$(resolve_database_path)"
     phase start_attempted
-    systemctl restart "$SERVICE_NAME.service"
+    guarded_start "$SERVICE_NAME.service"
     if ((GATEWAY_EXTERNAL == 0)); then
-        systemctl restart "$SERVICE_NAME-gateway.service"
+        guarded_start "$SERVICE_NAME-gateway.service"
     fi
     sleep 2
     systemctl is-active --quiet "$SERVICE_NAME.service" ||
         die "Service did not become active; inspect journalctl -u $SERVICE_NAME.service"
     gateway_health_check
-    if ((FRESH_INSTALL)); then
-        systemctl enable "$SERVICE_NAME.service" "$SERVICE_NAME-backup.timer"
-        if ((GATEWAY_EXTERNAL == 0)); then systemctl enable "$SERVICE_NAME-gateway.service"; fi
-    fi
-    if ((FRESH_INSTALL)) || grep -Fxq "$SERVICE_NAME-backup.timer" "$RECOVERY_DIR/active"; then
-        systemctl start "$SERVICE_NAME-backup.timer"
-    fi
+    systemctl is-active --quiet "$SERVICE_NAME.service" || die "Bot stopped during gateway validation"
     write_install_report
-    phase complete
-    rm -f -- "${INSTALL_DIR}.installer-state" "$RECOVERY_DIR/database.sqlite3"
+    phase committed
+    finish_cutover
+    local volumes=("$CANDIDATE_DIR" "$INSTALL_DIR" "$(resolve_database_path)" "$(resolve_archive_path)" "$UNIT_DIR")
+    df -B1 -- "${volumes[@]}" || yellow "Final byte report unavailable"
+    df -h -- "${volumes[@]}" || yellow "Final space report unavailable"
     print_summary
     green "Installation completed; verify actual worker readiness before relying on new capabilities."
 }
