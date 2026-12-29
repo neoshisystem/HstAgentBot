@@ -161,7 +161,8 @@ def test_preserve_renewal_does_not_reset_when_zero_quote_has_live_growth():
     initial = wire(quota=100)
     initial["traffic"] = {"up": 7, "down": 0}
     after = {**initial, "totalGB": 200, "expiryTime": 1_900_000_000_000}
-    transport = Session(Response(200, {"success": True, "obj": initial}), Response(200, {"success": True}),
+    transport = Session(Response(200, {"success": True, "obj": {"panelVersion": "3.13.0"}}),
+                        Response(200, {"success": True, "obj": initial}), Response(200, {"success": True}),
                         Response(200, {"success": True, "obj": after}),
                         Response(200, {"success": True, "obj": {"up": 9, "down": 0}}))
     result = asyncio.run(adapter(transport).extend_client("a@example.test", {

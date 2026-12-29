@@ -40,6 +40,7 @@ def wire(quota=10, expiry=1_800_000_000_000, *, up=2, down=3, enabled=True):
 
 def test_renew_contract_and_partial_unknown():
     s = Session(
+        Response(200, {"success": True, "obj": {"panelVersion": "v3.11.0"}}),
         Response(200, {"success": True, "obj": wire()}),
         Response(200, {"success": True}),
         Response(200, {"success": True, "obj": wire(quota=15, expiry=1_900_000_000_000)}),
@@ -51,15 +52,16 @@ def test_renew_contract_and_partial_unknown():
         "op-1",
     ))
     assert result.state == "success"
-    assert [call[0] for call in s.calls] == ["GET", "POST", "GET", "GET"]
-    assert s.calls[1][2]["json"]["security"] == "auto"
-    assert s.calls[1][2]["json"]["totalGB"] == 15
-    assert s.calls[1][2]["json"]["expiryTime"] == 1_900_000_000_000
+    assert [call[0] for call in s.calls] == ["GET", "GET", "POST", "GET", "GET"]
+    assert s.calls[2][2]["json"]["security"] == "auto"
+    assert s.calls[2][2]["json"]["totalGB"] == 15
+    assert s.calls[2][2]["json"]["expiryTime"] == 1_900_000_000_000
     assert not any("resetTraffic" in call[1] for call in s.calls)
 
 
 def test_renewal_reset_usage_precedes_full_update_and_uses_post_reset_enable():
     s = Session(
+        Response(200, {"success": True, "obj": {"panelVersion": "v3.11.0"}}),
         Response(200, {"success": True, "obj": wire(quota=10, up=12, down=0, enabled=False)}),
         Response(200, {"success": True}),
         Response(200, {"success": True, "obj": {"up": 0, "down": 0}}),
@@ -74,7 +76,7 @@ def test_renewal_reset_usage_precedes_full_update_and_uses_post_reset_enable():
         "op-2",
     ))
     assert result.state == "success"
-    assert s.calls[1][1].endswith("/panel/api/clients/resetTraffic/a%40example.test")
+    assert s.calls[2][1].endswith("/panel/api/clients/resetTraffic/a%40example.test")
     update = next(call for call in s.calls if call[1].endswith("/panel/api/clients/update/a%40example.test"))
     assert update[2]["json"]["enable"] is True
     assert update[2]["json"]["security"] == "auto"
@@ -88,3 +90,29 @@ def test_update_4xx_is_unknown_because_partial_application_is_possible():
     )
     result = asyncio.run(make(s).set_expiry("a@example.test", 1_900_000_000, "op-3"))
     assert result.state == "unknown"
+
+
+def test_unknown_version_blocks_renewal_before_any_write():
+    s = Session(Response(200, {"success": True, "obj": {"panelVersion": "3.13.1"}}))
+    result = asyncio.run(make(s).extend_client(
+        "a@example.test", {"quota_mode": "finite", "quota_bytes": 5}, "op-unknown"))
+    assert result.state == "definite_failure"
+    assert result.evidence["network_call_made"] is False
+    assert len(s.calls) == 1 and s.calls[0][0] == "GET"
+
+
+def test_partial_contract_records_sanitized_refusal_without_retrying():
+    s = Session(
+        Response(200, {"success": True, "obj": {"panelVersion": "3.13.0"}}),
+        Response(200, {"success": True, "obj": wire()}),
+        Response(200, {"success": False, "msg": "inbound 7: synthetic private detail"}),
+    )
+    stages = {}
+    result = asyncio.run(make(s).extend_client(
+        "a@example.test", {"quota_mode": "finite", "quota_bytes": 5,
+                           "expires_at": 1_900_000_000, "used_bytes": 5},
+        "op-refused", observe=lambda phase, **facts: stages.update({phase: facts})))
+    assert result.state == "unknown"
+    assert s.calls[-1][2]["json"] == {"totalGB": 5, "expiryTime": 1_900_000_000_000}
+    assert stages["update_ack"] == {"status": 200, "accepted": False, "node_pending": False,
+                                     "update_contract": "partial_3_13_0", "ack_kind": "inbound_rejected"}

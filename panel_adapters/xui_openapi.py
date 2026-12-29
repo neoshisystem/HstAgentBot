@@ -1127,6 +1127,37 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("unknown", {"stage": "normalization"})
 
 
+    async def _renewal_update_contract(self):
+        """Use the version reported by this authenticated endpoint, never Xray's version."""
+        try:
+            status = await self.verify_connection()
+        except AdapterUnavailable:
+            return None
+        version = status.panel_version
+        if version in {"3.13.0", "v3.13.0"}:
+            return "partial_3_13_0"
+        if version in {"3.11.0", "v3.11.0"}:
+            return "legacy_3_11_0"
+        return None
+
+    @staticmethod
+    def _update_ack_kind(result):
+        if not isinstance(result.payload, Mapping):
+            return "bad_envelope"
+        accepted = result.payload.get("success")
+        if type(accepted) is not bool:
+            return "bad_success_flag"
+        if not 200 <= result.status_code < 300:
+            return "http_rejected"
+        if accepted:
+            return "accepted"
+        message = result.payload.get("msg")
+        if not isinstance(message, str) or not message.strip():
+            return "rejected_without_reason"
+        if re.search(r"(?m)^inbound [0-9]{1,18}:", message[:2048], re.IGNORECASE):
+            return "inbound_rejected"
+        return "rejected_unspecified"
+
     async def extend_client(
         self, email: str, renewal_result: Mapping[str, Any], operation_id: str, *,
         expected_before: Mapping[str, Any] | None = None,
@@ -1145,6 +1176,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if not isinstance(renewal_result, Mapping):
             return MutationResult("definite_failure", {"reason": "invalid_renewal_result"})
 
+        contract = await self._renewal_update_contract()
+        if contract is None:
+            return MutationResult("definite_failure", {"reason": "update_contract_unverified",
+                                  "network_call_made": False, "retryable": True})
         state, wire, _ = await self._get_live_wire_client(email)
         if state != "found" or wire is None:
             return MutationResult("definite_failure", {"stage": "pre_read", "lookup": state, "network_call_made": False, "retryable": True})
@@ -1190,7 +1225,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 if basis(before.quota_bytes, before.used_bytes) != basis(before.quota_bytes, quoted_usage):
                     return MutationResult("definite_failure", {"reason": "approved_volume_changed", "network_call_made": False})
             reset_needed = intent == "reset" and (observe is None or before.used_bytes > 0)
-            payload = self._editable_payload(wire)
+            payload = self._editable_payload(wire) if contract == "legacy_3_11_0" else {}
 
             expected_enabled = before.enabled
             if reset_needed:
@@ -1238,8 +1273,14 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 # the state returned by the panel instead of writing the stale flag.
                 if observe is not None:
                     observe("after_reset", client=reset_client, inbounds=self._snapshot_inbounds(reset_wire))
+                if reset_client.enabled != before.enabled:
+                    depleted = (before.quota_mode == "finite" and before.quota_bytes is not None
+                                and before.used_bytes >= before.quota_bytes)
+                    if not (before.enabled is False and reset_client.enabled is True and depleted):
+                        return MutationResult("unknown", {"stage": "post_reset_enable_changed"})
                 expected_enabled = reset_client.enabled
-                payload = self._editable_payload(reset_wire)
+                if contract == "legacy_3_11_0":
+                    payload = self._editable_payload(reset_wire)
 
             payload["totalGB"] = panel_quota
             payload["expiryTime"] = panel_expiry
@@ -1248,12 +1289,13 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                     return MutationResult("unknown", {"reason": "scope_changed_after_reset"})
                 return MutationResult("definite_failure", {"network_call_made": False})
             if observe is not None:
-                observe("update_dispatch")
+                observe("update_dispatch", update_contract=contract)
             wire_started = True
             sent = await self._post_full_client(email, payload)
             if observe is not None:
                 observe("update_ack", status=sent.status_code, accepted=self._api_ok(sent),
-                        node_pending=self._node_apply_unverified(sent))
+                        node_pending=self._node_apply_unverified(sent),
+                        update_contract=contract, ack_kind=self._update_ack_kind(sent))
             if self._node_apply_unverified(sent):
                 return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):

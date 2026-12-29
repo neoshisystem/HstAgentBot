@@ -290,7 +290,8 @@ def _lifecycle(row):
 
 
 def _phase_recorder(conn, row, generation, request, baseline, clock):
-    def record_phase(stage, *, client=None, inbounds=None, status=None, accepted=None, node_pending=None):
+    def record_phase(stage, *, client=None, inbounds=None, status=None, accepted=None, node_pending=None,
+                     update_contract=None, ack_kind=None):
         if stage not in _PHASES:
             raise OperationConflict("invalid lifecycle evidence phase")
         now = int(clock())
@@ -315,6 +316,11 @@ def _phase_recorder(conn, row, generation, request, baseline, clock):
             event["http_status"] = status
         if type(accepted) is bool and type(node_pending) is bool:
             event.update(accepted=accepted, node_pending=node_pending)
+        if update_contract in {"partial_3_13_0", "legacy_3_11_0"}:
+            event["update_contract"] = update_contract
+        if ack_kind in {"accepted", "bad_envelope", "bad_success_flag", "http_rejected",
+                        "rejected_without_reason", "inbound_rejected", "rejected_unspecified"}:
+            event["ack_kind"] = ack_kind
         with _atomic(conn):
             current = _load_operation(conn, row["operation_id"])
             if (current is None or current["generation"] != generation

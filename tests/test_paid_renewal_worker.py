@@ -28,8 +28,11 @@ class RenewalPanel(Panel):
     delay_released = False
     saved_before = None
     reads_after_update = 0
+    renewal_payloads = None
 
     async def request(self, method, url, **kwargs):
+        if method == "GET" and url.endswith("/server/status"):
+            return self._response({"panelVersion": "v3.13.0"})
         if method == "POST" and "/clients/resetTraffic/" in url:
             self.resets += 1
             self.client["traffic"] = {"up": 0, "down": 0}
@@ -50,8 +53,11 @@ class RenewalPanel(Panel):
             if self.interrupt:
                 raise ProcessInterrupted
             return self._response(None)
-        if self.disagree_after_update and method == "POST" and "/clients/update/" in url:
-            self.saved_before = dict(self.client)
+        if method == "POST" and "/clients/update/" in url:
+            if self.renewal_payloads is not None:
+                self.renewal_payloads.append(dict(kwargs["json"]))
+            if self.disagree_after_update:
+                self.saved_before = dict(self.client)
         response = await super().request(method, url, **kwargs)
         if method == "GET" and "/clients/get/" in url:
             record = response.json()["obj"]
@@ -480,3 +486,22 @@ def test_addon_keeps_conflicting_readbacks_unknown_without_redispatch(panel):
     paid_renewal.process_pending(clock=lambda: now + 31)
     assert _state() == ("complete", "completed", "succeeded")
     assert panel.writes == 1
+
+
+def test_paid_partial_renewal_reduces_quota_without_replacing_unrelated_fields(panel):
+    panel.renewal_payloads = []
+    panel.client.update(totalGB=11 * 1024**3, traffic={"up": 0, "down": 0},
+                        comment="keep fixture", reverse={"tag": "synthetic"}, inboundIds=[9, 11])
+    with database.get_db() as conn:
+        conn.execute("UPDATE pricing_plans SET gb=10 WHERE plan_code='20gb_30d'")
+    before = dict(panel.client)
+    target, now = _approve()
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert panel.renewal_payloads == [{"totalGB": 10 * 1024**3, "expiryTime": target["expires_at"] * 1000}]
+    assert panel.resets == 0
+    for key in ("comment", "reverse", "id", "subId", "inboundIds"):
+        assert panel.client[key] == before[key]
+    journal = json.loads(_select("SELECT expected_effect_json FROM panel_operations")[0])["lifecycle"]
+    assert journal["stages"]["update_ack"]["ack_kind"] == "accepted"
+    assert journal["stages"]["update_ack"]["update_contract"] == "partial_3_13_0"
