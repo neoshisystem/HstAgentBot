@@ -64,7 +64,8 @@ def assigned_customer(conn, actor_id, bot_id, owner_id):
     ).fetchone()
     if owner is None:
         raise PermissionError("مشتری تأییدشده در دامنهٔ شما در دسترس نیست.")
-    return member, " ".join(str(owner[0] or "").split())[:28] or "مشتری"
+    name = " ".join(str(owner[0] or "").split())[:22] or "مشتری"
+    return member, f"{name} · {str(owner_id)[-4:]}"
 
 
 def issuance_customers(ctx, *, after=0):

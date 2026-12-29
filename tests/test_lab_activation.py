@@ -169,6 +169,7 @@ _PRIMARY_AFFORDANCES = {
               "abuse_admin": "v52:abuse:list", "tiers": "v52:tiers",
               "forums": "v52:forums:root", "coupons": "v52:coupons"},
     "rep": {"profiles": "v52:profiles", "shop": "v52:shop", "service": "v52:service",
+            "issuance": "v52:ri",
             "salesorders": "v52:salesorders",
             "tickets": "v52:tickets", "domains": "v52:domains"},
     "user": {"orders": "v52:orders", "catalog": "v52:shop:catalog", "profiles": "v52:profiles",

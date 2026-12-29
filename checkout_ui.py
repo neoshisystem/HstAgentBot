@@ -307,6 +307,8 @@ def preview_wallet_checkout(ctx, result):
     available = result["available"]
     balance = "اعتبار نامحدود" if available is None else f"{available:,} تومان"
     body = f"مبلغ کامل سفارش: {result['amount_toman']:,} تومان\nماندهٔ قابل‌مصرف: {balance}"
+    if result.get("recipient"):
+        body += f"\nگیرنده: {result['recipient']}"
     confirmation = result.get("confirmation")
     if confirmation is None:
         body += "\nمانده یا اعتبار لازم برای همهٔ بخش‌های پرداخت کافی نیست."
@@ -326,6 +328,7 @@ def preview_buy(
     quote: Mapping[str, Any],
     parent_callback: str | None = None,
     persona: str | None = None,
+    recipient: str | None = None,
 ):
     """Render the exact amount in an immutable quote; do not reprice or subtract coupons."""
     try:
@@ -347,6 +350,8 @@ def preview_buy(
         issued = customer_issuance(quote)
         rows = [] if issued else [[button("روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
         if issued:
+            if recipient:
+                lines.insert(1, f"گیرنده: {recipient}")
             lines.append("هزینه از اعتبار نماینده تأمین می‌شود و سرویس برای مشتری منتخب است.")
         if wallet := wallet_option(ctx, quote):
             rows.append(wallet)

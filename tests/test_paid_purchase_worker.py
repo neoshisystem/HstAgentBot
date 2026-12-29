@@ -434,7 +434,7 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
     from unittest.mock import AsyncMock
     from crypto_store import encrypt_secret
     from checkout_identity import accepted_purchase_identity, purchase_dispatch_authorized
-    from test_cp0166_auth_finance import EDGE1, EDGE2, REP1, REP2, REP2_TG, _tree
+    from test_cp0166_auth_finance import EDGE1, EDGE2, REP1, REP1_TG, REP2, REP2_TG, _tree
     from test_callback_confirmations import OTHER_BOT
 
     bot_id = OTHER_BOT if dedicated else BOT
@@ -473,6 +473,7 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
     assert "پیش‌نمایش خرید" not in page(forged).text
     preview = page(asyncio.run(navigate(selected)))
     assert "پیش‌نمایش خرید" in preview.text and "Synthetic TLS" in preview.text and "پورت 443" in preview.text
+    assert "گیرنده:" in preview.text
     assert not any((button.callback_data or "").startswith("v52:order:")
                    for row in preview.markup.inline_keyboard for button in row)
     assert _button(preview, "v52:riss:").startswith(f"v52:riss:{OWNER}:")
@@ -484,6 +485,7 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
     _press(f"v52:order:{quote_id}", actor=REP2_TG, bot=bot_id, role="rep")
     assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
     wallet = _press(wallet_callback, actor=REP2_TG, bot=bot_id, role="rep")
+    assert "گیرنده:" in wallet.text
     assert _button(wallet, "v52:riss:").startswith(f"v52:riss:{OWNER}:")
     confirm = _button(wallet, "v52:ok:")
     _press(confirm, actor=REP2_TG, bot=bot_id, role="rep")
@@ -526,8 +528,8 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
     bot = SimpleNamespace(id=bot_id, token="synthetic-owner-delivery", send_message=send_message)
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 1))
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 2))
-    assert set(sent) == {OWNER, REP2_TG}
-    assert "reply_markup" not in sent[REP2_TG]
+    assert set(sent) == ({OWNER, REP2_TG} if dedicated else {OWNER, REP1_TG, REP2_TG})
+    assert all("reply_markup" not in message for actor, message in sent.items() if actor != OWNER)
     owner_button = sent[OWNER]["reply_markup"].inline_keyboard[0][0]
     assert owner_button.callback_data == f"v52:account:{account['id']}"
     assert purchase_panel.created["subId"] not in sent[OWNER]["text"]

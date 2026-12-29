@@ -68,6 +68,8 @@ _FEATURE_HELP = {
         "راه‌اندازی فروشگاه و کاتالوگ کالا باید تأیید شود."),
     "abuse_user": ("v52:abuse", "support", ("user",), "گزارش تخلف",
         "راه‌اندازی و آمادگی رسیدگی به گزارش‌ها باید بررسی شود."),
+    "issuance": ("v52:ri", "corefinance", ("rep",), "صدور برای مشتری",
+        "برای صدور به مشتری منتسب، آمادگی امور مالی و مدیریت پنل را با مدیر بررسی کنید."),
     "service": ("v52:service", "corefinance", ("user", "rep", "admin"), "خرید سرویس",
         "امور مالی و حداقل یک پنل فعالِ قابل فروش با اتصال تنظیم‌شده لازم است."),
     # CP0166 SVC-38: an unclassified affordance stays visible-but-disabled with

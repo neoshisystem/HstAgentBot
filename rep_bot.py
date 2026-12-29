@@ -1106,14 +1106,18 @@ async def _v52_quote_page(ctx, persona: str, *, plan_code: str, panel_id=None, o
     from ui_v52 import render_error
     parent = f"v52:riss:{owner_id}:{page}:{after}" if owner_id is not None else "v52:service"
     try:
-        _v52_confirmation_identity(ctx)
+        actor_id, bot_id = _v52_confirmation_identity(ctx)
+        recipient = None
+        if owner_id is not None:
+            with database.get_db() as conn:
+                _, recipient = purchase_checkout.assigned_customer(conn, actor_id, bot_id, owner_id)
         quote = await purchase_checkout.quote(ctx, plan_code, panel_id=panel_id, owner_tg_id=owner_id,
                                               issuance_page=page, issuance_after=after)
-    except (PermissionError, ValueError) as exc:
+    except (PermissionError, ValueError, purchase_checkout.CapacityUnavailable) as exc:
         return render_error(f"ساخت پیشنهاد قیمت ممکن نشد: {exc}", persona=persona, parent_callback=parent)
     except Exception:
         return render_error("ساخت پیشنهاد قیمت در دسترس نیست.", persona=persona, parent_callback=parent)
-    return checkout_ui.preview_buy(ctx, plan_code, quote=quote, parent_callback=parent)
+    return checkout_ui.preview_buy(ctx, plan_code, quote=quote, parent_callback=parent, recipient=recipient)
 
 
 def _v52_show_renewal_menu(ctx, persona: str, account_id: int, *, show_all=False, page=1):
