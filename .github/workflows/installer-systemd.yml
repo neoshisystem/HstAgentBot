@@ -1,0 +1,51 @@
+name: Installer on disposable systemd
+on:
+  push:
+    branches: [cp0166-service-lifecycle]
+    paths:
+      - .github/workflows/installer-systemd.yml
+      - tests/installer_systemd.sh
+      - scripts/hstagentbot-installer.sh
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  lifecycle:
+    if: github.repository == 'neoshisystem/HstAgentBot'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Require current draft and disposable systemd
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOST_KIND: ${{ runner.environment }}
+        run: |
+          test "$HOST_KIND" = github-hosted
+          test "$(cat /proc/1/comm)" = systemd
+          systemctl --version
+          test "$(gh api "repos/$GITHUB_REPOSITORY/pulls/5" --jq 'select(.state=="open" and .draft and .head.ref=="cp0166-service-lifecycle") | .head.sha')" = "$GITHUB_SHA"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stage locked wheels before network isolation
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if ! /usr/bin/python3 -c 'import ensurepip,venv'; then
+            sudo apt-get update -qq
+            sudo env NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install --no-upgrade --no-install-recommends -y python3-venv
+          fi
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/pip" download --require-hashes --only-binary=:all: --no-deps -r requirements.lock -r requirements-test.lock -d "$RUNNER_TEMP/wheels"
+      - name: Install, upgrade, inject migration failure and verify restoration
+        run: |
+          git show -s --format='source=%H tree=%T' | tee "$RUNNER_TEMP/result.txt"
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_FIND_LINKS="$RUNNER_TEMP/wheels" \
+            unshare --net bash tests/installer_systemd.sh "$GITHUB_RUN_ID" "$GITHUB_SHA" | tee -a "$RUNNER_TEMP/result.txt"
+          cat "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/result.txt
+          if-no-files-found: error
+          retention-days: 14

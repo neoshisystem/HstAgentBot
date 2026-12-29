@@ -166,7 +166,7 @@ require_root() {
     [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "Run the installer as root (sudo bash ...)"
 }
 setup_logging_and_lock() {
-    install -d -m 0755 /run/lock
+    [[ -d /run/lock ]] || install -d -m 0755 /run/lock
     exec 9>"$LOCK_FILE"
     flock -n 9 || die "Another installer is already running (lock: $LOCK_FILE)"
     touch "$LOG_FILE"
@@ -593,7 +593,7 @@ prepare_runtime_paths() {
     local dir
     for dir in data backups logs; do
         [[ ! -L "$INSTALL_DIR/$dir" ]] || die "Runtime directory must not be a symlink: $dir"
-        if [[ ! -d "$INSTALL_DIR/$dir" ]]; then
+        if ((FRESH_INSTALL)) || [[ ! -d "$INSTALL_DIR/$dir" ]]; then
             install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$INSTALL_DIR/$dir"
         fi
     done
