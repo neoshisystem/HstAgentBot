@@ -576,7 +576,10 @@ def test_enforced_all_closed_primary_capabilities_remain_visible(lab, monkeypatc
     asyncio.run(rep_bot.handle_callback(update, context))
     markup = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
     buttons = _observed_primary_buttons(persona, markup)
-    gated = {key: route for key, route in _PRIMARY_AFFORDANCES[persona].items() if key not in {"orders", "salestatus"}}
+    # This entry point switches the configured root into each workspace.
+    gated = {key: route for key, route in _PRIMARY_AFFORDANCES[persona].items()
+             if key not in {"orders", "salestatus", "issuance"}}
+    assert "v52:ri" not in buttons and "v52:featurehelp:issuance" not in buttons
     expected = {"v52:featurehelp:" + key for key in gated}
     assert {route for route in buttons if route.startswith("v52:featurehelp:")} == expected
     assert all("غیرفعال" in buttons[route] for route in expected)
