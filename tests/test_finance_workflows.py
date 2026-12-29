@@ -360,5 +360,14 @@ def test_root_card_list_and_detail_mask_actual_encrypted_destination(db):
     assert "4421" in detail.text and "4111111111124421" not in detail.text
     assert "7788" not in listing.text
     assert _button(detail, "v52:cardcfg:")
-    assert "7788" not in _press("v52:card:2", actor=ROOT, role="super_admin").text
-    assert "4421" not in _press("v52:cards", actor=OWNER, bot=BOT, role="user").text
+    denied = _press("v52:card:2", actor=ROOT, role="super_admin").text
+    assert "7788" not in denied and "در دسترس نیست" in denied
+    query = SimpleNamespace(data="v52:cards", answer=AsyncMock(), edit_message_text=AsyncMock())
+    update = SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=OWNER),
+                             effective_chat=SimpleNamespace(id=OWNER, type="private"))
+    ctx = SimpleNamespace(bot=SimpleNamespace(id=BOT), user_data={}, bot_data={})
+    assert asyncio.run(rep_bot._dispatch_v52_callback(update, ctx, role="user"))
+    query.answer.assert_awaited_once()
+    query.edit_message_text.assert_not_awaited()
+    assert "4421" not in str(query.answer.call_args.args)
+

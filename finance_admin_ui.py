@@ -105,7 +105,11 @@ def bank_cards_page(ctx, page=1):
 
 
 def bank_card_detail(ctx, card_id, page=1):
-    (card,), _, _ = _root_card(ctx, card_id)
+    try:
+        (card,), _, _ = _root_card(ctx, card_id)
+    except PermissionError:
+        return render_error("کارت در محدودهٔ این بات در دسترس نیست.",
+                            persona="admin", parent_callback=f"v52:cards:{page}")
     return edit_bank_card(ctx, card, parent_callback=f"v52:cards:{page}",
                           fields={"edit_callback": f"v52:cardcfg:{card_id}:{page}"})
 
