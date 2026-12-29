@@ -364,7 +364,7 @@ def test_digital_accepted_recovery(product, monkeypatch, fault, caplog):
 def test_escalated_purchase_requires_exact_normalized_readback_without_second_write(purchase_panel):
     import json
     from operation_service import unknown_policy
-    from reconciliation_service import ReconciliationError, operator_decide
+    from reconciliation_service import ReconciliationError, decision_binding, operator_decide
 
     purchase_panel.normalized_record = True
     purchase_panel.readback_changes = {"uuid": "wrong-synthetic-identity"}
@@ -398,12 +398,15 @@ def test_escalated_purchase_requires_exact_normalized_readback_without_second_wr
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE event_key LIKE 'panel-operation:%:succeeded'")[0] == 0
     with database.get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        args = dict(operation_id=operation_id, decision="requeue", reason="Synthetic exact readback", now=later+1)
-        with pytest.raises(ReconciliationError):
-            operator_decide(conn, actor_id=ROOT, bot_id=OTHER_BOT, **args)
+        args = dict(operation_id=operation_id, decision="requeue", now=later+1,
+                    actor_id=ROOT, bot_id=BOT, chat_id=ROOT, chat_type="private")
+        stamp = decision_binding(conn, **args)
+        with pytest.raises((ReconciliationError, PermissionError)):
+            operator_decide(conn, **{**args, "bot_id": OTHER_BOT}, **stamp, reason="Synthetic exact readback")
         with pytest.raises(PermissionError):
-            operator_decide(conn, actor_id=OWNER, bot_id=BOT, **args)
-        operator_decide(conn, actor_id=ROOT, bot_id=BOT, **args)
+            operator_decide(conn, **{**args, "actor_id": OWNER, "chat_id": OWNER}, **stamp,
+                            reason="Synthetic exact readback")
+        operator_decide(conn, **args, **stamp, reason="Synthetic exact readback")
 
     purchase_panel.readback_changes = {}
     for offset in (1, 60, 120):

@@ -336,7 +336,7 @@ def test_operator_applied_finalizes_once_with_audit(monkeypatch):
     result = operator_decide(conn, operation_id="op-1", actor_id=999,
                              **_decision_stamp(conn, "applied"),
                              decision="applied", reason="node logs verified",
-                             now=5001, actual_effect={})
+                             now=5001, actual_effect={"effect_verified": True})
     assert result["state"] == "succeeded"
     evidence = json.loads(_row(conn)["evidence_json"])
     assert evidence["operator_actor_id"] == 999

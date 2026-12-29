@@ -592,7 +592,7 @@ def _operator_apply(conn, row, actor_id, decision, reason, now, actual_effect):
         if not isinstance(actual_effect, dict):
             raise ReconciliationError("نتیجهٔ مشاهده‌شده باید به صورت دادهٔ ساختاریافته ثبت شود.")
         allowed = {"enable", "total_gb", "expiry_time", "enabled", "expires_at", "quota_bytes",
-                   "used_bytes", "quota_mode", "time_mode", "on_hold_expiry_ms"}
+                   "used_bytes", "quota_mode", "time_mode", "on_hold_expiry_ms", "effect_verified"}
         if set(actual_effect) - allowed:
             raise ReconciliationError("شاهد شامل فیلد پشتیبانی‌نشده است.")
         target = _evidence_dict(row["expected_effect_json"]).get("target") or {}

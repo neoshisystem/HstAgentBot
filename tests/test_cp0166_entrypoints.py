@@ -500,6 +500,17 @@ def test_root_dashboard_links_to_private_operation_and_readback_reason(db, monke
     assert not any(key.startswith("v52:opsdecide:") for key in history_buttons)
     adapter_calls.assert_not_called()
     assert snapshot() == before
+    from unittest.mock import AsyncMock
+    update, _ = press(requeue)
+    update.message = SimpleNamespace(text="تأیید | مرجع مستقل آزمون بازخوانی", reply_text=AsyncMock())
+    assert asyncio.run(rep_bot._route_v52_fsm_text(update, context))
+    update.message.reply_text.assert_awaited_once()
+    with database.get_db() as conn:
+        job = conn.execute("SELECT state FROM scheduled_jobs WHERE job_key=?",
+                           (f"fulfill:order:{order_id}",)).fetchone()
+        assert job["state"] == "pending"
+    adapter_calls.assert_not_called()
+
 
 
 def test_admin_sale_status_reports_configuration_without_buyer_or_panel_calls(db, monkeypatch):
