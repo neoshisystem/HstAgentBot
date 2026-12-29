@@ -39,7 +39,7 @@ def test_installer_help_exits_successfully():
 def test_base_tests_and_migration_smoke_use_opposite_flags():
     source = _installer_text()
     assert re.search(
-        r'env\s+V52_MIGRATIONS_ENABLED=0\s+V52_UI_ENABLED=""\s+BACKUP_ENCRYPTION_KEY=""'
+        r'env\s+.*?V52_MIGRATIONS_ENABLED=0\s+V52_UI_ENABLED=""\s+BACKUP_ENCRYPTION_KEY=""'
         r'\s+HSTAGENTBOT_INTEGRATIONS_PATH=""\s+DB_PATH=', source
     )
     smoke = re.search(
@@ -85,7 +85,7 @@ def test_v12_selects_system_python_and_readable_virtualenv():
 
 def test_v12_build_metadata_and_service_name_contract():
     source = _installer_text()
-    assert 'git config --system --add safe.directory "$INSTALL_DIR" || true' in source
+    assert 'git config --system' not in source
     assert 'BUILD_COMMIT "$REPO_HEAD" "$env_file"' in source
     assert '>"$INSTALL_DIR/.build_info"' in source or '> "$INSTALL_DIR/.build_info"' in source
     assert 'SERVICE_NAME="' + chr(36) + '{HSTAGENTBOT_SERVICE_NAME:-hstagentbot}"' in source
@@ -102,68 +102,71 @@ def test_v12_minimal_inputs_and_v52_bootstrap_contract():
     assert '--service-name NAME' in source and '--advanced' in source
 
 
-def test_cutover_failure_keeps_rollout_off_and_prevents_restart(tmp_path):
-    # Run the real orchestration with all host operations replaced by recording stubs.
+def test_cutover_orders_preflight_before_stop_and_rollback_before_launch(tmp_path):
     source = _installer_text().rsplit('parse_args "$@"', 1)[0]
     stubs = """
+INSTALL_DIR="$PWD/install"
+mkdir "$INSTALL_DIR"
+: > "$PWD/fixture.db"
+REF=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+REPO_REF="$REF"
+UPDATE_APPROVED=1
 for action in print_banner require_root setup_logging_and_lock check_supported_os install_system_dependencies \
-    prompt_install_paths verify_source_contract ensure_service_account configure_environment \
-    prepare_runtime_paths run_project_tests apply_permissions write_systemd_unit \
-    write_gateway_and_backup_units gateway_health_check write_install_report print_summary sleep; do
+    prompt_install_paths verify_existing_checkout_is_safe ensure_service_account configure_environment \
+    prepare_runtime_paths apply_permissions write_systemd_unit write_gateway_and_backup_units \
+    gateway_health_check write_install_report print_summary evaluate_readiness sleep; do
     eval "$action() { :; }"
 done
-checkout_source() { stop_installed_service; echo CHECKOUT; }
-backup_existing_database() { echo CUTOVER; return "$CUTOVER_RC"; }
-set_env_value() { echo "env $1 $2"; }
-systemctl() { if [[ $1 == show ]]; then echo loaded; else echo "systemctl $*"; fi; }
+prepare_candidate() { echo PREFLIGHT; [[ "$FAULT" != preflight ]]; CANDIDATE_DIR="$PWD/stage"; mkdir "$CANDIDATE_DIR"; }
+snapshot_configuration() { RECOVERY_DIR="$CANDIDATE_DIR/recovery"; mkdir "$RECOVERY_DIR"; phase stopping; }
+stop_installed_service() { echo STOP; }
+checkout_source() { echo CHECKOUT; }
+resolve_database_path() { echo "$PWD/fixture.db"; }
+snapshot_database() { echo SNAPSHOT; }
+sqlite_snapshot() { :; }
+backup_existing_database() { echo MIGRATE; [[ "$FAULT" != migrate ]]; }
+rollback_prestart() { echo RESTORE; echo OLD_START; }
+git() { echo "$REF"; }
+systemctl() {
+    echo "systemctl $*"
+    if [[ "$1" == restart && "$FAULT" == start ]]; then return 1; fi
+}
 main
 """
-    for code in (1, 0):
-        run = subprocess.run(["bash", "-c", f"CUTOVER_RC={code}\n" + source + stubs],
-                             cwd=tmp_path, text=True, capture_output=True)
-        assert run.returncode == code
-        assert run.stdout.index("systemctl stop") < run.stdout.index("CHECKOUT") < run.stdout.index("CUTOVER")
-        # CP0166 gateway/backup units release the DB before cutover too.
-        for unit in ("hstagentbot-backup.timer", "hstagentbot-gateway.service"):
-            assert run.stdout.index(f"systemctl stop {unit}") < run.stdout.index("CHECKOUT")
-        if code:
-            assert "systemctl restart" not in run.stdout and "env V52_UI_ENABLED 1" not in run.stdout
-            assert "systemctl start hstagentbot-backup.timer" not in run.stdout
+    for fault in ("preflight", "migrate", "start", "none"):
+        work = tmp_path / fault
+        work.mkdir()
+        run = subprocess.run(["bash", "-c", f"FAULT={fault}\n" + source + stubs],
+                             cwd=work, text=True, capture_output=True)
+        assert (run.returncode == 0) == (fault == "none"), run.stderr
+        if fault == "preflight":
+            assert "STOP" not in run.stdout and "RESTORE" not in run.stdout
+            continue
+        assert run.stdout.index("PREFLIGHT") < run.stdout.index("STOP") < run.stdout.index("SNAPSHOT")
+        assert run.stdout.index("SNAPSHOT") < run.stdout.index("CHECKOUT") < run.stdout.index("MIGRATE")
+        if fault == "migrate":
+            assert "RESTORE" in run.stdout and "OLD_START" in run.stdout
+            assert "systemctl restart" not in run.stdout
         else:
-            assert run.stdout.index("CUTOVER") < run.stdout.index("systemctl restart")
-            assert run.stdout.index("CUTOVER") < run.stdout.index(
-                "systemctl restart hstagentbot-gateway.service")
-            assert "systemctl start hstagentbot-backup.timer" in run.stdout
-            assert "env V52_UI_ENABLED 1" not in run.stdout
+            assert "systemctl restart" in run.stdout and "RESTORE" not in run.stdout
 
 
-def test_existing_checkout_stops_service_before_writing_source(tmp_path):
+def test_check_only_does_not_enter_persistent_installer_steps(tmp_path):
     source = _installer_text().rsplit('parse_args "$@"', 1)[0]
-    stubs = """
+    script = """
+require_root() { :; }
+check_supported_os() { :; }
+check_required_commands() { :; }
+python_prerequisites() { :; }
+setup_logging_and_lock() { touch forbidden-log; }
 check_install_path() { :; }
-verify_existing_checkout_is_safe() { :; }
-git() {
-    case "$3" in
-        rev-parse) echo "fixture-commit" ;;
-        checkout) echo CHECKOUT ;;
-        reset) echo RESET ;;
-    esac
-}
-systemctl() {
-    if [[ $1 == show ]]; then echo loaded; else echo STOP; return "$STOP_RC"; fi
-}
-checkout_source
+INSTALL_DIR="$PWD/uninstalled"
+CHECK_ONLY=1
+main
 """
-    for code in (1, 0):
-        run = subprocess.run(
-            ["bash", "-c", source + f'\nINSTALL_DIR="$PWD"\nUPDATE_APPROVED=1\nSTOP_RC={code}\n' + stubs],
-            cwd=tmp_path, text=True, capture_output=True,
-        )
-        assert run.returncode == code
-        if code:
-            assert "CHECKOUT" not in run.stdout and "RESET" not in run.stdout
-        else:
-            assert run.stdout.index("STOP") < run.stdout.index("CHECKOUT") < run.stdout.index("RESET")
+    run = subprocess.run(["bash", "-c", source + script], cwd=tmp_path,
+                         text=True, capture_output=True)
+    assert run.returncode == 0 and not list(tmp_path.iterdir())
 
 
 def test_pre_migration_backup_uses_verified_encrypted_offline_archive(tmp_path, monkeypatch):
@@ -241,3 +244,68 @@ configure_backup_key "$PWD/.env"
     assert run.returncode != 0 and "requires its original" in run.stdout
     assert "unexpected key generation" not in run.stderr
     assert env_file.read_text() == "BACKUP_ENCRYPTION_KEY=\n"
+
+
+def test_wal_snapshot_and_restore_use_sqlite_not_file_copy(tmp_path):
+    import sqlite3
+    import sys
+    import os
+
+    db, saved = tmp_path / "working.db", tmp_path / "saved.db"
+    source = _installer_text().rsplit('parse_args "$@"', 1)[0]
+    command = '\nSYSTEM_PYTHON="$PYTHON_BIN"\nsqlite_snapshot "$SOURCE_DB" "$TARGET_DB"'
+
+    with sqlite3.connect(db) as live:
+        live.execute("PRAGMA journal_mode=WAL")
+        live.execute("CREATE TABLE fixture (value TEXT)")
+        live.execute("INSERT INTO fixture VALUES ('before')")
+        live.commit()
+        assert (tmp_path / "working.db-wal").exists()
+        result = subprocess.run(["bash", "-c", source + command], cwd=tmp_path,
+                                env={**os.environ, "SOURCE_DB": str(db), "TARGET_DB": str(saved),
+                                     "PYTHON_BIN": sys.executable}, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        live.execute("UPDATE fixture SET value='after'")
+        live.commit()
+    restore = subprocess.run(["bash", "-c", source + command], cwd=tmp_path,
+                             env={**os.environ, "SOURCE_DB": str(saved), "TARGET_DB": str(db),
+                                  "PYTHON_BIN": sys.executable}, text=True, capture_output=True)
+    assert restore.returncode == 0, restore.stderr
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT value FROM fixture").fetchall() == [("before",)]
+
+
+
+def test_rollback_retry_does_not_restore_over_old_worker_writes(tmp_path):
+    source = _installer_text().rsplit('parse_args "$@"', 1)[0]
+    script = """
+INSTALL_DIR="$PWD/install"
+UNIT_DIR="$PWD/units"
+RECOVERY_DIR="$PWD/recovery"
+SERVICE_NAME=fixture
+mkdir -p "$INSTALL_DIR" "$UNIT_DIR" "$RECOVERY_DIR"/{files,units}
+printf '%s\\n' old >"$RECOVERY_DIR/old_head"
+printf '%s\\n' "$PWD/working.db" >"$RECOVERY_DIR/db_path"
+printf '%s\\n' fixture.service fixture-backup.timer >"$RECOVERY_DIR/active"
+stop_installed_service() { echo STOP; }
+git() { echo CHECKOUT; }
+sqlite_snapshot() { echo RESTORE; }
+systemctl() {
+    if [[ "$*" == 'start fixture-backup.timer' && ! -e "$PWD/failed-once" ]]; then
+        touch "$PWD/failed-once"
+        return 1
+    fi
+    echo "systemctl $*"
+}
+phase migrating
+if rollback_prestart; then exit 1; fi
+[[ "$(cat "$RECOVERY_DIR/phase")" == old_start_attempted ]]
+rollback_prestart
+[[ "$(cat "$RECOVERY_DIR/phase")" == rolled_back ]]
+"""
+    run = subprocess.run(["bash", "-c", source + script], cwd=tmp_path,
+                         text=True, capture_output=True)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.splitlines().count("RESTORE") == 1
+    assert run.stdout.splitlines().count("systemctl start fixture.service") == 2
+    assert "start fixture-gateway.service" not in run.stdout

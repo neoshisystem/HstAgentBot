@@ -14,36 +14,18 @@
 
 نصب‌کننده در صورت نیاز بسته‌های git، curl، openssl، util-linux، python3-venv، python3-pip و sqlite3 را نصب می‌کند.
 
-## ۲. نصب سریع با curl
+## ۲. نصب پیش‌انتشار از نسخهٔ ثابت
 
-دستور زیر اسکریپت نصب را از شاخه recovery/scope-1 دریافت کرده و با مجوز root اجرا می‌کند:
+از مدیر انتشار SHA کامل کد و SHA-256 اسکریپت همان نسخه را بگیرید. فایل را جداگانه دریافت و بررسی کنید، سپس اجرا کنید. این شاخه مجوز انتشار عمومی ندارد.
 
-```
-curl -fsSL https://raw.githubusercontent.com/neoshisystem/HstAgentBot/recovery/scope-1/scripts/hstagentbot-installer.sh | sudo bash
-```
-
-نصب‌کننده ورودی‌های تعاملی را در صورت وجود از /dev/tty می‌خواند؛ بنابراین اجرای curl | sudo bash مانع ورود پاسخ‌ها نمی‌شود.
-
-برای انتخاب ref:
-
-```
-curl -fsSL https://raw.githubusercontent.com/neoshisystem/HstAgentBot/recovery/scope-1/scripts/hstagentbot-installer.sh | sudo bash -s -- --ref recovery/scope-1
+```sh
+curl -fsSLo hstagentbot-installer.sh "https://raw.githubusercontent.com/neoshisystem/HstAgentBot/${COMMIT}/scripts/hstagentbot-installer.sh"
+printf '%s  %s\n' "$INSTALLER_SHA256" hstagentbot-installer.sh | sha256sum -c -
+sudo bash hstagentbot-installer.sh --check-only
+sudo bash hstagentbot-installer.sh --ref "$COMMIT"
 ```
 
-## ۳. نصب از طریق Clone مستقیم
-
-```
-git clone https://github.com/neoshisystem/HstAgentBot.git
-cd HstAgentBot
-sudo bash scripts/hstagentbot-installer.sh --ref recovery/scope-1
-```
-
-نصب‌کننده به‌صورت پیش‌فرض از متغیر HSTAGENTBOT_GIT_REF یا recovery/scope-1 استفاده می‌کند. گزینه --ref مقدار محیطی را override می‌کند. SHA یا Tree ثابت در اسکریپت hardcode نشده و شناسه‌های واقعی پس از checkout با دستورهای زیر به دست می‌آیند:
-
-```
-git rev-parse HEAD
-git rev-parse 'HEAD^{tree}'
-```
+برچسب تأییدشده را ابتدا به SHA کامل تبدیل کنید و آن SHA را به نصاب بدهید. نصب پیش‌فرض از شاخهٔ متحرک وجود ندارد.
 
 ## ۴. گزینه‌های خط فرمان
 
@@ -53,24 +35,15 @@ git rev-parse 'HEAD^{tree}'
 | --check-only | بررسی پیش‌نیازها و checkout موجود، بدون نصب یا تغییر فایل‌ها |
 | --skip-tests | رد کردن compileall، pytest پایه و Smoke Test مهاجرت |
 | --update | تأیید خودکار به‌روزرسانی checkout تمیز |
-| --ref <git_ref> | انتخاب branch، tag یا commit |
+| --ref SHA | SHA کامل commit تأییدشده |\n| --recover | ادامهٔ بازیابی پیش از آغاز سرویس، با همان مسیر و نام سرویس |
 
-در به‌روزرسانی، origin بررسی می‌شود و هرگونه تغییر در فایل‌های Tracked مانع عملیات خواهد شد. پس از تأیید، ref انتخابی fetch و به‌شکل detached روی FETCH_HEAD checkout می‌شود. فایل‌های Tracked تغییرکرده بازنویسی نخواهند شد.
+## ۵. آماده‌سازی و بازگشت
 
-## ۵. ترتیب عملیات نصب
-
-نصب‌کننده ۱۰ مرحله دارد:
-
-1. بررسی سیستم‌عامل و پیش‌نیازها.
-2. دریافت یا به‌روزرسانی امن checkout و ثبت SHA واقعی commit و tree.
-3. بررسی فایل‌های حیاتی و وجود دقیق ۱۸ فایل SQL در migrations/.
-4. ساخت حساب سیستمی محدود hstagentbot و محیط مجازی Python.
-5. ساخت یا حفظ .env، بررسی قالب توکن و اعتبارسنجی آن با Telegram Bot API.
-6. آماده‌سازی تنظیمات runtime.
-7. اجرای compileall و آزمون پایه با مهاجرت‌های نسخه‌بندی‌شده غیرفعال.
-8. اجرای Smoke Test مهاجرت در دیتابیس موقت.
-9. تهیهٔ بکاپ رمزگذاری‌شده و اجرای database.init_db() روی دیتابیس اصلی.
-10. اعمال مجوزها، نصب unit سخت‌سازی‌شده systemd و راه‌اندازی سرویس.
+- venv، وابستگی‌ها، آزمون پایه و دیتابیس آزمایشی در checkout موقت و بدون محیط نصب ساخته می‌شوند. این مرحله قبل از توقف سرویس انجام می‌شود. یک گیگابایت حداقل فضای آماده‌سازی است و فضای snapshot دیتابیس را جدا لحاظ کنید.
+- پس از توقف واحدهای مدیریت‌شده، snapshot سازگار با WAL و آزمون سلامت و کلید خارجی تهیه می‌شود. نسخهٔ قبلی کد، venv، تنظیمات و فایل‌های واحد حفظ می‌شوند. snapshot موقت فقط برای root قابل خواندن است. آرشیو پیش از مهاجرت رمزگذاری و مستقل بررسی می‌شود.
+- شکست قبل از اولین تلاش شروع سرویس، نسخهٔ قبلی را بازمی‌گرداند. اگر فرایند پیش از این مرز قطع شد، `sudo bash hstagentbot-installer.sh --recover` را با همان `HSTAGENTBOT_INSTALL_DIR` و `--service-name` اجرا کنید. گزارش شکست مسیر دفتر بازیابی را می‌دهد. اگر راه‌اندازی نسخهٔ قدیمی نیمه‌کاره بماند، اجرای دوبارهٔ `--recover` تنها راه‌اندازی واحدهای قبلاً فعال را ادامه می‌دهد و دوباره روی دیتابیس نمی‌نویسد. پس از قطع ناگهانی ارتقا، پیش از بررسی دفتر بازیابی میزبان را راه‌اندازی مجدد نکنید. پس از راه‌اندازی مجدد میزبان، بازگردانی خودکار دیتابیس مجاز نیست، چون ممکن است سرویسی روی آن نوشته باشد.
+- پس از اولین تلاش راه‌اندازی، بازیابی خودکار اسکیمای قبلی انجام نمی‌شود. داده و journal را حفظ کنید و پیش از هر راه‌اندازی دوباره خطا و اثرهای ثبت‌شده را بررسی کنید. نصب تازهٔ ناموفق نیز کلید و دادهٔ ایجادشده را حفظ می‌کند.
+- گزارش، سلامت محلی درگاه، وضعیت قابلیت‌ها و نتیجهٔ systemd را جدا می‌کند. سلامت worker به مشاهدهٔ عملی در محیط آزمایشی نیاز دارد. HTTPS عمومی مستقل بررسی می‌شود.
 
 ## ۶. آزمون پایه و Smoke Test مهاجرت
 
@@ -101,7 +74,7 @@ Smoke Test با V52_MIGRATIONS_ENABLED=1 و دیتابیس موقت جداگان
 
 ### شواهد آمادگی قابلیت‌های ۵.۲
 
-نصب، UI نسخهٔ ۵.۲ را در وضعیت خاموش می‌گذارد. برای ارزیابی قابلیت، مسیر فایل JSON معتبر را در `V52_READINESS_MANIFEST` تنظیم کنید. سپس فعال‌سازی را از تنظیمات درخواست کنید. گزارش باید به SHA ثبت‌شده در `.build_info` تعلق داشته باشد و هر گزارش با نام فایل و SHA-256 خودش ثبت شود. فایل‌های گزارش را کنار فایل JSON قرار دهید.
+نصب تازه، UI نسخهٔ ۵.۲ را خاموش می‌گذارد. ارتقا تنظیم قبلی را حفظ می‌کند و گزارش نصاب شواهد همان SHA را ارزیابی می‌کند. برای ارزیابی قابلیت، مسیر فایل JSON معتبر را در `V52_READINESS_MANIFEST` تنظیم کنید. سپس فعال‌سازی را از تنظیمات درخواست کنید. گزارش باید به SHA ثبت‌شده در `.build_info` تعلق داشته باشد و هر گزارش با نام فایل و SHA-256 خودش ثبت شود. فایل‌های گزارش را کنار فایل JSON قرار دهید.
 
 فایل JSON دارای `commit`، `evidence` و `contracts` است. کلیدهای `evidence` از شناسه و دامنهٔ شاهد تشکیل شده‌اند، مانند `EV-01:suite`، `EV-04:restore`، `EV-05:bot_identity` و `EV-05:gateway`. هر مقدار دو فیلد `file` و `sha256` دارد. نتیجهٔ suite و قراردادها، خروجی JUnit از pytest اجراشده است. سایر گزارش‌ها دارای `commit`، `scope`، `status` و `observations` هستند. آمادگی بات با شناسهٔ بات اصلی ثبت‌شده و آمادگی Gateway با میزبان `SUB_GATEWAY_BASE_URL` سنجیده می‌شود. شاهد قطع فوری مستلزم نسخه‌های `V52_PANEL_VERSION` و `V52_XRAY_VERSION` و تأیید پایان session است.
 
@@ -127,7 +100,7 @@ Smoke Test با V52_MIGRATIONS_ENABLED=1 و دیتابیس موقت جداگان
 
 حساب سیستمی hstagentbot با shell برابر /usr/sbin/nologin ساخته می‌شود و ورود تعاملی برای آن فعال نیست.
 
-- کد برنامه و محیط مجازی .venv متعلق به root:root هستند.
+- کد برنامه و محیط مجازی نسخه‌دار متعلق به `root:root` هستند. مسیر فعال در `ExecStart` واحد سرویس ثبت می‌شود.
 - سرویس با کاربر و گروه hstagentbot اجرا می‌شود.
 - مسیرهای نوشتنی سرویس به data/، backups/ و logs/ محدود می‌شوند.
 - فایل .env با مجوز 0640 و گروه سرویس نگهداری می‌شود.
