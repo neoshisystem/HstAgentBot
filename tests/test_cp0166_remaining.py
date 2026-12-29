@@ -111,16 +111,31 @@ def test_addon_unavailable_redirects_to_renewal():
 
 
 def test_exact_locks_and_installer_ci_use_them():
+    import re
+    from packaging.requirements import Requirement
+
+    pins = {}
     for name in ("requirements.lock", "requirements-test.lock"):
-        lines = [l.strip() for l in (ROOT / name).read_text().splitlines()
-                 if l.strip() and not l.startswith("#")]
-        assert lines and all("==" in l for l in lines), name
-    installer = (ROOT / "scripts/hstagentbot-installer.sh").read_text()
-    assert "requirements.lock" in installer and "requirements-test.lock" in installer
-    assert "--no-deps" in installer
-    # The CI workflow update is a local-only delta: the GitHub integration
-    # lacks workflow permission (403), so remote CI is NOT VERIFIED and this
-    # suite must pass on the exact remote tree without that file.
+        logical = (ROOT / name).read_text().replace("\\\n", " ")
+        rows = [line for line in logical.splitlines() if line.strip() and not line.startswith("#")]
+        assert rows, name
+        for row in rows:
+            spec, *hashes = row.split("--hash=sha256:")
+            requirement = Requirement(spec.strip())
+            (pin,) = requirement.specifier
+            assert pin.operator == "==" and "*" not in pin.version
+            assert hashes and all(re.fullmatch("[0-9a-f]{64}", h.strip()) for h in hashes)
+            assert requirement.name not in pins
+            pins[requirement.name] = requirement
+    assert "pytest" in pins
+    for minor in (11, 12, 13, 14):
+        assert pins["typing_extensions"].marker.evaluate({"python_version": f"3.{minor}"})
+    for path in ("scripts/hstagentbot-installer.sh", ".github/workflows/tests.yml"):
+        source = (ROOT / path).read_text()
+        command = next(line for line in source.splitlines() if "-m pip install" in line)
+        assert all(token in command for token in (
+            "--require-hashes", "--no-deps", "requirements.lock", "requirements-test.lock"))
+        assert "-m pip check" in source
 
 
 # --- SVC-53 probe never claims applied from master read ---------------------
