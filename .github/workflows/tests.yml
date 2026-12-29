@@ -53,6 +53,7 @@ jobs:
           tests/test_v52_bootstrap.py::test_panel_setup_and_service_visibility_without_default
           tests/test_v52_bridge_user.py::test_legacy_buy_guard_rechecks_actor_scope
           tests/test_v52_bugfix_s48.py::test_every_v52_callback_literal_in_the_product_is_reachable
+          tests/test_v52_bugfix_s48.py::test_feature_help_registry_has_exact_allowed_affordances
           tests/test_v52_bugfix_s54.py::test_portal_main_menu_has_no_per_account_ticket_buttons
           tests/test_v52_bugfix_s56_phase_c.py::test_the_two_plan_buttons_are_unambiguous
           tests/test_v52_s57_ecosystem.py

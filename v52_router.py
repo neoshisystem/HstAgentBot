@@ -77,7 +77,7 @@ _CALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str, str, Callable[[re.Match[st
     # The bridge handles this read-only route before action/readiness dispatch;
     # only the known affordance identifiers are registered. Actual actor and
     # per-key persona admission are rechecked by _v52_show_feature_help.
-    (re.compile(r"^v52:featurehelp:(panels|bots|domains|cards|plans|shop|tickets|ticketsettings|abuse_admin|tiers|forums|coupons|profiles|catalog|abuse_user|service|salesorders|unavailable)$"), "show_feature_help", "actor", lambda m: {"key": m[1]}),
+    (re.compile(r"^v52:featurehelp:(panels|bots|domains|cards|plans|shop|tickets|ticketsettings|abuse_admin|tiers|forums|coupons|profiles|catalog|abuse_user|service|issuance|salesorders|unavailable)$"), "show_feature_help", "actor", lambda m: {"key": m[1]}),
     (re.compile(r"^v52:ri:([a-f0-9]{32})$"), "radar_incident", "root DM", lambda m: {"tracking_id": m[1]}),
     (re.compile(r"^v52:rp:([a-f0-9]{32}):([1-9][0-9]{0,17})$"), "radar_customer_profile", "root DM", lambda m: {"tracking_id": m[1], "customer_id": int(m[2])}),
     (re.compile(r"^v52:home:(admin|rep|user)$"), "route_home", "persona", lambda m: {"persona": m[1]}),
