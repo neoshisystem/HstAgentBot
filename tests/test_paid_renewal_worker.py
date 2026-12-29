@@ -24,6 +24,10 @@ class RenewalPanel(Panel):
     interrupt_reset = False
     partial_addon = False
     separate_traffic = False
+    disagree_after_update = False
+    delay_released = False
+    saved_before = None
+    reads_after_update = 0
 
     async def request(self, method, url, **kwargs):
         if method == "POST" and "/clients/resetTraffic/" in url:
@@ -35,6 +39,8 @@ class RenewalPanel(Panel):
         if method == "GET" and "/clients/traffic/" in url:
             return self._response(dict(self.client["traffic"]))
         if method == "POST" and url.endswith("/clients/bulkAdjust"):
+            if self.disagree_after_update:
+                self.saved_before = dict(self.client)
             payload = kwargs["json"]
             assert payload["emails"] == [self.client["email"]]
             self.writes += 1
@@ -44,11 +50,19 @@ class RenewalPanel(Panel):
             if self.interrupt:
                 raise ProcessInterrupted
             return self._response(None)
+        if self.disagree_after_update and method == "POST" and "/clients/update/" in url:
+            self.saved_before = dict(self.client)
         response = await super().request(method, url, **kwargs)
-        if self.separate_traffic and method == "GET" and "/clients/get/" in url:
+        if method == "GET" and "/clients/get/" in url:
             record = response.json()["obj"]
-            del record["traffic"]
-            return self._response({"client": record, "inboundIds": record.pop("inboundIds")})
+            if self.saved_before is not None and not self.delay_released:
+                self.reads_after_update += 1
+                if self.reads_after_update > 1:
+                    record.update(self.saved_before)
+            if self.separate_traffic:
+                del record["traffic"]
+                return self._response({"client": record, "inboundIds": record.pop("inboundIds")})
+            return self._response(record)
         return response
 
 
@@ -417,3 +431,52 @@ def test_paid_service_with_split_client_and_traffic_response(panel, operation):
     assert panel.writes == 1
     assert panel.resets == (1 if operation == "renew" else 0)
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 1
+
+
+@pytest.mark.parametrize("zero", [True, False])
+def test_renewal_keeps_conflicting_readbacks_unknown_then_recovers_same_dispatch(panel, zero):
+    panel.separate_traffic = True
+    panel.disagree_after_update = True
+    panel.client["traffic"] = {"up": 0 if zero else 5, "down": 0}
+    target, now = _approve()
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert (panel.writes, panel.resets) == (1, 0 if zero else 1)
+    trace = json.loads(_select("SELECT expected_effect_json FROM panel_operations")[0])["lifecycle"]
+    facts = trace["stages"]
+    assert facts["before"]["same_inbounds"]
+    assert facts["update_ack"]["accepted"]
+    assert facts["adapter_readback"]["expires_at"] == target["expires_at"]
+    assert facts["worker_readback"]["expires_at"] != target["expires_at"]
+    assert ("after_reset" in facts) is not zero
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+    paid_renewal.process_pending(clock=lambda: now + 31)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert panel.writes == 1
+    panel.delay_released = True
+    if not zero:
+        # Activity can legitimately exceed the pre-reset counter after the reset.
+        panel.client["traffic"] = {"up": 7, "down": 0}
+    paid_renewal.process_pending(clock=lambda: now + 1000)
+    paid_renewal.process_pending(clock=lambda: now + 1001)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert (panel.writes, panel.resets) == (1, 0 if zero else 1)
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 1
+
+
+def test_addon_keeps_conflicting_readbacks_unknown_without_redispatch(panel):
+    panel.separate_traffic = True
+    panel.disagree_after_update = True
+    _, now = _approve_addon("gib", 2)
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert panel.writes == 1 and panel.resets == 0
+    trace = json.loads(_select("SELECT expected_effect_json FROM panel_operations")[0])["lifecycle"]
+    assert trace["stages"]["update_ack"]["accepted"]
+    assert trace["stages"]["adapter_readback"]["quota_bytes"] != trace["stages"]["worker_readback"]["quota_bytes"]
+    panel.delay_released = True
+    paid_renewal.process_pending(clock=lambda: now + 31)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert panel.writes == 1

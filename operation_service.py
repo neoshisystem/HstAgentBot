@@ -745,7 +745,8 @@ def _effect_value(source, key):
     return getattr(source, key, None)
 
 
-def directional_effect_match(before, target, observed, *, now=None, usage_intent=None, reset_verified=False):
+def directional_effect_match(before, target, observed, *, now=None, usage_intent=None, reset_verified=False,
+                             zero_noop=False, require_reset_evidence=False):
     """Authoritative directional match of an intended panel effect (SVC-16/53/17).
 
     Preserve requires a nondecreasing counter; reset requires an independent
@@ -820,7 +821,14 @@ def directional_effect_match(before, target, observed, *, now=None, usage_intent
             else:
                 enabled_ok, enabled_conflict = False, True
                 notes.append("reenabled_without_depletion_evidence")
-    reset_proven = usage_valid and (reset_verified is True or obs_used == 0 < before_used)
+    verified_noop = (zero_noop and usage_valid and before_used == obs_used == 0
+                     and type(val(target, "used_bytes")) is int and val(target, "used_bytes") == 0
+                     and any(key != "used_bytes" for key in proving)
+                     and t_en is o_en is b_en)
+    reset_proven = usage_valid and (reset_verified is True or verified_noop
+                                   or (not require_reset_evidence and obs_used == 0 < before_used))
+    if reset and verified_noop:
+        notes.append("fresh_zero_noop")
     if reset and not reset_proven:
         diff.setdefault("used_bytes", {"before": before_used,
                                        "target": val(target, "used_bytes"),

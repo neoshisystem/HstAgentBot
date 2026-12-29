@@ -627,6 +627,15 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             for key, value in expected.items()
         )
 
+    @staticmethod
+    def _snapshot_inbounds(wire):
+        ids = wire.get("inboundIds")
+        if (not isinstance(ids, list) or not ids or len(ids) > 128
+                or any(type(item) is not int or not 0 < item < 2**63 for item in ids)
+                or len(set(ids)) != len(ids)):
+            return None
+        return sorted(ids)
+
     async def get_client(self, identifier: str) -> LookupResult:
         if not isinstance(identifier, str) or not identifier:
             return LookupResult("unavailable", evidence={"reason": "invalid_identifier"})
@@ -638,7 +647,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             client = self._canonical(wire)
         except AdapterUnavailable:
             return LookupResult("unavailable", evidence={"reason": "malformed_client"})
-        return LookupResult("found", client, {"http_status": 200, "panel_id": self.panel_id})
+        return LookupResult("found", client, {"http_status": 200, "panel_id": self.panel_id,
+                                              "inbound_ids": self._snapshot_inbounds(wire)})
 
     async def list_clients(self, scope_filter: str | None = None) -> list[CanonicalClient]:
         try:
@@ -1121,6 +1131,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         self, email: str, renewal_result: Mapping[str, Any], operation_id: str, *,
         expected_before: Mapping[str, Any] | None = None,
         before_write: Callable[[], bool] | None = None,
+        observe: Callable | None = None,
     ) -> MutationResult:
         """Apply an approved renewal target, resetting counters only when required.
 
@@ -1137,8 +1148,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         state, wire, _ = await self._get_live_wire_client(email)
         if state != "found" or wire is None:
             return MutationResult("definite_failure", {"stage": "pre_read", "lookup": state, "network_call_made": False, "retryable": True})
+        wire_started = False
         try:
             before = self._canonical(wire)
+            if observe is not None:
+                observe("before", client=before, inbounds=self._snapshot_inbounds(wire))
             if not self._matches_before(before, expected_before):
                 return MutationResult("definite_failure", {"network_call_made": False})
             if before.used_bytes is None:
@@ -1175,16 +1189,22 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 basis = min if method == "reset_time_add_volume" else max
                 if basis(before.quota_bytes, before.used_bytes) != basis(before.quota_bytes, quoted_usage):
                     return MutationResult("definite_failure", {"reason": "approved_volume_changed", "network_call_made": False})
-            reset_needed = intent == "reset"
+            reset_needed = intent == "reset" and (observe is None or before.used_bytes > 0)
             payload = self._editable_payload(wire)
 
             expected_enabled = before.enabled
             if reset_needed:
                 if before_write is not None and not before_write():
                     return MutationResult("definite_failure", {"network_call_made": False})
+                if observe is not None:
+                    observe("reset_dispatch")
+                wire_started = True
                 reset = await self._request(
                     "POST", f"clients/resetTraffic/{quote(email, safe='')}"
                 )
+                if observe is not None:
+                    observe("reset_ack", status=reset.status_code, accepted=self._api_ok(reset),
+                            node_pending=self._node_apply_unverified(reset))
                 if self._node_apply_unverified(reset):
                     return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
                 if not self._api_ok(reset):
@@ -1203,7 +1223,9 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                         or reset_client.quota_bytes != before.quota_bytes
                         or reset_client.time_mode != before.time_mode
                         or reset_client.expires_at != before.expires_at
-                        or reset_client.subscription_id != before.subscription_id):
+                        or reset_client.subscription_id != before.subscription_id
+                        or reset_client.credential_revision != before.credential_revision
+                        or self._snapshot_inbounds(reset_wire) != self._snapshot_inbounds(wire)):
                     return MutationResult("unknown", {
                         "stage": "post_reset_client_readback",
                         "unrelated_fields_preserved": False,
@@ -1214,6 +1236,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                     })
                 # resetTraffic may re-enable a client depleted by quota. Preserve
                 # the state returned by the panel instead of writing the stale flag.
+                if observe is not None:
+                    observe("after_reset", client=reset_client, inbounds=self._snapshot_inbounds(reset_wire))
                 expected_enabled = reset_client.enabled
                 payload = self._editable_payload(reset_wire)
 
@@ -1223,7 +1247,13 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 if reset_needed:
                     return MutationResult("unknown", {"reason": "scope_changed_after_reset"})
                 return MutationResult("definite_failure", {"network_call_made": False})
+            if observe is not None:
+                observe("update_dispatch")
+            wire_started = True
             sent = await self._post_full_client(email, payload)
+            if observe is not None:
+                observe("update_ack", status=sent.status_code, accepted=self._api_ok(sent),
+                        node_pending=self._node_apply_unverified(sent))
             if self._node_apply_unverified(sent):
                 return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
@@ -1236,6 +1266,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if read_state != "found" or read_wire is None:
                 return MutationResult("unknown", {"stage": "client_readback", "lookup": read_state})
             after = self._canonical(read_wire)
+            if observe is not None:
+                observe("adapter_readback", client=after, inbounds=self._snapshot_inbounds(read_wire))
             actual_used = after.used_bytes
 
             expected_quota_mode, expected_quota = normalize_volume(panel_quota, zero_is_unlimited=True)
@@ -1247,6 +1279,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 and after.expires_at == expected_expiry
                 and after.enabled == expected_enabled
                 and after.subscription_id == before.subscription_id
+                and after.credential_revision == before.credential_revision
+                and self._snapshot_inbounds(read_wire) == self._snapshot_inbounds(wire)
                 and (reset_needed or actual_used >= before.used_bytes)
             )
             return MutationResult(
@@ -1267,7 +1301,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "pre_read_reset_write_or_readback"})
         except (TypeError, ValueError):
-            return MutationResult("definite_failure", {"reason": "invalid_renewal_target"})
+            return MutationResult("unknown" if wire_started else "definite_failure",
+                                  {"reason": "invalid_renewal_target", "network_call_made": wire_started})
         except Exception:
             return MutationResult("unknown", {"stage": "renewal_normalization"})
         
@@ -1348,6 +1383,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         expected_before: Mapping[str, Any] | None = None,
         expected_target: Mapping[str, Any] | None = None,
         before_write: Callable[[], bool] | None = None,
+        observe: Callable | None = None,
     ) -> MutationResult:
         """Add paid quota and days while preserving use; reconcile exact RFP targets."""
         if not isinstance(email, str) or not email:
@@ -1363,6 +1399,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("definite_failure", {"stage": "pre_read", "lookup": state, "network_call_made": False, "retryable": True})
         try:
             before = self._canonical(wire)
+            if observe is not None:
+                observe("before", client=before, inbounds=self._snapshot_inbounds(wire))
             if not self._matches_before(before, expected_before):
                 return MutationResult("definite_failure", {"network_call_made": False})
             if before.time_mode == "on_hold" and add_days:
@@ -1391,10 +1429,15 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 return MutationResult("definite_failure", {"network_call_made": False})
             if before_write is not None and not before_write():
                 return MutationResult("definite_failure", {"network_call_made": False})
+            if observe is not None:
+                observe("update_dispatch")
             sent = await self._request(
                 "POST", "clients/bulkAdjust",
                 json_body={"emails": [email], "addBytes": quota_delta, "addDays": add_days},
             )
+            if observe is not None:
+                observe("update_ack", status=sent.status_code, accepted=self._api_ok(sent),
+                        node_pending=self._node_apply_unverified(sent))
             if self._node_apply_unverified(sent):
                 return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
@@ -1406,6 +1449,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if read_state != "found" or read_wire is None:
                 return MutationResult("unknown", {"stage": "readback", "lookup": read_state})
             after = self._canonical(read_wire)
+            if observe is not None:
+                observe("adapter_readback", client=after, inbounds=self._snapshot_inbounds(read_wire))
             usage_ok = before.used_bytes is not None and type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes
             quota_ok = (
                 (before.quota_mode == "unlimited" and after.quota_mode == "unlimited")
@@ -1434,6 +1479,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             reconciled = (usage_ok and quota_ok and expiry_ok and enable_ok
                           and after.subscription_id == before.subscription_id
                           and after.credential_revision == before.credential_revision
+                          and self._snapshot_inbounds(read_wire) == self._snapshot_inbounds(wire)
                           and after.on_hold_expiry_ms == before.on_hold_expiry_ms)
             return MutationResult(
                 "success" if reconciled else "unknown",

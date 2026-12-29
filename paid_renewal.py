@@ -274,7 +274,73 @@ def _identity(client, row, request):
             and client.ref[2].casefold() == request["binding"]["email"].casefold())
 
 
-def _effect_verdict(client, row, request, baseline, *, now=None, reset_verified=False):
+_PHASES = frozenset({"before", "reset_dispatch", "reset_ack", "after_reset",
+                     "update_dispatch", "update_ack", "adapter_readback", "worker_readback"})
+
+
+def _lifecycle(row):
+    record = json.loads(row["expected_effect_json"]).get("lifecycle")
+    if (not isinstance(record, dict) or record.get("version") != 1
+            or record.get("operation") != row["operation_id"]
+            or record.get("generation") != row["generation"]
+            or record.get("request_sha256") != _fingerprint(row["request_cipher"])
+            or not isinstance(record.get("stages"), dict)):
+        return None
+    return record
+
+
+def _phase_recorder(conn, row, generation, request, baseline, clock):
+    def record_phase(stage, *, client=None, inbounds=None, status=None, accepted=None, node_pending=None):
+        if stage not in _PHASES:
+            raise OperationConflict("invalid lifecycle evidence phase")
+        now = int(clock())
+        event = {"at": now}
+        if client is not None:
+            if stage in {"before", "after_reset"} and (
+                not _identity(client, row, request)
+                or _fingerprint(client.subscription_id) != baseline["link"]
+                or client.credential_revision != baseline["connection"]
+                or not inbounds or inbounds != baseline["inbounds"]
+            ):
+                raise OperationConflict("lifecycle client identity or topology changed")
+            event["same_identity"] = _identity(client, row, request)
+            event["same_credentials"] = bool(_fingerprint(client.subscription_id) == baseline["link"]
+                                             and client.credential_revision == baseline["connection"])
+            event["same_inbounds"] = bool(inbounds and inbounds == baseline["inbounds"])
+            for key in ("used_bytes", "quota_bytes", "expires_at"):
+                value = getattr(client, key, None)
+                event[key] = value if type(value) is int and 0 <= value < 2**63 else None
+            event["enabled"] = client.enabled if type(client.enabled) is bool else None
+        if type(status) is int and 100 <= status <= 599:
+            event["http_status"] = status
+        if type(accepted) is bool and type(node_pending) is bool:
+            event.update(accepted=accepted, node_pending=node_pending)
+        with _atomic(conn):
+            current = _load_operation(conn, row["operation_id"])
+            if (current is None or current["generation"] != generation
+                    or current["state"] != "dispatching" or (current["lease_until"] or 0) <= now
+                    or current["request_cipher"] != row["request_cipher"]):
+                raise OperationConflict("stale lifecycle evidence lease")
+            details = json.loads(current["expected_effect_json"])
+            trace = _lifecycle(current)
+            if trace is None or stage in trace["stages"]:
+                raise OperationConflict("missing or duplicate lifecycle evidence phase")
+            trace["stages"][stage] = event
+            details["lifecycle"] = trace
+            conn.execute("UPDATE panel_operations SET expected_effect_json=? WHERE operation_id=?",
+                         (_canonical(details), row["operation_id"]))
+    return record_phase
+
+
+def _durable_reset(stages):
+    pre, ack, after = (stages.get(k, {}) for k in ("before", "reset_ack", "after_reset"))
+    return ("reset_dispatch" in stages and type(pre.get("used_bytes")) is int and pre["used_bytes"] > 0
+            and ack.get("accepted") is True and ack.get("node_pending") is False
+            and type(after.get("used_bytes")) is int and after["used_bytes"] == 0
+            and all(after.get(name) is True for name in ("same_identity", "same_credentials", "same_inbounds")))
+
+
+def _effect_verdict(client, row, request, baseline, *, now=None, inbounds=None, node_confirmed=False):
     """Directional applied/not-applied/conflict verdict (SVC-16/17/53)."""
     if not _identity(client, row, request):
         return {"matched": False, "classification": "conflict",
@@ -288,8 +354,20 @@ def _effect_verdict(client, row, request, baseline, *, now=None, reset_verified=
     if usage_intent is None and request["before"].get("used_bytes") == request["target"].get("used_bytes") == 0:
         return {"matched": False, "classification": "ambiguous",
                 "diff": {}, "notes": ["legacy_usage_intent_unverified"]}
+    trace = _lifecycle(row) if "expected_effect_json" in row.keys() else None
+    stages = trace["stages"] if trace else {}
+    if trace and (not baseline or not baseline.get("inbounds") or inbounds != baseline["inbounds"]
+                  or "update_dispatch" not in stages
+                  or (not node_confirmed and any(stage.get("node_pending") is True for stage in stages.values()))):
+        return {"matched": False, "classification": "ambiguous",
+                "diff": {}, "notes": ["lifecycle_scope_or_dispatch_unverified"]}
+    if trace:
+        before["used_bytes"] = stages.get("before", {}).get("used_bytes")
+    zero_noop = (trace is not None and "reset_dispatch" not in stages
+                 and type(before["used_bytes"]) is int and before["used_bytes"] == 0)
     verdict = directional_effect_match(before, request["target"], observed, now=now,
-                                       usage_intent=usage_intent, reset_verified=reset_verified)
+                                       usage_intent=usage_intent, reset_verified=_durable_reset(stages),
+                                       zero_noop=zero_noop, require_reset_evidence=trace is not None)
     if baseline:
         if _fingerprint(client.subscription_id) != baseline.get("link"):
             verdict["notes"].append("subscription_link_changed_concurrently")
@@ -300,10 +378,6 @@ def _effect_verdict(client, row, request, baseline, *, now=None, reset_verified=
         if "link" in verdict["diff"] or "connection" in verdict["diff"]:
             verdict.update(matched=False, classification="conflict")
     return verdict
-
-
-def _matches_effect(client, row, request, baseline, *, dispatched, now=None):
-    return _effect_verdict(client, row, request, baseline, now=now)["matched"]
 
 
 def _no_write(reason):
@@ -408,17 +482,21 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
                 return _no_write("approved_renewal_volume_changed_before_write")
         baseline = {"link": _fingerprint(client.subscription_id),
                     "connection": client.credential_revision,
-                    "observed_used_bytes": client.used_bytes}
-        if baseline["link"] is None or baseline["connection"] is None:
+                    "observed_used_bytes": client.used_bytes,
+                    "inbounds": lookup.evidence.get("inbound_ids")}
+        if baseline["link"] is None or baseline["connection"] is None or not baseline["inbounds"]:
             return _retryable("unrelated_client_fields_could_not_be_verified")
         with _atomic(conn):
             if (result := blocked()) is not None:
                 return result
             record = json.loads(row["expected_effect_json"])
             record["baseline"] = baseline
+            record["lifecycle"] = {"version": 1, "operation": op_id, "generation": generation,
+                                   "request_sha256": _fingerprint(row["request_cipher"]), "stages": {}}
             conn.execute("UPDATE panel_operations SET expected_effect_json=? "
                          "WHERE operation_id=? AND generation=?",
                          (_canonical(record), op_id, generation))
+        observe = _phase_recorder(conn, row, generation, request, baseline, clock)
         email = request["binding"]["email"]
         approved_before = {**before, "used_bytes": client.used_bytes,
                            "subscription_id": client.subscription_id,
@@ -430,13 +508,13 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
                 # counter at dispatch, quota/expiry remain exact (SVC-53).
                 expected_target={**request["target"],
                                  "used_bytes": client.used_bytes},
-                before_write=before_write,
+                before_write=before_write, observe=observe,
             )
         else:
             effect = await adapter.extend_client(
                 email, {**request["target"], "usage_intent": request.get("usage_intent"),
                         "renewal_method": method}, op_id,
-                expected_before=approved_before, before_write=before_write,
+                expected_before=approved_before, before_write=before_write, observe=observe,
             )
         if node_application_unverified(effect.evidence):
             evidence = {"reason": "node_apply_unverified",
@@ -456,9 +534,10 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
         if effect.state == "success":
             readback = await adapter.get_client(request["binding"]["email"])
             if readback.state == "found":
-                verdict = _effect_verdict(readback.client, row, request,
-                                          baseline, now=int(clock()),
-                                          reset_verified=effect.evidence.get("reset_zero_observed") is True)
+                observe("worker_readback", client=readback.client, inbounds=readback.evidence.get("inbound_ids"))
+                current = _load_operation(conn, op_id)
+                verdict = _effect_verdict(readback.client, current, request, baseline,
+                                          now=int(clock()), inbounds=readback.evidence.get("inbound_ids"))
                 if verdict["matched"]:
                     return MutationResult(
                         "success",
@@ -480,7 +559,7 @@ def _finish(conn, row, request, *, clock, recovered=None, purchase_client=None, 
     with _atomic(conn):
         current = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
         if (current["generation"] != generation
-                or purchase and current["request_cipher"] != row["request_cipher"]):
+                or current["request_cipher"] != row["request_cipher"]):
             return
         now = int(clock())
         if recovered is not None:
@@ -634,9 +713,9 @@ def _node_probe(conn, row, request, *, clock, owner):
         else:
             lookup = asyncio.run(adapter.get_client(email))
             baseline = json.loads(row["expected_effect_json"]).get("baseline")
-            if lookup.state == "found" and _matches_effect(
-                    lookup.client, row, request, baseline, dispatched=False,
-                    now=now):
+            if lookup.state == "found" and _effect_verdict(
+                    lookup.client, row, request, baseline, now=now,
+                    inbounds=lookup.evidence.get("inbound_ids"), node_confirmed=True)["matched"]:
                 _finish(conn, row, request, clock=clock,
                         recovered=lookup.client, owner=owner)
                 return
@@ -652,7 +731,9 @@ def _reconcile(conn, row, request, *, clock, owner=None):
     readback_only = recovery_state(row["evidence_json"]).get("operator_readback_only") is True
     if _handle_unsent(conn, row, clock=clock, owner=owner):
         return
-    if node_application_unverified(row["evidence_json"]):
+    lifecycle = _lifecycle(row)
+    if node_application_unverified(row["evidence_json"]) or (lifecycle and any(
+            phase.get("node_pending") is True for phase in lifecycle["stages"].values())):
         _node_probe(conn, row, request, clock=clock, owner=owner)
         return
     if row["kind"] == "vpn_buy":
@@ -702,7 +783,8 @@ def _reconcile(conn, row, request, *, clock, owner=None):
                              reason="panel_lookup_" + lookup.state)
         _schedule_job(conn, row, owner, now)
         return
-    verdict = _effect_verdict(lookup.client, row, request, baseline, now=now)
+    verdict = _effect_verdict(lookup.client, row, request, baseline, now=now,
+                              inbounds=lookup.evidence.get("inbound_ids"))
     if verdict["matched"]:
         _finish(conn, row, request, clock=clock, recovered=lookup.client,
                 owner=owner)

@@ -426,3 +426,17 @@ def test_poison_recon_rows_cannot_starve_healthy_dispatch(monkeypatch):
     paid_renewal.process_pending(limit=5, clock=lambda: now)
     assert "healthy" in processed
     assert len(processed) == 5
+
+
+def test_zero_noop_requires_changed_target_and_valid_zero_and_enable():
+    from operation_service import directional_effect_match
+
+    before = {**BEFORE, "used_bytes": 0}
+    target = {**before, "quota_bytes": before["quota_bytes"] + 100}
+    assert not directional_effect_match(before, target, target, usage_intent="reset")["matched"]
+    assert directional_effect_match(before, target, target, usage_intent="reset", zero_noop=True)["matched"]
+    for observed in (before, {**target, "used_bytes": False}, {**target, "used_bytes": None},
+                     {**target, "used_bytes": 1}, {**target, "enabled": None},
+                     {**target, "enabled": not before["enabled"]}):
+        assert not directional_effect_match(before, target, observed, usage_intent="reset",
+                                            zero_noop=True)["matched"]
