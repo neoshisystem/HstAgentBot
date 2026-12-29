@@ -1098,18 +1098,22 @@ def _v52_edit_plan(ctx, persona: str, plan_code: str, *, confirm_all: bool):
         confirm_all_explicit=bool(confirm_all), parent_callback="v52:plans")
 
 
-async def _v52_quote_page(ctx, persona: str, *, plan_code: str, panel_id=None):
+async def _v52_quote_page(ctx, persona: str, *, plan_code: str, panel_id=None, owner_id=None,
+                          page=1, after=0):
     """Render a purchase quote bound to a sellable panel."""
     import checkout_ui
     import purchase_checkout
     from ui_v52 import render_error
+    parent = f"v52:riss:{owner_id}:{page}:{after}" if owner_id is not None else "v52:service"
     try:
         _v52_confirmation_identity(ctx)
-        quote = await purchase_checkout.quote(ctx, plan_code, panel_id=panel_id)
-    except Exception as exc:
-        return render_error(f"ساخت پیشنهاد قیمت ممکن نشد: {exc}", persona=persona,
-                            parent_callback="v52:service")
-    return checkout_ui.preview_buy(ctx, plan_code, quote=quote, parent_callback="v52:service")
+        quote = await purchase_checkout.quote(ctx, plan_code, panel_id=panel_id, owner_tg_id=owner_id,
+                                              issuance_page=page, issuance_after=after)
+    except (PermissionError, ValueError) as exc:
+        return render_error(f"ساخت پیشنهاد قیمت ممکن نشد: {exc}", persona=persona, parent_callback=parent)
+    except Exception:
+        return render_error("ساخت پیشنهاد قیمت در دسترس نیست.", persona=persona, parent_callback=parent)
+    return checkout_ui.preview_buy(ctx, plan_code, quote=quote, parent_callback=parent)
 
 
 def _v52_show_renewal_menu(ctx, persona: str, account_id: int, *, show_all=False, page=1):
@@ -3181,6 +3185,50 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     ctx, page=params.get("page", 1), plan_code=params.get("plan_code"),
                     query=context.user_data.get("sale_status_query", ""),
                 )
+            elif name in {"issuance_customers", "issuance_catalogue", "issuance_preview"}:
+                import purchase_checkout
+                from ui_v52 import render_page
+                actor_id, bot_id = _v52_confirmation_identity(ctx)
+                if persona != "rep":
+                    raise PermissionError("صدور برای مشتری فقط از میزکار نماینده مجاز است.")
+                after = params.get("after", 0)
+                if name == "issuance_customers":
+                    page = purchase_checkout.issuance_customers(ctx, after=after)
+                elif name == "issuance_catalogue":
+                    with database.get_db() as conn:
+                        _, customer = purchase_checkout.assigned_customer(conn, actor_id, bot_id, params["owner_id"])
+                    from secrets import token_urlsafe
+                    options = {}
+
+                    def issue_button(plan_code, panel_id):
+                        token = token_urlsafe(9)
+                        options[token] = (plan_code, panel_id)
+                        return f"v52:riq:{token}"
+
+                    lines, rows = purchase_checkout.catalogue(ctx, owner_tg_id=params["owner_id"],
+                                                               page=params["page"], after=after,
+                                                               issue_button=issue_button)
+                    tokens = {button.callback_data.removeprefix("v52:riq:") for row in rows for button in row
+                              if button.callback_data and button.callback_data.startswith("v52:riq:")}
+                    context.user_data["issuance_selection"] = {
+                        "actor": actor_id, "bot": bot_id, "owner": params["owner_id"], "page": params["page"],
+                        "after": after, "expires": int(time.time()) + 600,
+                        "options": {token: options[token] for token in tokens},
+                    }
+                    body = "\n".join(lines) or "تعرفهٔ قابل صدور در دسترس نیست."
+                    page = render_page("صدور برای مشتری", f"گیرنده: {customer}\n\n{body}", persona="rep",
+                                       rows=rows, parent_callback=f"v52:ri:{after}" if after else "v52:ri")
+                else:
+                    if _v52_feature_is_blocked(context, "multipanel"):
+                        raise ValueError("صدور حساب جدید در حال حاضر آماده نیست.")
+                    selection = context.user_data.get("issuance_selection") or {}
+                    choice = selection.get("options", {}).get(params["token"])
+                    if ((selection.get("actor"), selection.get("bot")) != (actor_id, bot_id)
+                            or int(time.time()) >= selection.get("expires", 0) or choice is None):
+                        raise PermissionError("گزینهٔ صدور منقضی یا نامعتبر است. مشتری را دوباره انتخاب کنید.")
+                    page = await _v52_quote_page(ctx, persona, plan_code=choice[0], panel_id=choice[1],
+                                                 owner_id=selection["owner"], page=selection["page"],
+                                                 after=selection["after"])
             elif name == "show_service_catalogue" or (name == "show_catalog" and persona == "user"):
                 import purchase_checkout
                 from ui_v52 import render_page

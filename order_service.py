@@ -247,6 +247,10 @@ def create_order(
 
         amount = int(quote["amount_toman"])
         purpose = str(quote["purpose"])
+        if purpose == "vpn_buy":
+            from purchase_checkout import validate_issuance_rail
+
+            validate_issuance_rail(quote, rail)
         if purpose == "digital_product_buy":
             from runtime_workers import require_digital_admission
             require_digital_admission(bot_id)

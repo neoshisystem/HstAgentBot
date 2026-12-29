@@ -232,11 +232,17 @@ def service_spec_lines(spec: Mapping[str, Any]) -> list[str]:
         inbound = None
         ids = spec["inbound_ids"]
         protocols = spec.get("inbound_protocols")
+        labels = spec.get("inbound_labels")
         if isinstance(ids, (tuple, list)) and ids and all(type(i) is int and i > 0 for i in ids):
             selected = []
             for inbound_id in ids:
                 protocol = protocols.get(str(inbound_id)) if isinstance(protocols, Mapping) else None
-                label = f"شناسه {inbound_id}"
+                details = labels.get(str(inbound_id)) if isinstance(labels, Mapping) else None
+                details = details if isinstance(details, Mapping) else {}
+                label = _clean_spec_text(details["name"]) if details.get("name") else f"شناسه {inbound_id}"
+                port = details.get("port")
+                if type(port) is int and 0 < port <= 65535:
+                    label += f" · پورت {port}"
                 if protocol in ("vless", "vmess"):
                     label += f" ({protocol.upper()})"
                 selected.append(label)
@@ -292,7 +298,8 @@ def wallet_option(ctx, quote):
     if (isinstance(quote_id, str) and len(quote_id) == 32 and all(c in "0123456789abcdef" for c in quote_id)
             and spec.get("payer_tg_id") == _actor(ctx) and quote.get("price_edges")
             and quote.get("amount_toman", 0) > 0):
-        return [button("پرداخت از کیف پول", f"v52:wallet:{quote_id}")]
+        label = "پرداخت از اعتبار نماینده" if spec.get("buyer_rep_id") is not None or (spec.get("account_checkout") or {}).get("buyer_rep") is not None else "پرداخت از کیف پول"
+        return [button(label, f"v52:wallet:{quote_id}")]
     return []
 
 
@@ -304,7 +311,9 @@ def preview_wallet_checkout(ctx, result):
     if confirmation is None:
         body += "\nمانده یا اعتبار لازم برای همهٔ بخش‌های پرداخت کافی نیست."
     return render_page(
-        "تأیید پرداخت کیف‌پولی", body, persona=_persona(ctx), page_kind="preview", parent_callback="v52:orders",
+        "تأیید پرداخت از اعتبار" if result.get("parent_callback") else "تأیید پرداخت کیف‌پولی",
+        body, persona=_persona(ctx), page_kind="preview",
+        parent_callback=result.get("parent_callback", "v52:orders"),
         rows=[[button("تأیید پرداخت", confirmation["callback_ok"]), button("لغو", confirmation["callback_no"])]]
         if confirmation else [],
     )
@@ -334,7 +343,11 @@ def preview_buy(
         lines = [f"پلن: {_clean_spec_text(spec.get('plan_name') or code)}", *service_spec_lines(spec), *_quote_lines(amount, quote, edges)]
         if spec.get("panel_name"):
             lines.insert(1, f"پنل: {_clean_spec_text(spec['panel_name'])}")
-        rows = [[button("روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
+        from purchase_checkout import customer_issuance
+        issued = customer_issuance(quote)
+        rows = [] if issued else [[button("روش پرداخت", f"v52:order:{quote.get('order_id', quote.get('quote_id', code))}")]]
+        if issued:
+            lines.append("هزینه از اعتبار نماینده تأمین می‌شود و سرویس برای مشتری منتخب است.")
         if wallet := wallet_option(ctx, quote):
             rows.append(wallet)
         if coupon := coupon_option(quote):

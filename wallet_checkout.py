@@ -59,6 +59,10 @@ def preview(conn, *, quote_id, actor_id, bot_id, now):
         balances = {key: available_balance(conn, key) for key in holds}
         fundable = all(balances[key] is None or balances[key] >= amount for key, amount in holds.items())
         result = {"amount_toman": quote["amount_toman"], "available": balances[source]}
+        from purchase_checkout import customer_issuance
+        if customer_issuance(quote):
+            spec = quote["spec"]
+            result["parent_callback"] = f"v52:riss:{spec['owner_tg_id']}:{spec.get('issuance_page', 1)}:{spec.get('issuance_after', 0)}"
         if fundable or prior is not None:
             result["confirmation"] = create_confirmation(
                 conn, actor_tg_id=actor_id, bot_id=bot_id, action=ACTION,

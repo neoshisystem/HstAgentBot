@@ -28,6 +28,7 @@ class PurchasePanel:
         self.partial = False
         self.normalized_record = False
         self.readback_changes = {}
+        self.inbound_details = {}
 
     @staticmethod
     def response(obj=None, status=200):
@@ -40,7 +41,7 @@ class PurchasePanel:
         if method == "GET" and url.endswith("/inbounds/list"):
             clients = [{"id": self.created["id"], "email": self.created["email"]}] if self.created and not self.partial else []
             return self.response([{"id": 9, "enable": self.inbound_enabled, "protocol": "vless",
-                                   "settings": {"clients": clients}}])
+                                   "settings": {"clients": clients}, **self.inbound_details}])
         if method == "GET" and "/clients/get/" in url:
             client = self.clients.get(unquote(url.rsplit("/", 1)[1]))
             if client is None:
@@ -426,32 +427,69 @@ def test_unlimited_panel_purchase_does_not_scan_all_clients(purchase_panel):
     assert purchase_panel.writes == 1
 
 
-def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purchase_panel):
-    import purchase_checkout
+@pytest.mark.parametrize("dedicated", [False, True])
+def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purchase_panel, dedicated):
+    import rep_bot
+    import rep_panel
+    from unittest.mock import AsyncMock
     from crypto_store import encrypt_secret
     from checkout_identity import accepted_purchase_identity, purchase_dispatch_authorized
     from test_cp0166_auth_finance import EDGE1, EDGE2, REP1, REP2, REP2_TG, _tree
     from test_callback_confirmations import OTHER_BOT
 
+    bot_id = OTHER_BOT if dedicated else BOT
     with database.get_db() as conn:
         _tree(conn)
         conn.execute("UPDATE bot_registry SET rep_id=?,token_cipher=? WHERE bot_id=?",
                      (REP2, encrypt_secret("synthetic-owner-delivery", "hstagent/columns/v1"), OTHER_BOT))
+        conn.execute("UPDATE bot_registry SET token_cipher=? WHERE bot_id=?",
+                     (encrypt_secret("synthetic-owner-delivery", "hstagent/columns/v1"), BOT))
         conn.execute("UPDATE rep_edges SET credit_limit_toman=1000000 WHERE id IN (?,?)", (EDGE1, EDGE2))
-    ctx = {"actor_tg_id": REP2_TG, "bot_id": OTHER_BOT, "persona": "rep",
-           "chat_id": REP2_TG, "chat_type": "private"}
-    quote = asyncio.run(purchase_checkout.quote(ctx, "20gb_30d", panel_id=9, owner_tg_id=OWNER))
-    with database.get_db() as conn:
-        frozen = conn.execute("SELECT * FROM quotes WHERE quote_id=?", (quote["quote_id"],)).fetchone()
-        # Review evidence starts with the same canonical quote as checkout.
-        assert (frozen["actor_tg_id"], frozen["bot_id"], frozen["merchant_key"]) == (
-            REP2_TG, OTHER_BOT, f"rep:{REP2}")
-    wallet = _press(f"v52:wallet:{quote['quote_id']}", actor=REP2_TG, bot=OTHER_BOT, role="rep")
+    purchase_panel.inbound_details = {"remark": "Synthetic TLS", "port": 443}
+    context = SimpleNamespace(bot=SimpleNamespace(id=bot_id), user_data={}, bot_data={})
+
+    async def navigate(callback, *, actor=REP2_TG, chat_type="private"):
+        query = SimpleNamespace(data=callback, answer=AsyncMock(), edit_message_text=AsyncMock(), message=None)
+        update = SimpleNamespace(callback_query=query, effective_message=None,
+                                 effective_user=SimpleNamespace(id=actor),
+                                 effective_chat=SimpleNamespace(id=actor if chat_type == "private" else -51,
+                                                                type=chat_type))
+        assert await rep_bot._dispatch_v52_callback(update, context, role="rep")
+        return query
+
+    def page(query):
+        sent = query.edit_message_text.call_args
+        return SimpleNamespace(text=sent.args[0], markup=sent.kwargs["reply_markup"])
+
+    home = SimpleNamespace(markup=rep_panel.build_rep_main_keyboard("rep", enforce_readiness=True))
+    entry = _button(home, "v52:ri")
+    choose = asyncio.run(navigate(entry))
+    catalogue = asyncio.run(navigate(_button(page(choose), f"v52:riss:{OWNER}:")))
+    selected = _button(page(catalogue), "v52:riq:")
+    assert len(selected.encode("utf-8")) <= 64
+    group = asyncio.run(navigate(selected, chat_type="group"))
+    group.edit_message_text.assert_not_awaited()
+    forged = asyncio.run(navigate(selected, actor=OWNER))
+    assert "پیش‌نمایش خرید" not in page(forged).text
+    preview = page(asyncio.run(navigate(selected)))
+    assert "پیش‌نمایش خرید" in preview.text and "Synthetic TLS" in preview.text and "پورت 443" in preview.text
+    assert not any((button.callback_data or "").startswith("v52:order:")
+                   for row in preview.markup.inline_keyboard for button in row)
+    assert _button(preview, "v52:riss:").startswith(f"v52:riss:{OWNER}:")
+    wallet_callback = _button(preview, "v52:wallet:")
+    quote_id = wallet_callback.split(":")[-1]
+    frozen = _select("SELECT * FROM quotes WHERE quote_id=?", (quote_id,))
+    assert (frozen["actor_tg_id"], frozen["bot_id"], frozen["merchant_key"]) == (
+        REP2_TG, bot_id, f"rep:{REP2}" if dedicated else "root")
+    _press(f"v52:order:{quote_id}", actor=REP2_TG, bot=bot_id, role="rep")
+    assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
+    wallet = _press(wallet_callback, actor=REP2_TG, bot=bot_id, role="rep")
+    assert _button(wallet, "v52:riss:").startswith(f"v52:riss:{OWNER}:")
     confirm = _button(wallet, "v52:ok:")
-    _press(confirm, actor=REP2_TG, bot=OTHER_BOT, role="rep")
-    _press(confirm, actor=REP2_TG, bot=OTHER_BOT, role="rep")
+    _press(confirm, actor=REP2_TG, bot=bot_id, role="rep")
+    _press(confirm, actor=REP2_TG, bot=bot_id, role="rep")
     with database.get_db() as conn:
-        accepted = conn.execute("SELECT * FROM payment_orders WHERE quote_id=?", (quote["quote_id"],)).fetchone()
+        accepted = conn.execute("SELECT * FROM payment_orders WHERE quote_id=?", (quote_id,)).fetchone()
         assert accepted["status"] == "accepted"
         assert conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0] == 1
         binding = accepted_purchase_identity(conn, accepted)
@@ -485,7 +523,7 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
         sent[message["chat_id"]] = message
         return SimpleNamespace(message_id=76)
 
-    bot = SimpleNamespace(id=OTHER_BOT, token="synthetic-owner-delivery", send_message=send_message)
+    bot = SimpleNamespace(id=bot_id, token="synthetic-owner-delivery", send_message=send_message)
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 1))
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 2))
     assert set(sent) == {OWNER, REP2_TG}

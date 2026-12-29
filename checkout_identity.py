@@ -43,10 +43,13 @@ def purchase_dispatch_authorized(conn, order, identity):
         return False
     if identity["owner"] == identity["payer"]:
         return True
-    return conn.execute(
-        "SELECT 1 FROM bot_users WHERE telegram_id=? AND is_blocked=0 AND "
-        "registration_status='approved' AND assigned_rep_id=?", (identity["owner"], rep),
-    ).fetchone() is not None
+    from purchase_checkout import assigned_customer
+
+    try:
+        assigned_customer(conn, identity["payer"], order["bot_id"], identity["owner"])
+    except PermissionError:
+        return False
+    return True
 
 
 def account_checkout_identity(conn, *, actor_id, bot_id, account, as_rep):

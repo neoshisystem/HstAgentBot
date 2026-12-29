@@ -39,6 +39,67 @@ def eligible_inbounds(inbounds):
     return {row["id"] for row in inbounds if row["enable"] and row["protocol"] in UUID_PROTOCOLS}
 
 
+def issuance_representative(conn, actor_id, bot_id):
+    """Resolve an active representative in the primary or their own bot."""
+    from authorization_policy import current
+
+    current(conn, actor_id, bot_id=bot_id)
+    member = active_rep_membership(conn, actor_id)
+    bot = _bot_context(conn, bot_id)
+    if (not member or _is_root_personal_membership(conn, actor_id, member)
+            or bot["merchant_key"] not in {"root", f"rep:{member['rep_id']}"}):
+        raise PermissionError("صدور برای مشتری در این میزکار مجاز نیست.")
+    return member
+
+
+def assigned_customer(conn, actor_id, bot_id, owner_id):
+    from authorization_policy import current
+
+    member = issuance_representative(conn, actor_id, bot_id)
+    current(conn, owner_id, bot_id=bot_id)
+    owner = conn.execute(
+        "SELECT full_name FROM bot_users WHERE telegram_id=? AND is_blocked=0 "
+        "AND registration_status='approved' AND assigned_rep_id=? AND telegram_id<>?",
+        (owner_id, member["rep_id"], actor_id),
+    ).fetchone()
+    if owner is None:
+        raise PermissionError("مشتری تأییدشده در دامنهٔ شما در دسترس نیست.")
+    return member, " ".join(str(owner[0] or "").split())[:28] or "مشتری"
+
+
+def issuance_customers(ctx, *, after=0):
+    from telegram_identity import has_lineage
+    from ui_v52 import button, render_page
+
+    actor, bot = ctx["actor_tg_id"], ctx["bot_id"]
+    with database.get_db() as conn:
+        member = issuance_representative(conn, actor, bot)
+        # Seek pagination limits disclosure and does not expose other tenants' users.
+        lineage = ("AND NOT EXISTS (SELECT 1 FROM telegram_identity_transfers t "
+                   "WHERE t.old_tg_id=u.telegram_id) ") if has_lineage(conn) else ""
+        customers = conn.execute(
+            "SELECT telegram_id FROM bot_users u WHERE assigned_rep_id=? "
+            "AND registration_status='approved' AND is_blocked=0 AND telegram_id<>? "
+            "AND telegram_id>? " + lineage + "ORDER BY telegram_id LIMIT 9",
+            (member["rep_id"], actor, after),
+        ).fetchall()
+        rows = []
+        for index, record in enumerate(customers[:8], 1):
+            owner_id = record["telegram_id"]
+            try:
+                _, name = assigned_customer(conn, actor, bot, owner_id)
+            except PermissionError:
+                continue
+            rows.append([button(f"{index}. {name}", f"v52:riss:{owner_id}:1:{after}")])
+    if len(customers) > 8:
+        rows.append([button("صفحهٔ بعد", f"v52:ri:{customers[7]['telegram_id']}")])
+    if after:
+        rows.append([button("صفحهٔ نخست", "v52:ri")])
+    return render_page("صدور برای مشتری", "مشتری منتسب را انتخاب کنید." if rows else
+                       "مشتری تأییدشده‌ای در این محدوده نیست.",
+                       persona="rep", rows=rows, parent_callback="v52:home:rep")
+
+
 def _scope(conn, actor_id, bot_id, plan_code, panel_id=None, *, persona=None, owner_tg_id=None):
     """Resolve buyer/seller for a new sale (CP0166 SVC-03/04/06/07).
 
@@ -61,15 +122,9 @@ def _scope(conn, actor_id, bot_id, plan_code, panel_id=None, *, persona=None, ow
     membership = active_rep_membership(conn, actor_id)
     persona = str(persona or "").strip().lower()
     if owner_tg_id is not None and int(owner_tg_id) != int(actor_id):
-        if membership is None:
-            raise ValueError("صدور برای مشتری فقط برای نمایندهٔ فعال ممکن است.")
-        owner = conn.execute(
-            "SELECT telegram_id,is_blocked,registration_status,assigned_rep_id,full_name "
-            "FROM bot_users WHERE telegram_id=?", (int(owner_tg_id),)).fetchone()
-        if (owner is None or owner["is_blocked"]
-                or owner["registration_status"] != "approved"
-                or owner["assigned_rep_id"] != membership["rep_id"]):
-            raise ValueError("مشتری منتسب و تأییدشدهٔ این نماینده نیست.")
+        if persona not in {"rep", "representative", "reseller"}:
+            raise PermissionError("صدور برای مشتری فقط از میزکار نماینده مجاز است.")
+        membership, _ = assigned_customer(conn, actor_id, bot_id, int(owner_tg_id))
         is_rep = True
     elif persona in {"rep", "representative", "reseller"}:
         if membership is None:
@@ -130,7 +185,7 @@ def _allocated_count(conn, panel_id):
     ).fetchone()[0]
 
 
-async def _observe(panel_id, *, count_required=True, protocols=None):
+async def _observe(panel_id, *, count_required=True, protocols=None, labels=None):
     adapter = database._get_panel_adapter(panel_id)
     observed_at = int(time.time())
     clients = await adapter.list_clients() if count_required else ()
@@ -148,6 +203,20 @@ async def _observe(panel_id, *, count_required=True, protocols=None):
         for row in inbounds:
             if row["id"] in enabled:
                 protocols.setdefault(row["id"], set()).add(row["protocol"])
+    if labels is not None:
+        unique_ids = set()
+        for row in inbounds:
+            inbound_id = row["id"]
+            if inbound_id not in enabled:
+                continue
+            if inbound_id in unique_ids:
+                labels.pop(str(inbound_id), None)
+                continue
+            unique_ids.add(inbound_id)
+            name = " ".join(str(row.get("remark") or "").split())[:48]
+            port = row.get("port")
+            labels[str(inbound_id)] = {"name": name,
+                                       "port": port if type(port) is int and 0 < port <= 65535 else None}
     return visible, observed_at, enabled
 
 
@@ -163,7 +232,7 @@ def _effective_panel_count(conn, panel_id, visible):
     return len(visible - {row["email"].casefold() for row in inflight})
 
 
-def catalogue(ctx, *, page=1, page_size=8, query=None):
+def catalogue(ctx, *, page=1, page_size=8, query=None, owner_tg_id=None, after=0, issue_button=None):
     """Paginated/searchable eligible plan/panel choices (SVC-35).
 
     Ordering is category, then plan sort_order, then code. Sold-out/paused
@@ -182,6 +251,8 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
                 and ctx.get("chat_type") == "private" and ctx.get("chat_id") == actor_id
                 and _is_root_personal_membership(conn, actor_id, active_rep_membership(conn, actor_id))):
             return [_ROOT_PERSONAL_GUIDANCE], []
+        if owner_tg_id is not None:
+            assigned_customer(conn, actor_id, ctx["bot_id"], owner_tg_id)
         categories = {}
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_categories'").fetchone():
             categories = {str(r[0]): (int(r[1] or 0), str(r[2] or "")) for r in conn.execute(
@@ -206,7 +277,8 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
                     entries.append((plan_sort(plan), label, None))
                 continue
             try:
-                bot, plan2, panels, buyer, scope = _scope(conn, ctx["actor_tg_id"], ctx["bot_id"], code, persona=ctx.get("persona"))
+                bot, plan2, panels, buyer, scope = _scope(conn, ctx["actor_tg_id"], ctx["bot_id"], code,
+                                                        persona=ctx.get("persona"), owner_tg_id=owner_tg_id)
                 chain = price_chain(conn, plan_code=code, seller_key=scope["seller_key"], now=int(time.time()), **buyer)
             except ValueError as exc:
                 if is_admin or isinstance(exc, StockFulfilmentOnly):
@@ -218,7 +290,8 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
                 label = f"{base_label} — {panel['name']} — {chain['amount_toman']:,} تومان"
                 if needle and needle not in label.casefold() and needle not in code.casefold():
                     continue
-                callback = f"v52:buy:{code}:{panel['id']}"
+                callback = (issue_button(code, panel["id"]) if issue_button
+                            else f"v52:buy:{code}:{panel['id']}")
                 if len(callback.encode()) > 64:
                     if is_admin:
                         entries.append((plan_sort(plan), label + " — حذف: callback طولانی‌تر از ۶۴ بایت", None))
@@ -240,25 +313,26 @@ def catalogue(ctx, *, page=1, page_size=8, query=None):
         lines.insert(0, f"صفحهٔ {page} از {pages} — {total} گزینه" + (f" — جستجو: {query}" if needle else ""))
     nav = []
     if page > 1:
-        nav.append(button("صفحهٔ قبل", f"v52:service:page:{page-1}"))
+        nav.append(button("صفحهٔ قبل", f"v52:riss:{owner_tg_id}:{page-1}:{after}" if owner_tg_id is not None else f"v52:service:page:{page-1}"))
     if page < pages:
-        nav.append(button("صفحهٔ بعد", f"v52:service:page:{page+1}"))
-    if total or needle:
+        nav.append(button("صفحهٔ بعد", f"v52:riss:{owner_tg_id}:{page+1}:{after}" if owner_tg_id is not None else f"v52:service:page:{page+1}"))
+    if owner_tg_id is None and (total or needle):
         nav.append(button("🔎 جستجو", "v52:service:search"))
     if nav:
         rows.append(nav)
     return lines, rows
 
 
-async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
+async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None, issuance_page=1, issuance_after=0):
     actor_id, bot_id = ctx["actor_tg_id"], ctx["bot_id"]
     with database.get_db() as conn:
         _, _, choices, _, _ = _scope(conn, actor_id, bot_id, plan_code, panel_id, persona=ctx.get("persona"), owner_tg_id=owner_tg_id)
     for panel in choices:
         panel_id = panel["id"]
         try:
-            protocols = {}
-            visible, _, enabled = await _observe(panel_id, count_required=bool(panel["max_clients"]), protocols=protocols)
+            protocols, labels = {}, {}
+            visible, _, enabled = await _observe(panel_id, count_required=bool(panel["max_clients"]),
+                                                 protocols=protocols, labels=labels)
         except (ValueError, RuntimeError):
             continue
         inbound_ids = resolve_inbound_ids(panel) or tuple(sorted(enabled)[:1])
@@ -282,14 +356,17 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None):
             if not 0 <= quota_bytes <= 2**63 - 1 or not 0 < duration <= 253402300799 - now:
                 raise ValueError("حجم یا مدت تعرفه معتبر نیست.")
             chain = price_chain(conn, plan_code=plan_code, seller_key=scope["seller_key"], now=now, **buyer)
+            navigation = ({"issuance_page": issuance_page, "issuance_after": issuance_after}
+                          if owner_tg_id is not None and owner_tg_id != actor_id else {})
             return create_quote(
                 conn, actor_tg_id=actor_id, bot_id=bot_id, merchant_key=bot["merchant_key"],
                 purpose="vpn_buy", amount_toman=chain["amount_toman"], price_edges=chain["price_edges"],
                 plan_code=plan_code, panel_id=panel_id, now=now,
-                spec={"plan_code": plan_code, "panel_id": panel_id, "panel_revision": panel["revision"],
+                spec={**navigation, "plan_code": plan_code, "panel_id": panel_id, "panel_revision": panel["revision"],
                       "panel_name": panel["name"], "plan_name": plan["name"], "seller_key": scope["seller_key"],
                       "buyer_rep_id": scope["buyer_rep_id"], "owner_tg_id": scope["owner_tg_id"],
                       "quota_bytes": quota_bytes, "duration_seconds": duration, "inbound_ids": list(inbound_ids),
+                      "inbound_labels": {str(i): labels[str(i)] for i in inbound_ids if str(i) in labels},
                       "inbound_protocols": {str(i): next(iter(protocols[i])) for i in inbound_ids
                                             if len(protocols.get(i, ())) == 1}},
             )
@@ -303,6 +380,7 @@ async def create_sale_order(ctx, quote_id, *, payment_rail="card_to_card", final
     require_service_admission(ctx, "vpn_buy")
     with database.get_db() as conn:
         frozen = load_quote_for_actor(conn, quote_id, actor_id, bot_id, now=int(time.time()))
+        validate_issuance_rail(frozen, payment_rail)
         panel_id, plan_code = frozen["panel_id"], frozen["plan_code"]
         if (frozen["purpose"] != "vpn_buy" or panel_id is None
                 or panel_id != frozen["spec"].get("panel_id") or plan_code != frozen["spec"].get("plan_code")):
@@ -337,3 +415,15 @@ async def create_sale_order(ctx, quote_id, *, payment_rail="card_to_card", final
             return finalize(conn, order, now) if finalize is not None else order
         except CapacityFull as exc:
             raise CapacityUnavailable("ظرفیت فروش این پنل تکمیل شده است.") from exc
+
+
+def customer_issuance(quote):
+    spec = (quote.get("snapshot") or {}).get("spec") or quote.get("spec") or {}
+    owner = spec.get("owner_tg_id")
+    return (quote.get("purpose") == "vpn_buy" and type(owner) is int
+            and spec.get("buyer_rep_id") is not None and owner != quote.get("actor_tg_id"))
+
+
+def validate_issuance_rail(quote, rail):
+    if rail != "wallet" and customer_issuance(quote):
+        raise ValueError("صدور برای مشتری از اعتبار خود نماینده انجام می‌شود.")
