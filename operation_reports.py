@@ -31,7 +31,7 @@ def operation_page(ctx, operation_id=None, *, page=1, page_size=20):
         pages = max(1,(total+page_size-1)//page_size)
         page = min(page,pages)
         rows = conn.execute(
-            "SELECT p.operation_id,p.order_id,p.actor_tg_id,p.bot_id,p.account_id,p.panel_id,p.kind,p.state,"
+            "SELECT p.operation_id,p.order_id,p.actor_tg_id,p.bot_id,p.account_id,p.panel_id,p.kind,p.state,p.generation,"
             "p.created_at,p.updated_at,p.evidence_json " + source + " ORDER BY p.updated_at DESC,p.operation_id DESC LIMIT ? OFFSET ?",
             (*params,page_size,(page-1)*page_size),
         ).fetchall()
@@ -40,6 +40,13 @@ def operation_page(ctx, operation_id=None, *, page=1, page_size=20):
             record = dict(row)
             if record["order_id"] and record["bot_id"] == ctx["bot_id"]:
                 record["order_reference"] = find(conn, "S", record["order_id"])
+            record["readback_job"] = bool(operation_id and record["bot_id"] == ctx["bot_id"]
+                and record["order_id"] and record["kind"] in {"vpn_buy", "vpn_renew", "vpn_addon"}
+                and conn.execute("SELECT 1 FROM scheduled_jobs j JOIN payment_orders o ON o.order_id=? "
+                                 "WHERE j.job_key=? AND j.kind='fulfill_order' AND j.state='operator_review' "
+                                 "AND o.status='accepted' AND o.bot_id=? AND o.purpose=?",
+                                 (record["order_id"], f"fulfill:order:{record['order_id']}",
+                                  record["bot_id"], record["kind"])).fetchone())
             evidence = record.pop("evidence_json")
             record["node_apply_unverified"] = node_application_unverified(evidence)
             recovery = {}

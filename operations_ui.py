@@ -92,11 +92,16 @@ def show_operations(
                 if not valid(reference) and safe.get("order_id") is not None:
                     lines.append(html.escape(f"سفارش: {safe['order_id']}"))
                 if state == "needs_reconciliation":
-                    lines.append("تصمیم اپراتور فقط با دلیل ثبت‌شده انجام می‌شود؛ compensate پول را خودکار جابه‌جا نمی‌کند و پروندهٔ مالی عودت می‌سازد.")
-                    rows.append([button("✅ اعمال شده", f"v52:opsdecide:{operation_id}:applied"),
-                                 button("❌ اعمال نشده", f"v52:opsdecide:{operation_id}:not_applied")])
-                    rows.append([button("↩️ جبران مالی", f"v52:opsdecide:{operation_id}:compensate"),
-                                 button("🔁 probe دوباره", f"v52:opsdecide:{operation_id}:requeue")])
+                    if safe.get("bot_id") != ctx.get("bot_id"):
+                        lines.append("گزارش فقط‌خواندنی است. تصمیم در بات صادرکننده ثبت می‌شود.")
+                    else:
+                        lines.append("گواهی اپراتور باید به شاهد مستقل ارجاع دهد. ارجاع مالی به‌تنهایی وجهی جابه‌جا نمی‌کند.")
+                        if safe.get("readback_job"):
+                            rows.append([button("بازخوانی همان عملیات", f"v52:opsdecide:{operation_id}:requeue")])
+                        if not safe.get("order_id"):
+                            rows.append([button("گواهی اعمال", f"v52:opsdecide:{operation_id}:applied")])
+                        rows.append([button("گواهی عدم اعمال", f"v52:opsdecide:{operation_id}:not_applied"),
+                                     button("ارجاع مالی", f"v52:opsdecide:{operation_id}:compensate")])
             if not detail and valid_id:
                 callback = f"v52:ops:{page}:{operation_id}" if page > 1 else f"v52:reconcile:{operation_id}"
                 rows.append([button(f"جزئیات {reference if valid(reference) else operation_id[:18]}", callback)])

@@ -505,3 +505,43 @@ def test_paid_partial_renewal_reduces_quota_without_replacing_unrelated_fields(p
     journal = json.loads(_select("SELECT expected_effect_json FROM panel_operations")[0])["lifecycle"]
     assert journal["stages"]["update_ack"]["ack_kind"] == "accepted"
     assert journal["stages"]["update_ack"]["update_contract"] == "partial_3_13_0"
+
+
+@pytest.mark.parametrize("addon", [False, True])
+def test_operator_readback_restarts_the_job_without_redispatch(panel, addon):
+    from reconciliation_service import ReconciliationError, decision_binding, operator_decide
+
+    panel.disagree_after_update = True
+    panel.client["traffic"] = {"up": 0, "down": 0}
+    _, now = _approve_addon("gib", 2) if addon else _approve()
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    with database.get_db() as conn:
+        row = conn.execute("SELECT * FROM panel_operations").fetchone()
+        evidence = json.loads(row["evidence_json"])
+        evidence.setdefault("unknown_recovery", {})["escalated_at"] = now
+        conn.execute("UPDATE panel_operations SET evidence_json=?", (json.dumps(evidence),))
+        conn.execute("UPDATE scheduled_jobs SET state='operator_review' WHERE kind='fulfill_order'")
+    scope = dict(operation_id=row["operation_id"], actor_id=ROOT, bot_id=BOT,
+                 chat_id=ROOT, chat_type="private", decision="requeue", now=now + 3)
+    with database.get_db() as conn:
+        stamp = decision_binding(conn, **scope)
+        with pytest.raises((PermissionError, ReconciliationError)):
+            operator_decide(conn, **{**scope, "bot_id": OTHER_BOT}, **stamp, reason="fixture case reference")
+        with pytest.raises(ReconciliationError):
+            operator_decide(conn, **scope, binding=stamp["binding"],
+                            generation=stamp["generation"] + 1, reason="fixture case reference")
+        assert conn.execute("SELECT state FROM scheduled_jobs WHERE kind='fulfill_order'").fetchone()[0] == "operator_review"
+        assert operator_decide(conn, **scope, **stamp, reason="fixture case reference")["requeued"]
+        with pytest.raises(ReconciliationError):
+            operator_decide(conn, **scope, **stamp, reason="fixture case reference")
+    assert _state() == ("pending", "accepted", "needs_reconciliation")
+    paid_renewal.process_pending(clock=lambda: now + 3)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert panel.writes == 1
+    panel.delay_released = True
+    paid_renewal.process_pending(clock=lambda: now + 120)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert panel.writes == 1
+    assert _select("SELECT generation FROM panel_operations")[0] == stamp["generation"]
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE event_key LIKE '%:succeeded'")[0] == 1

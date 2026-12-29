@@ -441,6 +441,8 @@ def test_root_dashboard_links_to_private_operation_and_readback_reason(db, monke
             "'needs_reconciliation','fixture-lock','fixture-token','fixture-key',1,?,?)",
             (operation_id, order_id, OWNER, BOT, now, now),
         )
+        conn.execute("UPDATE panel_operations SET evidence_json=? WHERE operation_id=?",
+                     ('{"unknown_recovery":{"escalated_at":100}}', operation_id))
         conn.execute("INSERT INTO scheduled_jobs(job_key,kind,due_at,state) "
                      "VALUES(?,'fulfill_order',?,'operator_review')", (f"fulfill:order:{order_id}", now))
 
@@ -479,18 +481,23 @@ def test_root_dashboard_links_to_private_operation_and_readback_reason(db, monke
     requeue = next(value for value in detail_buttons if value.endswith(":requeue"))
     update, form = press(requeue)
     text, _ = page(form)
-    assert "دلیل مستند" in text
+    assert "شرح یا مرجع شاهد" in text
     actor_context = rep_bot._v52_actor_context(update, context, "admin")
     draft = v52_router.DEFAULT_FSM.peek(actor_context, now=now)
     assert draft.state == "unknown_decision"
-    assert draft.payload == {"operation_id": operation_id, "decision": "requeue"}
+    assert draft.payload["operation_id"] == operation_id and draft.payload["decision"] == "requeue"
+    assert draft.payload["generation"] == 1 and len(draft.payload["binding"]) == 64
     press(detail)
     assert v52_router.DEFAULT_FSM.peek(actor_context, now=now) is None
 
     for callback in ("v52:ops", detail, requeue):
-        for options in ({"actor": OWNER}, {"actor": 102}, {"chat_type": "supergroup"}, {"bot": OTHER_BOT}):
+        for options in ({"actor": OWNER}, {"actor": 102}, {"chat_type": "supergroup"}):
             _, denied = press(callback, **options)
             assert not denied.edits and denied.answers[-1][1]
+    _, historical = press(detail, bot=OTHER_BOT)
+    history_text, history_buttons = page(historical)
+    assert "فقط‌خواندنی" in history_text
+    assert not any(key.startswith("v52:opsdecide:") for key in history_buttons)
     adapter_calls.assert_not_called()
     assert snapshot() == before
 

@@ -476,8 +476,44 @@ def requeue_unsent(conn, *, operation_id, generation, now, reason,
             "next_attempt_at": rec["next_attempt_at"]}
 
 
+_PAID_RECOVERY = {"vpn_buy", "vpn_renew", "vpn_addon"}
+
+
+def decision_binding(conn, *, operation_id, actor_id, bot_id, chat_id, chat_type, decision, now):
+    from authorization_policy import require_recovery_root
+    import hashlib
+
+    require_recovery_root(conn, actor_id=actor_id, bot_id=bot_id, chat_id=chat_id, chat_type=chat_type)
+    row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,)).fetchone()
+    if row is None or row["bot_id"] != bot_id or row["state"] != "needs_reconciliation":
+        raise ReconciliationError("عملیات در بات صادرکننده منتظر بررسی نیست.")
+    rec = recovery_state(row["evidence_json"])
+    if not (rec.get("escalated_at") or rec.get("dead_letter_at")
+            or now - int(rec.get("first_unknown_at") or row["created_at"]) >= unknown_policy().escalate_after_seconds):
+        raise ReconciliationError("عملیات هنوز در چرخهٔ بررسی خودکار است.")
+    if decision not in {"requeue", "applied", "not_applied", "compensate"}:
+        raise ReconciliationError("تصمیم معتبر نیست.")
+    if decision == "requeue":
+        job = conn.execute(
+            "SELECT 1 FROM scheduled_jobs j JOIN payment_orders o ON o.order_id=? "
+            "WHERE j.job_key=? AND j.kind='fulfill_order' AND j.state='operator_review' "
+            "AND o.status='accepted' AND o.bot_id=? AND o.purpose=?",
+            (row["order_id"], f"fulfill:order:{row['order_id']}", bot_id, row["kind"]),
+        ).fetchone() if row["order_id"] and row["kind"] in _PAID_RECOVERY else None
+        if not job:
+            raise ReconciliationError("بازخوانی صف برای این نوع یا وضعیت عملیات در دسترس نیست.")
+    if decision == "not_applied" and row["order_id"] and row["kind"] not in _PAID_RECOVERY:
+        raise ReconciliationError("این نوع سفارش مسیر گواهی مالی ندارد.")
+    if decision == "applied" and row["order_id"]:
+        raise ReconciliationError("ثبت موفقیت سفارش نیازمند بازخوانی معتبر همان عملیات است.")
+    binding = hashlib.sha256(json.dumps([row["bot_id"], row["generation"], row["order_id"],
+        row["account_id"], row["panel_id"], row["lock_token"], row["expected_effect_json"],
+        row["request_cipher"]], separators=(",", ":")).encode()).hexdigest()
+    return {"generation": row["generation"], "binding": binding}
+
+
 def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
-                    account_mapping=None, bot_id=None):
+                    bot_id, chat_id, chat_type, generation, binding, actual_effect=None):
     """Recorded operator exit from escalated UNKNOWN (SVC-12/13/16).
 
     ``applied``/``not_applied`` finalize through the existing evidence-bound
@@ -486,28 +522,29 @@ def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
     it never moves money by itself. A reason and actor are mandatory.
     """
     now = _epoch(now)
-    if isinstance(actor_id, bool) or not isinstance(actor_id, int) or actor_id <= 0:
-        raise ReconciliationError("operator actor_id is required")
-    if decision not in ("applied", "not_applied", "compensate", "requeue"):
-        raise ReconciliationError("unknown operator decision")
-    if not str(reason or "").strip():
-        raise ReconciliationError("operator decision requires a recorded reason")
-    row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?",
-                       (operation_id,)).fetchone()
-    if row is None or row["state"] != "needs_reconciliation":
-        raise ReconciliationError("operation is not awaiting an operator decision")
-    recovery = recovery_state(row["evidence_json"])
-    policy = unknown_policy()
-    age = now - int(recovery.get("first_unknown_at") or row["created_at"])
-    if not (recovery.get("escalated_at") or recovery.get("dead_letter_at")
-            or age >= policy.escalate_after_seconds):
-        raise ReconciliationError(
-            "operator decision requires escalation or SLA expiry first")
-    generation = int(row["generation"])
+    reason = str(reason or "").strip()
+    if not 12 <= len(reason) <= 500:
+        raise ReconciliationError("شناسه یا شرح معتبر شاهد را در ۱۲ تا ۵۰۰ نویسه ثبت کنید.")
+    with _atomic(conn):
+        expected = decision_binding(conn, operation_id=operation_id, actor_id=actor_id, bot_id=bot_id,
+                                    chat_id=chat_id, chat_type=chat_type, decision=decision, now=now)
+        if type(generation) is not int or expected != {"generation": generation, "binding": binding}:
+            raise ReconciliationError("نسل یا هدف عملیات تغییر کرده است. فرم را دوباره باز کنید.")
+        row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,)).fetchone()
+        return _operator_apply(conn, row, actor_id, decision, reason, now, actual_effect)
+
+
+def _operator_apply(conn, row, actor_id, decision, reason, now, actual_effect):
+    operation_id, generation = row["operation_id"], row["generation"]
     audit = {"operator_actor_id": actor_id, "operator_decision": decision,
-             "operator_reason": str(reason)[:500], "operator_decided_at": now}
+             "operator_reason": reason, "operator_decided_at": now,
+             "evidence_source": "operator_attestation"}
     if decision == "compensate":
+        existing = conn.execute("SELECT 1 FROM scheduled_jobs WHERE job_key=?",
+                                (f"unknown-compensation:{operation_id}",)).fetchone()
         def mutate(rec, evidence, _row):
+            if existing:
+                return False
             rec.update(audit)
             rec["classification"] = "compensation_requested"
             return True
@@ -530,22 +567,13 @@ def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
                 "finance_wiring_required": False, "finance_task_key": task_key,
                 "money_moved": False}
     if decision == "requeue":
-        purchase = row["kind"] == "vpn_buy" and bool(row["order_id"])
-        if purchase:
-            from authorization_policy import current
-
-            if not conn.in_transaction:
-                raise ReconciliationError("purchase probe requires a transaction")
-            if type(bot_id) is not int or row["bot_id"] != bot_id:
-                raise ReconciliationError("purchase probe requires the original bot")
-            current(conn, actor_id, bot_id=bot_id, root=True)
-            changed = conn.execute(
-                "UPDATE scheduled_jobs SET state='pending',due_at=?,lease_token=NULL,lease_until=NULL "
-                "WHERE kind='fulfill_order' AND job_key=? AND state='operator_review'",
-                (now, f"fulfill:order:{row['order_id']}"),
-            ).rowcount
-            if changed != 1:
-                raise ReconciliationError("purchase job is not awaiting operator review")
+        changed = conn.execute(
+            "UPDATE scheduled_jobs SET state='pending',due_at=?,lease_token=NULL,lease_until=NULL "
+            "WHERE kind='fulfill_order' AND job_key=? AND state='operator_review'",
+            (now, f"fulfill:order:{row['order_id']}"),
+        ).rowcount
+        if changed != 1:
+            raise ReconciliationError("وظیفهٔ بازخوانی هم‌زمان تغییر کرد.")
 
         def mutate(rec, evidence, _row):
             rec.update(audit)
@@ -555,26 +583,52 @@ def operator_decide(conn, *, operation_id, actor_id, decision, reason, now,
             rec["first_unknown_at"] = now
             rec["next_probe_at"] = now
             rec["classification"] = "operator_requeued"
-            if purchase:
-                rec["operator_readback_only"] = True
+            rec["operator_readback_only"] = True
             return True
         _merge_recovery(conn, operation_id, generation, now, mutate)
         return {"state": "needs_reconciliation", "operation_id": operation_id,
                 "requeued": True}
     if decision == "applied":
-        expected = _evidence_dict(row["expected_effect_json"])
-        target = expected.get("target") if isinstance(expected, Mapping) else {}
-        evidence = {"outcome": "success", "reconciliation_state": "applied",
-                    "expected_effect": target if isinstance(target, Mapping) else {},
-                    **audit}
-        return finalize_success(conn, operation_id=operation_id,
-                                generation=generation, evidence=evidence,
-                                account_mapping=account_mapping, now=now)
-    evidence = {"not_applied_proven": True,
-                "proof": "operator_attested_not_applied",
-                "reconciliation_state": "not_applied_proven", **audit}
-    return finalize_failure(conn, operation_id=operation_id,
-                            generation=generation, evidence=evidence, now=now)
+        if not isinstance(actual_effect, dict):
+            raise ReconciliationError("نتیجهٔ مشاهده‌شده باید به صورت دادهٔ ساختاریافته ثبت شود.")
+        allowed = {"enable", "total_gb", "expiry_time", "enabled", "expires_at", "quota_bytes",
+                   "used_bytes", "quota_mode", "time_mode", "on_hold_expiry_ms"}
+        if set(actual_effect) - allowed:
+            raise ReconciliationError("شاهد شامل فیلد پشتیبانی‌نشده است.")
+        target = _evidence_dict(row["expected_effect_json"]).get("target") or {}
+        if set(actual_effect) != set(target) or any(type(actual_effect[key]) is not type(target[key])
+                                                   for key in target):
+            raise ReconciliationError("فیلدهای شاهد و نوع آن‌ها باید با اثر مصوب منطبق باشند.")
+        mapping = account_projection(actual_effect)
+        return finalize_success(conn, operation_id=operation_id, generation=generation, now=now,
+                                evidence={"outcome": "success", "actual_effect": actual_effect, **audit},
+                                account_mapping=mapping)
+    paid = bool(row["order_id"] and row["kind"] in _PAID_RECOVERY)
+    if paid:
+        import paid_renewal
+        try:
+            request = json.loads(decrypt_secret(row["request_cipher"], "hstagent/columns/v1"))["request"]
+            order = paid_renewal._approved_payment(conn, row, request)
+        except (ValueError, KeyError, TypeError):
+            raise ReconciliationError("درخواست یا پرداخت سفارش قابل احراز نیست.") from None
+        account = paid_renewal._account(conn, row["account_id"])
+        if order is None or account is None:
+            raise ReconciliationError("پرداخت یا هویت حساب قابل احراز نیست.")
+        if row["kind"] == "vpn_buy":
+            identity = paid_renewal.paid_purchase.accepted_purchase_identity(conn, order)
+            if not paid_renewal.paid_purchase._provisional(conn, row, request, identity["seller"]):
+                raise ReconciliationError("حساب موقت خرید با درخواست مهرشده منطبق نیست.")
+        elif paid_renewal._binding(account) != request.get("binding"):
+            raise ReconciliationError("هویت حساب یا نسخهٔ پنل تغییر کرده است.")
+    result = finalize_failure(conn, operation_id=operation_id, generation=generation, now=now,
+                              evidence={"not_applied_proven": True, "proof": "operator_attested_not_applied",
+                                        "reconciliation_state": "not_applied_proven", **audit})
+    if paid:
+        if row["kind"] == "vpn_buy":
+            paid_renewal.paid_purchase.retire_account(conn, row, now)
+        conn.execute("UPDATE scheduled_jobs SET state='complete',lease_token=NULL,lease_until=NULL "
+                     "WHERE kind='fulfill_order' AND job_key=?", (f"fulfill:order:{row['order_id']}",))
+    return result
 
 
 def unknown_queue(conn, *, now, limit=50):

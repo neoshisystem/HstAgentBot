@@ -294,13 +294,22 @@ def test_probe_escalates_on_sla_with_notice_and_no_money_move():
     assert queue and queue[0]["age_seconds"] == 3600
 
 
-def test_operator_compensate_records_intent_only():
+def _decision_stamp(conn, decision):
+    from reconciliation_service import decision_binding
+    scope = {"bot_id": 7, "chat_id": 999, "chat_type": "private"}
+    return {**scope, **decision_binding(conn, operation_id="op-1", actor_id=999,
+                                       decision=decision, now=5001, **scope)}
+
+
+def test_operator_compensate_records_intent_only(monkeypatch):
+    monkeypatch.setattr("authorization_policy.require_recovery_root", lambda *args, **kwargs: None)
     conn = _db()
     _unknown_op(conn)
     record_unknown_probe(conn, operation_id="op-1", generation=1, now=5000,
                          classification="conflict", reason="diff",
                          policy=UnknownPolicy(escalate_after_seconds=60))
     result = operator_decide(conn, operation_id="op-1", actor_id=999,
+                             **_decision_stamp(conn, "compensate"),
                              decision="compensate", reason="panel confirmed loss",
                              now=5001)
     assert result["money_moved"] is False
@@ -309,6 +318,7 @@ def test_operator_compensate_records_intent_only():
     jobs = conn.execute("SELECT kind,state FROM scheduled_jobs").fetchall()
     assert [(j[0], j[1]) for j in jobs] == [("unknown_compensation", "operator_review")]
     replay = operator_decide(conn, operation_id="op-1", actor_id=999,
+                             **_decision_stamp(conn, "compensate"),
                              decision="compensate", reason="panel confirmed loss",
                              now=5002)
     assert replay["finance_task_key"] == result["finance_task_key"]
@@ -316,27 +326,31 @@ def test_operator_compensate_records_intent_only():
     assert _row(conn)["state"] == "needs_reconciliation"
 
 
-def test_operator_applied_finalizes_once_with_audit():
+def test_operator_applied_finalizes_once_with_audit(monkeypatch):
+    monkeypatch.setattr("authorization_policy.require_recovery_root", lambda *args, **kwargs: None)
     conn = _db()
     _unknown_op(conn)
     record_unknown_probe(conn, operation_id="op-1", generation=1, now=5000,
                          classification="conflict", reason="diff",
                          policy=UnknownPolicy(escalate_after_seconds=60))
     result = operator_decide(conn, operation_id="op-1", actor_id=999,
+                             **_decision_stamp(conn, "applied"),
                              decision="applied", reason="node logs verified",
-                             now=5001, account_mapping={})
+                             now=5001, actual_effect={})
     assert result["state"] == "succeeded"
     evidence = json.loads(_row(conn)["evidence_json"])
     assert evidence["operator_actor_id"] == 999
 
 
-def test_operator_decision_requires_escalation_and_reason():
+def test_operator_decision_requires_escalation_and_reason(monkeypatch):
+    monkeypatch.setattr("authorization_policy.require_recovery_root", lambda *args, **kwargs: None)
     conn = _db()
     _unknown_op(conn, created=int(time.time()))
     with pytest.raises(Exception):
         operator_decide(conn, operation_id="op-1", actor_id=999,
                         decision="applied", reason="too soon",
-                        now=int(time.time()), account_mapping={})
+                        now=int(time.time()), actual_effect={}, bot_id=7, chat_id=999,
+                        chat_type="private", generation=1, binding="stale")
 
 
 # --- job ownership (SVC-22) --------------------------------------------------

@@ -90,6 +90,13 @@ def require_root(conn, actor):
     current(conn, uid, root=True, bot_id=actor.get("bot_id"))
 
 
+def require_recovery_root(conn, *, actor_id, bot_id, chat_id, chat_type):
+    if chat_type != "private" or chat_id != actor_id or type(bot_id) is not int or bot_id <= 0:
+        raise PermissionError(DENIED)
+    current(conn, actor_id, root=True)
+    current(conn, actor_id, bot_id=bot_id)
+
+
 def onboarding(update):
     data = getattr(getattr(update, "callback_query", None), "data", None)
     chat = getattr(update, "effective_chat", None)
@@ -124,6 +131,10 @@ def allowed(update, context, *, route=None, root=False):
         if not root and database.is_user_blocked(uid):
             return False
         with database.get_db() as conn:
+            if route is not None and route.handler in {"show_operations", "begin_unknown_decision"}:
+                require_recovery_root(conn, actor_id=uid, bot_id=bot_id,
+                                      chat_id=getattr(chat, "id", None), chat_type=getattr(chat, "type", None))
+                return True
             if root or database._table_present(conn, "bot_registry"):
                 # Global profile actions are owner-checked by the subscription
                 # service. Each confirmation is still bound to its issuer.

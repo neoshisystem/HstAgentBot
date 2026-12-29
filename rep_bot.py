@@ -3574,8 +3574,24 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 from ui_v52 import render_page
                 if persona != "admin" or not ctx.get("is_root"):
                     raise PermissionError("تصمیم UNKNOWN فقط در اختیار root است.")
-                v52_router.DEFAULT_FSM.set(ctx, "unknown_decision", payload={"operation_id": str(params["operation_id"]), "decision": str(params["decision"])}, parent_callback=f"v52:reconcile:{params['operation_id']}", now=int(time.time()))
-                page = render_page("تصمیم عملیات نامعلوم", f"عملیات: {params['operation_id']}\nتصمیم: {params['decision']}\nدلیل مستند تصمیم را ارسال کنید. بدون دلیل هیچ تغییری ثبت نمی‌شود.", persona="admin", page_kind="form", parent_callback=f"v52:reconcile:{params['operation_id']}")
+                from reconciliation_service import decision_binding
+                operation_id, decision = str(params["operation_id"]), str(params["decision"])
+                with database.get_db() as conn:
+                    stamp = decision_binding(conn, operation_id=operation_id, actor_id=ctx["actor_tg_id"],
+                                             bot_id=ctx["bot_id"], chat_id=ctx["chat_id"], chat_type=ctx["chat_type"],
+                                             decision=decision, now=int(time.time()))
+                parent = f"v52:reconcile:{operation_id}"
+                v52_router.DEFAULT_FSM.set(ctx, "unknown_decision",
+                                           payload={"operation_id": operation_id, "decision": decision, **stamp},
+                                           parent_callback=parent, now=int(time.time()))
+                guide = ("تأیید | شرح یا مرجع شاهد | JSON نتیجهٔ واقعی" if decision == "applied"
+                         else "تأیید | شرح یا مرجع شاهد مستقل")
+                labels = {"requeue": "بازخوانی فقط‌خواندنی", "applied": "گواهی اعمال", 
+                          "not_applied": "گواهی عدم اعمال", "compensate": "ارجاع مالی"}
+                page = render_page(labels[decision], f"نسل {stamp['generation']}\n{guide}\n"
+                                   "تکرار وضعیت قبلی شاهد عدم اعمال نیست. دادهٔ محرمانه نفرستید.",
+                                   persona="admin", page_kind="form", parent_callback=parent)
+
             elif name == "preview_refund":
                 import operations_ui
                 from ui_v52 import render_error
@@ -3998,11 +4014,16 @@ async def _route_v52_fsm_text(update, context):
                 raise PermissionError("تصمیم UNKNOWN فقط در پیوی root مجاز است.")
             import reconciliation_service
             from ui_v52 import render_page, button as _button
+            pieces = text_value.split("|", 2)
+            if len(pieces) < 2 or pieces[0].strip() != "تأیید":
+                raise ValueError("با «تأیید | شرح یا مرجع شاهد» تصمیم را ثبت کنید.")
+            actual_effect = json.loads(pieces[2]) if payload["decision"] == "applied" and len(pieces) == 3 else None
             with database.get_db() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                result = reconciliation_service.operator_decide(conn, operation_id=str(payload["operation_id"]), actor_id=ctx["actor_tg_id"], decision=str(payload["decision"]), reason=text_value,
-                                                                now=int(time.time()), bot_id=ctx["bot_id"])
-                conn.commit()
+                result = reconciliation_service.operator_decide(
+                    conn, operation_id=str(payload["operation_id"]), actor_id=ctx["actor_tg_id"],
+                    decision=str(payload["decision"]), reason=pieces[1], now=int(time.time()),
+                    bot_id=ctx["bot_id"], chat_id=ctx["chat_id"], chat_type=ctx["chat_type"],
+                    generation=payload.get("generation"), binding=payload.get("binding"), actual_effect=actual_effect)
             rows = [[_button("بازگشت به صف تطبیق", "v52:ops")]]
             if result.get("finance_task_key"):
                 rows.insert(0, [_button("↩️ کارتابل عودت و جبران", "v52:refunds")])
