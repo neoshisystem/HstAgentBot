@@ -387,7 +387,7 @@ def test_r031_real_acl_private_delivery_and_revocation(db,actor,allowed):
     message=SimpleNamespace(chat=SimpleNamespace(id=actor,type="private"),reply_photo=AsyncMock(),reply_text=AsyncMock())
     async def read(_):return [SimpleNamespace(uri="vless://synthetic@example.invalid")]
     factory=SimpleNamespace(resolve_account_adapter=lambda _:SimpleNamespace(get_client_configs=read))
-    ctx={"actor_tg_id":actor,"chat_id":actor,"chat_type":"private"}
+    ctx={"actor_tg_id":actor,"chat_id":actor,"chat_type":"private","bot_id":BOT}
     if allowed:
         result=asyncio.run(delivery.deliver_config_qr(ctx,303,0,adapter_factory=factory,message=message))
         assert result.image.startswith(b"\x89PNG")
@@ -405,7 +405,7 @@ def test_r031_real_acl_private_delivery_and_revocation(db,actor,allowed):
         message.reply_text.assert_not_called()
 
 
-@pytest.mark.parametrize("callback",["v52:cfg:303","v52:qr:303:0","v52:allcfg:303"])
+@pytest.mark.parametrize("callback",["v52:cfg:303","v52:qr:303:0","v52:allcfg:303","v52:direct:303"])
 def test_r031_callback_group_denied_before_panel_factory(db,monkeypatch,callback):
     factory=AsyncMock(side_effect=AssertionError("panel factory must not be used"))
     monkeypatch.setattr(rep_bot.admin_panel,"_get_admin_panel_adapter_factory",factory)

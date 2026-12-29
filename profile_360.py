@@ -584,11 +584,8 @@ def _services_page(user_id: int, origin: str, ref: str):
         state = "🟢 فعال" if account.get("enable") else "🔴 غیرفعال"
         code = str(account.get("account_code") or "—")
         lines.append(f"   • `{escape_markdown_code(code)}` | {state}")
-        # Open the canonical v5.2 service card by account id. The legacy
-        # ``user:view_acc:<code>`` callback renders the *customer's own* portal
-        # view and issues a live panel query with ``scope="all"``, so an operator
-        # opening it from someone else's profile saw the wrong surface and paid a
-        # panel round trip for it.
+        # Only the exact contextual card retains this viewer and origin.
+        # A user-portal compatibility callback resolves the viewer's own accounts.
         account_id = account.get("id")
         if account_id:
             rows.append([InlineKeyboardButton(

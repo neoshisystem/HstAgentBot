@@ -656,6 +656,7 @@ def _promote(monkeypatch, *, kind, parent_rep_id):
         conn.execute(
             "INSERT INTO rep_edges(parent_key,child_rep_id,billing_mode,started_at) "
             "VALUES('root',3,'credit',?)", (NOW,))
+        conn.execute("INSERT INTO bot_registry(bot_id,is_primary,status,revision) VALUES(9001,1,'active',1)")
         conn.execute(
             "INSERT INTO bot_users(telegram_id,role,full_name,username) "
             "VALUES(555,'end_user','نماینده جدید','newrep')")
@@ -663,11 +664,13 @@ def _promote(monkeypatch, *, kind, parent_rep_id):
 
     monkeypatch.setattr(profile_360, "_rep_row_for", lambda _uid: None)
     bot = FakeBot()
+    bot.id = 9001
     query = FakeQuery(FakeMessage(photo=False), bot)
     update = SimpleNamespace(callback_query=query,
+        effective_chat=SimpleNamespace(id=ROOT_TG_ID, type="private"),
                              effective_user=SimpleNamespace(id=ROOT_TG_ID))
     handled = asyncio.run(profile_360._apply_promotion(
-        update, SimpleNamespace(user_data={}), 555, kind, parent_rep_id, "", ""))
+        update, SimpleNamespace(user_data={}, bot=bot), 555, kind, parent_rep_id, "", ""))
     assert handled is True
     assert query.answers and query.answers[-1][0].startswith("✅")
 

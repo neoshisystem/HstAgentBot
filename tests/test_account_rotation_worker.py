@@ -277,6 +277,13 @@ def test_private_direct_qr_after_link_change_requires_fresh_binding(panel,monkey
     url="https://fixture.invalid/sub/"+panel.client["subId"]
     assert url in open_link()
     assert msg.reply_photo.await_args.kwargs["photo"].getvalue().startswith(b"\x89PNG")
+    with monkeypatch.context() as patch:
+        def fail_qr(*args):
+            raise RuntimeError("offline renderer")
+        patch.setattr("config_delivery_ui._qr_bytes", fail_qr)
+        error = open_link()
+        assert "QR تأیید نشد" in error and url not in error
+        assert msg.reply_photo.await_count == 1
     panel.client["subId"]="changed-after-delivery"
     assert url not in open_link()
     assert msg.reply_photo.await_count==1 and panel.writes==1
@@ -293,7 +300,13 @@ def test_root_rotation_notifies_bound_owner_without_secrets(panel):
     with database.get_db() as conn:
         conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'end_user')", (ROOT,))
         old_key = _cache_key(conn.execute("SELECT * FROM accounts WHERE id=303").fetchone())
-    first = _button(press("v52:rotate:sub:303"), "v52:rotate:confirm:")
+    import profile_360
+    _, rows = profile_360._services_page(OWNER, "users", "1")
+    callback, = [b.callback_data for buttons in rows for b in buttons
+                 if b.callback_data.startswith("v52:p360acc:303:")]
+    card = press(callback)
+    assert _button(card, "p360:view:") == f"p360:view:{OWNER}:users:1"
+    first = _button(press(_button(card, "v52:rotate:sub:")), "v52:rotate:confirm:")
     ok = _button(press(first), "v52:ok:")
     assert "در صف" in press(ok).text
     rotation_service.process_pending()
@@ -309,3 +322,29 @@ def test_root_rotation_notifies_bound_owner_without_secrets(panel):
         assert _notice(conn, dict(row, chat_id=102)) is None
         conn.execute("UPDATE accounts SET owner_tg_id=102 WHERE id=303")
         assert _notice(conn, row) is None
+
+
+def test_gateway_cache_does_not_serve_previous_uuid_after_rotation(panel):
+    import asyncio
+    import gateway_service
+    cache, calls = {}, []
+
+    async def configs(email):
+        calls.append(email)
+        return [SimpleNamespace(uri="vless://" + panel.client["id"] + "@fixture.invalid")]
+    factory = SimpleNamespace(resolve_account_adapter=lambda _: SimpleNamespace(get_client_configs=configs))
+
+    def get_configs():
+        row = _select("SELECT * FROM accounts WHERE id=303")
+        uris, failures = asyncio.run(gateway_service.collect_configs(
+            [row], factory, cache=cache, cache_ttl=30, max_entries=4, timeout=2, concurrency=1))
+        assert failures == 0 and len(uris) == 1
+        return uris[0]
+
+    old = get_configs()
+    assert old == get_configs() and len(calls) == 1
+    _queue("cred")
+    rotation_service.process_pending()
+    new = get_configs()
+    assert new != old and panel.client["id"] in new
+    assert panel.writes == 1 and len(calls) == 2

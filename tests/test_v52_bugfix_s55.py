@@ -442,6 +442,7 @@ def test_promotion_creates_a_sub_rep_under_the_chosen_parent(monkeypatch, tmp_pa
                 "INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter,can_create_sub_reps,max_sub_reps) "
                 "VALUES(3,'PARENT','Parent rep',199,'',1,5)")
             conn.execute("INSERT INTO rep_edges(parent_key,child_rep_id,billing_mode,started_at) VALUES('root',3,'credit',1)")
+            conn.execute("INSERT INTO bot_registry(bot_id,is_primary,status,revision) VALUES(9001,1,'active',1)")
             conn.execute(
                 "INSERT INTO bot_users(telegram_id, role, full_name, username) "
                 "VALUES(555,'end_user','New Rep','newrep')")
@@ -449,11 +450,13 @@ def test_promotion_creates_a_sub_rep_under_the_chosen_parent(monkeypatch, tmp_pa
 
         monkeypatch.setattr(profile_360, "_rep_row_for", lambda _uid: None)
         bot = FakeBot()
+        bot.id = 9001
         query = FakeQuery(FakeMessage(photo=False), bot)
-        update = SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=ROOT_TG_ID))
+        update = SimpleNamespace(callback_query=query,
+            effective_chat=SimpleNamespace(id=ROOT_TG_ID, type="private"), effective_user=SimpleNamespace(id=ROOT_TG_ID))
 
         handled = asyncio.run(profile_360._apply_promotion(
-            update, SimpleNamespace(user_data={}), 555, "sub", 3, "", ""))
+            update, SimpleNamespace(user_data={}, bot=bot), 555, "sub", 3, "", ""))
         assert handled is True
 
         with database.get_db() as conn:

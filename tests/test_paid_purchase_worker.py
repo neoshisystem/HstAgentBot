@@ -167,6 +167,11 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
     card = _press(_button(order_card, "v52:oa:"))
     assert _button(card, "v52:orders:") == f"v52:orders:1:{order_id}"
     assert _button(card, "v52:direct:") == f"v52:direct:{account['id']}"
+    preview = _press(_button(card, "v52:rotate:sub:"))
+    confirm = _press(_button(preview, "v52:rotate:confirm:sub:"))
+    cancel = _press(_button(confirm, "v52:no:"))
+    assert _button(cancel, "v52:account:") == f"v52:account:{account['id']}"
+    assert _select("SELECT COUNT(*) FROM panel_operations WHERE order_id IS NULL")[0] == 0
     assert purchase_panel.writes == 1
 
     # The new account is visible on the panel; its allocated reservation must not count twice.

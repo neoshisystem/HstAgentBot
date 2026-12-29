@@ -1,6 +1,8 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 import rep_bot
 import user_portal
 
@@ -147,19 +149,14 @@ def test_user_reset_local_write_failure_keeps_lock(monkeypatch):
     assert query.answers and "ثبت محلی کامل نشد" in query.answers[-1][0]
 
 
-def test_user_qr_generation_failure_is_reported_without_crashing(monkeypatch):
+def test_legacy_user_qr_without_bot_cannot_resolve_or_read_panel(monkeypatch):
     update, query = make_update("user:get_qr:ACC-1")
     setup_user_role(monkeypatch)
-    monkeypatch.setattr(
-        user_portal, "xui_manager",
-        SimpleNamespace(inspect_client=lambda *a, **k: {"status": "ok", "data": {"sub_link": "https://sub.example.test/token", "sub_id": "token"}}),
-    )
-    monkeypatch.setattr(user_portal.sub_manager, "generate_qr_code", lambda _payload: (_ for _ in ()).throw(RuntimeError("QR unavailable")))
-
+    monkeypatch.setattr(user_portal, "xui_manager", SimpleNamespace(
+        inspect_client=lambda *a, **kw: pytest.fail("must not make an unscoped request")))
     asyncio.run(user_portal.handle_user_callbacks(update, SimpleNamespace(user_data={})))
-
-    assert query.answers and query.answers[-1][1] is True
-    assert "QR ناموفق" in query.answers[-1][0]
+    assert not query.edits
+    assert query.answers[-1][1] is True and "در دسترس نیست" in query.answers[-1][0]
 
 def make_rep_card_update(data="reset_sub:ACC-1"):
     query = FakeQuery(data)

@@ -336,10 +336,12 @@ def _delivered_goods_scope(conn, update, context):
 async def _show_owned_card(update, context, account):
     import account_card_service
     import admin_panel
-    from rep_bot import _v52_actor_context, _send_v52_page
+    from rep_bot import _v52_actor_context, _send_v52_page, _v52_confirmation_identity
     try:
+        ctx = _v52_actor_context(update, context, "user")
+        _v52_confirmation_identity(ctx)
         card = await account_card_service.build_account_card(
-            _v52_actor_context(update, context, "user"), int(account["id"]),
+            ctx, int(account["id"]),
             adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
             parent_callback="user:services")
         await _send_v52_page(update.callback_query, card)
@@ -441,7 +443,8 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             await query.answer("⛔️ این سرویس به حساب تلگرام شما متصل نیست.", show_alert=True)
             return
         parts[2] = owned_account["email"]
-    if _v52_ui_enabled() and action in {"reset_sub", "confirm_reset_sub", "do_reset_sub"}:
+    if (action in {"reset_sub", "confirm_reset_sub", "do_reset_sub"}
+            and (_v52_ui_enabled() or getattr(context, "bot_data", {}).get("enforce_v52_readiness"))):
         await _show_legacy_reset_preview(update, context, owned_account)
         return
 

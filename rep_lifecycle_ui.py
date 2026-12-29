@@ -71,8 +71,10 @@ def begin(ctx,action,rep_id,mode=None):
     payload={"action":action,"rep_id":rep_id,"mode":mode}
     if action=="archive":
         return preview(ctx,payload,{})
-    v52_router.DEFAULT_FSM.set(ctx,"rep_lifecycle",payload=payload,parent_callback=f"v52:subreps:{rep_id}",now=int(time.time()))
-    return render_page("اطلاعات نماینده",prompt,persona=ctx["persona"],page_kind="form",rows=[],parent_callback=f"v52:subreps:{rep_id}")
+    parent = (f"v52:repedit:{rep_id}" if action == "quota" else
+              f"v52:subreps:{rep_id}" if tree._actor(ctx)["root"] else "rep:my_network")
+    v52_router.DEFAULT_FSM.set(ctx,"rep_lifecycle",payload=payload,parent_callback=parent,now=int(time.time()))
+    return render_page("اطلاعات نماینده",prompt,persona=ctx["persona"],page_kind="form",rows=[],parent_callback=parent)
 
 
 def apply_text(ctx,payload,text):
