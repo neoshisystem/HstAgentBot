@@ -59,6 +59,89 @@ def _can_manage_merchant(ctx, merchant_key):
         return False
 
 
+def _root_card(ctx, card_id=None, page=1):
+    from authorization_policy import require_root
+    from crypto_store import CryptoStoreError, decrypt_secret
+
+    with _db() as conn:
+        require_root(conn, ctx)
+        if card_id is not None:
+            rows = conn.execute("SELECT * FROM bank_cards WHERE id=? AND merchant_key='root'",
+                                (int(card_id),)).fetchall()
+            if not rows:
+                raise PermissionError("کارت در محدودهٔ این بات در دسترس نیست.")
+            pages = 1
+        else:
+            count = conn.execute("SELECT COUNT(*) FROM bank_cards WHERE merchant_key='root'").fetchone()[0]
+            pages = max(1, (count + 7) // 8)
+            page = max(1, min(int(page), pages))
+            rows = conn.execute(
+                "SELECT * FROM bank_cards WHERE merchant_key='root' ORDER BY priority,id LIMIT 8 OFFSET ?",
+                ((page - 1) * 8,),
+            ).fetchall()
+        cards = []
+        for row in rows:
+            card = {key: row[key] for key in row.keys() if not key.endswith("_cipher")}
+            try:
+                card["masked"] = _mask_card(decrypt_secret(row["card_number_cipher"], "hstagent/columns/v1"))
+            except (CryptoStoreError, TypeError):
+                card["masked"] = "••••"
+            cards.append(card)
+    return cards, page, pages
+
+
+def bank_cards_page(ctx, page=1):
+    cards, page, pages = _root_card(ctx, page=page)
+    rows = [[button("افزودن کارت", "v52:card:new")]]
+    for card in cards:
+        status = "فعال" if card["is_active"] else "غیرفعال"
+        rows.append([button(f"{card['masked'][-4:]} · {status}", f"v52:card:{card['id']}:{page}")])
+    if page > 1:
+        rows.append([button("صفحهٔ قبل", f"v52:cards:{page - 1}")])
+    if page < pages:
+        rows.append([button("صفحهٔ بعد", f"v52:cards:{page + 1}")])
+    return render_page("کارت‌های بانکی", f"صفحهٔ {page} از {pages}" if cards else "کارتی ثبت نشده است.",
+                       persona="admin", rows=rows, parent_callback="v52:finance")
+
+
+def bank_card_detail(ctx, card_id, page=1):
+    (card,), _, _ = _root_card(ctx, card_id)
+    return edit_bank_card(ctx, card, parent_callback=f"v52:cards:{page}",
+                          fields={"edit_callback": f"v52:cardcfg:{card_id}:{page}"})
+
+
+_CARD_SETTINGS = ("target_scope", "priority", "daily_limit_toman", "is_active")
+BANK_CARD_SETTINGS_WIZARD = "finance_bank_card_settings"
+
+
+def bank_card_settings(ctx, card_id):
+    (card,), _, _ = _root_card(ctx, card_id)
+    return {"card_id": card["id"], "prior": [card[key] for key in _CARD_SETTINGS]}
+
+
+def _commit_bank_card_settings(values, actor):
+    import database
+    from authorization_policy import require_root
+    with _db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_root(conn, actor)
+        changes = tuple(values[key] for key in _CARD_SETTINGS)
+        if values["target_scope"] not in {"all", "root", "rep_settlement"}:
+            raise ValueError("دامنهٔ کارت معتبر نیست.")
+        if not (1 <= values["priority"] <= 2**31 - 1 and 0 <= values["daily_limit_toman"] <= 2**63 - 1):
+            raise ValueError("اولویت یا سقف روزانه خارج از محدوده است.")
+        cur = conn.execute(
+            "UPDATE bank_cards SET target_scope=?,priority=?,daily_limit_toman=?,is_active=? "
+            "WHERE id=? AND merchant_key='root' AND target_scope=? AND priority=? AND daily_limit_toman=? AND is_active=?",
+            (*changes, values["card_id"], *values["prior"]),
+        )
+        if cur.rowcount != 1:
+            raise ValueError("تنظیمات کارت تغییر کرده است. کارت را دوباره باز کنید.")
+        database._insert_audit(cur, None, "", "", "bank_card_settings_changed", _actor(actor),
+                               "Admin", {"card_id": values["card_id"]}, "recorded")
+    return "تنظیمات کارت ثبت شد."
+
+
 def edit_bank_card(
     ctx,
     card: Mapping | None = None,
@@ -90,16 +173,18 @@ def edit_bank_card(
         scope = str(card.get("target_scope") or card.get("scope") or "merchant")
         if scope not in {"merchant", "root", "rep", "all", "rep_settlement", "children"}:
             raise ValueError("bank-card target scope is invalid")
+        masked = card.get("masked") or _mask_card(number)
+        status = "فعال" if card.get("is_active") else "غیرفعال"
         text = (
-            f"کارت: {card.get('id', 'جدید')}\nMerchant: {merchant_key}\n"
-            f"شماره: {_mask_card(number)}\nدارنده: {holder}\nبانک: {bank}\nScope: {scope}\n"
+            f"شماره: {masked}\nدارنده: {holder}\nبانک: {bank}\nدامنه: {scope}\n"
+            f"وضعیت: {status}\nاولویت: {card.get('priority', 1)}\nسقف روزانه: {int(card.get('daily_limit_toman') or 0):,} تومان\n"
             "نمایش کامل شماره کارت فقط در دستور پرداختِ payer مجاز است."
         )
         return render_page(
             "پیش‌نمایش ویرایش کارت", text,
             persona="admin" if _root(ctx) else "rep", page_kind="preview",
             parent_callback=parent_callback,
-            rows=[[button("بازگشت به کارت‌ها", "v52:cards")]],
+            rows=[[button("ویرایش تنظیمات", fields["edit_callback"])]] if fields and fields.get("edit_callback") else [],
         )
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(str(exc), persona="admin" if _root(ctx) else "rep", parent_callback=parent_callback)
@@ -1867,6 +1952,25 @@ def _register_finance_wizards() -> None:
     ))
 
     ui_v52.register_flow(ui_v52.WizardFlow(
+        BANK_CARD_SETTINGS_WIZARD, "تنظیمات کارت بانکی",
+        steps=(
+            ui_v52.WizardStep("target_scope", "دامنهٔ پرداخت", choices=(
+                ("همه", "all"), ("پرداخت مستقیم مدیر", "root"), ("تسویهٔ نماینده", "rep_settlement"))),
+            ui_v52.WizardStep("priority", "اولویت", parse=lambda raw: _wz_toman(raw, "اولویت")),
+            ui_v52.WizardStep("daily_limit_toman", "سقف روزانه (تومان)",
+                              parse=lambda raw: _wz_toman(raw, "سقف روزانه")),
+            ui_v52.WizardStep("is_active", "وضعیت", choices=(("فعال", 1), ("غیرفعال", 0))),
+        ),
+        preview=lambda v: "\n".join([
+            f"دامنه: {v['target_scope']}",
+            f"اولویت: {v['priority']}",
+            f"سقف روزانه: {v['daily_limit_toman']:,} تومان",
+            "وضعیت: " + ("فعال" if v["is_active"] else "غیرفعال"),
+        ]),
+        commit=_commit_bank_card_settings,
+    ))
+
+    ui_v52.register_flow(ui_v52.WizardFlow(
         BANK_CARD_WIZARD_KEY, "کارت بانکی مقصد",
         intro="این کارت مقصد پرداخت کارت‌به‌کارت می‌شود؛ شمارهٔ کامل هرگز در فهرست‌ها نمایش داده نمی‌شود.",
         steps=(
@@ -1892,7 +1996,7 @@ def _register_finance_wizards() -> None:
 _register_finance_wizards()
 
 
-def start_finance_wizard(context, query, flow_key: str, *, parent_callback: str):
+def start_finance_wizard(context, query, flow_key: str, *, parent_callback: str, seed=None):
     """Open one finance wizard on the live conversation store.
 
     The draft FSM is cleared on purpose: the wizard supersedes the legacy text draft,
@@ -1903,7 +2007,7 @@ def start_finance_wizard(context, query, flow_key: str, *, parent_callback: str)
     message = getattr(query, "message", None)
     chat = getattr(message, "chat", None)
     state = ui_v52.start_wizard(
-        context.user_data, flow_key, return_callback=parent_callback,
+        context.user_data, flow_key, return_callback=parent_callback, seed=seed,
         message_id=getattr(message, "message_id", None),
         chat_id=getattr(chat, "id", None))
     state["issuing_bot_id"] = getattr(getattr(context, "bot", None), "id", None)

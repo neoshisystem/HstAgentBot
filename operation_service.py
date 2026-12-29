@@ -214,10 +214,12 @@ def prepare_operation(
         ).fetchone()
         if actor_row is None:
             raise OperationUnauthorized("active Telegram actor is not registered")
+        from identity_service import active_rep_membership
+        membership = active_rep_membership(conn, actor_tg_id)
         actor = _actor({
             "actor_tg_id": actor_tg_id,
             "is_blocked": bool(actor_row["is_blocked"]),
-            "rep_id": actor_row["rep_id"],
+            "rep_id": membership["rep_id"] if membership else None,
         })
         if not _authorize_row(conn, actor, account, "renew"):
             raise OperationUnauthorized("actor is not authorized to renew this account")
@@ -235,9 +237,6 @@ def prepare_operation(
             if bot["rep_id"] is None:
                 raise OperationUnauthorized("dedicated bot has no merchant identity")
             merchant_key = f"rep:{int(bot['rep_id'])}"
-        if str(account["seller_key"] or "root") != merchant_key:
-            raise OperationUnauthorized("account seller does not match the registered bot")
-
         order = conn.execute(
             "SELECT o.order_id,o.actor_tg_id,o.bot_id,o.merchant_key,o.purpose,o.status,"
             "o.revision,q.account_id,q.panel_id "
@@ -251,6 +250,16 @@ def prepare_operation(
             or int(order["account_id"] or 0) != account_id
             or int(order["panel_id"] or 0) != panel_id):
             raise OperationConflict("accepted order does not match the actor, bot, merchant and account")
+        if request_value.get("account_checkout") is not None:
+            from checkout_identity import validate_account_checkout
+            from quote_service import load_accepted_order_quote
+            payable = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
+            quote = load_accepted_order_quote(conn, payable)
+            if quote["spec"].get("account_checkout") != request_value["account_checkout"]:
+                raise OperationUnauthorized("operation changed the frozen checkout binding")
+            validate_account_checkout(conn, account, quote, rail=payable["payment_rail"])
+        elif str(account["seller_key"] or "root") != merchant_key:
+            raise OperationUnauthorized("account seller does not match the registered bot")
 
         actor_type = "rep" if str(actor_row["role"]).lower() in {"rep", "representative", "reseller"} else "end_user"
         if not can_renew_existing(
@@ -736,19 +745,13 @@ def _effect_value(source, key):
     return getattr(source, key, None)
 
 
-def directional_effect_match(before, target, observed, *, now=None):
+def directional_effect_match(before, target, observed, *, now=None, usage_intent=None, reset_verified=False):
     """Authoritative directional match of an intended panel effect (SVC-16/53/17).
 
-    Exact intended quota/expiry/modes are the proof of application.
-    ``used_bytes`` is directional only: legitimate traffic increase never
-    blocks an effect proven by exact quota/expiry/mode changes. A reset-only
-    effect is different: unchanged, increased or missing ``used_bytes``
-    cannot prove the reset (a delayed write may still land), so it stays
-    ambiguous unless an authoritative decrease is observed. Enablement is
-    exact, with two recorded exceptions:
-    a manual disable after application is preserved (applied, disabled),
-    and re-enabling a depleted/expired client is accepted; re-enabling a
-    manually suspended client is a conflict, never silently accepted.
+    Preserve requires a nondecreasing counter; reset requires an independent
+    exact zero observation from a positive baseline or a verified reset
+    from this dispatch. Quota and expiry never substitute for counter proof.
+    Unknown usage or enablement makes the effect ambiguous.
 
     Returns dict(matched, classification, diff, notes) where classification
     is applied | not_applied | conflict | ambiguous. ``not_applied`` is only
@@ -761,7 +764,7 @@ def directional_effect_match(before, target, observed, *, now=None):
     proving = [k for k in _EXACT_EFFECT_FIELDS
                if k in (target if isinstance(target, Mapping) else {})
                and val(before, k) != val(target, k)]
-    reset = (type(val(target, "used_bytes")) is int
+    reset = usage_intent == "reset" or (usage_intent is None and type(val(target, "used_bytes")) is int
              and type(val(before, "used_bytes")) is int
              and val(target, "used_bytes") < val(before, "used_bytes"))
     if reset:
@@ -777,8 +780,10 @@ def directional_effect_match(before, target, observed, *, now=None):
     before_exact = all(val(observed, k) == val(before, k) for k in proving
                        if k != "used_bytes")
     obs_used, before_used = val(observed, "used_bytes"), val(before, "used_bytes")
-    if type(obs_used) is int and type(before_used) is int:
-        if reset and obs_used < before_used:
+    usage_valid = (type(obs_used) is int and obs_used >= 0
+                   and type(before_used) is int and before_used >= 0)
+    if usage_valid:
+        if reset and (reset_verified is True or obs_used == 0 < before_used):
             notes.append("used_reset_proven")
         elif obs_used > before_used:
             notes.append("legitimate_traffic_increase")
@@ -791,7 +796,10 @@ def directional_effect_match(before, target, observed, *, now=None):
     # Enablement (SVC-17).
     enabled_ok, enabled_conflict = True, False
     t_en, o_en, b_en = val(target, "enabled"), val(observed, "enabled"), val(before, "enabled")
-    if type(t_en) is bool and type(o_en) is bool and o_en != t_en:
+    if type(t_en) is not bool or type(o_en) is not bool or type(b_en) is not bool:
+        return {"matched": False, "classification": "ambiguous",
+                "diff": diff, "notes": notes + ["enablement_unverified"]}
+    if o_en != t_en:
         diff["enabled"] = {"before": b_en, "target": t_en, "observed": o_en}
         if t_en and not o_en:
             # Applied then manually disabled: preserve the disable.
@@ -812,15 +820,16 @@ def directional_effect_match(before, target, observed, *, now=None):
             else:
                 enabled_ok, enabled_conflict = False, True
                 notes.append("reenabled_without_depletion_evidence")
-    reset_only = reset and proving == ["used_bytes"]
-    reset_proven = (type(obs_used) is int and type(before_used) is int
-                    and obs_used < before_used)
-    if reset_only and not reset_proven:
+    reset_proven = usage_valid and (reset_verified is True or obs_used == 0 < before_used)
+    if reset and not reset_proven:
         diff.setdefault("used_bytes", {"before": before_used,
                                        "target": val(target, "used_bytes"),
                                        "observed": obs_used})
         return {"matched": False, "classification": "ambiguous",
                 "diff": diff, "notes": notes + ["reset_unproven"]}
+    if not usage_valid or (not reset and obs_used < before_used):
+        return {"matched": False, "classification": "ambiguous",
+                "diff": diff, "notes": notes + ["usage_preservation_unverified"]}
     if target_exact and proving and enabled_ok:
         return {"matched": True, "classification": "applied",
                 "diff": diff, "notes": notes}

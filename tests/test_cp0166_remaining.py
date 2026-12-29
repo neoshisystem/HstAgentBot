@@ -25,13 +25,16 @@ def test_reset_only_unchanged_increased_missing_not_applied():
         assert verdict["matched"] is False
         assert verdict["classification"] == "ambiguous"
         assert "reset_unproven" in verdict["notes"]
-    # Authoritative decrease (even with post-reset traffic) proves reset.
+    # An exact zero from a positive pre-write baseline proves the counter effect.
     assert directional_effect_match(
-        BEFORE, target, {**BEFORE, "used_bytes": 10})["matched"] is True
-    # Exact quota change still proves a combined effect despite traffic rise.
+        BEFORE, target, {**BEFORE, "used_bytes": 0})["matched"] is True
+    # Quota alone does not prove the reset.
     combined = {**BEFORE, "quota_bytes": 200, "used_bytes": 0}
     assert directional_effect_match(
-        BEFORE, combined, {**combined, "used_bytes": 90})["matched"] is True
+        BEFORE, combined, {**combined, "used_bytes": 90})["matched"] is False
+    assert directional_effect_match(
+        BEFORE, combined, {**combined, "used_bytes": 90}, usage_intent="reset",
+        reset_verified=True)["matched"] is True
 
 
 # --- review 4: delayed write / no redispatch -------------------------------
@@ -179,3 +182,15 @@ def test_custom_plan_terms_require_chosen_amount():
     decision = plan_terms_decision(
         {"plan_kind": "custom", "gb": 0, "days": 30, "sale_status": "active"})
     assert decision["needs_chosen_amount"] is True
+
+
+@pytest.mark.parametrize("invalid", [None, True, -1, 4])
+def test_preserve_needs_complete_monotonic_usage_and_enablement(invalid):
+    from operation_service import directional_effect_match
+    target = {**BEFORE, "quota_bytes": 200}
+    assert not directional_effect_match(BEFORE, target, {**target, "used_bytes": invalid},
+                                        usage_intent="preserve")["matched"]
+    assert not directional_effect_match(BEFORE, target, {**target, "enabled": None},
+                                        usage_intent="preserve")["matched"]
+    assert directional_effect_match(BEFORE, target, {**target, "used_bytes": 57},
+                                    usage_intent="preserve")["matched"]

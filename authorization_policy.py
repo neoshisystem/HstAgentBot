@@ -10,7 +10,7 @@ from telegram_identity import retired
 
 DENIED = "دسترسی به این عملیات مجاز نیست. برای بررسی وضعیت /start را بفرستید."
 ROOT_FORMS = frozenset({"finance_new_coupon", "inv_structured_item",
-                        "finance_new_plan_category", "finance_new_bank_card",
+                        "finance_new_plan_category", "finance_new_bank_card", "finance_bank_card_settings",
                         "admin_charge_user", "admin_edit_credit"})
 ROOT_SCOPES = frozenset({"root", "root DM", "root preview"})
 # These routes still require the existing resource-specific service ACL.

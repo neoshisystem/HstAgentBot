@@ -141,3 +141,32 @@ def test_unproven_create_absence_never_sends_a_write(status, message):
     assert result.evidence["network_call_made"] is False
     assert result.evidence["http_status"] == status
     assert [call[0] for call in session.calls] == ["GET"]
+
+
+@pytest.mark.parametrize("traffic,expected", [
+    ({"up": 0, "down": 0}, 0), ({"up": 7, "down": 4}, 11),
+    ({}, None), ({"up": 5}, None), ({"up": -1, "down": 7}, None),
+    ({"up": True, "down": 0}, None), ({"up": 0, "down": 0, "email": "other.test"}, None),
+])
+def test_live_usage_never_invents_a_missing_counter(traffic, expected):
+    record = wire()
+    record["traffic"] = {"up": -1, "down": 4}
+    transport = Session(Response(200, {"success": True, "obj": {"client": record, "inboundIds": [7]}}),
+                        Response(200, {"success": True, "obj": traffic}))
+    found = asyncio.run(adapter(transport).get_client("a@example.test"))
+    assert found.state == "found" and found.client.used_bytes == expected
+
+
+def test_preserve_renewal_does_not_reset_when_zero_quote_has_live_growth():
+    initial = wire(quota=100)
+    initial["traffic"] = {"up": 7, "down": 0}
+    after = {**initial, "totalGB": 200, "expiryTime": 1_900_000_000_000}
+    transport = Session(Response(200, {"success": True, "obj": initial}), Response(200, {"success": True}),
+                        Response(200, {"success": True, "obj": after}),
+                        Response(200, {"success": True, "obj": {"up": 9, "down": 0}}))
+    result = asyncio.run(adapter(transport).extend_client("a@example.test", {
+        "quota_mode": "finite", "quota_bytes": 200, "expires_at": 1_900_000_000,
+        "used_bytes": 0, "usage_intent": "preserve", "renewal_method": "add_both",
+    }, "op", expected_before={"used_bytes": 0}))
+    assert result.state == "success"
+    assert not any("resetTraffic" in url for _, url, _ in transport.calls)

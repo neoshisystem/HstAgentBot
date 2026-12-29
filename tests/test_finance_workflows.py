@@ -344,3 +344,21 @@ def test_changed_quote_binding_cannot_retarget_a_settlement(finance):
         conn.execute("UPDATE quotes SET spec_json=? WHERE quote_id=?",(json.dumps(snapshot),quote["quote_id"]))
     with database.get_db() as conn,pytest.raises(ValueError,match="انگشت"):
         payment_service.create_card_attempt(conn,order_id=order["order_id"],actor_tg_id=REP,bot_id=OTHER_BOT,now=int(time.time()))
+
+
+def test_root_card_list_and_detail_mask_actual_encrypted_destination(db):
+    import database
+    from crypto_store import encrypt_secret
+    from test_callback_confirmations import BOT, OWNER, ROOT, _button, _press
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO bank_cards(merchant_key,card_number_cipher,card_holder,bank_name) "
+                     "VALUES('root',?,'Fixture','Test'),('rep:202',?,'Other','Test')",
+                     (encrypt_secret("4111111111124421", "hstagent/columns/v1"),
+                      encrypt_secret("4111111111127788", "hstagent/columns/v1")))
+    listing = _press("v52:cards", actor=ROOT, role="super_admin")
+    detail = _press(_button(listing, "v52:card:1:"), actor=ROOT, role="super_admin")
+    assert "4421" in detail.text and "4111111111124421" not in detail.text
+    assert "7788" not in listing.text
+    assert _button(detail, "v52:cardcfg:")
+    assert "7788" not in _press("v52:card:2", actor=ROOT, role="super_admin").text
+    assert "4421" not in _press("v52:cards", actor=OWNER, bot=BOT, role="user").text

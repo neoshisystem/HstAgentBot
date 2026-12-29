@@ -4069,7 +4069,7 @@ def get_card_info() -> dict:
 def add_bank_card(card_number, card_holder, bank_name, *, actor_id):
     """Create a new root card without editing an existing destination."""
     import config
-    from crypto_store import encrypt_secret
+    from crypto_store import CryptoStoreError, decrypt_secret, encrypt_secret
     if actor_id != config.ADMIN_TELEGRAM_ID:
         raise PermissionError("افزودن کارت فقط برای مدیر کل مجاز است.")
     number = str(card_number).strip()
@@ -4078,6 +4078,13 @@ def add_bank_card(card_number, card_holder, bank_name, *, actor_id):
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
+        for row in cur.execute("SELECT id,card_number_cipher FROM bank_cards WHERE merchant_key='root'").fetchall():
+            try:
+                existing = decrypt_secret(row["card_number_cipher"], "hstagent/columns/v1")
+            except CryptoStoreError:
+                raise ValueError("بررسی تکراری نبودن کارت در دسترس نیست.") from None
+            if existing == number:
+                return int(row["id"])
         cur.execute("INSERT INTO bank_cards(merchant_key,card_number_cipher,card_holder,bank_name,target_scope,priority,daily_limit_toman,is_active) "
                     "VALUES('root',?,?,?,'all',1,0,1)",
                     (encrypt_secret(number, "hstagent/columns/v1"), str(card_holder).strip(), str(bank_name).strip()))

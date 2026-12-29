@@ -88,16 +88,31 @@ def _may_send_reason(conn, operation, request):
     if user is None or user["is_blocked"]:
         return False, "retryable", "actor_temporarily_blocked"
     merchant = "root" if bot["is_primary"] and bot["rep_id"] is None else f"rep:{bot['rep_id']}"
-    actor = _actor({"actor_tg_id": order["actor_tg_id"], "rep_id": user["rep_id"]})
-    actor_type = "rep" if user["role"] in {"rep", "representative", "reseller"} else "end_user"
-    if merchant != account["seller_key"] or merchant != order["merchant_key"]:
+    from identity_service import active_rep_membership
+    member = active_rep_membership(conn, order["actor_tg_id"])
+    scope = request.get("account_checkout")
+    rep_desk = bool(member and (scope is None or scope.get("buyer_rep") is not None))
+    actor = _actor({"actor_tg_id": order["actor_tg_id"], "rep_id": member["rep_id"] if member else None})
+    actor_type = "rep" if rep_desk else "end_user"
+    if merchant != order["merchant_key"]:
         return False, "operator", "merchant_scope_changed"
-    if not _authorize_row(conn, actor, account, "renew"):
+    if scope is not None:
+        from checkout_identity import validate_account_checkout
+        from quote_service import load_accepted_order_quote
+        try:
+            quote = load_accepted_order_quote(conn, order)
+            if scope != quote["spec"].get("account_checkout"):
+                return False, "operator", "renewal_checkout_binding_changed"
+            validate_account_checkout(conn, account, quote, rail=order["payment_rail"])
+        except (PermissionError, QuoteError):
+            return False, "operator", "renewal_authorization_changed"
+    elif merchant != account["seller_key"] or not _authorize_row(conn, actor, account, "renew"):
         return False, "operator", "renewal_authorization_changed"
     if operation["kind"] == "vpn_addon" and not account["allow_addons"]:
         return False, "retryable", "addons_temporarily_disabled"
     if not can_renew_existing(conn, panel_id=operation["panel_id"], actor_type=actor_type,
-                              rep_id=user["rep_id"], actor_tier=user["tier"],
+                              rep_id=member["rep_id"] if rep_desk else user["rep_id"],
+                              actor_tier=member["tier"] if rep_desk else user["tier"],
                               is_root=actor["root"]):
         return False, "retryable", "panel_lifecycle_or_eligibility_unavailable"
     return True, None, None
@@ -170,7 +185,8 @@ def _terms(spec, kind, quoted_at):
     target = {key: spec["after"].get(key) for key in fields}
     if type(before["enabled"]) is not bool or target != {key: calculated[key] for key in fields} or before == target:
         raise RenewalReview("the approved target is inconsistent")
-    return before, target, addon
+    method = calculated.get("method") if addon is None else None
+    return before, target, addon, method
 
 
 def _target_still_current(target, addon, now):
@@ -215,7 +231,7 @@ def _prepare(conn, order_id, *, clock, owner=None):
             _job_state(conn, order_id, "running", owner=owner)
             return op_id
         spec = quote["spec"]
-        before, target, addon = _terms(spec, kind, quote["created_at"])
+        before, target, addon, method = _terms(spec, kind, quote["created_at"])
         now = int(clock())
         if not _target_still_current(target, addon, now):
             raise RenewalReview("the approved target has already expired")
@@ -233,7 +249,10 @@ def _prepare(conn, order_id, *, clock, owner=None):
             action="panel.operation.prepare", target_type="account", target_id=account["id"],
             expected_revision=account["revision"], payload={"order_id": order_id}, now=now,
         )
-        request = {"source": source, "receipt_id": receipt_id, "binding": binding, "before": before, "target": target}
+        request = {"source": source, "receipt_id": receipt_id, "binding": binding, "before": before, "target": target,
+                   "renewal_method": method, "usage_intent": "preserve" if method in (None, "add_both") else "reset"}
+        if spec.get("account_checkout") is not None:
+            request["account_checkout"] = spec["account_checkout"]
         if addon is not None:
             request["addon"] = addon
         operation = prepare_operation(
@@ -255,15 +274,22 @@ def _identity(client, row, request):
             and client.ref[2].casefold() == request["binding"]["email"].casefold())
 
 
-def _effect_verdict(client, row, request, baseline, *, now=None):
+def _effect_verdict(client, row, request, baseline, *, now=None, reset_verified=False):
     """Directional applied/not-applied/conflict verdict (SVC-16/17/53)."""
     if not _identity(client, row, request):
         return {"matched": False, "classification": "conflict",
                 "diff": {"identity": {"observed": "mismatch"}}, "notes": []}
     observed = {key: getattr(client, key, None)
                 for key in set(request["before"]) | set(request["target"])}
-    verdict = directional_effect_match(request["before"], request["target"],
-                                       observed, now=now)
+    usage_intent = request.get("usage_intent")
+    before = dict(request["before"])
+    if baseline and type(baseline.get("observed_used_bytes")) is int:
+        before["used_bytes"] = baseline["observed_used_bytes"]
+    if usage_intent is None and request["before"].get("used_bytes") == request["target"].get("used_bytes") == 0:
+        return {"matched": False, "classification": "ambiguous",
+                "diff": {}, "notes": ["legacy_usage_intent_unverified"]}
+    verdict = directional_effect_match(before, request["target"], observed, now=now,
+                                       usage_intent=usage_intent, reset_verified=reset_verified)
     if baseline:
         if _fingerprint(client.subscription_id) != baseline.get("link"):
             verdict["notes"].append("subscription_link_changed_concurrently")
@@ -271,6 +297,8 @@ def _effect_verdict(client, row, request, baseline, *, now=None):
         if client.credential_revision != baseline.get("connection"):
             verdict["notes"].append("credential_changed_concurrently")
             verdict["diff"]["connection"] = {"observed": "changed"}
+        if "link" in verdict["diff"] or "connection" in verdict["diff"]:
+            verdict.update(matched=False, classification="conflict")
     return verdict
 
 
@@ -367,8 +395,17 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
             return _operator_unsent("client_manually_disabled_before_write")
         if drift:
             return _no_write("approved_snapshot_changed_before_write")
-        if type(client.used_bytes) is not int or client.used_bytes < before["used_bytes"]:
+        if type(client.used_bytes) is not int or client.used_bytes < 0:
+            return _retryable("usage_unavailable_before_write")
+        if client.used_bytes < before["used_bytes"]:
             return _operator_unsent("used_bytes_decreased_before_write")
+        method = request.get("renewal_method")
+        if row["kind"] == "vpn_renew" and request.get("usage_intent") not in {"reset", "preserve"}:
+            return _operator_unsent("legacy_usage_intent_unverified")
+        if method in {"add_both", "reset_time_add_volume"}:
+            basis = max if method == "add_both" else min
+            if basis(before["quota_bytes"], before["used_bytes"]) != basis(before["quota_bytes"], client.used_bytes):
+                return _no_write("approved_renewal_volume_changed_before_write")
         baseline = {"link": _fingerprint(client.subscription_id),
                     "connection": client.credential_revision,
                     "observed_used_bytes": client.used_bytes}
@@ -397,7 +434,8 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
             )
         else:
             effect = await adapter.extend_client(
-                email, request["target"], op_id,
+                email, {**request["target"], "usage_intent": request.get("usage_intent"),
+                        "renewal_method": method}, op_id,
                 expected_before=approved_before, before_write=before_write,
             )
         if node_application_unverified(effect.evidence):
@@ -419,12 +457,14 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
             readback = await adapter.get_client(request["binding"]["email"])
             if readback.state == "found":
                 verdict = _effect_verdict(readback.client, row, request,
-                                          baseline, now=int(clock()))
+                                          baseline, now=int(clock()),
+                                          reset_verified=effect.evidence.get("reset_zero_observed") is True)
                 if verdict["matched"]:
                     return MutationResult(
                         "success",
                         {"enabled_after": readback.client.enabled,
-                         "effect_notes": verdict["notes"]},
+                         "effect_notes": verdict["notes"],
+                         "reset_zero_observed": effect.evidence.get("reset_zero_observed") is True},
                         {"effect_verified": True})
                 return MutationResult("unknown", {
                     "reason": "paid_renewal_effect_unverified",

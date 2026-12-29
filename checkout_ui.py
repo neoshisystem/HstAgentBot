@@ -389,7 +389,7 @@ def preview_renew(
             raise ValueError("before snapshot differs from the frozen quote")
         if after is not None and frozen.get("after") is not None and dict(after) != dict(frozen["after"]):
             raise ValueError("after snapshot differs from the frozen quote")
-        lines = [f"حساب: {aid}", f"پلن: {code}", *_quote_lines(amount, quote, edges),
+        lines = [f"تعرفه: {_clean_spec_text(spec.get('plan_name') or 'تمدید سرویس')}", *_quote_lines(amount, quote, edges),
                  *_renewal_side_fa("وضعیت پیش از تمدید", selected_before),
                  *_renewal_side_fa("وضعیت پس از تمدید", selected_after)]
         callback = redirect_callback or f"v52:renew:{aid}:{code}"
@@ -401,7 +401,8 @@ def preview_renew(
             else:
                 rows = [[button("💳 شارژ سریع کیف پول", callback)]]
         else:
-            rows = [[button("ادامه", callback)]]
+            rep_funded = (spec.get("account_checkout") or {}).get("buyer_rep") is not None
+            rows = [] if rep_funded else [[button("ادامه", callback)]]
             if wallet := wallet_option(ctx, quote):
                 rows.append(wallet)
         if coupon := coupon_option(quote):
@@ -421,14 +422,16 @@ def preview_addon(ctx, account_id: int, *, quote: Mapping[str, Any]):
     if purpose != "vpn_addon":
         raise ValueError("پیش‌نمایش قیمت برای خرید افزونه صادر نشده است.")
     spec = snapshot["spec"]
-    unit = f"{spec['add_bytes'] // 1024**3} GiB" if spec["add_bytes"] else f"{spec['add_days']} روز"
-    body = [f"حساب: {account_id}", f"افزونه: {unit}", *_quote_lines(amount, quote, edges),
+    unit = f"{spec['add_bytes'] // 1024**3} گیگابایت" if spec["add_bytes"] else f"{spec['add_days']} روز"
+    card = [] if (spec.get("account_checkout") or {}).get("buyer_rep") is not None else [
+        button("ادامه به پرداخت", f"v52:order:{quote['quote_id']}")]
+    body = [f"افزونه: {unit}", *_quote_lines(amount, quote, edges),
             *_renewal_side_fa("پیش از افزونه", spec["before"]),
             *_renewal_side_fa("پس از افزونه", spec["after"])]
     return render_page(
         "پیش‌نمایش افزونه", "\n".join(body), persona=_persona(ctx), page_kind="preview",
         parent_callback=f"v52:addon:{account_id}",
-        rows=[[button("ادامه به پرداخت", f"v52:order:{quote['quote_id']}")], wallet_option(ctx, quote),
+        rows=[card, wallet_option(ctx, quote),
               reference_copy_row("کپی پیش‌فاکتور", public_reference("Q", quote.get("quote_id")))],
     )
 

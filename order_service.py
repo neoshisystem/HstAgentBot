@@ -85,7 +85,7 @@ def _validate_merchant(conn: sqlite3.Connection, merchant_key: str) -> int | Non
 
 def _validate_account(
     conn: sqlite3.Connection, quote: Mapping[str, object], actor_tg_id: int,
-    merchant_key: str,
+    merchant_key: str, *, rail=None,
 ) -> None:
     account_id = quote.get("account_id")
     purpose = str(quote.get("purpose") or "")
@@ -108,7 +108,13 @@ def _validate_account(
                                    "rep_id": membership["rep_id"] if membership else None})
     if not access_service._authorize_row(conn, actor, row, "renew"):
         raise OrderError("actor does not have access to the quoted account")
-    if str(row["seller_key"] or "root") != merchant_key:
+    if purpose in {"vpn_renew", "vpn_addon"} and (quote.get("spec") or {}).get("account_checkout") is not None:
+        from checkout_identity import validate_account_checkout
+        try:
+            validate_account_checkout(conn, row, quote, rail=rail)
+        except PermissionError as exc:
+            raise OrderError(str(exc)) from exc
+    elif str(row["seller_key"] or "root") != merchant_key:
         raise OrderError("quoted account merchant changed")
     if purpose in {"vpn_renew", "vpn_addon"}:
         # CP0166 SVC-19: missing/stale binding revisions fail closed at
@@ -237,7 +243,7 @@ def create_order(
         quote = load_quote_for_actor(conn, quote_id, actor_tg_id, bot_id, now=now)
         merchant_key = str(quote["merchant_key"])
         merchant_rep_id = _validate_merchant(conn, merchant_key)
-        _validate_account(conn, quote, actor_tg_id, merchant_key)
+        _validate_account(conn, quote, actor_tg_id, merchant_key, rail=rail)
 
         amount = int(quote["amount_toman"])
         purpose = str(quote["purpose"])

@@ -1186,9 +1186,10 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
         return render_error("پیش‌نمایش پرداخت در دسترس نیست. سفارش را دوباره بررسی کنید.",
                             persona=persona, parent_callback="v52:service" if purpose and purpose[0] == "vpn_buy" else "v52:shop")
     return render_page(
-        "انتخاب روش پرداخت", f"سفارش {order_id}\nوضعیت: {status}",
+        "انتخاب روش پرداخت", f"سفارش {checkout_ui.display_reference('S', order_id)}",
         persona=persona, page_kind="preview", parent_callback="v52:service" if purpose and purpose[0] == "vpn_buy" else "v52:shop",
-        rows=[[button("کارت به کارت", f"v52:pay:{order_id}:card")]],
+        rows=[[button("کارت به کارت", f"v52:pay:{order_id}:card")],
+              checkout_ui.reference_copy_row("کپی سفارش", checkout_ui.public_reference("S", order_id))],
     )
 
 
@@ -2356,7 +2357,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = bot_admin_ui.begin_register_bot(ctx, rep_id=None, is_primary=True, chat_type="private")
             elif data == "v52:cards":
                 import finance_admin_ui
-                page = finance_admin_ui.edit_bank_card(ctx)
+                page = finance_admin_ui.bank_cards_page(ctx)
             elif data == "v52:card:new":
                 # S59 — the root card is collected by a wizard and confirmed on a
                 # preview card, instead of one raw pipe-separated line.
@@ -2371,9 +2372,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 match = re.fullmatch(r"v52:card:([1-9][0-9]{0,17})", data)
                 if match:
                     import finance_admin_ui
-                    with database.get_db() as conn:
-                        row = conn.execute("SELECT * FROM bank_cards WHERE id=?", (int(match.group(1)),)).fetchone()
-                    page = finance_admin_ui.edit_bank_card(ctx, None if row is None else dict(row))
+                    page = finance_admin_ui.bank_card_detail(ctx, int(match.group(1)))
                 elif data == "v52:plans":
                     # Both ``v52:plans`` and ``admin:plans`` render this one hub, so
                     # an operator can no longer edit half a tariff from one menu and
@@ -3658,7 +3657,21 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 # S59 registered ``v52:cards`` in the router but never added the
                 # branch, so the button dead-ended in the W18 bridge error page.
                 import finance_admin_ui
-                page = finance_admin_ui.edit_bank_card(ctx, parent_callback="v52:finance")
+                page = finance_admin_ui.bank_cards_page(ctx, params["page"])
+            elif name == "edit_bank_card":
+                import finance_admin_ui
+                page = finance_admin_ui.bank_card_detail(ctx, params["card_id"], params["page"])
+            elif name == "begin_card_settings":
+                import finance_admin_ui
+                from ui_v52 import wizard_render
+                card_id, page_number = params["card_id"], params["page"]
+                state = finance_admin_ui.start_finance_wizard(
+                    context, query, finance_admin_ui.BANK_CARD_SETTINGS_WIZARD,
+                    parent_callback=f"v52:card:{card_id}:{page_number}",
+                    seed=finance_admin_ui.bank_card_settings(ctx, card_id),
+                )
+                await wizard_render(update, context, state)
+                return True
             elif name == "begin_bank_card_new":
                 # Same gap: ``v52:card:new`` resolved to a handler that did not exist.
                 import finance_admin_ui
@@ -5904,15 +5917,18 @@ async def _create_v52_renewal_checkout(
             conn, binding=binding, actor_tg_id=int(user.id), bot_id=bot_id, role=role,
             plan_code=plan_code, root_personal=root_personal, now=now,
         )
-        seller_key, payer_tg_id = pricing["merchant_key"], pricing["payer_tg_id"]
+        payer_tg_id = pricing["payer_tg_id"]
         quote = create_quote(
             conn, actor_tg_id=int(user.id), bot_id=bot_id,
-            merchant_key=seller_key, purpose="vpn_renew",
+            merchant_key=pricing["account_checkout"]["tenant"], purpose="vpn_renew",
             amount_toman=int(pricing["amount_toman"]),
             spec={
                 "purpose": "vpn_renew", "payer_tg_id": payer_tg_id,
+                "account_checkout": pricing["account_checkout"],
+                "seller_key": pricing["account_checkout"]["funding_seller"],
                 "before": before, "after": public_after,
                 "renewal_method": method, "days": int(days),
+                "plan_name": str((database.get_plan(plan_code) or {}).get("name") or "تمدید سرویس"),
                 "plan_quota_bytes": plan_bytes,
                 "account_revision": int(binding["revision"]),
                 "acl_revision": int(binding["acl_revision"]),
@@ -5939,7 +5955,7 @@ async def _create_v52_renewal_checkout(
     page = checkout_ui.preview_renew(
         ctx, account_id, plan_code, quote=quote,
         redirect_callback=redirect,
-        parent_callback=f"v52:home:{persona}",
+        parent_callback=f"v52:renew:{account_id}:catalog",
         persona=persona,
     )
     return page.text, page.reply_markup

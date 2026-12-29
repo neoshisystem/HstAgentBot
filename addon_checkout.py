@@ -9,7 +9,8 @@ from eligibility_service import can_renew_existing
 from operation_service import _atomic
 from identity_service import active_rep_membership
 from pricing_service import PricingError, amount_chain
-from quote_service import _bot_context, create_quote
+from quote_service import create_quote
+from checkout_identity import account_checkout_identity
 from renewal_calculator import calculate_addon
 
 
@@ -26,12 +27,11 @@ def _scope(conn, ctx, account_id):
         "FROM accounts a JOIN panels p ON p.id=a.panel_id WHERE a.id=? AND a.deleted_at IS NULL",
         (account_id,),
     ).fetchone()
-    bot = _bot_context(conn, ctx["bot_id"])
     user = conn.execute(
         "SELECT role,rep_id,tier,is_blocked FROM bot_users WHERE telegram_id=?", (ctx["actor_tg_id"],),
     ).fetchone()
     if (account is None or user is None or user["is_blocked"] or not account["enable"]
-            or account["seller_key"] != bot["merchant_key"] or not account["allow_addons"]
+            or not account["allow_addons"]
             or account["panel_type"].lower().replace("_", "-") not in {"3x-ui", "3xui", "xui"}):
         raise PermissionError("افزونه برای این حساب و بات در دسترس نیست.")
     # CP0166 SVC-06: rep authority/tier from the active membership row only.
@@ -46,17 +46,14 @@ def _scope(conn, ctx, account_id):
         actor_tier=membership["tier"] if rep else user["tier"], is_root=actor["root"],
     ):
         raise PermissionError("اختیار خرید افزونهٔ این حساب وجود ندارد.")
-    # The payer buys as a rep only for their own account; renewing a
-    # customer's account is a customer-price sale by the seller with the
-    # full upstream chain (SVC-45).
-    own_account = account["owner_tg_id"] == ctx["actor_tg_id"]
-    audience = "rep" if rep and own_account else "user"
-    return account, audience, membership
+    scope = account_checkout_identity(conn, actor_id=ctx["actor_tg_id"], bot_id=ctx["bot_id"],
+                                      account=account, as_rep=rep)
+    return account, scope
 
 
 async def read_account(ctx, account_id):
     with database.get_db() as conn:
-        account, _, _ = _scope(conn, ctx, account_id)
+        account, _ = _scope(conn, ctx, account_id)
     adapter = database._get_panel_adapter(account["panel_id"])
     if not adapter.capabilities.supports("add_traffic_and_days"):
         raise ValueError("پنل قابلیت افزونه را ندارد.")
@@ -116,17 +113,17 @@ async def quote(ctx, account_id, kind, quantity):
     if (after["quota_bytes"] or 0) > _MAX_SQLITE_INT or (after["expires_at"] or 0) > _MAX_EPOCH:
         raise ValueError("مقدار افزونه از محدودهٔ قابل ثبت بیشتر است.")
     with database.get_db() as conn, _atomic(conn):
-        account, audience, membership = _scope(conn, ctx, account_id)
+        account, scope = _scope(conn, ctx, account_id)
         binding = ("panel_id", "panel_revision", "revision", "acl_revision", "email", "seller_key")
         if any(account[key] != previous[key] for key in binding):
             raise ValueError("حساب یا تنظیمات پنل تغییر کرده است. دوباره بررسی کنید.")
         rep_base = int(account[f"extra_{kind}_rep_price"] or 0) * quantity
         user_base = int(account[f"extra_{kind}_user_price"] or 0) * quantity
         try:
-            if audience == "rep":
+            if scope["buyer_rep"] is not None:
                 chain = amount_chain(
-                    conn, seller_key=membership["seller_key"],
-                    buyer_rep_id=membership["rep_id"],
+                    conn, seller_key=scope["funding_seller"],
+                    buyer_rep_id=scope["buyer_rep"],
                     rep_base_toman=rep_base, user_base_toman=user_base)
             else:
                 chain = amount_chain(
@@ -139,11 +136,11 @@ async def quote(ctx, account_id, kind, quantity):
         if not 0 < amount <= _MAX_SQLITE_INT:
             raise ValueError("قیمت افزونه معتبر نیست.")
         return create_quote(
-            conn, actor_tg_id=ctx["actor_tg_id"], bot_id=ctx["bot_id"], merchant_key=account["seller_key"],
+            conn, actor_tg_id=ctx["actor_tg_id"], bot_id=ctx["bot_id"], merchant_key=scope["tenant"],
             purpose="vpn_addon", amount_toman=amount, account_id=account_id, panel_id=account["panel_id"],
             spec={"purpose": "vpn_addon", "before": before, "after": after, "add_bytes": add_bytes,
                   "add_days": add_days, "account_revision": account["revision"], "acl_revision": account["acl_revision"],
                   "panel_revision": account["panel_revision"], "seller_key": chain["seller_key"],
-                  "owner_tg_id": account["owner_tg_id"]},
+                  "owner_tg_id": account["owner_tg_id"], "account_checkout": scope},
             price_edges=chain["price_edges"], now=now,
         )

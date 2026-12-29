@@ -23,6 +23,7 @@ class RenewalPanel(Panel):
     resets = 0
     interrupt_reset = False
     partial_addon = False
+    separate_traffic = False
 
     async def request(self, method, url, **kwargs):
         if method == "POST" and "/clients/resetTraffic/" in url:
@@ -43,7 +44,12 @@ class RenewalPanel(Panel):
             if self.interrupt:
                 raise ProcessInterrupted
             return self._response(None)
-        return await super().request(method, url, **kwargs)
+        response = await super().request(method, url, **kwargs)
+        if self.separate_traffic and method == "GET" and "/clients/get/" in url:
+            record = response.json()["obj"]
+            del record["traffic"]
+            return self._response({"client": record, "inboundIds": record.pop("inboundIds")})
+        return response
 
 
 @pytest.fixture
@@ -399,3 +405,15 @@ def test_explicit_node_pending_cannot_be_reconciled_from_master_renewal(panel, m
     assert _state() == ("running", "accepted", "needs_reconciliation")
     assert panel.writes == 1
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 0
+
+
+@pytest.mark.parametrize("operation", ["renew", "addon"])
+def test_paid_service_with_split_client_and_traffic_response(panel, operation):
+    panel.separate_traffic = True
+    _, now = _approve() if operation == "renew" else _approve_addon("gib", 2)
+    paid_renewal.process_pending(clock=lambda: now)
+    paid_renewal.process_pending(clock=lambda: now + 1)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert panel.writes == 1
+    assert panel.resets == (1 if operation == "renew" else 0)
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 1

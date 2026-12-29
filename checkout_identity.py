@@ -47,3 +47,52 @@ def purchase_dispatch_authorized(conn, order, identity):
         "SELECT 1 FROM bot_users WHERE telegram_id=? AND is_blocked=0 AND "
         "registration_status='approved' AND assigned_rep_id=?", (identity["owner"], rep),
     ).fetchone() is not None
+
+
+def account_checkout_identity(conn, *, actor_id, bot_id, account, as_rep):
+    """Bind service ownership separately from the payer and registered bot."""
+    from access_service import _actor, _authorize_row
+    from authorization_policy import current
+    from identity_service import active_rep_membership
+    from quote_service import _bot_context
+
+    current(conn, actor_id, bot_id=bot_id)
+    bot = _bot_context(conn, bot_id)
+    tenant = bot["merchant_key"]
+    seller = str(account["seller_key"] or "root")
+    owner = account["owner_tg_id"]
+    membership = active_rep_membership(conn, actor_id)
+    rep_id = membership["rep_id"] if membership else None
+    allowed = _authorize_row(conn, _actor({"actor_tg_id": actor_id, "rep_id": rep_id}),
+                             account, "renew")
+    if not allowed:
+        raise PermissionError("اختیار پرداخت برای این حساب تأیید نشد.")
+    if as_rep:
+        if (not membership or account["rep_id"] != rep_id
+                or tenant not in {"root", f"rep:{rep_id}"}
+                or seller not in {f"rep:{rep_id}", membership["seller_key"]}):
+            raise PermissionError("حساب در دامنهٔ نماینده و بات جاری نیست.")
+        funding_seller = membership["seller_key"]
+    else:
+        if seller != tenant:
+            raise PermissionError("فروشندهٔ حساب با بات جاری مطابقت ندارد.")
+        funding_seller = seller
+    return {"payer": actor_id, "owner": owner, "seller": seller, "tenant": tenant,
+            "funding_seller": funding_seller, "buyer_rep": rep_id if as_rep else None}
+
+
+def validate_account_checkout(conn, account, quote, *, rail):
+    """Old quotes retain their original tenant check; scoped new ones bind all roles."""
+    binding = quote["spec"].get("account_checkout")
+    if binding is None:
+        if str(account["seller_key"] or "root") != quote["merchant_key"]:
+            raise PermissionError("فروشندهٔ حساب با بات جاری مطابقت ندارد.")
+        return
+    if not isinstance(binding, dict):
+        raise PermissionError("دامنهٔ سفارش معتبر نیست.")
+    current = account_checkout_identity(conn, actor_id=quote["actor_tg_id"], bot_id=quote["bot_id"],
+                                        account=account, as_rep=binding.get("buyer_rep") is not None)
+    if current != binding or quote["merchant_key"] != current["tenant"] or quote["spec"].get("payer_tg_id") != current["payer"]:
+        raise PermissionError("مالکیت یا پرداخت‌کنندهٔ سفارش تغییر کرده است.")
+    if rail != "wallet" and current["buyer_rep"] is not None:
+        raise PermissionError("برای تمدید یا افزونهٔ نمایندگی از مسیر اعتبار نمایندگی استفاده کنید.")
