@@ -108,9 +108,11 @@ def test_before_state_is_not_applied_proof():
     assert verdict["classification"] == "not_applied"
 
 
-def test_reset_with_immediate_traffic_still_applied():
+def test_reset_with_immediate_traffic_requires_bound_reset_evidence():
     target = {**TARGET, "used_bytes": 0}
-    verdict = directional_effect_match(BEFORE, target, {**target, "used_bytes": 70})
+    observed = {**target, "used_bytes": 70}
+    assert not directional_effect_match(BEFORE, target, observed, usage_intent="reset")["matched"]
+    verdict = directional_effect_match(BEFORE, target, observed, usage_intent="reset", reset_verified=True)
     assert verdict["matched"]
 
 
@@ -367,7 +369,7 @@ def test_stale_prepared_rotation_expires_without_dispatch():
 
 # --- renewal verdict with concurrent rotation (SVC-16) ----------------------
 
-def test_concurrent_link_change_does_not_strand_proven_renewal():
+def test_unverified_concurrent_link_and_credential_change_conflicts():
     client = SimpleNamespace(
         ref=(1, 9, "a@x"), enabled=True, quota_mode="finite",
         quota_bytes=200, used_bytes=90, time_mode="dated", expires_at=2000,
@@ -377,7 +379,8 @@ def test_concurrent_link_change_does_not_strand_proven_renewal():
     baseline = {"link": "oldhash", "connection": "rev1"}
     verdict = paid_renewal._effect_verdict(client, row, request, baseline,
                                            now=1500)
-    assert verdict["matched"]
+    assert not verdict["matched"]
+    assert verdict["classification"] == "conflict"
     assert "subscription_link_changed_concurrently" in verdict["notes"]
 
 

@@ -496,7 +496,8 @@ def test_card_admission_after_selection_preserves_existing_order(product, monkey
     monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature != "digital")
     with database.get_db() as conn:
         before = list(conn.iterdump())
-    assert order in _press(entry).text
+    from checkout_ui import public_reference
+    assert public_reference("S", order) in _press(entry).text
     _press(pay)
     with database.get_db() as conn:
         assert list(conn.iterdump()) == before

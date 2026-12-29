@@ -416,3 +416,30 @@ def test_escalated_purchase_requires_exact_normalized_readback_without_second_wr
     assert _select("SELECT state FROM financial_holds")[0] == "captured"
     assert _capture_count() == purchase_panel.writes == 1
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE event_key LIKE 'panel-operation:%:succeeded'")[0] == 1
+
+
+def test_representative_renewal_charges_its_own_edge_and_preserves_customer(panel):
+    from test_cp0166_auth_finance import EDGE1, EDGE2, REP2, REP2_TG, _tree
+    from checkout_ui import public_reference
+
+    with database.get_db() as conn:
+        _tree(conn)
+        conn.execute("UPDATE accounts SET seller_key=?,rep_id=? WHERE id=303", (f"rep:{REP2}", REP2))
+        conn.execute("UPDATE rep_edges SET credit_limit_toman=1000000 WHERE id IN (?,?)", (EDGE1, EDGE2))
+    preview = _press(RENEW, actor=REP2_TG, role="rep")
+    wallet = _press(_button(preview, "v52:wallet:"), actor=REP2_TG, role="rep")
+    confirm = _button(wallet, "v52:ok:")
+    assert "مجاز نیست" in _press(confirm, actor=OWNER).text
+    page = _press(confirm, actor=REP2_TG, role="rep")
+    order = _select("SELECT * FROM payment_orders")
+    assert public_reference("S", order["order_id"]) in page.text
+    assert (order["actor_tg_id"], order["merchant_key"], order["status"]) == (REP2_TG, "root", "accepted")
+    paid_renewal.process_pending(clock=lambda: order["created_at"] + 3)
+    paid_renewal.process_pending(clock=lambda: order["created_at"] + 4)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert tuple(_select("SELECT owner_tg_id,rep_id,seller_key FROM accounts WHERE id=303")) == (
+        OWNER, REP2, f"rep:{REP2}")
+    assert _select("SELECT COUNT(*) FROM financial_holds WHERE source_key LIKE 'wallet:%'")[0] == 0
+    assert _select("SELECT COUNT(*) FROM financial_ledger WHERE order_id=? AND ledger_scope='edge' AND transaction_type='debit'",
+                   (order["order_id"],))[0] == 2
+    assert panel.writes == 1
