@@ -236,41 +236,15 @@ def test_rep_view_account_requires_exact_local_rep_scope_before_xui(monkeypatch)
     assert "محدوده ثبت‌شده" in query.answers[0][0]
 
 
-def test_rep_view_account_uses_canonical_locally_assigned_email(monkeypatch):
-    owned = {
-        "rep_id": 5,
-        "account_code": "ABCD",
-        "email": "abcd@example.test",
-    }
-    inspected = []
-    keyboards = []
-    monkeypatch.setattr(rep_panel.database, "is_account_in_rep_scope", lambda *_: owned)
-    monkeypatch.setattr(
-        rep_panel.database, "get_account_renewal_modes",
-        lambda *_: {"first_connect_mode": False, "rollover_enabled": True},
-    )
-    monkeypatch.setattr(rep_panel.database, "get_pending_reservation", lambda _code: None)
-    monkeypatch.setattr(
-        rep_panel, "xui_manager",
-        SimpleNamespace(
-            inspect_client=lambda identifier, **kwargs: (
-                inspected.append((identifier, kwargs))
-                or {"status": "ok", "data": {"email": identifier, "raw": {"enable": True}}}
-            ),
-            format_status_report=lambda *_args, **_kwargs: "account report",
-        ),
-    )
-    monkeypatch.setattr(
-        rep_panel.nlp_matcher, "build_account_keyboard",
-        lambda code, **kwargs: keyboards.append((code, kwargs)) or "keyboard",
-    )
+def test_rep_view_account_does_not_disclose_even_an_assigned_account_in_group(monkeypatch):
+    monkeypatch.setattr(rep_panel.database, "is_account_in_rep_scope", lambda *_: {
+        "id":303, "rep_id":5, "account_code":"ABCD", "email":"abcd@example.test"})
+    monkeypatch.setattr(rep_panel, "xui_manager", SimpleNamespace(
+        inspect_client=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no broad lookup"))))
     update, query = make_callback("rep:view_acc:ABCD")
-
     asyncio.run(rep_panel.handle_rep_callbacks(update, SimpleNamespace(user_data={}), make_rep()))
-
-    assert inspected[0][0] == "abcd@example.test"
-    assert keyboards[0][0] == "ABCD"
-    assert query.message.replies[0][1]["reply_markup"] == "keyboard"
+    assert not query.message.replies and not query.edits
+    assert query.answers[0][1] and "خصوصی" in query.answers[0][0]
 
 
 def test_rep_search_fsm_rejects_xui_result_not_assigned_to_current_rep(monkeypatch):

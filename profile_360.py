@@ -529,6 +529,8 @@ def build_profile_page(
                                      f"admin:confirm_del_user:{user_id}", origin, ref)),
         ])
         if rep_row:
+            if rep_row.get("rep_code") != "root_admin_rep":
+                rows.append([InlineKeyboardButton("مجوز زیرنماینده", callback_data=f"v52:repquota:{int(rep_row['id'])}")])
             rows.append([InlineKeyboardButton(
                 "👥 مدیریت زیرنماینده‌های این نماینده",
                 callback_data=f"v52:subreps:{int(rep_row['id'])}")])
@@ -550,9 +552,10 @@ def build_profile_page(
         # Only an ACTIVE representative looking at their own downstream customer or
         # sub-representative reaches these three. A root viewer keeps the full set
         # above instead, and a peer or an upstream viewer gets nothing at all.
-        rows.append([InlineKeyboardButton(
-            SCOPED_PROMOTE_LABEL,
-            callback_data=profile_callback("sc_promote", user_id, origin, ref))])
+        if not rep_row and _eligible_parent(viewer_rep_id):
+            rows.append([InlineKeyboardButton(
+                SCOPED_PROMOTE_LABEL,
+                callback_data=profile_callback("sc_promote", user_id, origin, ref))])
         rows.append([InlineKeyboardButton(
             SCOPED_TIER_LABEL,
             callback_data=profile_callback("sc_tier", user_id, origin, ref))])
@@ -592,19 +595,8 @@ def _services_page(user_id: int, origin: str, ref: str):
                 f"📦 {code[:28]}",
                 callback_data=account_card_callback(
                     int(account_id), user_id, origin, ref))])
-            # The two direct routes the operator reaches for most often, so a service
-            # does not have to be opened twice to reach its status card or its config.
-            rows.append([
-                InlineKeyboardButton(
-                    "📊 کارت وضعیت سرویس",
-                    callback_data=f"v52:account:{int(account_id)}"),
-                InlineKeyboardButton(
-                    "🔗 کانفیگ و اشتراک",
-                    callback_data=f"v52:sub:{int(account_id)}"),
-            ])
         else:
-            rows.append([InlineKeyboardButton(
-                f"📦 {code[:28]}", callback_data=f"user:view_acc:{code}")])
+            lines.append("شناسهٔ معتبر برای باز کردن کارت موجود نیست.")
     rows.append([InlineKeyboardButton("🔙 بازگشت به پروفایل ۳۶۰ درجه",
                                       callback_data=profile_callback("view", user_id, origin, ref))])
     return "\n".join(lines), rows
@@ -846,6 +838,25 @@ def _promote_page(user_id: int, origin: str, ref: str, rep_row=None):
     return "\n".join(lines), rows
 
 
+def _eligible_parent(rep_id):
+    import rep_tree_service as tree
+    try:
+        with database.get_db() as conn:
+            return tree.validate_parent_change(conn, rep_id)["parent_rep_id"] is not None
+    except (ValueError, TypeError):
+        return False
+
+
+def _promotion_context(conn, update, context, viewer=None):
+    from rep_lifecycle_ui import _private, _bot_active
+    actor = {"actor_tg_id":update.effective_user.id, "rep_id":viewer,
+             "chat_id":update.effective_chat.id, "chat_type":update.effective_chat.type,
+             "bot_id":context.bot.id}
+    _private(actor)
+    _bot_active(conn, actor)
+    return actor
+
+
 def _promote_parent_picker(user_id: int, origin: str, ref: str):
     """Pick the parent representative a new sub-reseller will hang under."""
     try:
@@ -858,12 +869,14 @@ def _promote_parent_picker(user_id: int, origin: str, ref: str):
              "«کاربر ⬅️ زیرنماینده ⬅️ نمایندهٔ مادر ⬅️ سوپرادمین» شکل می‌گیرد."]
     rows = []
     for rep in reps:
+        if not _eligible_parent(rep["id"]):
+            continue
         rows.append([InlineKeyboardButton(
             f"🧑‍💼 {str(rep.get('name') or rep.get('rep_code') or rep['id'])[:28]}",
             callback_data=profile_callback(
                 f"promote_confirm_sub_{int(rep['id'])}", user_id, origin, ref))])
-    if not reps:
-        lines.append("   • نمایندهٔ فعالی ثبت نشده است.")
+    if not rows:
+        lines.append("والد واجد شرایط نیست. در مدیریت نماینده، مجوز و سقف زیرنماینده و عمق درخت را بررسی کنید.")
     rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=profile_callback(
         "promote", user_id, origin, ref))])
     return "\n".join(lines), rows
@@ -984,20 +997,25 @@ async def _apply_scoped_promotion(update, context, user_id: int, viewer_rep_id: 
         import rep_tree_service
         # Explicit conn: promotion must write the same database this page
         # read, never whatever module-global the service bound at import.
-        with database.get_db() as conn:
+        with database.get_db() as conn, rep_tree_service._atomic(conn):
             rep_tree_service.promote_actor(
-                {"actor_tg_id": int(getattr(update.effective_user, "id", 0) or 0),
-                 "rep_id": int(viewer_rep_id)},
+                _promotion_context(conn, update, context, int(viewer_rep_id)),
                 int(user_id),
                 rep_code=f"rep-{int(user_id)}",
                 name=name,
                 parent_rep_id=int(viewer_rep_id),
                 scope_filter=str(u_info.get("username") or ""),
-                conn=conn,
+                conn=conn, create_only=True,
             )
-    except Exception:
-        logger.exception("Scoped promotion failed for %s", user_id)
-        await query.answer("❌ ارتقاء ناموفق بود؛ لاگ سرور را بررسی کنید.", show_alert=True)
+    except rep_tree_service.ReparentBlocked:
+        await query.answer("تعهد مالی یا عملیات بلاتکلیف وجود دارد. ابتدا مانده‌ها و صف تطبیق را بررسی کنید.", show_alert=True)
+        return True
+    except (ValueError, PermissionError):
+        await query.answer("ارتقا مجاز نیست؛ وضعیت کاربر، والد، مجوز و سقف را بررسی کنید.", show_alert=True)
+        return True
+    except Exception as exc:
+        logger.warning("Promotion failed: %s", type(exc).__name__)
+        await query.answer("ارتقا انجام نشد؛ از پروفایل به پشتیبانی اطلاع دهید.", show_alert=True)
         return True
     await query.answer("✅ این شخص زیرنمایندهٔ شما شد.", show_alert=True)
     text, rows = build_profile_page(user_id, origin=origin, ref=ref,
@@ -1257,6 +1275,9 @@ async def handle_profile_callback(update, context, *, role: str, rep) -> bool:
         except ValueError:
             await query.answer("⚠️ نمایندهٔ والد نامعتبر است.", show_alert=True)
             return True
+        if not _eligible_parent(parent_id):
+            await query.answer("والد مجاز نیست؛ مجوز، عمق و سقف را بررسی کنید.", show_alert=True)
+            return True
         text, rows = _promote_confirm_page(
             user_id, origin, ref, "sub", getattr(user, "full_name", "") or "", parent_id)
     elif section.startswith("promote_apply_"):
@@ -1403,19 +1424,25 @@ async def _apply_promotion(update, context, user_id: int, kind: str,
     name = str(u_info.get("full_name") or u_info.get("username") or f"rep-{user_id}")
     try:
         import rep_tree_service
-        with database.get_db() as conn:
+        with database.get_db() as conn, rep_tree_service._atomic(conn):
             rep_tree_service.promote_actor(
-                {"actor_tg_id": int(getattr(update.effective_user, "id", 0) or 0), "rep_id": None},
+                _promotion_context(conn, update, context),
                 int(user_id),
                 rep_code=f"rep-{int(user_id)}",
                 name=name,
                 parent_rep_id=parent_rep_id,
                 scope_filter=str(u_info.get("username") or ""),
-                conn=conn,
+                conn=conn, create_only=True,
             )
-    except Exception:
-        logger.exception("Promotion failed for %s", user_id)
-        await query.answer("❌ ارتقاء ناموفق بود؛ لاگ سرور را بررسی کنید.", show_alert=True)
+    except rep_tree_service.ReparentBlocked:
+        await query.answer("تعهد مالی یا عملیات بلاتکلیف وجود دارد. ابتدا مانده‌ها و صف تطبیق را بررسی کنید.", show_alert=True)
+        return True
+    except (ValueError, PermissionError):
+        await query.answer("ارتقا مجاز نیست؛ وضعیت کاربر، والد، مجوز و سقف را بررسی کنید.", show_alert=True)
+        return True
+    except Exception as exc:
+        logger.warning("Promotion failed: %s", type(exc).__name__)
+        await query.answer("ارتقا انجام نشد؛ از پروفایل به پشتیبانی اطلاع دهید.", show_alert=True)
         return True
     label = "نماینده مستقل" if kind == "independent" else "زیرنماینده"
     await query.answer(f"✅ ارتقاء به «{label}» انجام شد.", show_alert=True)

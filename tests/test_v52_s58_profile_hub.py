@@ -415,7 +415,8 @@ def test_a_viewer_without_the_scope_rule_gets_no_scoped_control(monkeypatch, tmp
         # My own sub-representative is downstream, so the same viewer does get them.
         callbacks, _labels_ = _profile_callbacks(
             monkeypatch, CHILD_REP_TG_ID, viewer_rep_id=REP_ID)
-        assert any(cb.startswith("p360:sc_promote:") for cb in callbacks)
+        assert not any(cb.startswith("p360:sc_promote:") for cb in callbacks)
+        assert any(cb.startswith("p360:sc_tier:") for cb in callbacks)
         assert any(cb.startswith("v52:p360new:") for cb in callbacks)
 
 
@@ -460,7 +461,8 @@ def test_the_scoped_promote_is_a_two_step_confirmation(monkeypatch, tmp_path):
         assert edge is not None and edge["parent_key"] == f"rep:{REP_ID}"
         assert int(edge["child_rep_id"]) == int(row["id"])
         assert role == "rep"
-        assert any(cb.startswith("p360:sc_promote:") for cb in _page_callbacks(query))
+        assert not any(cb.startswith("p360:sc_promote:") for cb in _page_callbacks(query))
+        assert any(cb.startswith("p360:sc_tier:") for cb in _page_callbacks(query))
 
 
 def test_a_representative_cannot_promote_somebody_elses_customer(monkeypatch, tmp_path):
@@ -734,6 +736,33 @@ def test_an_account_opened_from_the_service_list_returns_to_the_profile(
         card_callbacks = _page_callbacks(query)
         assert f"p360:view:{CUSTOMER_TG_ID}:repnet:{REP_ID}" in card_callbacks
         assert "ACC-77" in _page_text(query)
+        assert "مانده: 7500 B" in _page_text(query)
+        assert f"v52:direct:{ACCOUNT_ID}" in card_callbacks
+        update, refresh = _update(data=f"v52:account:{ACCOUNT_ID}")
+        asyncio.run(rep_bot._dispatch_v52_callback(update, _context, role="super_admin"))
+        assert f"p360:view:{CUSTOMER_TG_ID}:repnet:{REP_ID}" in _page_callbacks(refresh)
+
+
+def test_rep_list_and_legacy_alias_read_only_the_assigned_client(monkeypatch, tmp_path):
+    import rep_panel
+    with _profile_db(monkeypatch, tmp_path, filename="rep-card.sqlite3"):
+        ctx = FakeContext()
+        factory = FakeAdapterFactory()
+        ctx.bot_data["panel_adapter_factory"] = factory
+        rep = {"id": REP_ID, "telegram_id": REP_TG_ID}
+        update, query = _update(REP_TG_ID, data="rep:acc_list:all:1")
+        asyncio.run(rep_panel.handle_rep_callbacks(update, ctx, rep))
+        callback, = [c for c in _page_callbacks(query) if c and c.startswith("v52:account:")]
+        update, query = _update(REP_TG_ID, data=callback)
+        asyncio.run(rep_bot._dispatch_v52_callback(update, ctx, role="rep", rep=rep))
+        assert "rep:acc_list:all:1" in _page_callbacks(query)
+        update, query = _update(REP_TG_ID, data="rep:view_acc:ACC-77")
+        asyncio.run(rep_panel.handle_rep_callbacks(update, ctx, rep))
+        assert "ACC-77" in _page_text(query)
+        assert factory.adapter.calls == ["acc-77@example.invalid"] * 2
+        update, query = _update(REP_TG_ID, data="rep:view_acc:ACC-77")
+        asyncio.run(rep_panel.handle_rep_callbacks(update, ctx, {"id":PEER_REP_ID}))
+        assert not query.message.edits and len(factory.adapter.calls)==2
 
 
 def test_a_ticket_opened_from_the_ticket_list_returns_to_the_profile(
@@ -854,3 +883,27 @@ def test_the_bridge_never_renders_its_unimplemented_handler_page(monkeypatch, tm
             assert "به Bridge متصل نیست" not in body, callback
             assert "در registry ثبت نشده" not in body, callback
             assert "مسیر" not in body.split("\n")[0], callback
+
+
+def test_root_picker_excludes_pseudo_and_revalidates_revoked_parent(monkeypatch,tmp_path):
+    with _profile_db(monkeypatch,tmp_path,filename="promotion.sqlite3"):
+        def root(data):
+            return _press(monkeypatch,data,uid=ROOT_TG_ID,role="super_admin")[0]
+        def link(section):
+            return profile_360.profile_callback(section,CUSTOMER_TG_ID,"users","1")
+        picker=root(link("promote_do_sub"))
+        callbacks=_page_callbacks(picker)
+        assert link(f"promote_confirm_sub_{ROOT_REP_ID}") not in callbacks
+        choose=link(f"promote_confirm_sub_{REP_ID}")
+        assert choose in callbacks
+        apply=link(f"promote_apply_sub_{REP_ID}")
+        assert apply in _page_callbacks(root(choose))
+        with database.get_db() as conn:
+            conn.execute("UPDATE representatives SET can_create_sub_reps=0 WHERE id=?",(REP_ID,))
+        root(apply)
+        root(link(f"promote_apply_sub_{ROOT_REP_ID}"))
+        assert not profile_360._rep_row_for(CUSTOMER_TG_ID)
+        assert link("promote_apply_independent") in _page_callbacks(root(link("promote_do_independent")))
+        root(link("promote_apply_independent"))
+        rep=profile_360._rep_row_for(CUSTOMER_TG_ID)
+        assert rep and not rep["can_create_sub_reps"] and rep["parent_rep_id"] is None

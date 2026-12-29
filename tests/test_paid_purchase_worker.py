@@ -164,6 +164,10 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
         delivered_account_for_order({**ctx, "actor_tg_id": OWNER+1, "chat_id": OWNER+1}, order_id)
     order_card = _press(f"v52:orders:1:{order_id}")
     assert _button(order_card, "v52:oa:") == f"v52:oa:1:{order_id}"
+    card = _press(_button(order_card, "v52:oa:"))
+    assert _button(card, "v52:orders:") == f"v52:orders:1:{order_id}"
+    assert _button(card, "v52:direct:") == f"v52:direct:{account['id']}"
+    assert purchase_panel.writes == 1
 
     # The new account is visible on the panel; its allocated reservation must not count twice.
     assert "انتخاب روش پرداخت" in _press(_checkout(duration_days=90)).text

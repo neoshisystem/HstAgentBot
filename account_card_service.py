@@ -85,9 +85,9 @@ async def _await(value):
 
 
 def _format_bytes(value: int | None) -> str:
-    if value is None:
+    if type(value) is not int or value < 0:
         return "نامعلوم"
-    amount = max(0, int(value))
+    amount = value
     if amount >= 1024 ** 3:
         return f"{amount / (1024 ** 3):.2f} GiB"
     if amount >= 1024 ** 2:
@@ -165,6 +165,37 @@ def _cached_lines(account: Mapping[str, Any], now: int) -> list[str]:
     return lines
 
 
+def remember_parent(ctx, account_id, parent=None):
+    """Navigation only. Never restore identity, grants or data from this cache."""
+    store = ctx.get("user_data") if isinstance(ctx, Mapping) else None
+    if not isinstance(store, dict):
+        return parent
+    history = store.setdefault("service_parents", {})
+    key = tuple(ctx.get(k) for k in ("bot_id","actor_tg_id","chat_id","persona","message_id")) + (int(account_id),)
+    if parent:
+        history[key] = parent
+        while len(history) > 32:
+            history.pop(next(iter(history)))
+    return history.get(key)
+
+
+def require_current(ctx, account):
+    from authorization_policy import current
+    from registration_service import registration_tenant
+    if ctx.get("chat_type") != "private" or ctx.get("chat_id") != _actor_id(ctx) or not ctx.get("bot_id"):
+        raise AccountCardDenied("private account required")
+    with database.get_db() as conn:
+        current(conn, _actor_id(ctx), bot_id=ctx["bot_id"])
+        tenant = registration_tenant(conn, ctx["bot_id"])
+        if tenant is not None and (account.get("seller_key") != f"rep:{tenant}"
+                                   and account.get("rep_id") != tenant):
+            raise AccountCardDenied("account tenant mismatch")
+        row = conn.execute("SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL", (account["id"],)).fetchone()
+        if not row or any(row[k] != account.get(k) for k in (
+                "panel_id","email","seller_key","owner_tg_id","rep_id","revision","acl_revision")):
+            raise AccountCardDenied("account changed")
+
+
 async def build_account_card(
     ctx: Any,
     account_id: int,
@@ -194,6 +225,8 @@ async def build_account_card(
     account = loader(exact_id)
     if not account:
         raise AccountCardError("account is unavailable")
+    if account_loader is None:
+        require_current(ctx, account)
     observed = int(time.time()) if now is None else int(now)
     if observed < 0:
         raise ValueError("now must be non-negative")
@@ -206,6 +239,9 @@ async def build_account_card(
         state = getattr(lookup, "state", "found" if lookup is not None else "unavailable")
         if state == "found":
             client = getattr(lookup, "client", lookup)
+            ref = getattr(client, "ref", None)
+            if client is None or (ref is not None and tuple(ref) != (exact_id,account.get("panel_id"),account.get("email"))):
+                raise ValueError("lookup binding mismatch")
             status = "fresh"
         elif state == "not_found":
             status = "not_found"
@@ -216,6 +252,10 @@ async def build_account_card(
         status = "unavailable"
         client = None
 
+    if account_loader is None:
+        require_current(ctx, account)
+        if not authorize(ctx, exact_id, "view_config"):
+            raise AccountCardDenied("access changed")
     if client is not None:
         seen_at = int(getattr(client, "observed_at", 0) or observed)
         enabled = getattr(client, "enabled", None)
@@ -254,8 +294,14 @@ async def build_account_card(
             expiry_label = (f"{human} ({_remaining_days(expires_at, observed)})"
                             if human else str(expires_at))
         seen_label = _format_epoch(seen_at) or str(seen_at)
-        body = (f"وضعیت: {enabled_label}\nمصرف: {used_label} / {quota_label}\n"
-                f"انقضا: {expiry_label}\nمشاهده: {seen_label}")
+        remaining = "نامعلوم"
+        if quota_mode == "unlimited":
+            remaining = "نامحدود"
+        elif (type(quota_bytes) is int and type(used_bytes) is int
+              and quota_bytes >= 0 and used_bytes >= 0 and quota_mode in {"finite","limited"}):
+            remaining = _format_bytes(max(0, quota_bytes-used_bytes))
+        body = (f"وضعیت: {enabled_label}\nحجم: {quota_label}\nمصرف: {used_label}\nمانده: {remaining}\n"
+                f"انقضا: {expiry_label}\nمشاهده: {seen_label} · پنل، ساعت تهران")
     elif status == "not_found":
         body = "این حساب در پنل متصل پیدا نشد؛ مقادیر مصرف و انقضا نامعلوم‌اند."
     else:
@@ -265,17 +311,20 @@ async def build_account_card(
         # purpose and must keep seeing the plain notice.
         cached = _cached_lines(account, observed) if account_loader is None else []
         if cached:
-            body = ("دریافت snapshot تازه از پنل ممکن نشد؛ آخرین مقادیر ثبت‌شده:\n"
+            body = ("بازخوانی پنل ممکن نشد؛ آخرین ثبت محلی (ماندهٔ جاری نامعلوم):\n"
                     + "\n".join(cached))
         else:
-            body = "دریافت snapshot از پنل ممکن نشد؛ مقادیر مصرف و انقضا نامعلوم‌اند."
+            body = "دریافت اطلاعات از پنل ممکن نشد؛ مقادیر مصرف و انقضا نامعلوم‌اند."
 
-    rows = [[button("پروفایل‌ها", f"v52:sub:{exact_id}")],
-            [button("دریافت کانفیگ‌ها", f"v52:cfg:{exact_id}")],
-            [button("🎫 پشتیبانی این سرویس", f"v52:support:{exact_id}")]]
+    parent_callback = remember_parent(ctx, exact_id, parent_callback)
+    rows = [[button("تازه‌سازی", f"v52:account:{exact_id}")],
+            [button("کانفیگ‌ها و QR", f"v52:cfg:{exact_id}")],
+            [button("لینک سرویس و QR", f"v52:direct:{exact_id}")],
+            [button("پروفایل‌های تجمیعی", f"v52:sub:{exact_id}")],
+            [button("پشتیبانی سرویس", f"v52:support:{exact_id}")]]
     if authorize(ctx, exact_id, "rotate"):
         rows.extend([[button("چرخش لینک", f"v52:rotate:sub:{exact_id}")],
-                     [button("چرخش اعتبارنامه", f"v52:rotate:cred:{exact_id}")]])
+                     [button("تغییر UUID", f"v52:rotate:cred:{exact_id}")]])
     if authorize(ctx, exact_id, "renew"):
         rows.extend([[button("تمدید سرویس", f"v52:renew:{exact_id}")],
                      [button("افزونهٔ سرویس", f"v52:addon:{exact_id}")]])

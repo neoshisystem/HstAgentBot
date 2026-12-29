@@ -318,6 +318,11 @@ def test_legacy_unanchored_balance_and_deferred_financial_job_block_move(family)
 
 def test_verified_parent_can_create_own_child_and_duplicate_identity_is_rejected(family):
     ctx={"actor_tg_id":303,"rep_id":202}
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO bot_users(telegram_id,role,assigned_rep_id,registration_status) VALUES(601,'end_user',202,'approved')")
+    with pytest.raises(tree.RootApprovalRequired):
+        tree.create_sub_rep(ctx,202,rep_code="onward",name="Denied",telegram_id=601,
+                            can_create_sub_reps=True,max_sub_reps=1)
     result=tree.create_sub_rep(ctx,202,rep_code="owned",name="Owned",telegram_id=601)
     assert result["parent_rep_id"]==202
     with pytest.raises(tree.TreeValidationError):
@@ -334,3 +339,28 @@ def test_disabled_issuing_bot_cannot_consume_a_previously_valid_confirmation(fam
     assert "مجاز نیست" in result.text,result.text
     assert _select("SELECT credit_limit_toman FROM rep_edges WHERE id=601")[0]==1000
     assert _select("SELECT consumed_at FROM action_confirmations WHERE nonce=?",(callback.rsplit(':',1)[1],))[0] is None
+
+
+def test_root_quota_grant_revoke_preserves_children_and_rejects_stale_draft(family):
+    def root(action):
+        return _press(action, actor=ROOT, role="super_admin")
+    def draft(value):
+        edit=root("v52:repedit:202")
+        root(_button(edit,"v52:repquota:"))
+        return _button(_type(str(value)),"v52:repcf:")
+    revoke=draft(0)
+    stale=draft(5)
+    assert "مجاز نیست" in _press(revoke, actor=OWNER).text
+    root(revoke)
+    root(revoke)
+    root(stale)
+    assert tuple(_select("SELECT can_create_sub_reps,max_sub_reps FROM representatives WHERE id=202"))==(0,0)
+    assert _select("SELECT COUNT(*) FROM audit_logs WHERE action='sub_rep_quota_changed'")[0]==1
+    with pytest.raises(tree.TreeValidationError):
+        tree.create_sub_rep({"actor_tg_id":ROOT},202,rep_code="denied",name="denied",telegram_id=721)
+    root(draft(1))
+    child=tree.create_sub_rep({"actor_tg_id":ROOT},202,rep_code="one",name="one",telegram_id=721)
+    with pytest.raises(tree.RepQuotaExceeded):
+        tree.create_sub_rep({"actor_tg_id":ROOT},202,rep_code="two",name="two",telegram_id=722)
+    root(draft(0))
+    assert tuple(_select("SELECT parent_key,active FROM rep_edges WHERE child_rep_id=?",(child["rep_id"],)))==("rep:202",1)

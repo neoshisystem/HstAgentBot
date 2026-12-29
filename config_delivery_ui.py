@@ -17,7 +17,7 @@ from telegram import InlineKeyboardMarkup
 
 from ui_v52 import button, persona_name, render_page, render_uri
 
-from account_card_service import _format_bytes, _format_epoch
+from account_card_service import _format_bytes, _format_epoch, require_current
 
 TELEGRAM_TEXT_LIMIT = 3800
 MAX_CONFIG_PAGES = 100
@@ -118,7 +118,7 @@ def _persona(ctx: Any) -> str:
 
 
 def _actor_key(ctx: Any) -> str:
-    return str(_actor_value(ctx, "actor_tg_id") or _actor_value(ctx, "telegram_id") or "")
+    return f"{_actor_value(ctx, 'bot_id')}:{_actor_value(ctx, 'actor_tg_id') or _actor_value(ctx, 'telegram_id')}"
 
 
 def _config_identity(account_id: int, node: Any) -> str:
@@ -207,6 +207,35 @@ def _subscription_fallback(account: Mapping[str, Any]) -> dict[str, Any] | None:
     return {"uri": url, "label": "لینک اشتراک"}
 
 
+async def direct_subscription(ctx, aid, *, adapter_factory, message):
+    """Resolve only the linked panel host and the currently verified subscription."""
+    from sub_manager import get_subscription_url
+    _require_private_destination(ctx, message)
+    def check(account):
+        if not account or not access_service.authorize_account(ctx, aid, "view_config"):
+            raise PermissionError("private service access required")
+        require_current(ctx, account)
+
+    account = _load_account(aid)
+    check(account)
+    adapter = await _await(adapter_factory.resolve_account_adapter(aid))
+    lookup = await _await(adapter.get_client(account["email"]))
+    client = getattr(lookup, "client", None)
+    if (getattr(lookup, "state", None) != "found"
+            or getattr(client, "ref", None) != (aid,account["panel_id"],account["email"])
+            or not client.subscription_id or database.read_account_sub_id(aid) != client.subscription_id):
+        raise ConfigDeliveryError("subscription binding unavailable")
+    url = get_subscription_url(client.subscription_id, account_ref=account)
+    if not url:
+        raise ConfigDeliveryError("subscription domain unavailable")
+    check(account)
+    page = render_page("اشتراک مستقیم سرویس", persona=_persona(ctx), body_html=render_uri(url),
+                       rows=[], parent_callback=f"v52:account:{aid}")
+    await message.reply_photo(photo=BytesIO(_qr_bytes(url)), caption="QR اشتراک همین سرویس",
+                              reply_markup=page.reply_markup, protect_content=True)
+    return page
+
+
 async def _fetch(
     account_id: int,
     *,
@@ -223,6 +252,8 @@ async def _fetch(
     account = (account_loader or _load_account)(account_id)
     if not account:
         raise ConfigDeliveryError("account is unavailable")
+    if account_loader is None:
+        require_current(ctx, account)
     loaded_id = account.get("id")
     if loaded_id is not None and _positive_account_id(loaded_id) != account_id:
         raise ConfigDeliveryError("loaded account does not match the requested account")
@@ -237,9 +268,20 @@ async def _fetch(
     items, next_cursor = _page_result(result)
     if not authorize(ctx, account_id, "view_config"):
         raise PermissionError("actor cannot view this account configuration")
-    if not items and cursor is None:
+    if account_loader is None:
+        require_current(ctx, account)
+    if not items and cursor is None and callable(getattr(adapter, 'get_client', None)):
         # Only the first page falls back: an empty later page is the real end of the
         # server cursor, not a panel that failed to enumerate the account.
+        lookup = await _await(adapter.get_client(account["email"]))
+        client = getattr(lookup, "client", None)
+        if (getattr(lookup, "state", None) != "found" or not client
+                or client.ref != (account_id,account["panel_id"],account["email"])
+                or not client.subscription_id or database.read_account_sub_id(account_id) != client.subscription_id):
+            return dict(account), [], next_cursor
+        require_current(ctx, account)
+        if not authorize(ctx, account_id, "view_config"):
+            raise PermissionError("configuration access changed")
         fallback = _subscription_fallback(account)
         if fallback is not None:
             items = [fallback]

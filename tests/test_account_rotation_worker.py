@@ -212,3 +212,100 @@ def test_explicit_node_pending_rotation_does_not_finalize_master_only(panel, mon
     assert _operation()["state"]=="needs_reconciliation"
     assert panel.reads>=reads and panel.writes==1  # SVC-53 read-only probe
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0]==0
+
+
+def test_first_promotion_keeps_unsent_personal_intent_but_not_repair(panel):
+    import rep_tree_service as tree
+    _queue("sub")
+    with database.get_db() as conn:
+        owner=conn.execute("SELECT owner_tg_id FROM accounts WHERE id=303").fetchone()[0]
+        root={"actor_tg_id":777}
+        before=tuple(conn.execute("SELECT * FROM panel_operations").fetchone())
+        args=dict(rep_code="first", name="First", conn=conn)
+        conn.execute("UPDATE panel_operations SET state='needs_reconciliation'")
+        with pytest.raises(tree.ReparentBlocked):
+            tree.promote_actor(root,owner,**args)
+        conn.execute("UPDATE panel_operations SET state='prepared'")
+        rep=tree.promote_actor(root,owner,**args)
+        assert rep["created"] and rep["edge_created"]
+        assert tuple(conn.execute("SELECT * FROM panel_operations").fetchone())==before
+        assert conn.execute("SELECT rep_id FROM accounts WHERE id=303").fetchone()[0] != rep["rep_id"]
+        conn.execute("UPDATE rep_edges SET active=0 WHERE id=?",(rep["edge_id"],))
+        with pytest.raises(tree.ReparentBlocked):
+            tree.link_rep_edge(conn,rep["rep_id"],None)
+    assert panel.writes==panel.reads==0
+
+
+@pytest.mark.parametrize("kind", ["cred","sub"])
+def test_expiry_precedes_backoff_and_disabled_gate_without_dispatch(panel,monkeypatch,kind):
+    _queue(kind)
+    now=_operation()["created_at"]+rotation_service.unknown_policy().prepared_ttl_seconds+1
+    with database.get_db() as conn:
+        conn.execute("UPDATE panel_operations SET evidence_json=?",
+                     (json.dumps({"unknown_recovery":{"next_attempt_at":now+1000}}),))
+    monkeypatch.setattr(database,"v52_feature_available",lambda *a:False)
+    for _ in range(2):
+        assert rotation_service.process_pending(clock=lambda:now)
+    assert _operation()["state"]=="definite_failure"
+    evidence=json.loads(_select("SELECT evidence_json FROM operation_attempts")[0])
+    assert evidence["dispatch_started"] is False and evidence["wire_write_started"] is False
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0]==1
+    assert panel.writes==panel.reads==0
+
+
+def test_private_direct_qr_after_link_change_requires_fresh_binding(panel,monkeypatch):
+    import asyncio
+    import rep_bot
+    from unittest.mock import AsyncMock
+    from test_callback_confirmations import BOT,OWNER
+    import sub_manager
+    monkeypatch.setattr(sub_manager,"_panel_subscription_base",lambda *_:"https://fixture.invalid/sub")
+    callback=_queue("sub")
+    rotation_service.process_pending()
+    result=_press(callback)
+    direct=_button(result,"v52:direct:")
+    assert _button(result,"v52:cfg:")=="v52:cfg:303"
+    msg=SimpleNamespace(message_id=11,reply_photo=AsyncMock(),chat=SimpleNamespace(id=OWNER,type="private"))
+    query=SimpleNamespace(data=direct,message=msg,edit_message_text=AsyncMock(),answer=AsyncMock())
+    factory = SimpleNamespace(resolve_account_adapter=lambda aid: database._get_panel_adapter(9))
+    ctx=SimpleNamespace(user_data={},bot_data={"panel_adapter_factory":factory},bot=SimpleNamespace(id=BOT))
+    update=SimpleNamespace(effective_user=SimpleNamespace(id=OWNER),effective_chat=msg.chat,
+                           effective_message=msg,callback_query=query)
+    def open_link():
+        asyncio.run(rep_bot._dispatch_v52_callback(update,ctx,role="user"))
+        return query.edit_message_text.await_args.args[0]
+    url="https://fixture.invalid/sub/"+panel.client["subId"]
+    assert url in open_link()
+    assert msg.reply_photo.await_args.kwargs["photo"].getvalue().startswith(b"\x89PNG")
+    panel.client["subId"]="changed-after-delivery"
+    assert url not in open_link()
+    assert msg.reply_photo.await_count==1 and panel.writes==1
+
+
+def test_root_rotation_notifies_bound_owner_without_secrets(panel):
+    from test_callback_confirmations import OWNER, ROOT
+    from paid_renewal_delivery import _notice
+    from gateway_service import _cache_key
+
+    def press(data):
+        return _press(data, actor=ROOT, role="super_admin")
+
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'end_user')", (ROOT,))
+        old_key = _cache_key(conn.execute("SELECT * FROM accounts WHERE id=303").fetchone())
+    first = _button(press("v52:rotate:sub:303"), "v52:rotate:confirm:")
+    ok = _button(press(first), "v52:ok:")
+    assert "در صف" in press(ok).text
+    rotation_service.process_pending()
+    rotation_service.process_pending()
+    assert panel.writes == 1 and _operation()["state"] == "succeeded"
+    with database.get_db() as conn:
+        assert old_key != _cache_key(conn.execute("SELECT * FROM accounts WHERE id=303").fetchone())
+        owner_row, = conn.execute("SELECT * FROM delivery_outbox WHERE chat_id=?", (OWNER,)).fetchall()
+        row = dict(owner_row)
+        row["resource_id"] = decrypt_secret(row["resource_id"], "hstagent/columns/v1")
+        notice = _notice(conn, row)
+        assert notice["account_id"] == 303 and panel.client["subId"] not in str(notice)
+        assert _notice(conn, dict(row, chat_id=102)) is None
+        conn.execute("UPDATE accounts SET owner_tg_id=102 WHERE id=303")
+        assert _notice(conn, row) is None

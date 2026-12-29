@@ -2,7 +2,7 @@
 from financial_service import _edge_debt, _wallet_balance
 
 
-def financial_state(conn, rep_id):
+def financial_state(conn, rep_id, *, first_identity=False):
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     cte = ("WITH RECURSIVE subtree(id) AS (SELECT id FROM representatives WHERE id=? UNION "
            "SELECT r.id FROM representatives r JOIN subtree s ON r.parent_rep_id=s.id) ")
@@ -54,9 +54,24 @@ def financial_state(conn, rep_id):
                    "OR q.account_id IN (SELECT a.id FROM accounts a JOIN subtree s ON s.id=a.rep_id)")
     orders = count("payment_orders","SELECT COUNT(*) FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id "
                    "WHERE o.status IN ('awaiting_payment','pending_review','accepted','exception') AND ("+order_scope+")") if "quotes" in tables else 0
+    # Only the transaction inserting a new representative can request this.
+    # Never discount an account/merchant obligation, even for the same actor.
+    personal = ""
+    if first_identity and {"operation_attempts", "action_confirmations"} <= tables:
+        personal = """
+        AND NOT (p.state='prepared' AND p.generation=0 AND p.lease_until IS NULL
+          AND p.order_id IS NULL AND p.kind IN ('rotate_subscription_url','rotate_connection_credentials')
+          AND NOT EXISTS (SELECT 1 FROM operation_attempts t WHERE t.operation_id=p.operation_id)
+          AND EXISTS (SELECT 1 FROM accounts a JOIN action_confirmations c ON c.operation_id=p.operation_id
+            WHERE a.id=p.account_id AND a.owner_tg_id=p.actor_tg_id AND a.deleted_at IS NULL
+              AND a.panel_id=p.panel_id AND a.seller_key NOT IN (SELECT 'rep:'||id FROM subtree)
+              AND c.actor_tg_id=p.actor_tg_id AND c.bot_id=p.bot_id AND c.action=p.kind
+              AND c.consumed_at IS NOT NULL AND c.target_id=CAST(p.account_id AS TEXT)
+              AND p.idempotency_key='rotation:'||c.nonce))
+        """
     unknown = count("panel_operations","SELECT COUNT(*) FROM panel_operations p WHERE "
                     "p.state IN ('prepared','dispatching','needs_reconciliation') AND ("
-                    f"p.actor_tg_id IN ({telegrams}) OR p.account_id IN "
+                    f"(p.actor_tg_id IN ({telegrams}) {personal}) OR p.account_id IN "
                     "(SELECT a.id FROM accounts a JOIN subtree s ON s.id=a.rep_id) OR p.order_id IN "
                     "(SELECT o.order_id FROM payment_orders o JOIN quotes q ON q.quote_id=o.quote_id WHERE "+order_scope+"))") if "quotes" in tables else 0
     refunds = count("wallet_refund_holds","SELECT COUNT(*) FROM wallet_refund_holds WHERE state='active' AND ("

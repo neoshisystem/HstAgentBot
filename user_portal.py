@@ -333,6 +333,20 @@ def _delivered_goods_scope(conn, update, context):
     )
 
 
+async def _show_owned_card(update, context, account):
+    import account_card_service
+    import admin_panel
+    from rep_bot import _v52_actor_context, _send_v52_page
+    try:
+        card = await account_card_service.build_account_card(
+            _v52_actor_context(update, context, "user"), int(account["id"]),
+            adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+            parent_callback="user:services")
+        await _send_v52_page(update.callback_query, card)
+    except (PermissionError, ValueError, account_card_service.AccountCardError):
+        await update.callback_query.answer("کارت سرویس در این گفتگو در دسترس نیست.", show_alert=True)
+
+
 async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Routes and handles all end-user interactive callbacks (data starting with user:)."""
     query = update.callback_query
@@ -490,10 +504,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
             status_dot = "🟢" if a.get("enable") else "🛑"
-            row.append(InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name} · #{a['id']}", callback_data=f"v52:account:{int(a['id'])}"))
-            if len(row) == 2:
-                extra_btns.append(row)
-                row = []
+            from account_card_service import remember_parent
+            from rep_bot import _v52_actor_context
+            remember_parent(_v52_actor_context(update, context, "user"), a["id"], "user:services")
+            extra_btns.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
+                                                    callback_data=f"v52:account:{int(a['id'])}")])
         if row:
             extra_btns.append(row)
 
@@ -506,69 +521,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         if not owned_account:
             await query.answer("⚠️ اطلاعات این سرویس در دسترس نیست.", show_alert=True)
             return
-        import account_card_service
-        import admin_panel
-        card_ctx = {"actor_tg_id": user.id, "persona": "user", "telegram_id": user.id}
-        try:
-            card = await account_card_service.build_account_card(
-                card_ctx, int(owned_account["id"]),
-                adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
-                parent_callback="user:services")
-            await query.edit_message_text(
-                card.text, parse_mode=ParseMode.HTML, reply_markup=card.reply_markup)
-            await query.answer()
-        except account_card_service.AccountCardDenied as exc:
-            await query.answer(f"⛔️ {exc}", show_alert=True)
-        except account_card_service.AccountCardError as exc:
-            await query.answer(f"⚠️ {exc}", show_alert=True)
+        await _show_owned_card(update, context, owned_account)
 
-    # 2.2 Sub Link Delivery
-    elif action == "get_sub_link":
-        acc_code = parts[2] if len(parts) > 2 else ""
-        insp = await asyncio.to_thread(xui_manager.inspect_client, acc_code, scope="all", by_code_only=True)
-        if insp.get("status") == "ok":
-            sub_link = insp["data"].get("sub_link") or sub_manager.get_subscription_url(insp["data"].get("sub_id", ""))
-            if not sub_link:
-                await query.answer("لینک اشتراک در تنظیمات دامنه تعریف نشده است.", show_alert=True)
-                return
-            msg = (
-                f"🔗 **لینک اشتراک سابسکریپشن اکانت {acc_code}:**\n\n"
-                f"`{sub_link}`\n\n"
-                "💡 این لینک را کپی کرده و در نرم‌افزار اتصال خود (v2rayNG, Streisand, v2box, Hiddify) وارد فرمایید."
-            )
-            await query.message.reply_text(
-                msg, parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_back_to_user_keyboard(back_callback="user:services"),
-            )
-            await query.answer("لینک ارسال شد.")
-        else:
-            await query.answer("❌ خطا در بازیابی لینک.", show_alert=True)
-
-    # 2.3 QR Delivery
-    elif action == "get_qr":
-        acc_code = parts[2] if len(parts) > 2 else ""
-        qr_type = parts[3] if len(parts) > 3 else "sub"
-        insp = await asyncio.to_thread(xui_manager.inspect_client, acc_code, scope="all", by_code_only=True)
-        if insp.get("status") == "ok":
-            client_info = insp["data"]
-            sub_url = client_info.get("sub_link") or sub_manager.get_subscription_url(client_info.get("sub_id", ""))
-            if not sub_url:
-                await query.answer("دامنه سابسکریپشن در تنظیمات سامانه تعریف نشده است.", show_alert=True)
-                return
-            try:
-                qr_bytes = sub_manager.generate_qr_code(sub_url)
-                caption = f"📱 **QR کد اشتراک اکانت {acc_code}**\n\nلینک: `{sub_url}`"
-                await query.message.reply_photo(
-                    photo=qr_bytes, caption=caption, parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=build_back_to_user_keyboard(back_callback="user:services"),
-                )
-            except Exception:
-                logger.exception("Could not create or deliver subscription QR for %s", acc_code)
-                await query.answer("❌ ساخت یا ارسال QR ناموفق بود؛ لینک اشتراک تغییری نکرده است.", show_alert=True)
-                return
-            await query.answer("QR ارسال شد.")
-        else:
-            await query.answer("❌ خطا در تولید QR.", show_alert=True)
+    # Compatibility callbacks never inspect a code across all panels.
+    elif action in {"get_sub_link", "get_qr"}:
+        await _show_owned_card(update, context, owned_account)
 
     # 2.4 Reset Sub — persist only a confirmed remote rotation.
     elif action == "reset_sub":

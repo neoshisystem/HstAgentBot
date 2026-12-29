@@ -65,6 +65,11 @@ def _require_scope(conn, account, actor_id, bot_id):
     user = conn.execute("SELECT is_blocked,rep_id FROM bot_users WHERE telegram_id=?", (actor_id,)).fetchone()
     if user is None or user["is_blocked"]:
         raise RotationError("active actor required")
+    from authorization_policy import current
+    try:
+        current(conn, actor_id, bot_id=bot_id)
+    except PermissionError as exc:
+        raise RotationError("actor no longer admitted") from exc
     actor = _actor({"actor_tg_id": actor_id, "rep_id": user["rep_id"]})
     if not _authorize_row(conn, actor, account, "rotate"):
         raise RotationError("rotation is not authorized")
@@ -330,21 +335,44 @@ def _finalize(conn, row, request, kind, *, clock, recovered=False):
         finalize_success(conn, operation_id=op_id, generation=generation, account_mapping=mapping,
                          evidence=evidence, now=now)
         conn.execute("UPDATE accounts SET revision=revision+1 WHERE id=?", (row["account_id"],))
+        owner = account["owner_tg_id"]
+        if owner and owner != current["actor_tg_id"]:
+            from operation_service import _insert_operation_notice
+            _insert_operation_notice(conn, operation_id=op_id, bot_id=current["bot_id"],
+                                     recipient_tg_id=owner, outcome="rotation_owner")
 
 
 def _expire_prepared(conn, row, kind, *, clock):
-    """Stale prepared intent never dispatches (SVC-20); terminal + visible."""
-    claim = claim_prepared(conn, operation_id=row["operation_id"],
-                           lease_seconds=120, clock=clock)
-    if claim is None or claim.get("state") != "claimed":
-        return
-    dispatch_claimed(
-        conn, claim=claim, clock=clock,
-        dispatch=lambda payload: _no_write("prepared_rotation_expired_unsent"))
-    fresh = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?",
-                         (row["operation_id"],)).fetchone()
-    request = json.loads(decrypt_secret(fresh["request_cipher"], _DOMAIN))["request"]
-    _finalize(conn, fresh, request, kind, clock=clock)
+    """Expire only contiguous generations with durable proof of no wire write."""
+    op_id = row["operation_id"]
+    with _atomic(conn):
+        current = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
+        if (current["state"] != "prepared" or current["generation"] != row["generation"]
+                or current["order_id"] is not None or current["lease_until"] is not None):
+            return
+        prior = conn.execute("SELECT attempt_no,finished_at,outcome,evidence_json FROM operation_attempts "
+                             "WHERE operation_id=? ORDER BY attempt_no", (op_id,)).fetchall()
+        if len(prior) != current["generation"]:
+            raise RotationError("rotation_history_gap")
+        for number, attempt in enumerate(prior, 1):
+            proof = json.loads(attempt["evidence_json"] or "{}")
+            unsent = (proof.get("classification") == "unsent" and proof.get("dispatch_started") is False)
+            retry = (proof.get("classification") == "unsent_retryable"
+                     and proof.get("wire_write_started") is False and proof.get("not_applied_proven") is True)
+            if (attempt["attempt_no"] != number or not attempt["finished_at"] or attempt["outcome"] != "unknown"
+                    or proof.get("generation") != number or not (unsent or retry)):
+                raise RotationError("rotation_prior_effect_not_excluded")
+        claim = claim_prepared(conn, operation_id=op_id, lease_seconds=120, clock=clock)
+        if not claim or claim["state"] != "claimed":
+            return
+        now, generation = int(clock()), claim["generation"]
+        evidence = dict(_no_write("prepared_rotation_expired_unsent").evidence,
+                        dispatch_started=False, generation=generation, outcome="definite_failure")
+        if conn.execute("UPDATE operation_attempts SET finished_at=?,outcome=?,evidence_json=? "
+                        "WHERE operation_id=? AND attempt_no=? AND finished_at IS NULL",
+                        (now, evidence["outcome"], _canonical(evidence), op_id, generation)).rowcount != 1:
+            raise RotationError("rotation_expiry_conflict")
+        finalize_failure(conn, operation_id=op_id, generation=generation, evidence=evidence, now=now)
 
 
 def _handle_unsent(conn, row, *, clock):
@@ -484,12 +512,12 @@ def process_pending(*, limit=5, clock=time.time):
             "SELECT operation_id FROM panel_operations WHERE order_id IS NULL "
             "AND kind IN (?,?) AND ((state='dispatching' AND "
             "(lease_until IS NULL OR lease_until<=?)) OR (state='prepared' "
-            f"AND (kind IN ({placeholders}) OR created_at<?) "
+            f"AND (created_at<? OR (kind IN ({placeholders}) "
             "AND COALESCE(json_extract(evidence_json,"
-            "'$.unknown_recovery.next_attempt_at'),0)<=?)) "
+            "'$.unknown_recovery.next_attempt_at'),0)<=?)))) "
             "ORDER BY updated_at,operation_id LIMIT ?",
-            (*KINDS.values(), now, *ready_actions,
-             now - unknown_policy().prepared_ttl_seconds, now, limit)).fetchall()
+            (*KINDS.values(), now, now - unknown_policy().prepared_ttl_seconds,
+             *ready_actions, now, limit)).fetchall()
         recon_rows = conn.execute(
             "SELECT operation_id FROM panel_operations WHERE order_id IS NULL "
             "AND kind IN (?,?) AND state='needs_reconciliation' "
@@ -512,9 +540,12 @@ def process_pending(*, limit=5, clock=time.time):
                 if op_id not in seen:
                     seen.add(op_id)
                     ordered.append(op_id)
+    failures = 0
     for op_id in ordered:
         try:
             with database.get_db() as conn:
                 _process(conn, op_id, ready=ready, clock=clock)
         except Exception as exc:
-            logger.warning("Rotation %s remains pending: %s", op_id, type(exc).__name__)
+            failures += 1
+            logger.warning("Rotation remains pending: %s", type(exc).__name__)
+    return failures == 0

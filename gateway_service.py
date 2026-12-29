@@ -87,8 +87,9 @@ def _can_view_account(conn, owner_tg_id: int, account) -> bool:
 def _cache_key(account) -> tuple[int, int, str]:
     panel_id = int(account["panel_id"])
     account_id = int(account["id"])
-    revision = str(account["credential_revision"] if "credential_revision" in account.keys()
-                   else account["revision"])
+    revision = str(account["revision"]) if "revision" in account.keys() else ""
+    if "credential_revision" in account.keys():
+        revision += ":" + str(account["credential_revision"])
     return panel_id, account_id, revision
 
 

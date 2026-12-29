@@ -1758,7 +1758,9 @@ def _v52_account_rotation(ctx, persona, row, nonce):
         "وضعیت چرخش حساب", body, persona=persona, page_kind="result",
         parent_callback=f"v52:account:{int(row['target_id'])}",
         rows=[[button("به‌روزرسانی وضعیت", f"v52:ok:{nonce}")]]
-        if state in {"prepared", "dispatching", "needs_reconciliation"} else (),
+        if state in {"prepared", "dispatching", "needs_reconciliation"} else
+        ([[button("کانفیگ تازه", f"v52:cfg:{int(row['target_id'])}")],
+          [button("لینک و QR", f"v52:direct:{int(row['target_id'])}")]] if state == "succeeded" else ()) ,
     )
 
 
@@ -1845,14 +1847,16 @@ def _v52_cancel_confirmation(ctx, persona: str, nonce: str):
         with database.get_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT target_id FROM action_confirmations WHERE nonce=? AND actor_tg_id=? AND bot_id=? "
-                "AND action='profile.create' AND target_type='account_form'", (nonce, actor_id, bot_id),
+                "SELECT target_id,action FROM action_confirmations WHERE nonce=? AND actor_tg_id=? AND bot_id=? "
+                "AND ((action='profile.create' AND target_type='account_form') OR "
+                "action IN ('rotate_connection_credentials','rotate_subscription_url'))", (nonce, actor_id, bot_id),
             ).fetchone()
             confirmation_service.cancel_confirmation(
                 conn, nonce=nonce, actor_tg_id=actor_id, bot_id=bot_id, now=int(time.time()),
             )
             if row is not None and int(row[0]) > 0:
-                parent = f"v52:sub:{int(row[0])}"
+                surface = "account" if row[1] in _ROTATION_FEATURES else "sub"
+                parent = f"v52:{surface}:{int(row[0])}"
     except (PermissionError, confirmation_service.ConfirmationError):
         return render_error("لغو برای این درخواست تأیید امکان‌پذیر نیست.",
                             persona=persona, parent_callback=parent)
@@ -2278,7 +2282,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             rep = current_rep
     persona = "admin" if selected_role == "super_admin" else "rep" if selected_role == "rep" else "user"
     ctx = _v52_actor_context(update, context, persona, rep)
-    if re.match(r"^v52:(cfg|qr|allcfg):", data):
+    if re.match(r"^v52:(cfg|qr|allcfg|direct):", data):
         import config_delivery_ui
         try:
             config_delivery_ui._require_private_destination(ctx, getattr(query, "message", None))
@@ -2849,6 +2853,13 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 import profile_360
                 user_id = int(params["user_id"])
                 origin, ref = str(params["origin"]), str(params["ref"])
+                _v52_confirmation_identity(ctx)
+                if not ctx["is_root"] and not profile_360.scoped_rep_scope_holds(user_id, _v52_viewer_rep_id(ctx)):
+                    raise PermissionError(authz.DENIED)
+                with database.get_db() as conn:
+                    if not conn.execute("SELECT 1 FROM accounts WHERE id=? AND owner_tg_id=? AND deleted_at IS NULL",
+                                        (params["account_id"],user_id)).fetchone():
+                        raise PermissionError(authz.DENIED)
                 card = await account_card_service.build_account_card(
                     ctx, int(params["account_id"]),
                     adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
@@ -2977,6 +2988,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 import account_actions_ui
                 aid = params["account_id"]
                 rtype = params["rotation_type"]
+                _v52_confirmation_identity(ctx)
+                from rotation_service import _require_scope, _binding
+                with database.get_db() as conn:
+                    _require_scope(conn, _binding(conn, aid), ctx["actor_tg_id"], ctx["bot_id"])
                 page = account_actions_ui.preview_rotation(
                     ctx, aid, rtype,
                     parent_callback=f"v52:account:{aid}",
@@ -3165,6 +3180,16 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "preview_lifecycle":
                 import panel_admin_ui
                 page = panel_admin_ui.preview_lifecycle(ctx, params["panel_id"], params["lifecycle"])
+            elif name == "direct_subscription":
+                import config_delivery_ui
+                from ui_v52 import render_error
+                try:
+                    page = await config_delivery_ui.direct_subscription(
+                        ctx, params["account_id"], message=query.message,
+                        adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
+                except Exception:
+                    page = render_error("لینک یا QR تأیید نشد. دسترسی و دامنهٔ سرویس را بررسی کنید.",
+                                        persona=persona, parent_callback=f"v52:account:{params['account_id']}")
             elif name == "show_account_card":
                 import account_card_service
                 card = await account_card_service.build_account_card(
@@ -8575,11 +8600,14 @@ async def account_rotation_worker():
     import rotation_service
 
     while True:
-        for process in (rotation_service.process_pending, panel_compat_recovery.process_pending):
+        for stage, process in (("rotation", rotation_service.process_pending),
+                               ("compat", panel_compat_recovery.process_pending)):
             try:
-                await runtime_workers.run_in_thread(process)
+                ok = await runtime_workers.run_in_thread(process) is not False
             except Exception as exc:
-                logger.warning("Panel operation recovery failed: %s", type(exc).__name__)
+                logger.warning("Panel recovery %s failed: %s", stage, type(exc).__name__)
+                ok = False
+            runtime_workers.stage_result(stage, ok=ok)
         await asyncio.sleep(config.WORKER_ROTATION_INTERVAL_SECONDS)
 
 

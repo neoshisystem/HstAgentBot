@@ -102,13 +102,46 @@ def _beneficiary_notice(conn, row):
     return {"text": f"سرویس سفارش {reference} برای حساب شما آماده است.", "account_id": account_id}
 
 
+def _rotation_access(conn, row):
+    """An owner gets a private retrieval button, never an inline secret."""
+    import json
+    from crypto_store import decrypt_secret
+    from authorization_policy import current
+    from rotation_service import KINDS
+    record = conn.execute(
+        "SELECT p.kind,p.request_cipher,p.actor_tg_id,a.id,a.seller_key,a.panel_id,a.owner_tg_id,"
+        "a.acl_revision,b.is_primary,b.rep_id FROM panel_operations p JOIN accounts a "
+        "ON a.id=p.account_id AND a.panel_id=p.panel_id AND a.deleted_at IS NULL "
+        "JOIN bot_registry b ON b.bot_id=p.bot_id AND b.status='active' "
+        "WHERE p.operation_id=? AND p.bot_id=? AND p.state='succeeded' "
+        "AND p.order_id IS NULL AND a.owner_tg_id=?",
+        (row["resource_id"],row["bot_id"],row["chat_id"])).fetchone()
+    if not record or record["kind"] not in KINDS.values():
+        return None
+    merchant = "root" if record["is_primary"] else f"rep:{record['rep_id']}"
+    suffix = "succeeded" if record["actor_tg_id"] == row["chat_id"] else "rotation_owner"
+    if row["event_key"] != f"panel-operation:{row['resource_id']}:{suffix}" or merchant != record["seller_key"]:
+        return None
+    try:
+        current(conn,row["chat_id"],bot_id=row["bot_id"])
+        binding = json.loads(decrypt_secret(record["request_cipher"],"hstagent/columns/v1"))["request"]["binding"]
+        if any(binding[k] != record[k] for k in ("owner_tg_id","panel_id","seller_key","acl_revision")):
+            return None
+    except (ValueError, TypeError, KeyError, PermissionError):
+        return None
+    return {"text":"دسترسی سرویس تغییر کرد. اطلاعات فعلی را از کارت سرویس بگیرید.",
+            "account_id":record["id"]}
+
+
 def _notice(conn, row):
     if row["thread_id"] is not None or row["purpose"] != _PURPOSE or row["resource_type"] != "operation":
         return None
     if row["event_key"] == f"panel-operation:{row['resource_id']}:beneficiary":
         return _beneficiary_notice(conn, row)
+    if row["event_key"].endswith(":rotation_owner"):
+        return _rotation_access(conn, row)
     operation = conn.execute(
-        "SELECT p.operation_id,p.state,p.order_id,p.account_id,p.panel_id,"
+        "SELECT p.operation_id,p.state,p.order_id,p.account_id,p.panel_id,p.kind,"
         "u.rep_id AS actor_rep_id,b.is_primary,b.rep_id AS bot_rep_id "
         "FROM panel_operations p "
         "JOIN bot_users u ON u.telegram_id=p.actor_tg_id AND u.is_blocked=0 "
@@ -138,6 +171,9 @@ def _notice(conn, row):
         actor = _actor({"actor_tg_id": row["chat_id"], "rep_id": operation["actor_rep_id"]})
         if not _authorize_row(conn, actor, account, "view_config"):
             return None
+        if (state == "succeeded" and operation["kind"] in ("rotate_subscription_url","rotate_connection_credentials")
+                and account["owner_tg_id"] == row["chat_id"]):
+            return _rotation_access(conn, row)
         if unknown:
             return {"text": "عملیات حساب در حال بررسی است؛ نتیجهٔ قطعی پس از تطبیق اعلام می‌شود."}
         return {"text": "عملیات حساب با موفقیت انجام شد." if state == "succeeded" else "عملیات حساب انجام نشد."}

@@ -20,6 +20,10 @@ def stage_result(stage, *, ok):
     if path is not None:
         _, state = path
         state["stages"][stage] = (bool(ok), time.monotonic())
+        if task.get_name() == "account-rotation":
+            info = state["health"][task.get_name()]
+            info.setdefault("checks", {})[stage] = {"ok":bool(ok),"checked_at":int(time.time()),
+                                                    "error":None if ok else "processing_failed"}
 
 
 def _delivery_ready(bot_id, stage):
@@ -32,7 +36,7 @@ def _delivery_ready(bot_id, stage):
     available = set()
     for task, (owner, state) in list(_delivery_paths.items()):
         name = task.get_name()
-        if (task.get_loop() is not loop or task.done() or task.cancelling()
+        if (name not in _PERSISTENT_DELIVERY or task.get_loop() is not loop or task.done() or task.cancelling()
                 or state["health"].get(name, {}).get("status") != "running"):
             continue
         if state["stage_contract"]:
@@ -142,7 +146,7 @@ def start(application, factories, *, restart_limit=3, backoff_seconds=5.0,
     for name, factory in factories:
         task = asyncio.create_task(supervised(name, factory), name=name)
         state["tasks"].append(task)
-        if name in {"paid-fulfillment", "order-notices"}:
+        if name in {"paid-fulfillment", "order-notices", "account-rotation"}:
             _delivery_paths[task] = (getattr(getattr(application, "bot", None), "id", None), state)
     return state
 
@@ -160,6 +164,7 @@ def workers_ready(application, names=None):
     selected = names if names is not None else snapshot.keys()
     return bool(snapshot) and all(
         snapshot.get(name, {}).get("status") in ({"running"} if name in _PERSISTENT_DELIVERY else {"running", "complete"})
+        and all(check["ok"] for check in snapshot.get(name, {}).get("checks", {}).values())
         for name in selected)
 
 

@@ -16,12 +16,18 @@ def _private(ctx):
 
 
 def _bot_active(conn,ctx):
-    if conn.execute("SELECT 1 FROM bot_registry WHERE bot_id=? AND status='active'",(ctx.get("bot_id"),)).fetchone() is None:
-        raise PermissionError("بات جاری فعال و ثبت‌شده نیست؛ از بات مجاز پیش‌نمایش تازه بگیرید.")
+    from authorization_policy import current
+    actor = tree._actor(ctx)
+    current(conn, actor["id"], bot_id=ctx["bot_id"], root=actor["root"])
+    bot = conn.execute("SELECT is_primary,rep_id FROM bot_registry WHERE bot_id=? AND status='active'",
+                       (ctx["bot_id"],)).fetchone()
+    if not bot or not (bot[0] and bot[1] is None or
+                       not bot[0] and bot[1] and bot[1] == actor["rep_id"] and not actor["root"]):
+        raise PermissionError("بات جاری مجاز نیست؛ از بات مجاز پیش‌نمایش تازه بگیرید.")
 
 
 def _record(conn,rep_id):
-    row=conn.execute("SELECT id,telegram_id,parent_rep_id,tier,billing_mode,credit_limit_toman,is_active,deleted_at "
+    row=conn.execute("SELECT id,telegram_id,parent_rep_id,tier,billing_mode,credit_limit_toman,is_active,deleted_at,can_create_sub_reps,max_sub_reps,rep_code "
                      "FROM representatives WHERE id=?",(rep_id,)).fetchone()
     if row is None:
         raise ValueError("نماینده یافت نشد.")
@@ -36,7 +42,10 @@ def edit(ctx,rep_id):
         rep=_record(conn,rep_id)
         state=tree._financial_state(conn,rep_id)
     body=f"نماینده: {rep_id}\nسقف اعتبار: {rep['credit_limit_toman']:,} تومان\nتعهد نیازمند بررسی: {'بله' if state['requires_reconciliation'] else 'خیر'}"
-    rows=[[button("تغییر والد",f"v52:reppar:{rep_id}"),button("سقف اعتبار",f"v52:repcredit:{rep_id}")],
+    quota = rep["max_sub_reps"] if rep["can_create_sub_reps"] else 0
+    body += f"\nسقف ساخت زیرنماینده: {quota or 'غیرفعال'}"
+    rows=[[button("مجوز زیرنماینده", f"v52:repquota:{rep_id}")],
+          [button("تغییر والد",f"v52:reppar:{rep_id}"),button("سقف اعتبار",f"v52:repcredit:{rep_id}")],
           [button("آرشیو نماینده",f"v52:reparch:{rep_id}")],
           [button("زیرنمایندگان",f"v52:subreps:{rep_id}")]]
     return render_page("مدیریت نماینده",body,persona="admin",page_kind="preview",rows=rows,parent_callback="v52:home:admin")
@@ -52,9 +61,13 @@ def begin(ctx,action,rep_id,mode=None):
         if mode not in {"credit","prepaid_wallet"}:
             raise ValueError("مدل مالی معتبر نیست.")
         prompt="کد | نام | شناسهٔ تلگرام | سقف اعتبار را ارسال کنید."
+        if tree._actor(ctx)["root"]:
+            prompt += "\nبخش پنجم اختیاری است | سقف ساخت زیرنماینده (پیش‌فرض صفر)"
     else:
         tree._require_root(tree._actor(ctx))
         prompt="شناسهٔ والد جدید را ارسال کنید؛ برای ریشه 0 بنویسید." if action=="parent" else "سقف اعتبار به تومان؛ 0 یعنی نامحدود."
+        if action == "quota":
+            prompt = "سقف تعداد فرزند مستقیم را وارد کنید. صفر یعنی لغو مجوز؛ فرزندان قبلی حفظ می‌شوند."
     payload={"action":action,"rep_id":rep_id,"mode":mode}
     if action=="archive":
         return preview(ctx,payload,{})
@@ -67,12 +80,18 @@ def apply_text(ctx,payload,text):
     try:
         if payload["action"]=="create":
             parts=[p.strip() for p in text.split("|")]
-            if len(parts)!=4 or not parts[0] or not parts[1]:
+            grant = len(parts)==5 and tree._actor(ctx)["root"]
+            if (not grant and len(parts)!=4) or not parts[0] or not parts[1]:
                 raise ValueError("چهار بخش کد | نام | شناسه تلگرام | سقف اعتبار لازم است.")
             values={"rep_code":parts[0],"name":parts[1],"telegram_id":int(parts[2]),"credit_limit_toman":int(parts[3])}
+            if grant:
+                quota = int(parts[4])
+                if not 0 <= quota < 2**63:
+                    raise ValueError("سقف نامعتبر است.")
+                values.update(can_create_sub_reps=quota>0, max_sub_reps=quota)
         else:
             number=int(text.strip())
-            if number<0:
+            if number<0 or number>=2**63:
                 raise ValueError("عدد نباید منفی باشد.")
             values={"parent_rep_id":number or None} if payload["action"]=="parent" else {"limit":number}
         return preview(ctx,payload,values)
@@ -96,15 +115,19 @@ def preview(ctx,payload,values):
         else:
             tree._require_root(tree._actor(ctx))
             before=_record(conn,rep_id)
+            if action=="quota" and (not before["is_active"] or before["deleted_at"] is not None or before["rep_code"]=="root_admin_rep"):
+                raise ValueError("نمایندهٔ فعال تجاری انتخاب کنید.")
             if action=="parent":
                 tree.validate_parent_change(conn,values["parent_rep_id"],rep_id)
         data={**payload,"values":values,"before":before}
         confirmation=create_confirmation(conn,actor_tg_id=ctx["actor_tg_id"],bot_id=ctx["bot_id"],
             action="representative.change",target_type="representative",target_id=rep_id,
             expected_revision=1,payload=data,now=now)
-    labels={"create":"ساخت زیرنماینده","parent":"تغییر والد","credit":"تغییر سقف اعتبار","archive":"آرشیو نماینده"}
-    fields={"rep_code":"کد","name":"نام","telegram_id":"شناسهٔ تلگرام","credit_limit_toman":"سقف اعتبار","limit":"سقف اعتبار","parent_rep_id":"والد جدید"}
-    body=f"نماینده/والد: {rep_id}\nعملیات: {labels[action]}\n"+"\n".join(f"{fields[k]}: {v if v is not None else 'ریشه'}" for k,v in values.items())
+    labels={"quota":"مجوز ساخت زیرنماینده (صفر یعنی لغو)","create":"ساخت زیرنماینده","parent":"تغییر والد","credit":"تغییر سقف اعتبار","archive":"آرشیو نماینده"}
+    fields={"can_create_sub_reps":"اجازهٔ ساخت","max_sub_reps":"سقف فرزند","rep_code":"کد","name":"نام","telegram_id":"شناسهٔ تلگرام","credit_limit_toman":"سقف اعتبار","limit":"سقف اعتبار","parent_rep_id":"والد جدید"}
+    if action == "quota":
+        fields["limit"] = "سقف فرزند"
+    body=f"نماینده/والد: {rep_id}\nعملیات: {labels[action]}\n"+"\n".join(f"{fields[k]}: {('بله' if v else 'خیر') if type(v) is bool else v if v is not None else 'ریشه'}" for k,v in values.items())
     if action=="archive":
         with database.get_db() as conn:
             state=tree._financial_state(conn,rep_id)
@@ -143,6 +166,18 @@ def confirm(ctx,nonce):
                 row_rep=conn.execute("SELECT rep_code,name,scope_filter FROM representatives WHERE id=?",(rep_id,)).fetchone()
                 result=tree.promote_actor(ctx,rep["telegram_id"],rep_code=row_rep[0],name=row_rep[1],scope_filter=row_rep[2],
                                           parent_rep_id=values["parent_rep_id"],conn=conn)
+            elif action=="quota":
+                tree._require_root(tree._actor(ctx))
+                limit = values["limit"]
+                if type(limit) is not int or not 0 <= limit < 2**63:
+                    raise ValueError("سقف نامعتبر است.")
+                if conn.execute("UPDATE representatives SET can_create_sub_reps=?,max_sub_reps=? "
+                                "WHERE id=? AND is_active=1 AND deleted_at IS NULL AND rep_code<>'root_admin_rep'",
+                                (int(limit>0),limit,rep_id)).rowcount != 1:
+                    raise ValueError("نمایندهٔ فعال تجاری انتخاب کنید.")
+                tree._audit(conn,rep_id,ctx["actor_tg_id"],"sub_rep_quota_changed",
+                            {"previous":data["before"]["max_sub_reps"],"enabled":limit>0,"limit":limit})
+                result={"rep_id":rep_id}
             elif action=="credit":
                 result=tree.update_credit_limit(ctx,rep_id,values["limit"],conn=conn)
             elif action=="archive":

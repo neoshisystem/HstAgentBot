@@ -235,6 +235,8 @@ async def _show_rep_network(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                     "view", int(customer["telegram_id"]), "repnet", str(rep_id)))])
     else:
         lines.append("   • کاربری ثبت نشده است.")
+    if profile_360._eligible_parent(rep_id):
+        rows.append([InlineKeyboardButton("ساخت زیرنماینده",callback_data=f"v52:repnew:{rep_id}")])
     rows.append([InlineKeyboardButton("🔙 بازگشت به پیشخوان نماینده", callback_data="rep:main")])
     await message_edit.render_page(
         query, text="\n".join(lines), parse_mode=ParseMode.MARKDOWN,
@@ -644,10 +646,13 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
             status_dot = "🟢" if a.get("enable") else "🛑"
-            row.append(InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}", callback_data=f"rep:view_acc:{a['account_code']}"))
-            if len(row) == 2:
-                acc_buttons.append(row)
-                row = []
+            from account_card_service import remember_parent
+            from rep_bot import _v52_actor_context
+            surface = filter_type if filter_type in ("all", "active", "critical", "reserved") else "all"
+            remember_parent(_v52_actor_context(update, context, "rep", rep), a["id"],
+                            f"rep:acc_list:{surface}:{max(1,min(page,total_pages))}")
+            acc_buttons.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
+                                                     callback_data=f"v52:account:{int(a['id'])}")])
         if row:
             acc_buttons.append(row)
 
@@ -666,26 +671,27 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
     # 3.1 View Specific Account Card
     elif action == "view_acc":
         requested_code = parts[2] if len(parts) > 2 else ""
-        owned_account = database.is_account_in_rep_scope(rep["id"], requested_code)
-        if not owned_account:
-            await query.answer("⛔️ این اکانت در محدوده ثبت‌شده نمایندگی شما نیست.", show_alert=True)
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("مشاهدهٔ سرویس در محدوده ثبت‌شده فقط در گفت‌وگوی خصوصی مجاز است.", show_alert=True)
             return
-        acc_code = owned_account["account_code"]
-        insp = await asyncio.to_thread(
-            xui_manager.inspect_client, owned_account["email"],
-            scope=rep.get("scope_filter", "all"), by_code_only=True
-        )
-        if insp.get("status") == "ok":
-            client_info = insp["data"]
-            report_text = xui_manager.format_status_report(client_info, is_admin=False)
-            pending_res = database.get_pending_reservation(acc_code)
-            if pending_res:
-                report_text += f"\n\n📦 **بسته رزرو:** **{pending_res['plan_name']}** ({pending_res['gb']}G / {pending_res['days']}D)"
-            keyboard = _build_account_keyboard(acc_code, user.id, is_enabled=bool(client_info["raw"].get("enable", True)), role="rep", pending_res=pending_res)
-            await query.message.reply_text(report_text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-            await query.answer()
-        else:
-            await query.answer("⚠️ اطلاعات اکانت در پنل یافت نشد.", show_alert=True)
+        import account_card_service
+        import admin_panel
+        from rep_bot import _v52_actor_context, _send_v52_page
+        with database.get_db() as conn:
+            matches = conn.execute("SELECT id FROM accounts WHERE rep_id=? AND deleted_at IS NULL "
+                                   "AND account_code=? COLLATE NOCASE LIMIT 2",
+                                   (rep["id"], requested_code)).fetchall()
+        if len(matches) != 1:
+            await query.answer("سرویس را از محدوده ثبت‌شده و فهرست فعلی انتخاب کنید.", show_alert=True)
+            return
+        try:
+            card = await account_card_service.build_account_card(
+                _v52_actor_context(update, context, "rep", rep), matches[0][0],
+                adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+                parent_callback="rep:acc_list:all:1")
+            await _send_v52_page(query, card)
+        except (PermissionError, ValueError, account_card_service.AccountCardError):
+            await query.answer("کارت سرویس در این گفتگو در دسترس نیست.", show_alert=True)
 
     # 4. Search Account Prompt
     elif action == "prompt_search":

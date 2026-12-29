@@ -26,7 +26,7 @@ def route_feature(route, *, persona=None):
         return "uuid_disconnect"
     if key == "rotate":
         return "multipanel"
-    if key in {"account", "oa", "profile", "profiles", "sub", "cfg", "qr", "allcfg", "grants",
+    if key in {"account", "oa", "profile", "profiles", "sub", "direct", "cfg", "qr", "allcfg", "grants",
                "back", "home", "persona", "expiry", "subreps"}:
         return "preview"
     return "corefinance"
