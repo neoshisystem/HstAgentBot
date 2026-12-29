@@ -10,14 +10,15 @@ from typing import Any, Callable, Mapping
 
 import access_service
 import database
+import math
 import qrcode
-import re
+from panel_adapters.base import AdapterUnavailable
 
 from telegram import InlineKeyboardMarkup
 
 from ui_v52 import button, persona_name, render_page, render_uri
 
-from account_card_service import _format_bytes, _format_epoch, require_current
+from account_card_service import _format_bytes, _format_epoch, require_current, carry_parent
 
 TELEGRAM_TEXT_LIMIT = 3800
 MAX_CONFIG_PAGES = 100
@@ -124,7 +125,7 @@ def _actor_key(ctx: Any) -> str:
 def _config_identity(account_id: int, node: Any) -> str:
     """Short exact-config identity bound to the account; never the URI itself."""
     node_key = node.get("node_key") if isinstance(node, Mapping) else getattr(node, "node_key", None)
-    identity = str(node_key) if node_key else _uri(node)
+    identity = f"{node_key}\0{_uri(node)}" if node_key else _uri(node)
     return hashlib.sha256(f"{account_id}\0{identity}".encode("utf-8")).hexdigest()[:16]
 
 
@@ -231,8 +232,9 @@ async def direct_subscription(ctx, aid, *, adapter_factory, message):
     check(account)
     page = render_page("اشتراک مستقیم سرویس", persona=_persona(ctx), body_html=render_uri(url),
                        rows=[], parent_callback=f"v52:account:{aid}")
-    await message.reply_photo(photo=BytesIO(_qr_bytes(url)), caption="QR اشتراک همین سرویس",
+    sent = await message.reply_photo(photo=BytesIO(_qr_bytes(url)), caption="QR اشتراک همین سرویس",
                               reply_markup=page.reply_markup, protect_content=True)
+    carry_parent(ctx, aid, sent)
     return page
 
 
@@ -270,6 +272,13 @@ async def _fetch(
         raise PermissionError("actor cannot view this account configuration")
     if account_loader is None:
         require_current(ctx, account)
+    if items and account_loader is None:
+        import rotation_service
+        try:
+            with database.get_db() as conn:
+                rotation_service.verify_rotated_links(conn, account, [_uri(item) for item in items])
+        except rotation_service.RotationError:
+            raise ConfigDeliveryError("stale configuration") from None
     if not items and cursor is None and callable(getattr(adapter, 'get_client', None)):
         # Only the first page falls back: an empty later page is the real end of the
         # server cursor, not a panel that failed to enumerate the account.
@@ -373,6 +382,8 @@ async def show_configs(
         f"{escape(_label(item, index), quote=True)}\n{render_uri(_uri(item))}"
         for index, item in enumerate(items)
     ) or "برای این حساب کانفیگی در دسترس نیست."
+    if len(body_html.encode("utf-16-le")) // 2 > 3600:
+        body_html = "برای متن کامل از دریافت همه یا دکمهٔ QR کانفیگ دلخواه استفاده کنید."
     page = render_page(
         f"کانفیگ‌های {account.get('account_code') or account_id}",
         persona=_persona(ctx),
@@ -381,55 +392,32 @@ async def show_configs(
     result = ConfigPage(account_id, page.text, tuple(items), page.reply_markup, next_cursor)
     if message is not None:
         await _await(message.reply_text(
-            result.text, reply_markup=result.reply_markup, parse_mode="HTML"
+            result.text, reply_markup=result.reply_markup, parse_mode="HTML", protect_content=True
         ))
     return result
 
 
-def _escape_markdown_v2(text: str) -> str:
-    """Escape MarkdownV2 special characters outside triple-backtick code blocks."""
-    parts = re.split(r'(```)', text)
-    escaped: list[str] = []
-    inside_code = False
-    special = r'_*[]()~`>#+-=|{}.!'
-    for part in parts:
-        if part == '```':
-            escaped.append(part)
-            inside_code = not inside_code
-        elif inside_code:
-            escaped.append(part)
-        else:
-            result = []
-            for ch in part:
-                if ch in special:
-                    result.append('\\' + ch)
-                else:
-                    result.append(ch)
-            escaped.append(''.join(result))
-    return ''.join(escaped)
-
-
-def _account_status_text(account: Mapping[str, Any]) -> str:
-    enable = account.get("enable")
-    return "فعال" if enable else "غیرفعال"
-
-
 def _quota_text(account: Mapping[str, Any]) -> str:
-    total_gb = account.get("total_gb")
-    if total_gb is None:
+    raw = account.get("total_gb")
+    try:
+        size = float(raw) * 1024 ** 3
+    except (ValueError, TypeError, OverflowError):
         return "نامعلوم"
-    return _format_bytes(int(float(total_gb) * 1024 ** 3))
+    if isinstance(raw, bool) or not math.isfinite(size) or size < 0:
+        return "نامعلوم"
+    return _format_bytes(int(size))
 
 
 def _expiry_text(account: Mapping[str, Any]) -> str:
     raw = account.get("expiry_time")
-    if raw is None:
-        return "نامعلوم"
-    epoch = int(raw)
-    if epoch < 1_000_000_000:
+    if raw == 0 and not isinstance(raw, bool):
         return "نامحدود"
-    formatted = _format_epoch(epoch)
-    return formatted if formatted else "نامعلوم"
+    return _format_epoch(raw) or "نامعلوم"
+
+
+async def _send_private(ctx, aid, sender, **kwargs):
+    sent = await _await(sender(protect_content=True, **kwargs))
+    carry_parent(ctx, aid, sent)
 
 
 async def deliver_config_qr(
@@ -457,11 +445,8 @@ async def deliver_config_qr(
     _require_private_destination(ctx, message)
     back_callback = f"v52:cfg:{aid}"
     if page_token:
-        try:
-            _resolve_page_token(ctx, aid, str(page_token))
-            back_callback = f"v52:cfg:{aid}:{page_token}"
-        except ConfigDeliveryError:
-            back_callback = f"v52:cfg:{aid}"
+        _resolve_page_token(ctx, aid, str(page_token))
+        back_callback = f"v52:cfg:{aid}:{page_token}"
     if config_key:
         account, items = await _fetch_all(
             aid, adapter_factory=adapter_factory, account_loader=account_loader,
@@ -485,58 +470,43 @@ async def deliver_config_qr(
         return QRDelivery(aid, index, None, None, None, page.reply_markup, "invalid_index")
 
     uri = _uri(items[index])
-    from qrcode.exceptions import DataOverflowError
-    try:
-        image = _qr_bytes(uri, qr_factory)
-    except DataOverflowError:
-        if message is not None:
-            await _await(message.reply_document(
-                document=BytesIO(uri.encode("utf-8")), filename=f"account-{aid}-config.txt",
-                caption="داده از ظرفیت QR بیشتر است؛ کانفیگ کامل در فایل UTF-8 تحویل شد."))
-        return QRDelivery(aid, index, uri, None, None, page.reply_markup, "document")
-
-    # --- Caption (MarkdownV2) ---
-    label = account.get("account_code") or f"#{aid}"
-    status = _account_status_text(account)
-    quota = _quota_text(account)
-    expiry = _expiry_text(account)
-    raw_caption = (
-        f"*حساب:* {label}\n"
-        f"*وضعیت:* {status}\n"
-        f"*حجم:* {quota}\n"
-        f"*انقضا:* {expiry}\n\n"
-        f"کانفیگ {index + 1}:\n"
-        f"```\n{uri}\n```"
-    )
     authorize = authorizer or access_service.authorize_account
+    rows = []
+    if authorize(ctx, aid, "rotate"):
+        rows.extend([[button("تغییر UUID", f"v52:rotate:cred:{aid}")],
+                     [button("چرخش لینک", f"v52:rotate:sub:{aid}")]])
     can_renew = authorize(ctx, aid, "renew")
-    if not can_renew:
-        raw_caption += "\nتمدید این حساب از این چت در دسترس نیست."
-    caption = _escape_markdown_v2(raw_caption)
-    long_caption = len(caption.encode("utf-16-le")) // 2 > 1024
-    if long_caption:
-        caption = "QR کانفیگ؛ متن کامل در فایل UTF-8 پیوست ارسال می‌شود."
-
-    # --- Inline buttons ---
-    rows: list[list[Any]] = [
-        [button("🔄 تغییر UUID", f"v52:rotate:cred:{aid}")],
-        [button("🔄 بازنشانی لینک", f"v52:rotate:sub:{aid}")],
-    ]
     if can_renew:
         rows.append([button("تمدید سرویس", f"v52:renew:{aid}")])
     rows.append([button("⬅️ بازگشت", back_callback), button("🏠 خانه", f"v52:home:{persona}")])
     markup = InlineKeyboardMarkup(rows)
-    result = QRDelivery(aid, index, uri, uri, image, markup, "ok")
+    from qrcode.exceptions import DataOverflowError
+    try:
+        # Version 40-M byte capacity. Some qrcode versions raise ValueError
+        # while trying to construct version 41 instead of DataOverflowError.
+        if qr_factory is None and len(uri.encode("utf-8")) > 2331:
+            raise DataOverflowError
+        image = _qr_bytes(uri, qr_factory)
+    except DataOverflowError:
+        if message is not None:
+            await _send_private(ctx, aid, message.reply_document, document=BytesIO(uri.encode("utf-8")),
+                                filename=f"account-{aid}-config.txt", reply_markup=markup,
+                                caption="داده از ظرفیت QR بیشتر است؛ کانفیگ کامل در فایل UTF-8 است.")
+        return QRDelivery(aid, index, uri, None, None, markup, "document")
 
+    label = escape(str(account.get("account_code") or f"#{aid}"))
+    enabled = account.get("enable")
+    status = "فعال" if enabled == 1 else "غیرفعال" if enabled == 0 else "نامعلوم"
+    caption = (f"حساب: {label}\nآخرین ثبت محلی: {status}\nحجم: {_quota_text(account)}\n"
+               f"انقضا: {_expiry_text(account)}\nکانفیگ {index + 1}:\n{render_uri(uri)}")
+    if not can_renew:
+        caption += "\nتمدید این حساب از این چت در دسترس نیست."
+    if len(caption.encode("utf-16-le")) // 2 > 1024:
+        caption = "QR کانفیگ؛ برای متن کامل از بازگشت و دریافت همه استفاده کنید."
     if message is not None:
-        await _await(message.reply_photo(
-            photo=BytesIO(image), caption=caption,
-            reply_markup=markup, parse_mode="MarkdownV2",
-        ))
-        if long_caption:
-            await _await(message.reply_document(document=BytesIO(uri.encode("utf-8")),
-                filename=f"account-{aid}-config.txt"))
-    return result
+        await _send_private(ctx, aid, message.reply_photo, photo=BytesIO(image), caption=caption,
+                            reply_markup=markup, parse_mode="HTML")
+    return QRDelivery(aid, index, uri, uri, image, markup, "ok")
 
 
 async def deliver_all_configs(
@@ -565,20 +535,17 @@ async def deliver_all_configs(
         button("⬅️ بازگشت", back_callback),
         button("🏠 خانه", f"v52:home:{_persona(ctx)}"),
     ]])
-    if len(payload) > TELEGRAM_TEXT_LIMIT:
-        document = BytesIO(payload)
+    text = "\n\n".join(render_uri(_uri(item)) for item in items)
+    if len(payload) > TELEGRAM_TEXT_LIMIT or len(text.encode("utf-16-le")) // 2 > TELEGRAM_TEXT_LIMIT:
         filename = f"account-{aid}-configs.txt"
         if message is not None:
-            await _await(message.reply_document(
-                document=document, filename=filename, reply_markup=markup,
-                caption=f"کانفیگ‌های {escape(str(account.get('account_code') or aid))}",
-            ))
+            await _send_private(ctx, aid, message.reply_document, document=BytesIO(payload), filename=filename,
+                                reply_markup=markup, caption="کانفیگ‌های سرویس")
         return {"status": "document", "payload": payload, "filename": filename,
                 "reply_markup": markup}
-    text = "\n\n".join(render_uri(_uri(item)) for item in items)
     if message is not None:
-        await _await(message.reply_text(
-            text or "کانفیگی در دسترس نیست.", parse_mode="HTML", reply_markup=markup))
+        await _send_private(ctx, aid, message.reply_text, text=text or "کانفیگی در دسترس نیست.",
+                            parse_mode="HTML", reply_markup=markup)
     return {"status": "text", "payload": payload, "text": text, "reply_markup": markup}
 
 

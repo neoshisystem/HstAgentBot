@@ -663,7 +663,7 @@ def test_closed_draft_does_not_replace_new_form_or_extend_ttl(lab,monkeypatch,mo
     ('profile.pause','corefinance','user','خرید و امور مالی'),
     ('bot.disable','multibot','admin','مدیریت بات‌ها'),
     ('rotate_subscription_url','multipanel','user','مدیریت پنل‌ها'),
-    ('rotate_connection_credentials','uuid_disconnect','user','قطع دسترسی نشست قبلی'),
+    ('rotate_connection_credentials','multipanel','user','مدیریت پنل‌ها'),
 ])
 def test_closed_confirmation_guidance_leaves_nonce_unconsumed(lab,monkeypatch,action,feature,persona,label):
     import time

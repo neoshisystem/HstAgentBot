@@ -112,7 +112,7 @@ def prune_cache(cache=None, *, now=None):
 
 async def collect_configs(
     accounts: list[Any], adapter_factory: Any, *,
-    timeout=None, cache_ttl=None, concurrency=None, cache=None, max_entries=None,
+    timeout=None, cache_ttl=None, concurrency=None, cache=None, max_entries=None, conn=None,
 ) -> tuple[list[str], int]:
     """The deadline includes semaphore wait, adapter resolution and HTTP retries."""
     from panel_adapters.read_deadline import deadline
@@ -137,6 +137,9 @@ async def collect_configs(
                     configs = await adapter.get_client_configs(str(account["email"]))
                 uris = [node.uri for node in configs or () if isinstance(getattr(node, "uri", None), str)
                         and node.uri and "\n" not in node.uri and "\r" not in node.uri]
+                if conn is not None and uris:
+                    from rotation_service import verify_rotated_links
+                    verify_rotated_links(conn, account, uris)
                 if cache_ttl > 0:
                     prune_cache(selected_cache)
                     while len(selected_cache) >= max_entries:
@@ -215,7 +218,7 @@ async def resolve_subscription_request(
         return GatewayResult(200, b"", int(profile["profile_id"]), outcome="healthy_empty")
     if adapter_factory is None:
         return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=len(authorized), outcome="all_sources_failed")
-    uris, failures = await collect_configs(authorized, adapter_factory, cache=cache, timeout=timeout,
+    uris, failures = await collect_configs(authorized, adapter_factory, conn=conn, cache=cache, timeout=timeout,
                                            cache_ttl=cache_ttl, concurrency=concurrency, max_entries=max_entries)
     current = conn.execute("SELECT * FROM subscription_profiles WHERE profile_id=? AND enabled=1 AND deleted_at IS NULL",
                            (profile["profile_id"],)).fetchone()

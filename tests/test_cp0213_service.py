@@ -1,0 +1,300 @@
+"""Private dispatch, actual PTB media, synthetic SQLite and panel transport."""
+import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
+import pytest
+from telegram import Chat, Document, Message, PhotoSize
+
+import admin_panel
+import config_delivery_ui
+import database
+import profile_360
+import rep_bot
+import rotation_service
+import runtime_workers
+import user_portal
+from test_callback_confirmations import BOT, OWNER, ROOT, db, _select
+from test_account_rotation_worker import panel, _operation, _queue
+
+
+def button(markup, prefix):
+    callbacks = [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data]
+    assert all(len(data.encode()) <= 64 for data in callbacks)
+    return next(data for data in callbacks if data.startswith(prefix))
+
+
+class Desk:
+    def __init__(self, actor=OWNER):
+        self.actor = NS(id=actor, first_name="QA", full_name="QA", username="qa")
+        self.chat = Chat(id=actor, type="private")
+        self.bot = NS(id=BOT, send_message=AsyncMock(), send_photo=AsyncMock(), send_document=AsyncMock())
+        self.ctx = NS(bot=self.bot, user_data={}, bot_data={"panel_adapter_factory": self})
+        self.source = self.message(10)
+        self.photo = self.message(11, photo=[PhotoSize("local", "unique", 5, 5)])
+        self.doc = self.message(12, document=Document("local", "unique"))
+        self.sent = self.message(13)
+        self.bot.send_message.return_value = self.sent
+        self.bot.send_photo.return_value = self.photo
+        self.bot.send_document.return_value = self.doc
+        self.items = [NS(label="Phone", node_key="edge", uri="vless://fixture@demo.invalid:443?type=tcp&security=tls#تست")]
+
+    def message(self, mid, **media):
+        msg = Message(message_id=mid, date=datetime.now(timezone.utc), chat=self.chat,
+                      text=None if media else "page", caption="QR" if media else None, **media)
+        msg.set_bot(self.bot)
+        return msg
+
+    def resolve_account_adapter(self, aid):
+        assert aid == 303
+        return self
+
+    async def get_client(self, email):
+        return NS(state="found", client=NS(ref=(303,9,email), subscription_id="original-link"))
+
+    async def get_client_configs(self, email):
+        assert email == "v52-account-303@example.invalid"
+        return self.items
+
+    async def tap(self, data, source=None):
+        msg = source or self.source
+        query = NS(message=msg, data=data, answer=AsyncMock(), edit_message_text=AsyncMock(),
+                   get_bot=lambda: self.bot, from_user=self.actor)
+        update = NS(callback_query=query, effective_chat=self.chat, effective_user=self.actor,
+                    effective_message=msg, message=None)
+        if data.startswith("admin:"):
+            await admin_panel.handle_admin_callbacks(update, self.ctx)
+        elif data.startswith("user:"):
+            await user_portal.handle_user_callbacks(update, self.ctx)
+        else:
+            role = "super_admin" if self.actor.id == ROOT else "user"
+            assert await rep_bot._dispatch_v52_callback(update, self.ctx, role=role)
+        if msg.photo or msg.document:
+            query.edit_message_text.assert_not_awaited()
+        return query
+
+    async def page(self, data, source=None):
+        query = await self.tap(data, source)
+        args = query.edit_message_text.await_args
+        assert args is not None, data
+        return args.kwargs["reply_markup"]
+
+    async def back_from_media(self, prefix, media=None):
+        sender = self.bot.send_document if media is self.doc else self.bot.send_photo
+        body = sender.await_args.kwargs
+        assert body["protect_content"] and body["chat_id"] == self.actor.id
+        await self.tap(button(body["reply_markup"], prefix), media or self.photo)
+        fresh = self.bot.send_message.await_args.kwargs
+        assert fresh["protect_content"] and fresh["chat_id"] == self.actor.id
+        return fresh["reply_markup"]
+
+
+@pytest.mark.parametrize("origin", ["services", "360"])
+def test_private_config_photo_document_back_and_home(panel, monkeypatch, origin):
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET expiry_time=1801108946000 WHERE id=303")
+        conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'end_user')", (ROOT,))
+    monkeypatch.setattr(user_portal, "ensure_portal_customer_rows", lambda *_: None)
+    monkeypatch.setattr("sub_manager._panel_subscription_base", lambda *_: "https://fixture.invalid/sub")
+
+    async def journey():
+        desk = Desk(ROOT if origin == "360" else OWNER)
+        if origin == "360":
+            _, rows = profile_360._services_page(OWNER, "users", "1")
+            callback = button(NS(inline_keyboard=rows), "v52:p360acc:")
+            parent = f"p360:view:{OWNER}:users:1"
+        else:
+            callback = button(await desk.page("user:services"), "v52:account:")
+            parent = "user:services"
+        card = await desk.page(callback)
+        assert button(card, parent) == parent
+        configs = await desk.page(button(card, "v52:cfg:"))
+        qr = button(configs, "v52:qr:")
+        await desk.tap(qr)
+        photo = desk.bot.send_photo.await_args.kwargs
+        assert photo["photo"].getvalue().startswith(b"\x89PNG")
+        assert "2027-01-28 07:32" in photo["caption"] and "&amp;security" in photo["caption"]
+        fresh = await desk.back_from_media("v52:cfg:")
+        card = await desk.page(button(fresh, "v52:account:"), desk.sent)
+        assert button(card, parent) == parent
+        await desk.tap(button(card, "v52:direct:"), desk.sent)
+        card = await desk.back_from_media("v52:account:")
+        assert button(card, parent) == parent
+        desk.items[0].uri += "x" * 4400
+        stale = await desk.tap(qr)
+        assert "معتبر نیست" in stale.answer.await_args.args[0]
+        pages = await desk.page(button(card, "v52:cfg:"), desk.sent)
+        await desk.tap(button(pages, "v52:qr:"), desk.sent)
+        assert desk.bot.send_photo.await_count == 2
+        doc = desk.bot.send_document.await_args.kwargs
+        assert doc["document"].getvalue() == desk.items[0].uri.encode()
+        assert desk.bot.send_document.await_count == 1
+        returned = await desk.back_from_media("v52:cfg:", desk.doc)
+        await desk.tap(button(returned, "v52:allcfg:"), desk.sent)
+        assert desk.bot.send_document.await_count == 2
+        assert desk.bot.send_message.await_count == 3
+        if origin == "services":
+            await desk.tap(button(doc["reply_markup"], "v52:home:"), desk.doc)
+            assert desk.bot.send_message.await_count == 4
+            assert button(desk.bot.send_message.await_args.kwargs["reply_markup"], "user:services")
+    asyncio.run(journey())
+
+
+def test_qr_value_error_and_foreign_page_token_are_safe(panel, monkeypatch, caplog):
+    async def exercise():
+        desk = Desk()
+        qr = button(await desk.page("v52:cfg:303"), "v52:qr:")
+        def fail(_):
+            raise ValueError("PRIVATE_TEST_URI")
+        monkeypatch.setattr(config_delivery_ui, "_qr_bytes", fail)
+        bad = await desk.tap(qr)
+        assert "ساخت QR" in bad.answer.await_args.args[0] and bad.answer.await_args.kwargs["show_alert"]
+        expired = await desk.tap(qr + ":t_" + "0"*16)
+        assert "معتبر نیست" in expired.answer.await_args.args[0]
+        desk.bot.send_photo.assert_not_awaited()
+        assert "stage=format" in caplog.text and "PRIVATE_TEST_URI" not in caplog.text
+        assert desk.items[0].uri not in caplog.text
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("cap,used,available", [(0,0,False),(2,0,True),(2,2,False)])
+def test_root_rep_detail_quota_round_trip(db, monkeypatch, cap, used, available):
+    monkeypatch.setattr(database, "get_user_role", lambda *_: ("super_admin", None))
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'end_user')", (ROOT,))
+        conn.execute("INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter,can_create_sub_reps,max_sub_reps) "
+                     "VALUES(601,'fresh','Test',700,'',?,?)", (int(cap>0),cap))
+        for i in range(used):
+            conn.execute("INSERT INTO representatives(rep_code,name,telegram_id,scope_filter,parent_rep_id) "
+                         "VALUES(?,'child',?,'',601)",(f"child{i}",701+i))
+    def state():
+        with database.get_db() as conn:
+            return [tuple(row) for row in conn.execute("SELECT * FROM representatives ORDER BY id")]
+    before = state()
+    async def read():
+        desk = Desk(ROOT)
+        detail = await desk.tap("admin:rep_detail:601")
+        edit = detail.edit_message_text.await_args.kwargs
+        listing = await desk.tap(button(edit["reply_markup"], "v52:subreps:"))
+        data = listing.edit_message_text.await_args
+        for text in (edit["text"], data.args[0]):
+            assert f"سقف: {cap}" in text and f"استفاده‌شده: {used}" in text
+        entries = data.kwargs["reply_markup"]
+        assert any(b.callback_data == "v52:repnew:601" for row in entries.inline_keyboard for b in row) == available
+        assert button(entries, "admin:rep_detail:") == "admin:rep_detail:601"
+        again = await desk.page(button(entries, "admin:rep_detail:"))
+        form = await desk.tap(button(again, "v52:repquota:"))
+        assert f"استفاده‌شده: {used}" in form.edit_message_text.await_args.args[0]
+    asyncio.run(read())
+    assert state() == before
+
+
+def _isolate_workers(monkeypatch):
+    async def idle(*_):
+        await asyncio.Event().wait()
+    for name in ("watchdog_worker", "backup_document_worker", "paid_renewal_worker",
+                 "operational_report_worker", "receipt_notification_worker",
+                 "inventory_staging_cleanup_worker", "draft_cleanup_worker"):
+        monkeypatch.setattr(rep_bot, name, idle)
+    for module in ("paid_renewal_delivery", "goods_delivery", "expiry_delivery", "support_delivery"):
+        monkeypatch.setattr(module + ".deliver_pending", AsyncMock())
+    monkeypatch.setattr(rep_bot.config, "WORKER_ROTATION_INTERVAL_SECONDS", 60)
+
+
+async def _started(app):
+    state = rep_bot._start_application_workers(app)
+    assert rep_bot._start_application_workers(app) is state
+    assert sum(t.get_name() == "account-rotation" for t in state["tasks"]) == 1
+    for _ in range(300):
+        if runtime_workers.rotation_ready(BOT):
+            break
+        await asyncio.sleep(.01)
+    checks = runtime_workers.health(app)["account-rotation"]["checks"]
+    assert all(checks[k]["ok"] for k in ("rotation", "compat"))
+    assert runtime_workers.rotation_ready(BOT) and not runtime_workers.rotation_ready(BOT+1)
+    return state
+
+
+def test_worker_expires_idle_prepared_without_action_readiness(panel, monkeypatch):
+    _isolate_workers(monkeypatch)
+    _queue("sub")
+    row = _operation()
+    assert row["generation"] == 0 and row["state"] == "prepared"
+    now = row["created_at"] + rotation_service.unknown_policy().prepared_ttl_seconds + 1
+    process = rotation_service.process_pending
+    monkeypatch.setattr(rotation_service, "process_pending", lambda: process(clock=lambda: now))
+    monkeypatch.setattr(database, "v52_feature_available", lambda *a: False)
+
+    async def exercise():
+        app = Desk().ctx
+        try:
+            await _started(app)
+            assert _operation()["state"] == "definite_failure"
+            assert panel.writes == panel.reads == 0
+        finally:
+            await rep_bot._stop_application_workers(app)
+        assert not runtime_workers.rotation_ready(BOT)
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("kind", ["sub", "cred"])
+def test_native_rotation_from_service_without_session_evidence(panel, monkeypatch, kind):
+    _isolate_workers(monkeypatch)
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in (None,"multipanel"))
+    monkeypatch.setattr("sub_manager._panel_subscription_base", lambda *_: "https://fixture.invalid/sub")
+    initial = panel.client["id"]
+    desk = Desk()
+    desk.ctx.bot_data["enforce_v52_readiness"] = True
+    async def confirm():
+        listing = await desk.page("user:services")
+        card = await desk.page(button(listing, "v52:account:"))
+        action = button(card, f"v52:rotate:{kind}:")
+        cold = await desk.tap(action)
+        assert "آماده نیست" in cold.answer.await_args.args[0]
+        try:
+            state = await _started(desk.ctx)
+            preview = await desk.page(action)
+            wall = await desk.page(button(preview, "v52:rotate:confirm:"))
+            ok = button(wall, "v52:ok:")
+            for stage in ("rotation", "compat", "service-notices"):
+                saved = state["stages"][stage]
+                state["stages"][stage] = (False, 0)
+                blocked = await desk.tap(ok)
+                assert "آماده نیست" in blocked.edit_message_text.await_args.args[0]
+                assert _operation() is None
+                state["stages"][stage] = saved
+            pending = await desk.page(ok)
+            assert button(pending, "v52:ok:") == ok
+            assert _operation()["state"] == "prepared"
+            return ok
+        finally:
+            await rep_bot._stop_application_workers(desk.ctx)
+
+    ok = asyncio.run(confirm())
+    for _ in range(2):
+        assert rotation_service.process_pending()
+    assert _operation()["state"] == "succeeded" and panel.writes == 1
+    assert (panel.client["id"] != initial) == (kind == "cred")
+    assert (panel.client["subId"] != "original-link") == (kind == "sub")
+    assert panel.inbound_uuid == panel.client["id"]
+
+    async def result():
+        page = await desk.page(ok)
+        if kind == "cred":
+            desk.items[0].uri = f"vless://{initial}@demo.invalid:443"
+            stale = await desk.tap(button(page, "v52:cfg:"))
+            assert initial not in stale.edit_message_text.await_args.args[0]
+            desk.items[0].uri = f"vless://{panel.client['id']}@demo.invalid:443"
+            links = await desk.tap(button(page, "v52:cfg:"))
+            body = links.edit_message_text.await_args.args[0]
+            assert panel.client["id"] in body and initial not in body
+        else:
+            desk.ctx.bot_data["panel_adapter_factory"] = NS(resolve_account_adapter=lambda aid: database._get_panel_adapter(9))
+            link = await desk.tap(button(page, "v52:direct:"))
+            body = link.edit_message_text.await_args.args[0]
+            assert panel.client["subId"] in body and "original-link" not in body
+        back = await desk.page(button(page, "v52:account:"))
+        assert button(back, "user:services") == "user:services"
+    asyncio.run(result())
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1 and panel.writes == 1

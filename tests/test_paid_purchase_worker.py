@@ -167,6 +167,24 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
     card = _press(_button(order_card, "v52:oa:"))
     assert _button(card, "v52:orders:") == f"v52:orders:1:{order_id}"
     assert _button(card, "v52:direct:") == f"v52:direct:{account['id']}"
+    from test_cp0213_service import Desk, button
+    monkeypatch.setattr("sub_manager._panel_subscription_base", lambda *_: "https://fixture.invalid/sub")
+
+    async def media_back():
+        desk = Desk()
+        async def lookup(email):
+            assert email == account["email"]
+            return SimpleNamespace(state="found", client=SimpleNamespace(
+                ref=(account["id"], account["panel_id"], email), subscription_id=purchase_panel.created["subId"]))
+        desk.ctx.bot_data["panel_adapter_factory"] = SimpleNamespace(
+            resolve_account_adapter=lambda aid: SimpleNamespace(get_client=lookup))
+        opened = await desk.page(_button(order_card, "v52:oa:"))
+        await desk.tap(button(opened, "v52:direct:"))
+        returned = await desk.back_from_media("v52:account:")
+        assert button(returned, "v52:orders:") == f"v52:orders:1:{order_id}"
+        assert desk.bot.send_photo.await_count == desk.bot.send_message.await_count == 1
+
+    asyncio.run(media_back())
     preview = _press(_button(card, "v52:rotate:sub:"))
     confirm = _press(_button(preview, "v52:rotate:confirm:sub:"))
     cancel = _press(_button(confirm, "v52:no:"))

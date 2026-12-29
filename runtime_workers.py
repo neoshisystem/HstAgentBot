@@ -51,6 +51,31 @@ def _delivery_ready(bot_id, stage):
     return _PERSISTENT_DELIVERY <= available
 
 
+def rotation_ready(bot_id):
+    """Fresh central recovery checks plus a sender for this bot on the same loop."""
+    from config import WORKER_ROTATION_INTERVAL_SECONDS, WORKER_ORDER_NOTICE_INTERVAL_SECONDS
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    available = set()
+    for task, (owner, state) in list(_delivery_paths.items()):
+        name = task.get_name()
+        if (task.get_loop() is not loop or task.done() or task.cancelling()
+                or state["health"].get(name, {}).get("status") != "running"):
+            continue
+        if name == "account-rotation":
+            stages, interval = ("rotation", "compat"), WORKER_ROTATION_INTERVAL_SECONDS
+        elif name == "order-notices" and owner == bot_id:
+            stages, interval = ("service-notices",), WORKER_ORDER_NOTICE_INTERVAL_SECONDS
+        else:
+            continue
+        checks = [state["stages"].get(stage, (False, 0)) for stage in stages]
+        if all(ok and time.monotonic() - checked <= max(120, 3 * interval) for ok, checked in checks):
+            available.add(name)
+    return available == {"account-rotation", "order-notices"}
+
+
 def digital_ready(bot_id):
     return _delivery_ready(bot_id, "digital")
 
@@ -103,6 +128,9 @@ def start(application, factories, *, restart_limit=3, backoff_seconds=5.0,
     async def supervised(name, factory):
         attempts = 0
         while True:
+            if name == "account-rotation":
+                for stage in ("rotation", "compat"):
+                    state["stages"].pop(stage, None)
             if name == "paid-fulfillment":
                 for stage in ("service", "digital"):
                     state["stages"].pop(stage, None)
@@ -113,7 +141,7 @@ def start(application, factories, *, restart_limit=3, backoff_seconds=5.0,
                                      "last_error_type": None, "failed_at": None}
             try:
                 await factory()
-                if name in _PERSISTENT_DELIVERY:
+                if name in _PERSISTENT_DELIVERY or name == 'account-rotation':
                     raise RuntimeError("persistent delivery worker stopped")
                 state["health"][name] = {"status": "complete", "restarts": attempts,
                                          "last_error_type": None, "failed_at": None}

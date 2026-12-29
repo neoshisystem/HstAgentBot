@@ -92,6 +92,29 @@ def _load_child_summaries(parent_rep_id: int) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def sub_rep_status(rep_id, *, conn=None):
+    import rep_tree_service as tree
+    with tree._connection(conn) as db:
+        row = db.execute("SELECT can_create_sub_reps,max_sub_reps,rep_code FROM representatives "
+                         "WHERE id=?", (rep_id,)).fetchone()
+        if not row or row[2] == "root_admin_rep":
+            return "مجوز ساخت زیرنماینده برای این رکورد قابل تنظیم نیست.", False
+        cap = int(row[1] or 0)
+        used = tree.active_children(db, rep_id)
+        enabled = bool(row[0]) and cap > 0
+        status = "فعال" if enabled else "غیرفعال"
+        line = f"مجوز زیرنماینده: {status} · سقف: {cap} · استفاده‌شده: {used}"
+        if not enabled:
+            return line + "\nساخت فرزند نیاز به مجوز و سقف مثبت از مدیر کل دارد.", False
+        try:
+            tree.validate_parent_change(db, rep_id)
+        except tree.RepQuotaExceeded:
+            return line + "\nسقف فرزند فعال پر است.", False
+        except tree.RepTreeError:
+            return line + "\nوضعیت فعالیت یا عمق درخت اجازهٔ ساخت نمی‌دهد.", False
+        return line, True
+
+
 def show_sub_reps(
     ctx,
     parent_rep_id: int,
@@ -127,8 +150,15 @@ def show_sub_reps(
         if not safe:
             lines.append("زیرنمایندهٔ مستقیمی ثبت نشده است.")
         parent = database.get_rep_by_id(parent_id) if children is None else None
-        if parent and parent.get("can_create_sub_reps") and int(parent.get("max_sub_reps") or 0)>0:
-            rows.append([button("ساخت نماینده", f"v52:repnew:{parent_id}")])
+        if parent:
+            status, eligible = sub_rep_status(parent_id)
+            lines.append(status)
+            if eligible:
+                rows.append([button("ساخت زیرنماینده", f"v52:repnew:{parent_id}")])
+            if _is_root(ctx):
+                parent_callback = parent_callback or f"admin:rep_detail:{parent_id}"
+                if parent.get("rep_code") != "root_admin_rep":
+                    rows.append([button("مدیریت مجوز", f"v52:repquota:{parent_id}")])
         return render_page("زیرنمایندگان", "\n".join(lines),
                            persona="admin" if _is_root(ctx) else persona,
                            page_kind="aggregate", parent_callback=parent_callback, rows=rows)
@@ -148,6 +178,9 @@ def begin_sub_rep(
         record = parent
         if record is None:
             record = database.get_rep_by_id(parent_id)
+            status, eligible = sub_rep_status(parent_id)
+            if not eligible:
+                return render_error(status, persona=persona, parent_callback=parent_callback)
         if record is None:
             raise ValueError("parent representative does not exist")
         if not bool(record.get("is_active", 1)) or record.get("deleted_at") is not None:

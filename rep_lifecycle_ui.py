@@ -42,8 +42,8 @@ def edit(ctx,rep_id):
         rep=_record(conn,rep_id)
         state=tree._financial_state(conn,rep_id)
     body=f"نماینده: {rep_id}\nسقف اعتبار: {rep['credit_limit_toman']:,} تومان\nتعهد نیازمند بررسی: {'بله' if state['requires_reconciliation'] else 'خیر'}"
-    quota = rep["max_sub_reps"] if rep["can_create_sub_reps"] else 0
-    body += f"\nسقف ساخت زیرنماینده: {quota or 'غیرفعال'}"
+    from rep_admin_ui import sub_rep_status
+    body += "\n" + sub_rep_status(rep_id)[0]
     rows=[[button("مجوز زیرنماینده", f"v52:repquota:{rep_id}")],
           [button("تغییر والد",f"v52:reppar:{rep_id}"),button("سقف اعتبار",f"v52:repcredit:{rep_id}")],
           [button("آرشیو نماینده",f"v52:reparch:{rep_id}")],
@@ -67,7 +67,11 @@ def begin(ctx,action,rep_id,mode=None):
         tree._require_root(tree._actor(ctx))
         prompt="شناسهٔ والد جدید را ارسال کنید؛ برای ریشه 0 بنویسید." if action=="parent" else "سقف اعتبار به تومان؛ 0 یعنی نامحدود."
         if action == "quota":
-            prompt = "سقف تعداد فرزند مستقیم را وارد کنید. صفر یعنی لغو مجوز؛ فرزندان قبلی حفظ می‌شوند."
+            from rep_admin_ui import sub_rep_status
+            with database.get_db() as conn:
+                _bot_active(conn,ctx)
+                status, _ = sub_rep_status(rep_id, conn=conn)
+            prompt = status + "\nسقف فرزند مستقیم را وارد کنید. صفر یعنی لغو مجوز؛ فرزندان قبلی حفظ می‌شوند."
     payload={"action":action,"rep_id":rep_id,"mode":mode}
     if action=="archive":
         return preview(ctx,payload,{})

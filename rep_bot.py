@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, NetworkError, TimedOut
+from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -1732,7 +1732,15 @@ _OWNERSHIP_CONFIRMATION = "account.ownership.transfer"
 
 
 _ROTATION_FEATURES = {"rotate_subscription_url": "multipanel",
-                      "rotate_connection_credentials": "uuid_disconnect"}
+                      "rotate_connection_credentials": "multipanel"}
+
+
+def _rotation_unavailable(context, bot_id):
+    settings = getattr(context, "bot_data", {})
+    if ((settings.get("enforce_v52_readiness") or settings.get("require_service_workers"))
+            and not runtime_workers.rotation_ready(bot_id)):
+        return "پردازش چرخش یا اعلان این بات آماده نیست. کمی بعد دوباره از کارت سرویس اقدام کنید."
+    return None
 
 
 def _v52_account_rotation(ctx, persona, row, nonce):
@@ -1797,6 +1805,8 @@ def _v52_consume_confirmation(ctx, persona: str, nonce: str, *, context=None):
         else:
             return render_error("این عملیات هنوز مسیر اجرای تأییدشده ندارد.",
                                 persona=persona, parent_callback=parent)
+        if action in _ROTATION_FEATURES and row["consumed_at"] is not None and row["operation_id"]:
+            return _v52_account_rotation(ctx, persona, row, nonce)
         if _v52_feature_is_blocked(context, feature):
             return render_error(_v52_blocked_feature_notice(context, feature)
                                 + " برای فعال‌سازی یا اطلاع از وضعیت، آمادگی قابلیت را با مدیر سامانه بررسی کنید."
@@ -1806,6 +1816,9 @@ def _v52_consume_confirmation(ctx, persona: str, nonce: str, *, context=None):
         if action in _ROTATION_FEATURES:
             if row["consumed_at"] is not None and row["operation_id"] is None:
                 return render_error("این درخواست لغو شده است.", persona=persona, parent_callback=parent)
+            reason = _rotation_unavailable(context, ctx["bot_id"])
+            if reason:
+                return render_error(reason, persona=persona, parent_callback=f"v52:account:{int(row['target_id'])}")
             return _v52_account_rotation(ctx, persona, row, nonce)
         if row["consumed_at"] is not None:
             if row["operation_id"] is None:
@@ -1937,7 +1950,7 @@ async def _switch_v52_persona(update, context, target: str, role=None, rep=None)
     return True
 
 
-async def _send_v52_page(query, page, notice=""):
+async def _send_v52_page(query, page, notice="", *, ctx=None, account_id=None):
     if page is None:
         from ui_v52 import render_error
         page = render_error("مسیر v5.2 در دسترس نیست.", parent_callback="v52:home:user")
@@ -1948,6 +1961,19 @@ async def _send_v52_page(query, page, notice=""):
         from ui_v52 import render_error
         fallback = render_error("پاسخ UI قابل نمایش نیست.", parent_callback="v52:home:user")
         text_value, markup = fallback.text, fallback.reply_markup
+    message = getattr(query, "message", None)
+    if message_edit.is_media_message(message):
+        chat = getattr(message, "chat", None)
+        if (ctx is None or getattr(chat, "type", None) != "private"
+                or chat.id != ctx["actor_tg_id"] or ctx["chat_id"] != chat.id):
+            await query.answer("این صفحه را در گفت‌وگوی خصوصی خودتان باز کنید.", show_alert=True)
+            return
+        from account_card_service import carry_parent
+        sent = await message.reply_text(text_value, reply_markup=markup, parse_mode="HTML",
+                                        protect_content=True)
+        carry_parent(ctx, account_id, sent)
+        await query.answer(notice or "صفحهٔ تازه")
+        return
     try:
         await query.edit_message_text(text_value, reply_markup=markup, parse_mode="HTML")
     except BadRequest as exc:
@@ -2289,6 +2315,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         except PermissionError:
             await query.answer("تحویل کانفیگ فقط در گفت‌وگوی خصوصی خودتان مجاز است.", show_alert=True)
             return True
+    if (isinstance(registered, v52_router.Route)
+            and registered.handler in ("preview_rotation", "confirm_rotation")):
+        reason = _rotation_unavailable(context, ctx["bot_id"])
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return True
     route = registered
     page = None
     if data.startswith(("v52:settle:", "v52:edgepay:", "v52:extra:", "v52:extraok:")) and isinstance(route, v52_router.Route):
@@ -2321,9 +2353,10 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             try:
                 page = await config_delivery_ui.show_configs(ctx, int(match.group(1)), cursor=match.group(2),
                             adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
-            except (PermissionError, config_delivery_ui.ConfigDeliveryError):
+            except (PermissionError, config_delivery_ui.ConfigDeliveryError, config_delivery_ui.AdapterUnavailable, ValueError):
                 from ui_v52 import render_error
-                page = render_error("کانفیگ مجاز و قابل تحویل در دسترس نیست.", persona=persona, parent_callback="v52:home:" + persona)
+                page = render_error("دسترسی یا تازگی کانفیگ تأیید نشد. کارت را دوباره بررسی کنید.",
+                                    persona=persona, parent_callback=f"v52:account:{match.group(1)}")
         else:
             match = re.fullmatch(r"v52:qr:([1-9][0-9]{0,17}):(?:([0-9]{1,4})|([0-9a-f]{16})(?::(t_[0-9a-f]{16}))?)", data)
             if match:
@@ -2334,8 +2367,19 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                         int(match.group(2)) if match.group(2) else None,
                         config_key=match.group(3), page_token=match.group(4),
                         adapter_factory=admin_panel._get_admin_panel_adapter_factory(context), message=query.message)
-                except (PermissionError, config_delivery_ui.ConfigDeliveryError):
-                    await query.answer("کانفیگ مجاز و قابل تحویل در دسترس نیست.", show_alert=True)
+                except PermissionError:
+                    await query.answer("دسترسی خصوصی به این کانفیگ تأیید نشد.", show_alert=True)
+                    return True
+                except (config_delivery_ui.ConfigDeliveryError, config_delivery_ui.AdapterUnavailable,
+                        ValueError, OverflowError, TelegramError) as exc:
+                    if isinstance(exc, TelegramError):
+                        stage, notice = "transport", "ارسال QR تأیید نشد. ابتدا گفت‌وگوی خصوصی را بررسی کنید."
+                    elif isinstance(exc, (config_delivery_ui.ConfigDeliveryError, config_delivery_ui.AdapterUnavailable)):
+                        stage, notice = "selection", "این کانفیگ یا صفحه معتبر نیست. فهرست را دوباره باز کنید."
+                    else:
+                        stage, notice = "format", "ساخت QR ممکن نشد. از «دریافت همه کانفیگ‌ها» استفاده کنید."
+                    logger.warning("deliver_config_qr failed stage=%s", stage)
+                    await query.answer(notice, show_alert=True)
                     return True
                 await query.answer("QR کانفیگ ارسال شد." if result.status == "ok" else
                                    "کانفیگ کامل به‌صورت فایل ارسال شد؛ QR ساخته نشد." if result.status == "document" else
@@ -2348,8 +2392,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     await config_delivery_ui.deliver_all_configs(
                         ctx, int(match.group(1)), adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
                         page_token=match.group(2), message=query.message)
-                except (PermissionError, config_delivery_ui.ConfigDeliveryError):
-                    await query.answer("کانفیگ مجاز و قابل تحویل در دسترس نیست.", show_alert=True)
+                except (PermissionError, config_delivery_ui.ConfigDeliveryError, config_delivery_ui.AdapterUnavailable,
+                        ValueError, TelegramError) as exc:
+                    logger.warning("deliver_all_configs failed stage=%s",
+                                   "transport" if isinstance(exc, TelegramError) else "validation")
+                    await query.answer("تحویل کانفیگ‌ها تأیید نشد. دسترسی و گفت‌وگوی خصوصی را بررسی کنید.", show_alert=True)
                     return True
                 await query.answer("تحویل کانفیگ‌ها انجام شد.")
                 return True
@@ -2989,9 +3036,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 aid = params["account_id"]
                 rtype = params["rotation_type"]
                 _v52_confirmation_identity(ctx)
-                from rotation_service import _require_scope, _binding
+                from rotation_service import _require_scope, _binding, require_native
                 with database.get_db() as conn:
-                    _require_scope(conn, _binding(conn, aid), ctx["actor_tg_id"], ctx["bot_id"])
+                    account = _binding(conn, aid)
+                    _require_scope(conn, account, ctx["actor_tg_id"], ctx["bot_id"])
+                    require_native(account, rtype)
                 page = account_actions_ui.preview_rotation(
                     ctx, aid, rtype,
                     parent_callback=f"v52:account:{aid}",
@@ -3187,7 +3236,9 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     page = await config_delivery_ui.direct_subscription(
                         ctx, params["account_id"], message=query.message,
                         adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
-                except Exception:
+                except (PermissionError, ValueError, RuntimeError, TelegramError, OverflowError) as exc:
+                    logger.warning("direct_subscription failed stage=%s",
+                                   "transport" if isinstance(exc, TelegramError) else "validation")
                     page = render_error("لینک یا QR تأیید نشد. دسترسی و دامنهٔ سرویس را بررسی کنید.",
                                         persona=persona, parent_callback=f"v52:account:{params['account_id']}")
             elif name == "show_account_card":
@@ -3871,7 +3922,8 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         from ui_v52 import render_error
         page = render_error("callback در registry یا Bridge مجاز W18 شناخته نشد؛ عملیات قدیمی اجرا نشد.",
                             persona=persona, parent_callback="v52:home:" + persona)
-    await _send_v52_page(query, page)
+    aid = registered.params.get("account_id") if isinstance(registered, v52_router.Route) else None
+    await _send_v52_page(query, page, ctx=ctx, account_id=aid)
     return True
 
 
@@ -8603,7 +8655,7 @@ async def account_rotation_worker():
         for stage, process in (("rotation", rotation_service.process_pending),
                                ("compat", panel_compat_recovery.process_pending)):
             try:
-                ok = await runtime_workers.run_in_thread(process) is not False
+                ok = await runtime_workers.run_in_thread(process) is True
             except Exception as exc:
                 logger.warning("Panel recovery %s failed: %s", stage, type(exc).__name__)
                 ok = False

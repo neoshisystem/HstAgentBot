@@ -168,10 +168,15 @@ async def show_rep_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE,
     keyboard = build_rep_main_keyboard(base_role=_base_role_for(update), enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
 
     if edit_message and update.callback_query:
+        if message_edit.is_media_message(getattr(update.callback_query, "message", None)):
+            await message_edit.render_page(update.callback_query, text=text, parse_mode=ParseMode.MARKDOWN,
+                                           reply_markup=keyboard)
+            return
         try:
             await update.callback_query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        except BadRequest:
-            pass
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                raise
     elif update.message:
         await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
 
@@ -205,8 +210,10 @@ async def _show_rep_network(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         except Exception:
             logger.debug("Representative network query failed", exc_info=True)
 
-    lines = ["👥 **کاربران و زیرنماینده‌های من:**", ""]
-    lines.append(f"🧑‍💼 **زیرنماینده‌های مستقیم ({len(children)}):**")
+    from rep_admin_ui import sub_rep_status
+    status, eligible = sub_rep_status(rep_id)
+    lines = ["👥 **کاربران و زیرنماینده‌های من:**", status, ""]
+    lines.append(f"🧑‍💼 **زیرنماینده‌های مستقیم در این صفحه ({len(children)}):**")
     rows: list[list[InlineKeyboardButton]] = []
     if children:
         for child in children:
@@ -235,7 +242,7 @@ async def _show_rep_network(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                     "view", int(customer["telegram_id"]), "repnet", str(rep_id)))])
     else:
         lines.append("   • کاربری ثبت نشده است.")
-    if profile_360._eligible_parent(rep_id):
+    if eligible:
         rows.append([InlineKeyboardButton("ساخت زیرنماینده",callback_data=f"v52:repnew:{rep_id}")])
     rows.append([InlineKeyboardButton("🔙 بازگشت به پیشخوان نماینده", callback_data="rep:main")])
     await message_edit.render_page(

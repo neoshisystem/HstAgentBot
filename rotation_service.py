@@ -31,7 +31,7 @@ from v52_models import MutationResult
 
 logger = logging.getLogger(__name__)
 KINDS = {"sub": "rotate_subscription_url", "cred": "rotate_connection_credentials"}
-_FEATURES = {"sub": "multipanel", "cred": "uuid_disconnect"}
+_FEATURES = {"sub": "multipanel", "cred": "multipanel"}
 _DOMAIN = "hstagent/columns/v1"
 _PANEL_TYPES = {"3x-ui", "3xui", "xui"}
 
@@ -81,11 +81,25 @@ def _require_scope(conn, account, actor_id, bot_id):
         raise RotationError("the account belongs to a different bot scope")
 
 
+def require_native(account, kind):
+    """Check local capabilities only. The worker verifies the actual wire snapshot."""
+    try:
+        adapter = database._get_panel_adapter(account["panel_id"])
+        action = KINDS[kind]
+        if (adapter.capabilities.supports(action) and callable(getattr(adapter, action, None))
+                and callable(getattr(adapter, "read_rotation_snapshot", None))):
+            return
+    except (ValueError, RuntimeError, KeyError, AttributeError):
+        pass
+    raise RotationError("قابلیت چرخش و بازخوانی این پنل تأیید نشد. تنظیمات پنل را بررسی کنید.")
+
+
 def preview(conn, *, kind, account_id, actor_id, bot_id):
     action = KINDS[kind]
     with _atomic(conn):
         account = _binding(conn, account_id)
         _require_scope(conn, account, actor_id, bot_id)
+        require_native(account, kind)
         return create_confirmation(
             conn, actor_tg_id=actor_id, bot_id=bot_id, action=action,
             target_type=kind, target_id=account_id, expected_revision=account["revision"],
@@ -116,6 +130,7 @@ def prepare(conn, *, nonce, actor_id, bot_id):
             return dict(operation)
         if _snapshot(account) != json.loads(row["payload_json"]):
             raise RotationError("account or panel changed after preview")
+        require_native(account, kind)
         db_lock = conn.execute(
             "SELECT 1 FROM panel_operations WHERE account_id=? "
             "AND state IN ('prepared','dispatching','needs_reconciliation') LIMIT 1", (account_id,),
@@ -144,6 +159,47 @@ def prepare(conn, *, nonce, actor_id, bot_id):
              "rotation:" + nonce, now, now),
         )
         return {"operation_id": operation_id, "state": "prepared"}
+
+
+def verify_rotated_links(conn, account, uris):
+    """Reject stale clients/links for the revision sealed by a UUID change."""
+    if not uris or "revision" not in account.keys() or int(account["revision"] or 0) < 2:
+        return
+    rows = conn.execute(
+        "SELECT p.request_cipher FROM panel_operations p JOIN action_confirmations c "
+        "ON c.operation_id=p.operation_id AND c.action=p.kind AND c.actor_tg_id=p.actor_tg_id "
+        "AND c.bot_id=p.bot_id WHERE p.account_id=? AND p.panel_id=? AND p.order_id IS NULL "
+        "AND p.kind=? AND p.state='succeeded' AND c.expected_revision=?",
+        (account["id"], account["panel_id"], KINDS["cred"], account["revision"] - 1),
+    ).fetchall()
+    if not rows:
+        return
+    import base64
+    from urllib.parse import urlsplit, unquote
+
+    try:
+        (row,) = rows
+        envelope = json.loads(decrypt_secret(row[0], _DOMAIN))
+        request = envelope["request"]
+        if (envelope["account_id"] != account["id"] or envelope["panel_id"] != account["panel_id"]
+                or envelope["kind"] != KINDS["cred"] or request["email"] != account["email"]
+                or request["binding"]["revision"] != account["revision"] - 1):
+            raise ValueError
+        expected = uuid.UUID(request["candidate"]["id"])
+        for uri in uris:
+            parts = urlsplit(uri)
+            if parts.scheme not in {"vless", "vmess"}:
+                raise ValueError
+            if parts.scheme == "vmess" and not parts.username:
+                raw = (parts.netloc + parts.path).encode("ascii")
+                token = json.loads(base64.b64decode(raw + b"=" * (-len(raw) % 4),
+                                                    altchars=b"-_", validate=True))["id"]
+            else:
+                token = unquote(parts.username or "")
+            if uuid.UUID(token) != expected:
+                raise ValueError
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
+        raise RotationError("rotated configuration could not be verified") from None
 
 
 def _matches_binding(account, request):
@@ -505,7 +561,7 @@ def process_pending(*, limit=5, clock=time.time):
     ready_actions = tuple(action for kind, action in KINDS.items() if ready(kind))
     with database.get_db() as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone() is None:
-            return
+            return False
         now = int(clock())
         placeholders = ",".join("?" for _ in ready_actions) or "NULL"
         dispatch_rows = conn.execute(

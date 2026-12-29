@@ -336,8 +336,9 @@ def test_gateway_cache_does_not_serve_previous_uuid_after_rotation(panel):
 
     def get_configs():
         row = _select("SELECT * FROM accounts WHERE id=303")
-        uris, failures = asyncio.run(gateway_service.collect_configs(
-            [row], factory, cache=cache, cache_ttl=30, max_entries=4, timeout=2, concurrency=1))
+        with database.get_db() as conn:
+            uris, failures = asyncio.run(gateway_service.collect_configs(
+                [row], factory, conn=conn, cache=cache, cache_ttl=30, max_entries=4, timeout=2, concurrency=1))
         assert failures == 0 and len(uris) == 1
         return uris[0]
 
@@ -345,6 +346,14 @@ def test_gateway_cache_does_not_serve_previous_uuid_after_rotation(panel):
     assert old == get_configs() and len(calls) == 1
     _queue("cred")
     rotation_service.process_pending()
+    async def stale(email):
+        return [SimpleNamespace(uri=old)]
+    stale_factory = SimpleNamespace(resolve_account_adapter=lambda _: SimpleNamespace(get_client_configs=stale))
+    with database.get_db() as conn:
+        fresh = conn.execute("SELECT * FROM accounts WHERE id=303").fetchone()
+        uris, failures = asyncio.run(gateway_service.collect_configs(
+            [fresh], stale_factory, conn=conn, cache=cache, cache_ttl=30, max_entries=4, timeout=2, concurrency=1))
+        assert not uris and failures == 1
     new = get_configs()
     assert new != old and panel.client["id"] in new
     assert panel.writes == 1 and len(calls) == 2

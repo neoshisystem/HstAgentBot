@@ -274,10 +274,16 @@ async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, e
     # so the menu keeps the single, correctly-labelled entry.
 
     if edit_message and update.callback_query:
+        import message_edit
+        if message_edit.is_media_message(getattr(update.callback_query, "message", None)):
+            await message_edit.render_page(update.callback_query, text=text, parse_mode=ParseMode.MARKDOWN,
+                                           reply_markup=keyboard)
+            return
         try:
             await update.callback_query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        except BadRequest:
-            pass
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                raise
     elif update.message:
         await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
 

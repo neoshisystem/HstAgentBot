@@ -107,7 +107,7 @@ def process_pending(*, clock=time.time, limit=10):
     now = int(clock())
     with database.get_db() as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operation_attempts'").fetchone() is None:
-            return
+            return False
         rows = conn.execute(
             "SELECT p.operation_id FROM panel_operations p JOIN operation_attempts a "
             "ON a.operation_id=p.operation_id AND a.attempt_no=p.generation "
@@ -115,9 +115,12 @@ def process_pending(*, clock=time.time, limit=10):
             "AND CASE WHEN json_valid(a.evidence_json) THEN json_extract(a.evidence_json,'$.stage') END=? "
             "ORDER BY p.updated_at,p.operation_id LIMIT ?", (now, STAGE, limit),
         ).fetchall()
+    ok = True
     for row in rows:
         try:
             with database.get_db() as conn:
                 recover_recorded(conn, row["operation_id"], now=int(clock()))
         except Exception as exc:
-            logger.warning("Compatibility finalization %s remains pending: %s", row["operation_id"], type(exc).__name__)
+            ok = False
+            logger.warning("Compatibility finalization remains pending: %s", type(exc).__name__)
+    return ok

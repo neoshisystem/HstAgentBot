@@ -103,29 +103,32 @@ TEHRAN = timezone(timedelta(hours=3, minutes=30))
 _EPOCH_FLOOR = 1_000_000_000
 
 
-def _format_epoch(value: Any) -> str:
-    """Render a Unix epoch as ``YYYY-MM-DD HH:MM`` in Tehran time, else ``""``.
-
-    A panel that reports a remaining duration rather than a deadline (or a ``0``
-    placeholder) is not a date, so anything below :data:`_EPOCH_FLOOR` is left alone
-    and the caller keeps showing whatever it showed before.
-    """
+def _deadline_seconds(value: Any) -> int | None:
+    """Local XUI rows may use milliseconds, adapter DTOs use seconds."""
+    if isinstance(value, bool):
+        return None
     try:
         epoch = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if 1_000_000_000_000 <= epoch < 10_000_000_000_000:
+        epoch //= 1000
+    return epoch if _EPOCH_FLOOR <= epoch <= 9_999_999_999 else None
+
+
+def _format_epoch(value: Any) -> str:
+    epoch = _deadline_seconds(value)
+    if epoch is None:
         return ""
-    if epoch < _EPOCH_FLOOR:
+    try:
+        return datetime.fromtimestamp(epoch, TEHRAN).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OverflowError, OSError):
         return ""
-    return datetime.fromtimestamp(epoch, TEHRAN).strftime("%Y-%m-%d %H:%M")
 
 
 def _remaining_days(expires_at: Any, now: int) -> str:
-    """``X روز باقی‌مانده`` (or ``X روز گذشته``) for an epoch expiry, else ``""``."""
-    try:
-        epoch = int(expires_at)
-    except (TypeError, ValueError):
-        return ""
-    if epoch < _EPOCH_FLOOR:
+    epoch = _deadline_seconds(expires_at)
+    if epoch is None:
         return ""
     days = (epoch - int(now)) // 86400
     return f"{days} روز باقی‌مانده" if days >= 0 else f"{abs(days)} روز گذشته"
@@ -177,6 +180,16 @@ def remember_parent(ctx, account_id, parent=None):
         while len(history) > 32:
             history.pop(next(iter(history)))
     return history.get(key)
+
+
+def carry_parent(ctx, account_id, sent):
+    """Carry navigation only across a private media/text message boundary."""
+    mid = getattr(sent, "message_id", None)
+    if not account_id or not mid or not isinstance(ctx, Mapping):
+        return
+    parent = remember_parent(ctx, account_id)
+    if parent:
+        remember_parent(dict(ctx, message_id=mid), account_id, parent)
 
 
 def require_current(ctx, account):

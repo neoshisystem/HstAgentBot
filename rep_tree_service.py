@@ -195,6 +195,19 @@ def _financial_state(conn: sqlite3.Connection, rep_id: int) -> dict:
     return financial_state(conn, rep_id)
 
 
+def active_children(conn, parent_id, child_id=None):
+    """The exact quota counter shared by validation and presentation."""
+    count_sql = (
+        "SELECT COUNT(*) FROM representatives WHERE parent_rep_id=? "
+        "AND is_active=1 AND deleted_at IS NULL AND rep_code<>'root_admin_rep'"
+    )
+    params: tuple[int, ...] = (parent_id,)
+    if child_id is not None:
+        count_sql += " AND id<>?"
+        params += (child_id,)
+    return int(conn.execute(count_sql, params).fetchone()[0])
+
+
 def validate_parent_change(
     conn: sqlite3.Connection,
     parent_rep_id: int | None,
@@ -241,15 +254,7 @@ def validate_parent_change(
         quota = int(parent["max_sub_reps"] or 0)
         if quota <= 0:
             raise RepQuotaExceeded("max_sub_reps=0 forbids creating children")
-        count_sql = (
-            "SELECT COUNT(*) FROM representatives WHERE parent_rep_id=? "
-            "AND is_active=1 AND deleted_at IS NULL AND rep_code<>'root_admin_rep'"
-        )
-        params: tuple[int, ...] = (parent_id,)
-        if child_id is not None:
-            count_sql += " AND id<>?"
-            params += (child_id,)
-        current = int(conn.execute(count_sql, params).fetchone()[0])
+        current = active_children(conn, parent_id, child_id)
         if current >= quota:
             raise RepQuotaExceeded("parent has reached max_sub_reps")
 

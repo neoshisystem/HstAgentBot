@@ -1958,12 +1958,16 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             f"• سقف اعتبار: `{rep['credit_limit_toman']:,} تومان`",
             f"• بدهی جاری: `{rep['balance_toman']:,} تومان`"
         ]
+        from rep_admin_ui import sub_rep_status
+        lines.append(sub_rep_status(rep_id)[0])
         if rep.get("parent_rep_id"):
             lines.append(f"• نمایندهٔ والد: `{int(rep['parent_rep_id'])}`")
         keyboard = build_back_to_admin_keyboard([
+            *([[InlineKeyboardButton("مجوز زیرنماینده", callback_data=f"v52:repquota:{rep_id}")]]
+              if rep.get("rep_code") != "root_admin_rep" else []),
             [InlineKeyboardButton("👤 پروفایل ۳۶۰ درجه",
                                   callback_data=f"admin:user_detail:{int(rep['telegram_id'])}:reps:{rep_id}"),
-             InlineKeyboardButton("👥 زیرنماینده‌های این نماینده",
+             InlineKeyboardButton("👥 زیرنماینده‌ها",
                                   callback_data=f"v52:subreps:{rep_id}")],
             [InlineKeyboardButton("🟢 تسویه / تعدیل تراز", callback_data=f"admin:prompt_pay:{rep['rep_code']}"),
              InlineKeyboardButton("💳 تغییر سقف اعتبار", callback_data=f"admin:prompt_edit_credit:{rep_id}")],

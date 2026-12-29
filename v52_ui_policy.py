@@ -22,8 +22,7 @@ def route_feature(route, *, persona=None):
         return "multibot"
     if key == "forums":
         return "forums"
-    if key == "rotate" and "cred" in route.split(":")[2:]:
-        return "uuid_disconnect"
+    # EV03 concerns existing sessions, not native credential replacement.
     if key == "rotate":
         return "multipanel"
     if key in {"account", "oa", "profile", "profiles", "sub", "direct", "cfg", "qr", "allcfg", "grants",

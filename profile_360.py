@@ -530,6 +530,9 @@ def build_profile_page(
         ])
         if rep_row:
             if rep_row.get("rep_code") != "root_admin_rep":
+                if "can_create_sub_reps" in rep_row:
+                    from rep_admin_ui import sub_rep_status
+                    lines.append(sub_rep_status(int(rep_row["id"]))[0])
                 rows.append([InlineKeyboardButton("مجوز زیرنماینده", callback_data=f"v52:repquota:{int(rep_row['id'])}")])
             rows.append([InlineKeyboardButton(
                 "👥 مدیریت زیرنماینده‌های این نماینده",
@@ -729,8 +732,11 @@ def _subs_page(user_id: int, origin: str, ref: str, rep_row=None, *,
     else:
         lines.append("   • کاربری دعوت نشده است.")
     if rep_row:
+        if allow_management and "can_create_sub_reps" in rep_row:
+            from rep_admin_ui import sub_rep_status
+            lines.append(sub_rep_status(int(rep_row["id"]))[0])
         lines.append("")
-        lines.append(f"🧑‍💼 **زیرنماینده‌های مستقیم ({len(children)}):**")
+        lines.append(f"🧑‍💼 **زیرنماینده‌های مستقیم در این صفحه ({len(children)}):**")
         # A sub-representative is opened through their own 360-degree profile, which
         # applies the same bottom-up rule as any other person. The previous
         # ``admin:rep_detail:`` button was root-only, so a representative looking at
