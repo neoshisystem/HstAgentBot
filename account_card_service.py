@@ -398,7 +398,7 @@ async def build_account_card(
                 except (PermissionError, ValueError):
                     modes = ()
                 for mode in modes:
-                    if enabled is (mode in ("pause", "suspend")):
+                    if enabled is (mode in ("pause", "suspend") and not block):
                         rows.append([button(CONNECTION[mode], f"v52:traffic:{exact_id}:{mode}")])
     if authorize(ctx, exact_id, "rotate"):
         rows.extend([[button("تغییر دسترسی سابسکریپشن", f"v52:rotate:sub:{exact_id}")],

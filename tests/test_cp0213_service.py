@@ -305,3 +305,83 @@ def test_native_rotation_from_service_without_session_evidence(panel, monkeypatc
         assert button(back, "user:services") == "user:services"
     asyncio.run(result())
     assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1 and panel.writes == 1
+
+
+def decode_fixture_png(photo):
+    """Decode pristine qrcode default PNGs (byte mode, level M, no error repair)."""
+    from io import BytesIO
+    from PIL import Image
+    from qrcode import base, util, QRCode, constants
+    image = Image.open(BytesIO(photo.getvalue())).convert("L")
+    size = image.width // 10 - 8
+    version = (size - 17) // 4
+    def pixel(r, c):
+        return int(image.getpixel((45 + 10*c, 45 + 10*r)) < 128)
+    fmt = sum(pixel(r, 8) << i for i, r in enumerate(
+        [0, 1, 2, 3, 4, 5, 7, 8, *range(size-7, size)]))
+    mask = util.mask_func(next(i for i in range(8) if util.BCH_type_info(i) == fmt))
+    grid = QRCode(version)
+    grid.modules_count = size
+    grid.modules = [[None]*size for _ in range(size)]
+    for r, c in [(0, 0), (size-7, 0), (0, size-7)]:
+        grid.setup_position_probe_pattern(r, c)
+    grid.setup_position_adjust_pattern()
+    grid.setup_timing_pattern()
+    grid.setup_type_info(True, 0)
+    if version >= 7:
+        grid.setup_type_number(True)
+    bits = []
+    for stripe, right in enumerate(range(size-1, 0, -2)):
+        right -= int(right <= 6)
+        for row in range(size):
+            r = row if stripe % 2 else size-1-row
+            for c in (right, right-1):
+                if grid.modules[r][c] is None:
+                    bits.append(str(pixel(r, c) ^ int(mask(r, c))))
+    stream = "".join(bits)
+    blocks = base.rs_blocks(version, constants.ERROR_CORRECT_M)
+    data = [""]*len(blocks)
+    pos = 0
+    for j in range(max(b.data_count for b in blocks)):
+        for i, block in enumerate(blocks):
+            if j < block.data_count:
+                data[i] += stream[pos:pos+8]
+                pos += 8
+    raw = "".join(data)
+    assert raw[:4] == "0100"
+    start = 12 if version < 10 else 20
+    length = int(raw[4:start], 2)
+    return bytes(int(raw[i:i+8], 2) for i in range(start, start+length*8, 8))
+
+
+@pytest.mark.parametrize("count", [4, 10])
+def test_config_import_dispatch(panel, count):
+    async def run():
+        desk = Desk()
+        def uri(i):
+            prefix = f"vless://test{i}@demo.invalid:443?x="
+            return prefix + "a" * ((256 if i == 0 else 257 if i == 1 else 560 if count == 10 else 110) - len(prefix))
+        desk.items = [NS(uri=uri(i), label="یکسان", node_key=str(i)) for i in range(count)]
+        card = await desk.page("v52:account:303")
+        page = await desk.page(button(card, "v52:cfg:"))
+        copies = [b.copy_text.text for row in page.inline_keyboard for b in row if getattr(b, "copy_text", None)]
+        assert uri(0) in copies and uri(1) not in copies
+        file = next(b.callback_data for row in page.inline_keyboard for b in row if "فایل کانفیگ 2" in b.text)
+        await desk.tap(file)
+        assert desk.bot.send_document.await_args.kwargs["document"].getvalue() == uri(1).encode()
+        qr = await desk.page(button(card, "v52:cfg:303:qr"))
+        for _ in range((count-1)//4):
+            qr = await desk.page(button(qr, "v52:cfg:303:t_"))
+        selected = [b.callback_data for row in qr.inline_keyboard for b in row
+                    if (b.callback_data or "").startswith("v52:qr:")][-1]
+        await desk.tap(selected)
+        assert decode_fixture_png(desk.bot.send_photo.await_args.kwargs["photo"]) == uri(count-1).encode()
+        returned = await desk.back_from_media("v52:cfg:")
+        assert button(returned, selected) == selected
+        await desk.tap(button(card, "v52:allcfg:"))
+        payload = "\n".join(uri(i) for i in range(count))
+        if count == 10:
+            assert desk.bot.send_document.await_args.kwargs["document"].getvalue() == payload.encode()
+        else:
+            assert desk.bot.send_message.await_args.kwargs["text"] == "<code>" + payload + "</code>"
+    asyncio.run(run())

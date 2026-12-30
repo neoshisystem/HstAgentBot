@@ -455,7 +455,7 @@ def test_unlimited_panel_purchase_does_not_scan_all_clients(purchase_panel):
 
 
 @pytest.mark.parametrize("dedicated", [False, True])
-def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purchase_panel, dedicated):
+def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purchase_panel, dedicated, monkeypatch):
     import rep_bot
     import rep_panel
     from unittest.mock import AsyncMock
@@ -552,11 +552,42 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
         sent[message["chat_id"]] = message
         return SimpleNamespace(message_id=76)
 
-    bot = SimpleNamespace(id=bot_id, token="synthetic-owner-delivery", send_message=send_message)
+    if dedicated:
+        monkeypatch.setattr("sub_manager._panel_subscription_base", lambda *_: "https://qa.invalid/sub")
+    bot = SimpleNamespace(id=bot_id, token="synthetic-owner-delivery", send_message=send_message, send_photo=send_message)
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 1))
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 2))
     assert set(sent) == ({OWNER, REP2_TG} if dedicated else {OWNER, REP1_TG, REP2_TG})
     assert all("reply_markup" not in message for actor, message in sent.items() if actor != OWNER)
+    if dedicated:
+        from test_cp0213_service import decode_fixture_png
+        msg = sent[OWNER]
+        url = "https://qa.invalid/sub/" + purchase_panel.created["subId"]
+        assert decode_fixture_png(msg["photo"]) == url.encode()
+        assert url in msg["caption"] and "خرید:" in msg["caption"] and "انقضای اولیه:" in msg["caption"]
+        assert "مصرف: 0" in msg["caption"] and msg["protect_content"]
+        rows = msg["reply_markup"].inline_keyboard
+        assert len(rows) == 5 and rows[0][0].copy_text.text == url
+        callback = rows[-1][0].callback_data
+        assert callback == f"v52:account:{account['id']}"
+        from test_support_workflow import send
+        from purchase_references import find
+        card = _press(callback, bot=bot_id)
+        with database.get_db() as conn:
+            reference = find(conn, "S", accepted["order_id"])
+        assert reference in card.text and reference in msg["caption"]
+        direct = _press(callback, bot=bot_id, actor=REP2_TG, role="rep")
+        assert _button(direct, callback) == callback
+        parent = _press(callback, bot=bot_id, actor=REP1_TG, role="rep")
+        assert all(not (b.callback_data or "").startswith("v52:cfg:")
+                   for row in parent.markup.inline_keyboard for b in row)
+        _press(_button(card, "v52:support:"), bot=bot_id)
+        handled, pages = send(text="synthetic issue", bot=bot_id)
+        assert handled and "ثبت شد" in pages[-1].text
+        assert tuple(_select("SELECT account_id,assigned_key,bot_id FROM support_tickets")) == (account["id"], "root", bot_id)
+        body = decrypt_secret(_select("SELECT body_cipher FROM support_messages")[0], "hstagent/columns/v1")
+        assert reference in body and url not in body
+        return
     owner_button = sent[OWNER]["reply_markup"].inline_keyboard[0][0]
     assert owner_button.callback_data == f"v52:account:{account['id']}"
     assert purchase_panel.created["subId"] not in sent[OWNER]["text"]

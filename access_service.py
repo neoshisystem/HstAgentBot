@@ -107,6 +107,9 @@ def connection_block(conn, aid, *, excluding=None):
             continue
         if state != "succeeded":
             return ("pending", actor, bot)
+        if mode == "lift" and snapshot.get("underlying_pause"):
+            _, issuer, origin = snapshot["underlying_pause"]
+            return ("pause", issuer, origin)
         return None if mode in ("resume", "lift") else (mode, actor, bot)
     return None
 

@@ -457,3 +457,53 @@ def test_connection_modes_recheck_direct_rep_and_bot(panel):
         conn.execute("UPDATE representatives SET is_active=0 WHERE id=202")
         assert not connection_modes(conn, ctx, 303)
     assert panel.writes == 0
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown):
+    panel.client["inboundIds"] = [7]
+    writes = []
+    original = panel.request
+
+    async def send(method, url, **kwargs):
+        if method == "POST" and url.endswith(("/bulkDisable", "/bulkEnable")):
+            writes.append(url.split("/")[-1])
+            panel.client["enable"] = url.endswith("/bulkEnable")
+            if unknown:
+                raise TimeoutError("synthetic")
+            return panel._response(None)
+        return await original(method, url, **kwargs)
+    monkeypatch.setattr(panel, "request", send)
+
+    def preview(mode, press=_press):
+        card = press("v52:account:303")
+        form = press(_button(card, "v52:traffic:303:" + mode))
+        if mode in ("suspend", "lift"):
+            form = enter_text("بررسی وضعیت اتصال")
+        return _button(form, "v52:ok:")
+
+    pause = preview("pause")
+    decision = _press(pause)
+    _press(pause)
+    assert writes == ["bulkDisable"], decision.text
+    if unknown:
+        assert _select("SELECT state FROM panel_operations")[0] == "needs_reconciliation"
+        assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+    else:
+        stale = preview("resume")
+        root_press(preview("suspend", root_press))
+        _press(stale)
+        card = _press("v52:account:303")
+        assert "تعلیق مدیریتی" in card.text
+        assert not any((b.callback_data or "").startswith(("v52:renew:", "v52:addon:", "v52:rotate:", "v52:traffic:"))
+                       for row in card.markup.inline_keyboard for b in row)
+        root_press(preview("lift", root_press))
+        _press(stale)
+        assert writes == ["bulkDisable"] and not panel.client["enable"]
+        _press(preview("resume"))
+        assert writes == ["bulkDisable", "bulkEnable"] and panel.client["enable"]
+        root_press(preview("suspend", root_press))
+        assert not panel.client["enable"]
+        root_press(preview("lift", root_press))
+        assert panel.client["enable"] and len(writes) == 4
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0

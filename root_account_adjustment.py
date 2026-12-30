@@ -57,6 +57,8 @@ def connection_modes(conn, ctx, aid, excluding=None):
     block = connection_block(conn, aid, excluding=excluding)
     if block:
         mode, issuer, origin = block
+        if manager and mode == "pause" and issuer == account["owner_tg_id"] and actor != issuer:
+            return ("suspend",)
         if not root and (issuer != actor or origin != bot):
             return ()
         if mode == "suspend" and manager:
@@ -186,6 +188,20 @@ async def preview(ctx, account_id, mode, text="", *, now):
     with database.get_db() as conn:
         _authority(conn, ctx, account_id, mode)
         account = _account(conn, account_id)
+        underlying = None
+        if mode in ("suspend", "lift"):
+            from access_service import connection_block
+            block = connection_block(conn, account_id)
+            if block and block[0] == "pause":
+                underlying = block
+            elif mode == "lift":
+                last = conn.execute(
+                    "SELECT expected_effect_json FROM panel_operations WHERE account_id=? "
+                    "AND kind=? AND state='succeeded' ORDER BY rowid DESC LIMIT 1", (account_id, KIND)
+                ).fetchone()
+                underlying = json.loads(last[0])["snapshot"].get("underlying_pause")
+            if underlying:
+                change["enabled"] = False
         panel_id, email = account["panel_id"], account["email"]
         version = account_binding(conn, account_id, panel_id)
     adapter = database.get_panel_adapter_for_account(account_id)
@@ -204,7 +220,8 @@ async def preview(ctx, account_id, mode, text="", *, now):
         scope_digest = _scope_digest(lookup.client, lookup.evidence.get("inbound_ids"))
         if not scope_digest:
             raise ValueError("هویت پنل یا مسیرهای سرویس تأیید نشد.")
-    if connection and not _eligible(before, change["enabled"], now):
+    if connection and (not _eligible(before, change["enabled"], now) if not underlying
+                       else before["enabled"] is not False or "used_bytes" not in before):
         raise ValueError("وضعیت اتصال، اعتبار یا مصرف برای این تغییر مجاز نیست.")
     target = {**before, **change}
     if connection:
@@ -226,7 +243,7 @@ async def preview(ctx, account_id, mode, text="", *, now):
             target_id=account_id, expected_revision=account["revision"], now=now,
             payload={"panel_id": panel_id, "version": version, "chat_id": actor,
                      "mode": mode, "target": target, "reason": reason,
-                     "before": before if connection else {}, "scope_digest": scope_digest},
+                     "before": before if connection else {}, "scope_digest": scope_digest, "underlying_pause": underlying},
         )
     after = _display({**before, **target})
     if may_reenable:
@@ -235,6 +252,7 @@ async def preview(ctx, account_id, mode, text="", *, now):
         from account_card_service import _format_bytes
         detail = (f"{CONNECTION[mode]} · {account['account_code']}\n"
                   f"مصرف: {_format_bytes(before['used_bytes'])} · زمان و حجم تغییر نمی‌کند."
+                  + ("\nتوقف مالک حفظ می‌شود." if underlying else "")
                   + ("\nدلیل: " + reason if reason else "")
                   + "\nتغییر وضعیت پنل، پایان همهٔ نشست‌ها را تضمین نمی‌کند.")
         return render_page("تأیید تغییر اتصال", detail, persona=ctx.get("persona") or "user",
@@ -289,6 +307,7 @@ def _prepare(ctx, nonce, now):
             (operation_id, actor, bot, aid, account["panel_id"], KIND,
              encrypt_secret(json.dumps(payload, sort_keys=True), DOMAIN),
              json.dumps({"snapshot": {"version": data["version"],
+                         "underlying_pause": data.get("underlying_pause"),
                          "connection": data["mode"] if data["mode"] in CONNECTION else None}, "target": data["target"]}, sort_keys=True),
              key, lock_token, f"root-adjustment:{nonce}", now, now),
         )
@@ -367,7 +386,11 @@ async def _panel_change(ctx, operation_id, generation, payload, expected, clock)
             return (actual and _eligible(actual, target["enabled"], int(clock()))
                     and exact_effect({**target, "enabled": not target["enabled"]}, actual)
                     and actual["used_bytes"] >= payload["before"]["used_bytes"] and before_write())
-        result = await adapter.set_client_enabled(email, target["enabled"], operation_id, before_write=check)
+        if payload.get("underlying_pause"):
+            # Change only the management layer. The final GET must still prove disabled.
+            result = MutationResult("success", {})
+        else:
+            result = await adapter.set_client_enabled(email, target["enabled"], operation_id, before_write=check)
     elif mode in {"set_quota_bytes", "unlimited_quota", "reset_usage"}:
         traffic_mode = mode
         if mode == "unlimited_quota":

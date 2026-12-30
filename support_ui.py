@@ -120,8 +120,8 @@ def begin_ticket(
         if not submit:
             labels = {"general": "عمومی", "finance": "مالی", "disorder": "اختلال سرویس",
                       "delete_request": "درخواست حذف حساب"}
-            detail = (("ثبت تیکت برای همین سرویس" if aid else "ثبت تیکت پشتیبانی") +
-                      f"\nنوع درخواست: {labels[selected]}\nشرح مشکل را در پیام بعدی ارسال کنید."
+            detail = (("ثبت تیکت برای همین سرویس" if aid else "ثبت تیکت پشتیبانی بدون حساب") +
+                      f"\nنوع درخواست: {labels['general' if not aid and selected == 'disorder' else selected]}\nشرح مشکل را در پیام بعدی ارسال کنید."
                       "\nاز ارسال رمز یا اطلاعات محرمانه خودداری کنید.")
             if selected == "delete_request":
                 detail += "\nاین درخواست فقط تیکت می‌سازد؛ حذف خودکار حساب انجام نمی‌شود."
