@@ -223,6 +223,20 @@ def build_back_to_user_keyboard(extra_buttons=None, back_callback="user:main") -
     return InlineKeyboardMarkup(buttons)
 
 
+def _personal_services(update, context):
+    actor = update.effective_user.id
+    chat = update.effective_chat
+    bot_id = getattr(getattr(context, "bot", None), "id", None)
+    if (getattr(chat, "type", None) != "private" or chat.id != actor
+            or type(bot_id) is not int or bot_id <= 0):
+        return None
+    from registration_service import RegistrationError
+    try:
+        return database.get_user_linked_accounts(actor, bot_id)
+    except (PermissionError, RegistrationError):
+        return None
+
+
 async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, edit_message=False):
     from rep_bot import build_actor_navigation_keyboard
     """Renders or edits the end-user interactive portal."""
@@ -257,12 +271,13 @@ async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, e
         return
 
     wallet = wallet_display_for_context(context, user.id)
-    linked_accs = database.get_user_linked_accounts(user.id)
+    linked_accs = _personal_services(update, context)
+    service_count = f"{len(linked_accs)} سرویس" if linked_accs is not None else "در دسترس نیست"
 
     text = (
         f"👋 **سلام {user.first_name} گرامی، به پورتال هوشمند خوش آمدید.**\n\n"
         f"{wallet_display_lines(wallet)}\n"
-        f"• تعداد سرویس‌های متصل: **{len(linked_accs)} سرویس**\n\n"
+        f"• تعداد سرویس‌های متصل: **{service_count}**\n\n"
         "👇 لطفاً بخش مورد نظر خود را انتخاب نمایید:"
     )
     keyboard = build_user_portal_keyboard(base_role=role, enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
@@ -478,7 +493,10 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
     elif action == "services":
         canonical = bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")) or _v52_ui_enabled()
         purchase_path = "v52:service" if canonical else "user:buy_service"
-        accs = database.get_user_linked_accounts(user.id)
+        accs = _personal_services(update, context)
+        if accs is None:
+            await query.answer("فهرست در دسترس نیست. از گفت‌وگوی خصوصی بات معتبر وارد شوید.", show_alert=True)
+            return
         service_tools = [
             [InlineKeyboardButton("اتصال حساب", callback_data="user:prompt_link"),
              InlineKeyboardButton("تعرفه‌ها", callback_data="user:pricing")],
@@ -494,7 +512,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             purchase = extra_btns[0][0]
             lines = [
                 "📱 **سرویس‌های من:**\n",
-                "هنوز سرویسی به حساب تلگرام شما متصل نیست.\n",
+                "در این بات سرویسی به نام شما پیدا نشد.\n",
                 "برای بررسی دسترسی به سرویس قبلی، «اتصال حساب» را بزنید.",
                 (f"برای دیدن دلیل، «{purchase.text}» را بزنید." if purchase.callback_data != purchase_path
                  else f"برای دیدن تعرفه‌های قابل خرید، «{purchase.text}» را بزنید."),

@@ -645,3 +645,92 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
     owner_button = sent[OWNER]["reply_markup"].inline_keyboard[0][0]
     assert owner_button.callback_data == f"v52:account:{account['id']}"
     assert purchase_panel.created["subId"] not in sent[OWNER]["text"]
+
+
+@pytest.mark.parametrize("previous_seller", ["root", "rep:202"])
+def test_personal_services_survive_rep_desk_switch_and_reentry(purchase_panel, previous_seller):
+    import rep_bot
+    from test_root_admin_return import _event
+    from test_callback_confirmations import OTHER_BOT
+    from test_cp0213_service import button
+
+    # Older personal account predates the new representative membership.
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter,is_active) "
+                     "VALUES(205,'SELF','Test',?,'self',1)", (OWNER,))
+        conn.execute("UPDATE bot_users SET role='rep',rep_id=205,registration_status='approved',"
+                     "registration_decided_at=CURRENT_TIMESTAMP WHERE telegram_id=?", (OWNER,))
+        conn.execute("UPDATE bot_registry SET rep_id=202 WHERE bot_id=?", (OTHER_BOT,))
+        conn.execute("UPDATE system_settings SET value='1' WHERE key='v52_persona_switcher_enabled'")
+        conn.execute("UPDATE accounts SET seller_key=?, rep_id=? WHERE id=303",
+                     (previous_seller, None if previous_seller == "root" else 202))
+    assert database.get_user_role(OWNER, OWNER)[0] == "rep"
+    state = {}
+
+    def press(data, bot=BOT, actor=OWNER, *, count=None):
+        update, context = _event(data, actor=actor, bot_data={"enforce_v52_readiness": True})
+        context.bot.id = bot
+        context.user_data = state
+        asyncio.run(rep_bot.handle_callback(update, context))
+        call = update.callback_query.edit_message_text.await_args
+        assert call, (data, update.callback_query.answer.await_args)
+        if data == "rep:acc_list:all:1":
+            assert "«سرویس‌های من»" in call.args[0]
+        if count is not None:
+            assert f"تعداد سرویس‌های متصل: **{count} سرویس**" in call.args[0]
+        return call.kwargs["reply_markup"]
+
+    def accounts(markup):
+        return {b.callback_data for row in markup.inline_keyboard for b in row
+                if (b.callback_data or "").startswith("v52:account:")}
+
+    home = press("v52:home:user")
+    assert accounts(press(button(home, "user:services"))) == {"v52:account:303"}
+    now = _approve_purchase()
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("complete", "completed", "succeeded")
+    account = _account()
+    assert (account["owner_tg_id"], account["rep_id"], account["seller_key"]) == (OWNER, None, "root")
+    aid = account["id"]
+    fresh = f"v52:account:{aid}"
+    state.clear()
+    home = press("v52:home:user")
+    orders = press(button(home, "v52:orders"))
+    detail = press(button(orders, "v52:orders:1:"))
+    card = press(button(detail, "v52:oa:"))
+    assert button(card, "v52:direct:") == f"v52:direct:{aid}"
+    desk = press(button(home, "v52:persona:rep"))
+    assert _select("SELECT active_persona FROM user_settings WHERE user_id=?", (OWNER,))[0] == "rep"
+    state.clear()
+    desk = press("rep:main")
+    coverage = press(button(desk, "rep:acc_list:"))
+    assert accounts(coverage) == set()
+    assert "سرویس‌های تحت پوشش" in next(b.text for row in desk.inline_keyboard for b in row
+                                          if b.callback_data == "rep:acc_list:all:1")
+    portal = press(button(coverage, "v52:persona:user"), count=2)
+    personal = press(button(portal, "user:services"))
+    assert accounts(personal) == {"v52:account:303", fresh}
+    assert button(press(fresh), "user:services") == "user:services"
+    assert accounts(press("user:services", actor=102)) == set()
+    expected = set() if previous_seller == "root" else {"v52:account:303"}
+    other = press("v52:home:user", bot=OTHER_BOT, count=len(expected))
+    assert accounts(press(button(other, "user:services"), bot=OTHER_BOT)) == expected
+    for bot, actor in ((OTHER_BOT, OWNER), (BOT, 102)):
+        forbidden = press(fresh, bot=bot, actor=actor)
+        assert not any((b.callback_data or "").startswith("v52:direct:")
+                       for row in forbidden.inline_keyboard for b in row)
+    foreign, ctx = _event("user:services", actor=OWNER, chat_id=102)
+    asyncio.run(rep_bot.handle_callback(foreign, ctx))
+    foreign.callback_query.edit_message_text.assert_not_awaited()
+    # A different owner's managed service must stay out of the personal list.
+    from v52_helpers import seed_account
+    seed_account(database, account_id=901, owner_tg_id=102, rep_id=205)
+    desk = press("v52:persona:rep")
+    assert accounts(press(button(desk, "rep:acc_list:"))) == {"v52:account:901"}
+    portal = press(button(desk, "v52:persona:user"), count=2)
+    assert accounts(press(button(portal, "user:services"))) == {"v52:account:303", fresh}
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET deleted_at=1 WHERE id=303")
+    assert accounts(press("user:services")) == {fresh}
+    assert purchase_panel.writes == 1
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1

@@ -2,7 +2,7 @@
 rep_panel.py - Representative Interactive Dashboard for HstAgentBot
 Provides a 100% inline keyboard-driven interface for Representatives:
 1. [🆕 صدور اکانت جدید]
-2. [📋 لیست اکانت‌های من (صفحه‌بندی)]
+2. [📋 سرویس‌های تحت پوشش (صفحه‌بندی)]
 3. [جستجوی سرویس]
 4. [کیف پول مالی]
 5. [رزروهای من]
@@ -101,7 +101,7 @@ def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: 
     if enforce_readiness or _v52_ui_enabled():
         rows = [
             [InlineKeyboardButton("🆕 صدور سرویس", callback_data="v52:service")],
-            [InlineKeyboardButton("📱 سرویس‌های من", callback_data="rep:acc_list:all:1")],
+            [InlineKeyboardButton("📋 سرویس‌های تحت پوشش", callback_data="rep:acc_list:all:1")],
             *([[InlineKeyboardButton("صدور برای مشتری", callback_data="v52:ri")]]
               if str(base_role or "").lower() != "super_admin" else []),
             [InlineKeyboardButton("👤 پروفایل‌ها", callback_data="v52:profiles"),
@@ -121,7 +121,7 @@ def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: 
         return InlineKeyboardMarkup(available_menu_rows(rows, persona="rep"))
     rows = [
         [InlineKeyboardButton("🆕 صدور اکانت جدید", callback_data="rep:new_acc_plans"),
-         InlineKeyboardButton("📋 لیست اکانت‌های من", callback_data="rep:acc_list:all:1")],
+         InlineKeyboardButton("📋 سرویس‌های تحت پوشش", callback_data="rep:acc_list:all:1")],
         [InlineKeyboardButton("🔍 جستجو و استعلام اکانت", callback_data="rep:prompt_search"),
          InlineKeyboardButton("💰 کیف پول و صورت‌حساب", callback_data="rep:wallet")],
         [InlineKeyboardButton("⏳ صف بسته‌های رزرو من", callback_data="rep:reserves"),
@@ -645,7 +645,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
         lines = [
             f"📋 **لیست اکانت‌های تحت پوشش ({total} اکانت - صفحه {page} از {total_pages}):**\n",
-            "جهت مشاهده وضعیت و مدیریت هر اکانت، روی دکمه آن کلیک کنید:\n"
+            ("برای مدیریت، سرویس را انتخاب کنید.\n" if accs else
+             "در این فیلتر سرویسی پیدا نشد.\n" if filter_type != "all" else
+             "فعلاً سرویسی تحت پوشش این نمایندگی نیست.\n")
         ]
 
         acc_buttons = [filter_row]
@@ -671,6 +673,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         if nav_row:
             acc_buttons.append(nav_row)
 
+        if chat.type == "private" and chat.id == user.id:
+            lines.append("برای خریدهای شخصی به پورتال کاربری بروید و «سرویس‌های من» را بزنید.")
+            acc_buttons.append([InlineKeyboardButton("👤 پورتال کاربری · خریدهای شخصی", callback_data="v52:persona:user")])
         keyboard = build_back_to_rep_keyboard(acc_buttons)
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer("لیست اکانت‌ها")

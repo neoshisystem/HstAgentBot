@@ -206,8 +206,7 @@ def require_current(ctx, account):
     with database.get_db() as conn:
         current(conn, _actor_id(ctx), bot_id=ctx["bot_id"])
         tenant = registration_tenant(conn, ctx["bot_id"])
-        if tenant is not None and (account.get("seller_key") != f"rep:{tenant}"
-                                   and account.get("rep_id") != tenant):
+        if not database.account_in_tenant(account, tenant):
             raise AccountCardDenied("account tenant mismatch")
         row = conn.execute("SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL", (account["id"],)).fetchone()
         if not row or any(row[k] != account.get(k) for k in (

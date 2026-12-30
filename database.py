@@ -3241,12 +3241,27 @@ def link_user_to_account(account_code: str, user_tg_id: int, username: str = "",
                 full_name = CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE bot_users.full_name END
         """, (int(user_tg_id), acc["rep_id"], username or "", full_name or ""))
         return {"status": "ok", "account": dict(acc)}
-def get_user_accounts(user_tg_id: int) -> list:
+
+
+def account_in_tenant(account, tenant):
+    return tenant is None or account.get("seller_key") == f"rep:{tenant}" or account.get("rep_id") == tenant
+
+
+def get_user_accounts(user_tg_id: int, bot_id=None) -> list:
+    """Current ownership only. The private portal also supplies its issuing bot."""
     with get_db() as conn:
+        tenant = None
+        if bot_id is not None:
+            conn.execute("BEGIN")
+            if _table_present(conn, "bot_registry"):
+                from authorization_policy import current
+                from registration_service import registration_tenant
+                current(conn, user_tg_id, bot_id=bot_id)
+                tenant = registration_tenant(conn, bot_id)
         cur = conn.cursor()
         active = " AND deleted_at IS NULL" if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")) else ""
         rows = cur.execute("SELECT * FROM accounts WHERE owner_tg_id = ?" + active + " ORDER BY id", (user_tg_id,)).fetchall()
-        return [dict(r) for r in rows]
+        return [account for account in map(dict, rows) if account_in_tenant(account, tenant)]
 
 get_user_linked_accounts = get_user_accounts
 
