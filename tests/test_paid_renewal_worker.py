@@ -20,6 +20,7 @@ from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT, _button, _p
 
 
 class RenewalPanel(Panel):
+    version = "v3.13.0"
     resets = 0
     interrupt_reset = False
     partial_addon = False
@@ -32,7 +33,7 @@ class RenewalPanel(Panel):
 
     async def request(self, method, url, **kwargs):
         if method == "GET" and url.endswith("/server/status"):
-            return self._response({"panelVersion": "v3.13.0"})
+            return self._response({"panelVersion": self.version})
         if method == "POST" and "/clients/resetTraffic/" in url:
             self.resets += 1
             self.client["traffic"] = {"up": 0, "down": 0}
@@ -488,7 +489,9 @@ def test_addon_keeps_conflicting_readbacks_unknown_without_redispatch(panel):
     assert panel.writes == 1
 
 
-def test_paid_partial_renewal_reduces_quota_without_replacing_unrelated_fields(panel):
+@pytest.mark.parametrize("version", ["3.13.0", "3.13.5"])
+def test_paid_partial_renewal_reduces_quota_without_replacing_unrelated_fields(panel, version):
+    panel.version = "v" + version
     panel.renewal_payloads = []
     panel.client.update(totalGB=11 * 1024**3, traffic={"up": 0, "down": 0},
                         comment="keep fixture", reverse={"tag": "synthetic"}, inboundIds=[9, 11])
@@ -504,7 +507,7 @@ def test_paid_partial_renewal_reduces_quota_without_replacing_unrelated_fields(p
         assert panel.client[key] == before[key]
     journal = json.loads(_select("SELECT expected_effect_json FROM panel_operations")[0])["lifecycle"]
     assert journal["stages"]["update_ack"]["ack_kind"] == "accepted"
-    assert journal["stages"]["update_ack"]["update_contract"] == "partial_3_13_0"
+    assert journal["stages"]["update_ack"]["update_contract"] == "partial_" + version.replace(".", "_")
 
 
 @pytest.mark.parametrize("addon", [False, True])
@@ -545,3 +548,16 @@ def test_operator_readback_restarts_the_job_without_redispatch(panel, addon):
     assert panel.writes == 1
     assert _select("SELECT generation FROM panel_operations")[0] == stamp["generation"]
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE event_key LIKE '%:succeeded'")[0] == 1
+
+
+def test_unreviewed_release_blocks_renewal_before_reset_and_never_resends(panel):
+    _, now = _approve()
+    panel.version = "3.13.6"
+    paid_renewal.process_pending(clock=lambda: now)
+    panel.version = "3.13.5"
+    paid_renewal.process_pending(clock=lambda: now + 90)
+    assert _state() == ("complete", "closed_refunded", "definite_failure")
+    assert panel.writes == panel.resets == 0
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+    assert json.loads(_select("SELECT evidence_json FROM panel_operations")[0])["proof"] == "unsupported_panel_version"

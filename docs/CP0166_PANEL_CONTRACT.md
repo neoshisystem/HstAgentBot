@@ -1,12 +1,12 @@
 # CP0166 Panel Contract (WP-03 / WP-04)
 
-Bound upstream: **3x-ui v3.13.0**. No universal compatibility is claimed.
+Reviewed central-client updates: **3x-ui v3.13.0 and v3.13.5**. No universal compatibility is claimed.
 
 ## Panel types
 
 | Type | New sale | Notes |
 |---|---|---|
-| `3x-ui` v3.13.0 | mint at sale | Supported contract, incl. node ack fields |
+| `3x-ui` v3.13.0 and v3.13.5 | mint at sale | Supported contract, incl. node ack fields |
 | `3x-ui` v3.11.0 | independent panels only | No node ack; exact read-back compensates. Multi-node mutation is unsupported — upgrade to 3.13.0 |
 | other 3x-ui versions | no | `unsupported_needs_review` until verified |
 | `manual` / pool | from pre-allocated stock | Existing manual-pool flow preserved; not a mint-at-sale catalogue panel |
@@ -54,7 +54,36 @@ active reservations and in-flight `create_client` operations. Near the cap
 re-observe. `expire_stale_reservations` releases only expired reservations
 with no in-flight operation and no live order; UNKNOWN work keeps its slot.
 
-## Adapter semantics (v3.13.0)
+## CP0215 update contract
+
+Compared [v3.13.0 (522ad1e) to v3.13.5 (8557685)](https://github.com/MHSanaei/3x-ui/compare/v3.13.0...v3.13.5).
+The public OpenAPI paths for server/status, clients/get, traffic, update,
+bulkEnable, bulkDisable, bulkAdjust and resetTraffic match. The separate
+updateTraffic endpoint changed and is outside this binding. Use authenticated
+`obj.panelVersion` only. A single v/V prefix and whitespace are accepted.
+Unreviewed patch versions, prereleases and build suffixes cannot select a
+contract. A missing status is transient. A known unsupported version stops
+before the write. Rotation never resends an uncertain write.
+
+- [Partial update](https://github.com/MHSanaei/3x-ui/blob/8557685aa14feee51c69e1668890678bd0292380/internal/web/service/client_partial_update.go#L12-L34)
+  preserves omitted fields and per-inbound flow. Send only subId, credential
+  id, totalGB (bytes) and/or expiryTime (ms) as intended. ClientRecord.id is
+  the numeric row key, uuid is the read credential. A unique valid path
+  segment may be 24 hex characters. No UUID format requirement for subId.
+- [Controller](https://github.com/MHSanaei/3x-ui/blob/8557685aa14feee51c69e1668890678bd0292380/internal/web/controller/client.go#L354-L398)
+  can report partial application. Bulk switches take emails and report
+  changed/skipped. Check nodePending and nodeResults independently. Neither
+  ACK nor a master GET establishes independent node or session proof.
+  Depletion now considers every server (client_renewal_reenable.go). Never
+  assume automatic reactivation. Verify current limits, enablement and usage.
+- [Legacy topology](https://github.com/MHSanaei/3x-ui/blob/c621ba9014a6aa21fd7c9ecf45655e44e24ebf13/internal/web/service/inbound.go#L332-L366)
+  uses authenticated inbounds/options. Local nodeId is omitted. Require
+  visible local coverage of every attached inbound before legacy replacement.
+- Acceptance after independent installation requires a **new** private UI
+  confirmation, one POST, a matching generation and fresh readback, unchanged
+  sibling credentials and a fresh owner result. Never replay prior requests.
+
+## Adapter semantics (reviewed versions)
 
 - `totalGB` is **bytes** on the wire despite its name; `0` = unlimited.
 - Node ack: absence of `nodeResults` never proves multi-node coverage.

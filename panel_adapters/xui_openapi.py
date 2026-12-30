@@ -19,7 +19,7 @@ from .base import (
 )
 from .credentials import BEARER, PASSWORD, classify_panel_credential
 from .models import (
-    SUPPORTED_PANEL_VERSION, CanonicalClient, ClientCreateSpec, NodeConfig,
+    LEGACY_LIMITED_PANEL_VERSIONS, LEGACY_UPDATE, SUPPORTED_PANEL_VERSION, CanonicalClient, ClientCreateSpec, NodeConfig,
     expiry_seconds_to_panel_ms, normalize_expiry, normalize_volume,
     panel_version_support,
 )
@@ -557,10 +557,27 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             xray = obj.get("xray") if isinstance(obj.get("xray"), Mapping) else {}
             state = xray.get("state")
             version = obj.get("panelVersion") if isinstance(obj.get("panelVersion"), str) else None
+            policy = panel_version_support(version, multi_node=None)
+            local_ids = None
+            if policy["version"] in LEGACY_LIMITED_PANEL_VERSIONS:
+                # v3.11.0 InboundOption omits nodeId for local inbounds.
+                # server/status itself does not establish topology.
+                options = self._obj(await self._request("GET", "inbounds/options"))
+                if (isinstance(options, list) and options
+                        and all(isinstance(r, Mapping) and type(r.get("id")) is int and r["id"] > 0
+                                and (r.get("nodeId") is None or
+                                     (type(r["nodeId"]) is int and r["nodeId"] > 0)) for r in options)
+                        and len({r["id"] for r in options}) == len(options)):
+                    remote = any(r.get("nodeId") or r.get("nodeAddress") for r in options)
+                    policy = panel_version_support(version, multi_node=remote)
+                    if not remote:
+                        local_ids = frozenset(r["id"] for r in options)
             return CanonicalServerStatus(
                 reachable=True,
                 panel_version=version,
-                version_support=panel_version_support(version)["support"],
+                version_support=policy["support"],
+                update_contract=policy["contract"],
+                independent_inbounds=local_ids,
                 transport_security=self.endpoint.transport_security,
                 core_running=(state == "running") if isinstance(state, str) else None,
                 cpu_percent=cpu_value,
@@ -792,13 +809,15 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         return info
 
     async def _rotation_write(self, email, wire, changes, preflight):
-        contract = await self._renewal_update_contract()
-        if not contract:
-            return MutationResult("definite_failure", {
-                "stage": "version", "network_call_made": False, "retryable": True})
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
+        contract = status.update_contract
         # v3.13 client_partial_update.go preserves per-inbound flow only on omission.
         payload = dict(changes)
-        if contract == "legacy_3_11_0":
+        if contract == LEGACY_UPDATE:
             payload = {**self._editable_payload(wire), **changes}
         if not preflight():
             return MutationResult("definite_failure", {"network_call_made": False})
@@ -1085,12 +1104,17 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         state, wire, _ = await self._get_live_wire_client(identifier)
         if state != "found" or wire is None:
             return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
         try:
             before = self._canonical(wire)
             if mode == "set_quota_bytes":
                 if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
                     return MutationResult("definite_failure", {"reason": "invalid_quota_bytes"})
-                payload = self._editable_payload(wire)
+                payload = self._editable_payload(wire) if status.update_contract == LEGACY_UPDATE else {}
                 # This API's totalGB field is byte-counted despite its legacy name.
                 payload["totalGB"] = 0 if value is None else value
                 if before_write is not None and not before_write():
@@ -1159,9 +1183,14 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         state, wire, _ = await self._get_live_wire_client(identifier)
         if state != "found" or wire is None:
             return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
         try:
             before = self._canonical(wire)
-            payload = self._editable_payload(wire)
+            payload = self._editable_payload(wire) if status.update_contract == LEGACY_UPDATE else {}
             payload["expiryTime"] = panel_ms
             if before_write is not None and not before_write():
                 return MutationResult("definite_failure", {"network_call_made": False})
@@ -1196,17 +1225,25 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("unknown", {"stage": "normalization"})
 
 
-    async def _renewal_update_contract(self):
-        """Use the version reported by this authenticated endpoint, never Xray's version."""
+    async def _update_status(self) -> CanonicalServerStatus | MutationResult:
+        """Only a failed observation can be retried. Never infer compatibility."""
         try:
             status = await self.verify_connection()
         except AdapterUnavailable:
-            return None
-        version = status.panel_version
-        if version in {"3.13.0", "v3.13.0"}:
-            return "partial_3_13_0"
-        if version in {"3.11.0", "v3.11.0"}:
-            return "legacy_3_11_0"
+            status = None
+        if status and status.update_contract:
+            return status
+        transient = status is None or status.version_support == "unknown_needs_review"
+        return MutationResult("definite_failure", {
+            "stage": "version", "network_call_made": False, "retryable": transient,
+            "reason": "panel_version_unavailable" if transient else "unsupported_panel_version"})
+
+    def _legacy_scope_failure(self, status, wire):
+        if status.update_contract == LEGACY_UPDATE:
+            ids = self._snapshot_inbounds(wire)
+            if not ids or not status.independent_inbounds or not status.independent_inbounds.issuperset(ids):
+                return MutationResult("definite_failure", {
+                    "stage": "scope", "network_call_made": False, "reason": "legacy_scope_unverified"})
         return None
 
     @staticmethod
@@ -1245,13 +1282,15 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if not isinstance(renewal_result, Mapping):
             return MutationResult("definite_failure", {"reason": "invalid_renewal_result"})
 
-        contract = await self._renewal_update_contract()
-        if contract is None:
-            return MutationResult("definite_failure", {"reason": "update_contract_unverified",
-                                  "network_call_made": False, "retryable": True})
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        contract = status.update_contract
         state, wire, _ = await self._get_live_wire_client(email)
         if state != "found" or wire is None:
             return MutationResult("definite_failure", {"stage": "pre_read", "lookup": state, "network_call_made": False, "retryable": True})
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
         wire_started = False
         try:
             before = self._canonical(wire)
@@ -1294,7 +1333,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 if basis(before.quota_bytes, before.used_bytes) != basis(before.quota_bytes, quoted_usage):
                     return MutationResult("definite_failure", {"reason": "approved_volume_changed", "network_call_made": False})
             reset_needed = intent == "reset" and (observe is None or before.used_bytes > 0)
-            payload = self._editable_payload(wire) if contract == "legacy_3_11_0" else {}
+            payload = self._editable_payload(wire) if contract == LEGACY_UPDATE else {}
 
             expected_enabled = before.enabled
             if reset_needed:
@@ -1348,7 +1387,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                     if not (before.enabled is False and reset_client.enabled is True and depleted):
                         return MutationResult("unknown", {"stage": "post_reset_enable_changed"})
                 expected_enabled = reset_client.enabled
-                if contract == "legacy_3_11_0":
+                if contract == LEGACY_UPDATE:
                     payload = self._editable_payload(reset_wire)
 
             payload["totalGB"] = panel_quota
@@ -1812,6 +1851,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("definite_failure", {"reason": "exact_client_not_found", "network_call_made": False})
         if lookup != "found" or wire is None:
             return MutationResult("unknown", {"stage": "enable_pre_read", "lookup": lookup})
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
         try:
             before = self._canonical(wire)
         except AdapterUnavailable:
@@ -1828,6 +1872,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "enable_write", "ack": "transport_error"})
         info = self._write_receipt(sent, "enable_write")
+        info["contract"] = status.update_contract
         if not self._api_ok(sent) or info.get("node_apply_unverified"):
             return MutationResult("unknown", {**info, "partial_application_possible": True})
         report = sent.payload.get("obj")

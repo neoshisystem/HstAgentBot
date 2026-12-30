@@ -88,12 +88,13 @@ def test_create_collision_enable_delete():
 
     enable = Session(
         Response(200, {"success": True, "obj": wire(False)}),
+        Response(200, {"success": True, "obj": {"panelVersion": "3.13.5"}}),
         Response(200, {"success": True}),
         Response(200, {"success": True, "obj": wire(True)}),
     )
     result = asyncio.run(adapter(enable).set_client_enabled("a@example.test", True, "op-e"))
     assert result.state == "success"
-    assert [call[0] for call in enable.calls] == ["GET", "POST", "GET"]
+    assert [call[0] for call in enable.calls] == ["GET", "GET", "POST", "GET"]
 
     delete = Session(
         Response(200, {"success": True, "obj": wire()}),
@@ -123,6 +124,7 @@ def test_create_timeout_after_dispatch_is_unknown():
 def test_mutation_partial_is_unknown():
     s = Session(
         Response(200, {"success": True, "obj": wire()}),
+        Response(200, {"success": True, "obj": {"panelVersion": "3.13.5"}}),
         Response(400, {"success": False, "msg": "inbound 7: failed"}),
     )
     result = asyncio.run(adapter(s).set_client_enabled("a@example.test", True, "op-x"))
@@ -180,23 +182,25 @@ def test_preserve_renewal_does_not_reset_when_zero_quote_has_live_growth():
 ])
 def test_guarded_disable_readback(allowed, after, state):
     session = Session(Response(200, {"success": True, "obj": wire()}),
+                      Response(200, {"success": True, "obj": {"panelVersion": "3.13.5"}}),
                       Response(200, {"success": True}),
                       Response(200, {"success": True, "obj": after}))
     result = asyncio.run(adapter(session).set_client_enabled(
         "a@example.test", False, "op-test", before_write=lambda c, ids: allowed and c.enabled is True and ids == [7]))
     assert result.state == state
-    assert [call[0] for call in session.calls] == (["GET", "POST", "GET"] if allowed else ["GET"])
+    assert [call[0] for call in session.calls] == (["GET", "GET", "POST", "GET"] if allowed else ["GET", "GET"])
     if allowed:
-        assert session.calls[1][1].endswith("/clients/bulkDisable")
+        assert session.calls[2][1].endswith("/clients/bulkDisable")
 
 
 @pytest.mark.parametrize("report", [{"changed": 0}, {"changed": True},
                                     {"changed": 1, "skipped": [{"email": "private"}]}])
 def test_bulk_disable_incomplete_is_not_acknowledged(report):
     session = Session(Response(200, {"success": True, "obj": wire()}),
+                      Response(200, {"success": True, "obj": {"panelVersion": "3.13.5"}}),
                       Response(200, {"success": True, "obj": report}))
     result = asyncio.run(adapter(session).set_client_enabled(
         "a@example.test", False, "op-test", before_write=lambda *_: True))
     assert result.state == "unknown" and result.evidence["ack"] == "bulk_incomplete"
-    assert session.calls[1][2]["json"] == {"emails": ["a@example.test"]}
-    assert "private" not in str(result.evidence) and len(session.calls) == 2
+    assert session.calls[2][2]["json"] == {"emails": ["a@example.test"]}
+    assert "private" not in str(result.evidence) and len(session.calls) == 3

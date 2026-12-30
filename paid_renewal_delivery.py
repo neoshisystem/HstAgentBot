@@ -145,6 +145,7 @@ def _notice(conn, row):
         return _rotation_access(conn, row)
     operation = conn.execute(
         "SELECT p.operation_id,p.state,p.order_id,p.account_id,p.panel_id,p.kind,"
+        "CASE WHEN json_valid(p.evidence_json) THEN json_extract(p.evidence_json,'$.proof') END AS proof,"
         "u.rep_id AS actor_rep_id,b.is_primary,b.rep_id AS bot_rep_id "
         "FROM panel_operations p "
         "JOIN bot_users u ON u.telegram_id=p.actor_tg_id AND u.is_blocked=0 "
@@ -179,6 +180,11 @@ def _notice(conn, row):
             return _rotation_access(conn, row)
         if unknown:
             return {"text": "عملیات حساب در حال بررسی است؛ نتیجهٔ قطعی پس از تطبیق اعلام می‌شود."}
+        if state == "definite_failure":
+            from panel_effects import version_guidance
+            guidance = version_guidance(operation["proof"])
+            if guidance:
+                return {"text": guidance}
         return {"text": "عملیات حساب با موفقیت انجام شد." if state == "succeeded" else "عملیات حساب انجام نشد."}
 
     order = conn.execute(

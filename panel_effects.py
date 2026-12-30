@@ -5,16 +5,26 @@ import hashlib
 import json
 from collections.abc import Mapping
 
-from panel_adapters.models import CanonicalClient
+from panel_adapters.models import CanonicalClient, UPDATE_CONTRACTS
 
 
 _GIB = 1024**3
 
 
+def version_guidance(reason, *, admin=False):
+    if reason == "panel_version_unavailable":
+        return "تغییری ارسال نشد. خواندن نسخه یا ساختار پنل ممکن نبود. کمی بعد دوباره بررسی کنید."
+    if reason in ("unsupported_panel_version", "legacy_scope_unverified"):
+        return ("تغییری ارسال نشد. نسخه یا ساختار پنل برای این عملیات پشتیبانی نمی‌شود. "
+                + ("نسخه و اتصال نودهای پنل را بررسی کنید." if admin else
+                   "با پشتیبانی تماس بگیرید و تا بررسی مدیر دوباره اقدام نکنید."))
+    return None
+
+
 def mutation_receipt(evidence):
     """Persist only bounded transport facts, independently of effect proof."""
     allowed = {
-        "contract": {"partial_3_13_0", "legacy_3_11_0"},
+        "contract": UPDATE_CONTRACTS,
         "ack": {"accepted", "bad_envelope", "bad_success_flag", "http_rejected",
                 "inbound_rejected", "rejected_without_reason", "rejected_unspecified",
                 "transport_error", "bulk_incomplete", "invalid_sub", "duplicate_sub", "invalid_json_type"},

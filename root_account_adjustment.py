@@ -376,8 +376,6 @@ async def _panel_change(ctx, operation_id, generation, payload, expected, clock)
         from panel_adapters.xui_openapi import XUIOpenAPIAdapter
         if not isinstance(adapter, XUIOpenAPIAdapter) or not adapter.capabilities.supports("set_client_enabled"):
             return MutationResult("definite_failure", {"not_applied_proven": True})
-        if await adapter._renewal_update_contract() is None:
-            return MutationResult("definite_failure", {"not_applied_proven": True})
         def check(client, inbound_ids):
             if _scope_digest(client, inbound_ids) != payload["scope_digest"]:
                 return False
@@ -387,6 +385,10 @@ async def _panel_change(ctx, operation_id, generation, payload, expected, clock)
                     and exact_effect({**target, "enabled": not target["enabled"]}, actual)
                     and actual["used_bytes"] >= payload["before"]["used_bytes"] and before_write())
         if payload.get("underlying_pause"):
+            from panel_adapters.base import MutationResult as AdapterFailure
+            status = await adapter._update_status()
+            if isinstance(status, AdapterFailure):
+                return MutationResult("definite_failure", {**status.evidence, "not_applied_proven": True})
             # Change only the management layer. The final GET must still prove disabled.
             result = MutationResult("success", {})
         else:
@@ -406,6 +408,8 @@ async def _panel_change(ctx, operation_id, generation, payload, expected, clock)
         return MutationResult("unknown", {**receipt, "reason": "node_apply_unverified", "node_apply_unverified": True})
     if result.state != "success":
         if result.state == "definite_failure" and result.evidence.get("network_call_made") is False:
+            if result.evidence.get("stage") == "version":
+                return MutationResult("definite_failure", {**result.evidence, "not_applied_proven": True})
             return MutationResult("definite_failure", {"not_applied_proven": True})
         return MutationResult("unknown", {**receipt, "reason": "panel_effect_unverified"})
     lookup = await adapter.get_client(email)
@@ -420,7 +424,7 @@ async def _panel_change(ctx, operation_id, generation, payload, expected, clock)
     return MutationResult("success", receipt, {**target, "enabled": observation["enabled"]})
 
 
-async def confirm(ctx, nonce, *, clock=None):
+async def confirm(ctx, nonce, *, clock=None, with_reason=False):
     clock = clock or time.time
     operation_id = _prepare(ctx, nonce, int(clock()))
     loop = asyncio.get_running_loop()
@@ -439,6 +443,16 @@ async def confirm(ctx, nonce, *, clock=None):
                         future.cancel()
                         raise
                 dispatch_claimed(conn, claim=claim, dispatch=send, clock=clock)
-            return _finish(conn, operation_id, int(clock()))
+            state = _finish(conn, operation_id, int(clock()))
+            if not with_reason:
+                return state
+            reason = None
+            if state == "definite_failure":
+                saved = conn.execute("SELECT evidence_json FROM panel_operations WHERE operation_id=? "
+                                     "AND actor_tg_id=? AND bot_id=?", (operation_id, ctx["actor_tg_id"],
+                                                                       ctx["bot_id"])).fetchone()
+                if saved:
+                    reason = json.loads(saved[0] or "{}").get("reason")
+            return state, reason
 
     return await run_in_thread(execute)

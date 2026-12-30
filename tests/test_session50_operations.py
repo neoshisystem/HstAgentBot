@@ -460,7 +460,9 @@ def test_connection_modes_recheck_direct_rep_and_bot(panel):
 
 
 @pytest.mark.parametrize("unknown", [False, True])
-def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown):
+@pytest.mark.parametrize("version", ["3.13.0", "3.13.5"])
+def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown, version):
+    panel.version = version
     panel.client["inboundIds"] = [7, 9]
     immutable = {k: v for k, v in panel.client.items() if k != "enable"}
     writes = []
@@ -494,6 +496,7 @@ def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown):
     assert "private-node-message" not in journal
     assert receipt["ack"] == ("transport_error" if unknown else "accepted")
     if not unknown:
+        assert receipt["contract"] == "partial_" + version.replace(".", "_")
         assert receipt["node_results"] == [{"node_id": 9, "status": "applied"}]
     if unknown:
         assert _select("SELECT state FROM panel_operations")[0] == "needs_reconciliation"
@@ -517,3 +520,14 @@ def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown):
         assert panel.client["enable"] and len(writes) == 4
     assert {k: v for k, v in panel.client.items() if k != "enable"} == immutable
     assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+
+
+def test_unreviewed_panel_cannot_toggle_even_after_preview(panel):
+    form = _press("v52:traffic:303:pause")
+    yes = _button(form, "v52:ok:")
+    panel.version = "3.13.6"
+    assert "نسخه" in _press(yes).text
+    assert panel.client["enable"] and not panel.writes
+    evidence = json.loads(_select("SELECT evidence_json FROM operation_attempts")[0])
+    assert evidence["reason"] == "unsupported_panel_version" and evidence["not_applied_proven"]
+    assert _select("SELECT state FROM panel_operations")[0] == "definite_failure"

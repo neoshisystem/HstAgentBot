@@ -9,6 +9,7 @@ import sqlite3
 import time
 import uuid
 
+from panel_adapters.models import UPDATE_CONTRACTS
 from panel_effects import node_application_unverified
 import database
 import paid_purchase
@@ -319,7 +320,7 @@ def _phase_recorder(conn, row, generation, request, baseline, clock):
             event["http_status"] = status
         if type(accepted) is bool and type(node_pending) is bool:
             event.update(accepted=accepted, node_pending=node_pending)
-        if update_contract in {"partial_3_13_0", "legacy_3_11_0"}:
+        if update_contract in UPDATE_CONTRACTS:
             event["update_contract"] = update_contract
         if ack_kind in {"accepted", "bad_envelope", "bad_success_flag", "http_rejected",
                         "rejected_without_reason", "inbound_rejected", "rejected_unspecified"}:
@@ -536,6 +537,8 @@ def _mutate(conn, row, claim, envelope, *, clock, ready):
                 evidence["expected_nodes"] = [n["node_id"] for n in nodes]
             return MutationResult("unknown", evidence)
         if effect.state == "definite_failure" and effect.evidence.get("network_call_made") is False:
+            if effect.evidence.get("reason") == "unsupported_panel_version":
+                return _no_write("unsupported_panel_version")
             if effect.evidence.get("retryable") is True or \
                     effect.evidence.get("transient") is True:
                 return _retryable("adapter_proved_no_renewal_write")

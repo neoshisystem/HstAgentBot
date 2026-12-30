@@ -1759,6 +1759,9 @@ def _v52_account_rotation(ctx, persona, row, nonce):
         "definite_failure": "چرخش انجام نشد. درخواست تازه را از کارت حساب شروع کنید.",
         "succeeded": "اثر چرخش با بازخوانی پنل تأیید شد.",
     }
+    if state == "definite_failure":
+        from panel_effects import version_guidance
+        notes[state] = version_guidance(operation.get("proof"), admin=persona == "admin") or notes[state]
     body = f"{notes[state]}\nشناسهٔ عملیات: {operation['operation_id']}"
     if state == "succeeded" and row["action"] == "rotate_connection_credentials":
         body += "\nوضعیت قطع نشست‌های قبلی باید جداگانه بررسی شود."
@@ -3748,10 +3751,11 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     row = _v52_bound_confirmation(ctx, nonce)
                     if _v52_feature_is_blocked(context, "multipanel"):
                         raise ValueError("تنظیم حساب روی پنل در حال حاضر آماده نیست.")
-                    state = await adjustment.confirm(ctx, nonce)
+                    from panel_effects import version_guidance
+                    state, reason = await adjustment.confirm(ctx, nonce, with_reason=True)
                     messages = {
                         "succeeded": "تغییر در پنل بازخوانی و در گزارش ممیزی ثبت شد.",
-                        "definite_failure": "تغییر اعمال نشد.",
+                        "definite_failure": version_guidance(reason, admin=persona == "admin") or "تغییر اعمال نشد.",
                     }
                     page = render_page("نتیجهٔ تنظیم حساب", messages.get(state, "نتیجه نامطمئن است؛ قفل حساب حفظ شد."),
                                        persona=persona, parent_callback=f"v52:account:{row['target_id']}")

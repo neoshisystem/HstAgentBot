@@ -77,35 +77,34 @@ def expiry_seconds_to_panel_ms(expires_at: int | None) -> int:
     return expires_at * 1000
 
 
-#: The 3x-ui version this adapter's contract is bound to (SVC-41).  Older
-#: versions are never claimed universally compatible: 3.11.x is demonstrably
-#: compatible only for independent (non-node) panels, where the missing
-#: node-ack fields are compensated by exact read-back.
-SUPPORTED_PANEL_VERSION = "3.13.0"
+# Exact reviewed tags only. The contract value is also a bounded journal field.
+SUPPORTED_PANEL_VERSION = "3.13.5"
+PARTIAL_UPDATES = {"3.13.0": "partial_3_13_0", SUPPORTED_PANEL_VERSION: "partial_3_13_5"}
 LEGACY_LIMITED_PANEL_VERSIONS = frozenset({"3.11.0"})
+LEGACY_UPDATE = "legacy_3_11_0"
+UPDATE_CONTRACTS = frozenset((*PARTIAL_UPDATES.values(), LEGACY_UPDATE))
 
 
-def panel_version_support(version, *, multi_node: bool = False) -> dict:
-    """Classify a reported panel version against the bound contract."""
-    import re as _re
-    text = str(version or "").strip().lstrip("vV")
-    match = _re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", text)
-    if not match:
-        return {"version": text or None, "support": "unknown_needs_review",
-                "mutations_allowed": False,
-                "reason": "panel version is unknown or unparseable"}
-    normalized = ".".join(match.groups())
-    if normalized == SUPPORTED_PANEL_VERSION:
-        return {"version": normalized, "support": "supported",
-                "mutations_allowed": True, "reason": ""}
-    if normalized in LEGACY_LIMITED_PANEL_VERSIONS and not multi_node:
-        return {"version": normalized, "support": "legacy_limited_independent_only",
-                "mutations_allowed": True,
-                "reason": "3.11.0 has no node ack; independent panels only, exact read-back required"}
-    if normalized in LEGACY_LIMITED_PANEL_VERSIONS:
-        return {"version": normalized, "support": "unsupported_multi_node",
-                "mutations_allowed": False,
-                "reason": "3.11.0 cannot acknowledge node application; upgrade to 3.13.0"}
-    return {"version": normalized, "support": "unsupported_needs_review",
-            "mutations_allowed": False,
-            "reason": f"only {SUPPORTED_PANEL_VERSION} is bound; this version is not verified"}
+def panel_version_support(version, *, multi_node: bool | None = False) -> dict:
+    """Resolve authenticated panelVersion, never Xray, a range or a suffix match."""
+    import re
+    text = version.strip() if isinstance(version, str) else ""
+    match = re.fullmatch(r"[vV]?([0-9]+[.][0-9]+[.][0-9]+)([-+].+)?", text)
+    normalized = match[1] if match and not match[2] else None
+    contract = PARTIAL_UPDATES.get(normalized)
+    if contract:
+        support, reason = "supported", ""
+    elif normalized in LEGACY_LIMITED_PANEL_VERSIONS:
+        if multi_node is False:
+            contract = LEGACY_UPDATE
+            support, reason = "legacy_limited_independent_only", "independent only; exact read-back required"
+        elif multi_node is True:
+            support, reason = "unsupported_multi_node", "legacy updates cannot acknowledge node application"
+        else:
+            support, reason = "unknown_needs_review", "legacy topology not verified"
+    elif match:
+        support, reason = "unsupported_needs_review", "panel release has no reviewed update contract"
+    else:
+        support, reason = "unknown_needs_review", "panel version unavailable or malformed"
+    return {"version": normalized, "support": support, "contract": contract,
+            "mutations_allowed": contract is not None, "reason": reason}

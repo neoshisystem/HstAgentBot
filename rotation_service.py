@@ -120,7 +120,7 @@ def prepare(conn, *, nonce, actor_id, bot_id):
         existing = row["operation_id"]
         if row["consumed_at"] is not None:
             operation = conn.execute(
-                "SELECT operation_id,state FROM panel_operations "
+                "SELECT operation_id,state,json_extract(evidence_json,'$.proof') AS proof FROM panel_operations "
                 "WHERE operation_id=? AND idempotency_key=? AND order_id IS NULL "
                 "AND actor_tg_id=? AND bot_id=? AND account_id=? AND kind=?",
                 (existing, "rotation:" + nonce, actor_id, bot_id, account_id, row["action"]),
@@ -332,7 +332,9 @@ def _dispatch(conn, row, claim, envelope, kind, ready, clock):
             # only an explicit transient marker makes it retryable.
             unsent = (_retryable if result.evidence.get("retryable") is True
                       or result.evidence.get("transient") is True else _no_write)
-            failure = unsent("adapter_proved_no_rotation_write")
+            reason = result.evidence.get("reason")
+            failure = unsent(reason if reason in ("unsupported_panel_version", "panel_version_unavailable",
+                                                  "legacy_scope_unverified") else "adapter_proved_no_rotation_write")
             return MutationResult(failure.state, {**receipt, **failure.evidence})
         if result.state == "success":
             try:

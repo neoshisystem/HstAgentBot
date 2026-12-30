@@ -246,7 +246,9 @@ def test_worker_expires_idle_prepared_without_action_readiness(panel, monkeypatc
 
 
 @pytest.mark.parametrize("kind", ["sub", "cred"])
-def test_native_rotation_from_service_without_session_evidence(panel, monkeypatch, kind):
+@pytest.mark.parametrize("version", ["3.13.0", "3.13.5"])
+def test_native_rotation_from_service_without_session_evidence(panel, monkeypatch, kind, version):
+    panel.version = version
     _isolate_workers(monkeypatch)
     monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature in (None,"multipanel"))
     monkeypatch.setattr("sub_manager._panel_subscription_base", lambda *_: "https://fixture.invalid/sub")

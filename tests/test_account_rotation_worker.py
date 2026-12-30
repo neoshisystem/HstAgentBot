@@ -17,6 +17,8 @@ class ProcessInterrupted(BaseException):
 
 
 class Panel:
+    version = "3.13.0"
+
     def __init__(self):
         self.client = wire("original-link")
         self.client["email"] = "v52-account-303@example.invalid"
@@ -30,7 +32,7 @@ class Panel:
 
     async def request(self, method, url, **kwargs):
         if method == "GET" and url.endswith("/server/status"):
-            return self._response({"panelVersion": "3.13.0"})
+            return self._response({"panelVersion": self.version})
         if method == "POST" and "/clients/update/" in url:
             self.writes += 1
             payload = kwargs["json"]
@@ -371,7 +373,9 @@ def test_gateway_cache_does_not_serve_previous_uuid_after_rotation(panel):
     ("sub", "malformed", "bad_success_flag"), ("cred", "drift", "accepted"),
     ("sub", "drift", "accepted"), ("sub", "stale", "accepted"),
 ])
-def test_native_record_rotation_wire_and_receipt(panel, monkeypatch, kind, outcome, ack):
+@pytest.mark.parametrize("version", ["3.13.0", "3.13.5"])
+def test_native_record_rotation_wire_and_receipt(panel, monkeypatch, kind, outcome, ack, version):
+    panel.version = version
     # ClientRecord.id is numeric, while the input field id carries the UUID.
     import time
     panel.client.update(subId="179ca592-d4aa-4448-9664-d973aa73f122",
@@ -443,7 +447,7 @@ def test_native_record_rotation_wire_and_receipt(panel, monkeypatch, kind, outco
     evidence = _select("SELECT evidence_json FROM operation_attempts")[0]
     facts = json.loads(evidence)
     assert facts["generation"] == 1 and facts["ack"] == ack
-    assert facts["contract"] == "partial_3_13_0"
+    assert facts["contract"] == "partial_" + version.replace(".", "_")
     if outcome != "timeout":
         assert facts["http_status"] == 200
     for private in [old["email"], old["id"], old["subId"], "private-provider-data", *expected.values()]:
@@ -496,3 +500,53 @@ def test_native_rotation_fenced_before_post(panel, monkeypatch, change):
     assert panel.writes == 0
     assert _operation()["state"] == ("prepared" if change == "version" else "definite_failure")
     assert database.read_account_sub_id(303) == "original-link"
+
+
+@pytest.mark.parametrize("version", ["3.13.1", "v3.13.6", "3.13.5-rc1", "3.13.5+custom"])
+def test_unreviewed_release_stops_once_before_rotation(panel, version):
+    panel.version = version
+    ok = _queue("sub")
+    rotation_service.process_pending()
+    row = _operation()
+    assert (row["state"], row["generation"]) == ("definite_failure", 1)
+    facts = json.loads(row["evidence_json"])
+    assert facts["stage"] == "version" and facts["proof"] == "unsupported_panel_version"
+    assert facts["not_applied_proven"] and not facts["wire_write_started"]
+    assert "پشتیبانی" in _press(ok).text and "نسخه" in _press(ok).text
+    from paid_renewal_delivery import _notice
+    with database.get_db() as conn:
+        notice, = conn.execute("SELECT * FROM delivery_outbox WHERE purpose='panel_operation_result'")
+        data = dict(notice, resource_id=decrypt_secret(notice["resource_id"], "hstagent/columns/v1"))
+        assert "نسخه" in _notice(conn, data)["text"]
+        assert _notice(conn, dict(data, chat_id=102)) is None
+    panel.version = "3.13.5"
+    rotation_service.process_pending()
+    assert panel.writes == 0 and database.read_account_sub_id(303) == "original-link"
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+    assert _select("SELECT COUNT(*) FROM operation_locks WHERE lock_key='account:303'")[0] == 0
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_status_unavailable_is_unsent_and_can_recover(panel, monkeypatch, missing):
+    import time
+    original = panel.request
+
+    async def outage(method, url, **kwargs):
+        if url.endswith("/server/status"):
+            if missing:
+                return panel._response({"xray": {"version": "3.13.5"}})
+            raise TimeoutError("synthetic")
+        return await original(method, url, **kwargs)
+
+    _queue("sub")
+    now = int(time.time())
+    monkeypatch.setattr(panel, "request", outage)
+    rotation_service.process_pending(clock=lambda: now)
+    assert panel.writes == 0 and _operation()["state"] == "prepared"
+    facts = json.loads(_select("SELECT evidence_json FROM operation_attempts")[0])
+    assert facts["stage"] == "version" and facts["classification"] == "unsent_retryable"
+    assert facts["reason"] == "panel_version_unavailable" and not facts["wire_write_started"]
+    monkeypatch.setattr(panel, "request", original)
+    panel.version = "v3.13.5"
+    rotation_service.process_pending(clock=lambda: now + 90)
+    assert panel.writes == 1 and _operation()["state"] == "succeeded"
