@@ -188,3 +188,15 @@ def test_guarded_disable_readback(allowed, after, state):
     assert [call[0] for call in session.calls] == (["GET", "POST", "GET"] if allowed else ["GET"])
     if allowed:
         assert session.calls[1][1].endswith("/clients/bulkDisable")
+
+
+@pytest.mark.parametrize("report", [{"changed": 0}, {"changed": True},
+                                    {"changed": 1, "skipped": [{"email": "private"}]}])
+def test_bulk_disable_incomplete_is_not_acknowledged(report):
+    session = Session(Response(200, {"success": True, "obj": wire()}),
+                      Response(200, {"success": True, "obj": report}))
+    result = asyncio.run(adapter(session).set_client_enabled(
+        "a@example.test", False, "op-test", before_write=lambda *_: True))
+    assert result.state == "unknown" and result.evidence["ack"] == "bulk_incomplete"
+    assert session.calls[1][2]["json"] == {"emails": ["a@example.test"]}
+    assert "private" not in str(result.evidence) and len(session.calls) == 2

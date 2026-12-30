@@ -536,8 +536,22 @@ async def deliver_config_qr(
     authorize = authorizer or access_service.authorize_account
     rows = []
     if authorize(ctx, aid, "rotate"):
-        rows.extend([[button("تغییر UUID", f"v52:rotate:cred:{aid}")],
-                     [button("چرخش لینک", f"v52:rotate:sub:{aid}")]])
+        rows.extend([[button("تغییر دسترسی کانفیگ", f"v52:rotate:cred:{aid}")],
+                     [button("تغییر دسترسی سابسکریپشن", f"v52:rotate:sub:{aid}")]])
+    ref_line = ""
+    actor = _actor_value(ctx, "actor_tg_id") or _actor_value(ctx, "telegram_id")
+    if account_loader is None and account.get("owner_tg_id") == actor:
+        from account_card_service import owned_purchase
+        from checkout_ui import reference_copy_row
+        from purchase_references import find, display
+        with database.get_db() as conn:
+            purchase = owned_purchase(conn, _actor_value(ctx, "bot_id"), aid, actor)
+            ref = find(conn, "S", purchase["order_id"]) if purchase else None
+        if ref:
+            ref_line = f"کد خرید: {display(ref)}\n"
+            copy = reference_copy_row("📋 کپی کد خرید", ref)
+            if copy:
+                rows.append(copy)
     can_renew = authorize(ctx, aid, "renew")
     if can_renew:
         rows.append([button("تمدید سرویس", f"v52:renew:{aid}")])
@@ -565,12 +579,12 @@ async def deliver_config_qr(
     label = escape(str(account.get("account_code") or f"#{aid}"))
     enabled = account.get("enable")
     status = "فعال" if enabled == 1 else "غیرفعال" if enabled == 0 else "نامعلوم"
-    caption = (f"حساب: {label}\nآخرین ثبت محلی: {status}\nحجم: {_quota_text(account)}\n"
+    caption = (f"{ref_line}حساب: {label}\nآخرین ثبت محلی: {status}\nحجم: {_quota_text(account)}\n"
                f"انقضا: {_expiry_text(account)}\nکانفیگ {index + 1}:\n{render_uri(uri)}")
     if not can_renew:
         caption += "\nتمدید این حساب از این چت در دسترس نیست."
     if len(caption.encode("utf-16-le")) // 2 > 1024:
-        caption = "QR کانفیگ؛ برای متن کامل، «دریافت همه کانفیگ‌ها» را بزنید."
+        caption = ref_line + "QR کانفیگ؛ برای متن کامل، «دریافت همه کانفیگ‌ها» را بزنید."
         all_configs = f"v52:allcfg:{aid}" + (f":{page_token}" if page_token else "")
         markup = InlineKeyboardMarkup([[button("دریافت همه کانفیگ‌ها", all_configs)], *rows])
     if message is not None:

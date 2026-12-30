@@ -461,17 +461,20 @@ def test_connection_modes_recheck_direct_rep_and_bot(panel):
 
 @pytest.mark.parametrize("unknown", [False, True])
 def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown):
-    panel.client["inboundIds"] = [7]
+    panel.client["inboundIds"] = [7, 9]
+    immutable = {k: v for k, v in panel.client.items() if k != "enable"}
     writes = []
     original = panel.request
 
     async def send(method, url, **kwargs):
         if method == "POST" and url.endswith(("/bulkDisable", "/bulkEnable")):
+            assert kwargs["json"] == {"emails": [panel.client["email"]]}
             writes.append(url.split("/")[-1])
             panel.client["enable"] = url.endswith("/bulkEnable")
             if unknown:
                 raise TimeoutError("synthetic")
-            return panel._response(None)
+            return panel._response({"changed": 1, "nodeResults": [
+                {"nodeId": 9, "status": "applied", "reason": "private-node-message"}]})
         return await original(method, url, **kwargs)
     monkeypatch.setattr(panel, "request", send)
 
@@ -486,6 +489,12 @@ def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown):
     decision = _press(pause)
     _press(pause)
     assert writes == ["bulkDisable"], decision.text
+    journal = _select("SELECT evidence_json FROM operation_attempts")[0]
+    receipt = json.loads(journal)
+    assert "private-node-message" not in journal
+    assert receipt["ack"] == ("transport_error" if unknown else "accepted")
+    if not unknown:
+        assert receipt["node_results"] == [{"node_id": 9, "status": "applied"}]
     if unknown:
         assert _select("SELECT state FROM panel_operations")[0] == "needs_reconciliation"
         assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
@@ -506,4 +515,5 @@ def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown):
         assert not panel.client["enable"]
         root_press(preview("lift", root_press))
         assert panel.client["enable"] and len(writes) == 4
+    assert {k: v for k, v in panel.client.items() if k != "enable"} == immutable
     assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0

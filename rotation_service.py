@@ -11,7 +11,7 @@ import secrets
 import time
 import uuid
 
-from panel_effects import node_application_unverified
+from panel_effects import mutation_receipt, node_application_unverified
 import database
 from access_service import _actor, _authorize_row
 from confirmation_service import consume_confirmation, create_confirmation
@@ -214,11 +214,7 @@ def _ref_matches(snapshot, row, request):
 
 
 def _effect_verdict(observed, row, request, baseline, kind):
-    """Candidate equality is authoritative proof of application (SVC-16).
-
-    Concurrent legitimate inbound/invariant drift is recorded as diff, not
-    allowed to strand a proven rotation in UNKNOWN forever.
-    """
+    """Do not deliver access when another credential or the bound scope drifted."""
     if observed is None:
         return {"matched": False, "classification": "unknown", "diff": {}}
     scope, current = observed
@@ -232,15 +228,14 @@ def _effect_verdict(observed, row, request, baseline, kind):
             diff["inbounds"] = {"observed": "changed"}
         if scope["invariants"] != baseline.get("invariants"):
             diff["invariants"] = {"observed": "changed"}
-    matched = isinstance(current, str) and hmac.compare_digest(
-        current.encode(), target.encode())
-    return {"matched": matched,
+    target_seen = isinstance(current, str) and hmac.compare_digest(current.encode(), target.encode())
+    access_ok = bool(baseline) and "inbounds" not in diff and (
+        "invariants" not in diff or (bool(baseline.get("access_digest"))
+                                    and baseline["access_digest"] == scope.get("access_digest")))
+    matched = target_seen and access_ok
+    return {"matched": matched, "target_seen": target_seen,
             "classification": "applied" if matched else "conflict",
             "diff": diff}
-
-
-def _effect_matches(observed, row, request, baseline, kind):
-    return _effect_verdict(observed, row, request, baseline, kind)["matched"]
 
 
 def _no_write(reason):
@@ -305,7 +300,8 @@ def _dispatch(conn, row, claim, envelope, kind, ready, clock):
             # mismatch is permanent for this bound intent.
             return _no_write("rotation_pre_read_scope_unverified")
 
-        baseline = {key: observed[0][key] for key in ("inbounds", "invariants")}
+        baseline = {key: observed[0][key] for key in ("inbounds", "invariants", "access_digest")
+                    if key in observed[0]}
         with _atomic(conn):
             if not is_current():
                 return _retryable("rotation_lease_expired_before_send")
@@ -319,35 +315,43 @@ def _dispatch(conn, row, claim, envelope, kind, ready, clock):
             return _no_write("rotation_scope_changed_before_send")
         mutate = getattr(adapter, KINDS[kind])
         options = {"require_uuid_inbounds": True} if kind == "cred" else {}
+        # Never persist the prior credential. Check it again inside the adapter.
+        options["expected_scope"] = {**baseline, "prior": observed[1]}
         result = await mutate(request["email"], request["candidate"], operation_id, **options)
+        receipt = mutation_receipt(result.evidence)
         if node_application_unverified(result.evidence):
-            evidence = {"reason": "node_apply_unverified",
+            evidence = {**receipt, "reason": "node_apply_unverified",
                         "node_apply_unverified": True,
                         "classification": "unknown"}
-            nodes = sanitize_node_results(result.evidence.get("node_results")
-                                          or result.evidence.get("nodeResults"))
-            if nodes:
-                evidence["node_results"] = nodes
-                evidence["expected_nodes"] = [n["node_id"] for n in nodes]
+            if receipt.get("node_results") and not receipt.get("nodes_truncated"):
+                evidence["expected_nodes"] = [n["node_id"] for n in receipt["node_results"]]
             return MutationResult("unknown", evidence)
         if result.state == "definite_failure" and result.evidence.get("network_call_made") is False:
             # Adapter definite_failure with no network call is already the
             # permanent classification (e.g. unsupported credential scope);
             # only an explicit transient marker makes it retryable.
-            if result.evidence.get("retryable") is True or \
-                    result.evidence.get("transient") is True:
-                return _retryable("adapter_proved_no_rotation_write")
-            return _no_write("adapter_proved_no_rotation_write")
-        if result.state == "success" and _effect_matches(
-            await read(request["email"], kind), row, request, baseline, kind,
-        ):
-            return MutationResult("success", {"reason": "rotation_readback_matched"}, {"effect_verified": True})
-        return MutationResult("unknown", {"reason": "rotation_effect_unverified"})
+            unsent = (_retryable if result.evidence.get("retryable") is True
+                      or result.evidence.get("transient") is True else _no_write)
+            failure = unsent("adapter_proved_no_rotation_write")
+            return MutationResult(failure.state, {**receipt, **failure.evidence})
+        if result.state == "success":
+            try:
+                final = await read(request["email"], kind)
+            except Exception:
+                final = None
+            verdict = _effect_verdict(final, row, request, baseline, kind)
+            receipt["target_seen"] = verdict.get("target_seen", False)
+            receipt["collateral_changed"] = bool(verdict["diff"])
+            if verdict["matched"]:
+                return MutationResult("success", {**receipt, "reason": "rotation_readback_matched"},
+                                      {"effect_verified": True})
+            receipt["stage"] = "final_readback"
+        return MutationResult("unknown", {**receipt, "reason": "rotation_effect_unverified"})
 
     return asyncio.run(run())
 
 
-def _finalize(conn, row, request, kind, *, clock, recovered=False):
+def _finalize(conn, row, request, kind, *, clock, recovered=False, collateral_changed=False):
     """Read committed attempt evidence and apply local mapping in the same transaction."""
     op_id = row["operation_id"]
     with _atomic(conn):
@@ -359,6 +363,7 @@ def _finalize(conn, row, request, kind, *, clock, recovered=False):
             if current["state"] != "needs_reconciliation":
                 return
             evidence = {"outcome": "success", "reconciliation_state": "applied",
+                        "target_seen": True, "collateral_changed": collateral_changed,
                         "expected_effect": {"effect_verified": True}}
         else:
             if current["state"] != "dispatching" or current["lease_until"] is not None:
@@ -454,8 +459,18 @@ def _handle_unsent(conn, row, *, clock):
 
 def _reconcile(conn, row, request, kind, *, clock):
     now, op_id, generation = int(clock()), row["operation_id"], row["generation"]
+    baseline = json.loads(row["expected_effect_json"]).get("baseline")
+    if not _matches_binding(_binding(conn, row["account_id"]), request):
+        record_unknown_probe(conn, operation_id=op_id, generation=generation,
+                             now=now, classification="conflict",
+                             reason="account_binding_changed")
+        return
+    adapter = database._get_panel_adapter(row["panel_id"])
     if node_application_unverified(row["evidence_json"]):
-        adapter = database._get_panel_adapter(row["panel_id"])
+        if json.loads(row["evidence_json"]).get("nodes_truncated"):
+            record_unknown_probe(conn, operation_id=op_id, generation=generation, now=now,
+                                 classification="unknown", reason="incomplete_node_scope")
+            return
         probe = getattr(adapter, "probe_node_application", None)
         results = None
         if callable(probe):
@@ -467,41 +482,43 @@ def _reconcile(conn, row, request, kind, *, clock):
                     raw.get("node_results") if isinstance(raw, dict) else raw)
             except Exception:
                 results = None
-        if results is not None:
-            verdict = node_results_verdict(expected_nodes_from_row(row), results)
-            if verdict["state"] == "applied":
-                baseline = json.loads(row["expected_effect_json"]).get("baseline")
-                observed = asyncio.run(
-                    adapter.read_rotation_snapshot(request["email"], kind))
-                if _effect_matches(observed, row, request, baseline, kind):
-                    _finalize(conn, row, request, kind, clock=clock,
-                              recovered=True)
-                    return
+        if results is None:
+            record_unknown_probe(conn, operation_id=op_id,
+                                 generation=generation, now=now,
+                                 classification="unknown",
+                                 reason="node_probe_unavailable")
+            return
+        verdict = node_results_verdict(expected_nodes_from_row(row), results)
+        if verdict["state"] != "applied":
             record_unknown_probe(conn, operation_id=op_id,
                                  generation=generation, now=now,
                                  classification=verdict["state"],
                                  reason="node_results_" + verdict["state"],
                                  node_results=results)
-        else:
-            record_unknown_probe(conn, operation_id=op_id,
-                                 generation=generation, now=now,
-                                 classification="unknown",
-                                 reason="node_probe_unavailable")
-        return
-    baseline = json.loads(row["expected_effect_json"]).get("baseline")
-    if not _matches_binding(_binding(conn, row["account_id"]), request):
-        record_unknown_probe(conn, operation_id=op_id, generation=generation,
-                             now=now, classification="conflict",
-                             reason="account_binding_changed")
-        return
-    adapter = database._get_panel_adapter(row["panel_id"])
+            return
+        # Node proof does not replace identity, target and inbound readback.
     try:
         observed = asyncio.run(adapter.read_rotation_snapshot(request["email"], kind))
     except Exception:
         observed = None
     verdict = _effect_verdict(observed, row, request, baseline, kind)
+    if verdict["matched"] and kind == "sub":
+        # A failed fan-out can update only some inbounds. Never close that
+        # incident on a central match alone. This check is read-only.
+        attempt = attempt_classification(conn, op_id, generation).get("evidence", {})
+        if attempt.get("ack") == "inbound_rejected":
+            try:
+                applied = asyncio.run(adapter._verify_inbound_credentials(
+                    request["email"], baseline["inbounds"], {"subId": request["candidate"]}))
+            except Exception:
+                applied = False
+            if not applied:
+                record_unknown_probe(conn, operation_id=op_id, generation=generation, now=now,
+                                     classification="conflict", reason="rotation_inbound_unverified")
+                return
     if verdict["matched"]:
-        _finalize(conn, row, request, kind, clock=clock, recovered=True)
+        _finalize(conn, row, request, kind, clock=clock, recovered=True,
+                  collateral_changed=bool(verdict["diff"]))
         return
     # No baseline (crash before pre-read persisted) is not a dead end:
     # candidate absence + unsent proof requeues, otherwise bounded probes

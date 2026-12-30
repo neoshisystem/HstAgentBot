@@ -66,7 +66,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
     ADAPTER_REVISION = "xui-openapi-v1"
     #: Bound upstream contract (SVC-41); see models.panel_version_support.
     SUPPORTED_PANEL_VERSION = SUPPORTED_PANEL_VERSION
-    # Client update is replacement, not PATCH. Keep every documented mutable
+    # Legacy replacement and invariant checks need every documented mutable
     # Client field from the read snapshot, including security and newer fields.
     # Read-only telemetry (traffic, created_at, updated_at, inboundIds) is not
     # part of the Client request schema and is intentionally excluded.
@@ -764,7 +764,72 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
     async def _post_full_client(self, email: str, payload: dict[str, Any]) -> _HttpResult:
         return await self._request("POST", f"clients/update/{quote(email, safe='')}", json_body=payload)
 
-    async def rotate_subscription_url(self, identifier: str, candidate: str, operation_id: str) -> MutationResult:
+    @classmethod
+    def _write_receipt(cls, sent, stage):
+        # Never copy provider text, exception strings or credential material.
+        info = {"stage": stage, "ack": cls._update_ack_kind(sent)}
+        if 100 <= sent.status_code <= 599:
+            info["http_status"] = sent.status_code
+        if info["ack"] == "rejected_unspecified":
+            msg = sent.payload["msg"][:2048].casefold()
+            for marker, category in (("duplicate subid:", "duplicate_sub"),
+                                     ("client subid contains an invalid character:", "invalid_sub"),
+                                     ("cannot unmarshal", "invalid_json_type")):
+                if marker in msg:
+                    info["ack"] = category
+                    break
+        obj = sent.payload.get("obj") if isinstance(sent.payload, Mapping) else None
+        if isinstance(obj, Mapping) and "nodeResults" in obj:
+            from operation_service import sanitize_node_results
+            nodes = sanitize_node_results(obj["nodeResults"])
+            if nodes:
+                # Keep the bounded journal independent of the provider's free text.
+                info["node_results"] = nodes[:100]
+                if len(nodes) > 100:
+                    info["nodes_truncated"] = True
+        if cls._node_apply_unverified(sent):
+            info.update(reason="node_apply_unverified", node_apply_unverified=True)
+        return info
+
+    async def _rotation_write(self, email, wire, changes, preflight):
+        contract = await self._renewal_update_contract()
+        if not contract:
+            return MutationResult("definite_failure", {
+                "stage": "version", "network_call_made": False, "retryable": True})
+        # v3.13 client_partial_update.go preserves per-inbound flow only on omission.
+        payload = dict(changes)
+        if contract == "legacy_3_11_0":
+            payload = {**self._editable_payload(wire), **changes}
+        if not preflight():
+            return MutationResult("definite_failure", {"network_call_made": False})
+        try:
+            sent = await self._post_full_client(email, payload)
+        except AdapterUnavailable:
+            return MutationResult("unknown", {"stage": "update", "ack": "transport_error",
+                                              "contract": contract})
+        info = self._write_receipt(sent, "update")
+        info["contract"] = contract
+        if not self._api_ok(sent) or info.get("node_apply_unverified"):
+            return MutationResult("unknown", info)
+        return info
+
+    def _rotation_invariants(self, wire, fields):
+        stable = self._editable_payload(wire)
+        for field in fields:
+            stable.pop(field, None)
+        return hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def _rotation_bound(self, wire, changes, expected):
+        if expected is None:
+            return True
+        current = wire.get("subId") if "subId" in changes else self._connection_id(wire, record=True)
+        return (
+            current == expected["prior"] and current not in changes.values()
+            and self._snapshot_inbounds(wire) == expected.get("inbounds")
+            and self._rotation_invariants(wire, changes) == expected.get("invariants")
+        )
+
+    async def rotate_subscription_url(self, identifier: str, candidate: str, operation_id: str, *, expected_scope=None) -> MutationResult:
         if not isinstance(candidate, str) or not candidate or not isinstance(operation_id, str) or not operation_id:
             return MutationResult("definite_failure", {"reason": "invalid_candidate_or_operation"})
         if self._operation_preflight is None:
@@ -780,27 +845,30 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
         try:
             old = self._canonical(wire)
-            payload = self._editable_payload(wire)
-            payload["subId"] = candidate
-            if not self._operation_preflight(operation_id, candidate, "subscription_id"):
-                return MutationResult("definite_failure", {"network_call_made": False})
-            sent = await self._post_full_client(identifier, payload)
+            changes = {"subId": candidate}
+            if not self._rotation_bound(wire, changes, expected_scope):
+                return MutationResult("definite_failure", {"network_call_made": False, "stage": "scope"})
+            info = await self._rotation_write(
+                identifier, wire, changes,
+                lambda: self._operation_preflight(operation_id, candidate, "subscription_id"))
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "write_or_preflight"})
-        if self._node_apply_unverified(sent):
-            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
-        if not self._api_ok(sent):
-            state = self._update_failure_state(sent)
-            return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
+        if isinstance(info, MutationResult):
+            return info
         new_state, new_wire, read = await self._get_live_wire_client(identifier)
+        if read:
+            info["read_status"] = read.status_code
         if new_state != "found" or new_wire is None:
-            return MutationResult("unknown", {"stage": "readback", "lookup": new_state})
+            return MutationResult("unknown", {**info, "stage": "readback", "lookup": new_state})
         try:
             current = self._canonical(new_wire)
+            unchanged = self._rotation_invariants(wire, changes) == self._rotation_invariants(new_wire, changes)
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "readback_malformed"})
+            return MutationResult("unknown", {**info, "stage": "readback_malformed"})
         matches = (
-            current.subscription_id == candidate
+            current.subscription_id == candidate and unchanged and current.ref == old.ref
+            and self._snapshot_inbounds(wire) is not None
+            and self._snapshot_inbounds(wire) == self._snapshot_inbounds(new_wire)
             and current.enabled == old.enabled
             and current.quota_mode == old.quota_mode
             and current.quota_bytes == old.quota_bytes
@@ -810,8 +878,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         )
         return MutationResult(
             "success" if matches else "unknown",
-            {"stage": "readback", "matches": matches, "http_status": read.status_code if read else None,
-             "candidate_sha256": hashlib.sha256(candidate.encode()).hexdigest()[:16]},
+            {**info, "stage": "readback", "matches": matches},
             {"subscription_id": "rotated", "enable_and_quota_preserved": matches},
         )
 
@@ -854,7 +921,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return False
         if not isinstance(rows, list):
             return False
-        by_id = {row.get("id"): row for row in rows if isinstance(row, Mapping) and isinstance(row.get("id"), int)}
+        by_id = {row.get("id"): row for row in rows if isinstance(row, Mapping) and type(row.get("id")) is int}
         if any(sum(1 for row in rows if isinstance(row, Mapping)
                    and type(row.get("id")) is int and row["id"] == inbound_id) != 1
                for inbound_id in inbound_ids):
@@ -891,9 +958,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 or any(type(item) is not int or item <= 0 for item in inbounds)
                 or len(set(inbounds)) != len(inbounds)):
             return None
-        unchanged = self._editable_payload(wire)
         if kind == "sub":
-            current = unchanged.pop("subId")
+            current = wire.get("subId")
             if not isinstance(current, str) or not current:
                 return None
         elif kind == "cred":
@@ -906,18 +972,19 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 identifier, inbounds, {"id": current}, uuid_protocols_only=True,
             ):
                 return None
-            unchanged.pop("id", None)
-            unchanged.pop("uuid", None)
         else:
             return None
-        digest = hashlib.sha256(json.dumps(
-            unchanged, sort_keys=True, separators=(",", ":"),
-        ).encode()).hexdigest()
-        return {"ref": list(client.ref), "inbounds": sorted(inbounds), "invariants": digest}, current
+        field = "subId" if kind == "sub" else "id"
+        digest = self._rotation_invariants(wire, (field,))
+        # Distinguish concurrent administrative edits from changed access.
+        # Keep the old full digest for operations prepared before this version.
+        access = self._rotation_invariants(wire, (field, "comment", "group", "groupName", "tgId"))
+        return {"ref": list(client.ref), "inbounds": sorted(inbounds),
+                "invariants": digest, "access_digest": access}, current
 
     async def rotate_connection_credentials(
         self, identifier: str, candidate: dict, operation_id: str,
-        *, require_uuid_inbounds: bool = False,
+        *, require_uuid_inbounds: bool = False, expected_scope=None,
     ) -> MutationResult:
         if not isinstance(operation_id, str) or not operation_id:
             return MutationResult("definite_failure", {"reason": "invalid_operation_id"})
@@ -949,21 +1016,21 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                     )):
                 return MutationResult("definite_failure", {"network_call_made": False})
         try:
-            payload = self._editable_payload(wire)
-            payload.update(stable_candidate)
-            if not self._operation_preflight(operation_id, stable_candidate, "connection_credentials"):
-                return MutationResult("definite_failure", {"network_call_made": False})
-            sent = await self._post_full_client(identifier, payload)
+            changes = stable_candidate
+            if not self._rotation_bound(wire, changes, expected_scope):
+                return MutationResult("definite_failure", {"network_call_made": False, "stage": "scope"})
+            info = await self._rotation_write(
+                identifier, wire, changes,
+                lambda: self._operation_preflight(operation_id, stable_candidate, "connection_credentials"))
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "write_or_preflight"})
-        if self._node_apply_unverified(sent):
-            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
-        if not self._api_ok(sent):
-            state = self._update_failure_state(sent)
-            return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
-        read_state, read_wire, _ = await self._get_live_wire_client(identifier)
+        if isinstance(info, MutationResult):
+            return info
+        read_state, read_wire, read = await self._get_live_wire_client(identifier)
+        if read:
+            info["read_status"] = read.status_code
         if read_state != "found" or read_wire is None:
-            return MutationResult("unknown", {"stage": "client_readback", "lookup": read_state})
+            return MutationResult("unknown", {**info, "stage": "client_readback", "lookup": read_state})
         central_match = all(
             (self._connection_id(read_wire, record=True) if field_name == "id"
              else read_wire.get(field_name)) == expected
@@ -972,11 +1039,13 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         try:
             before_canonical = self._canonical(wire)
             after_canonical = self._canonical(read_wire)
+            stable = self._rotation_invariants(wire, changes) == self._rotation_invariants(read_wire, changes)
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "client_readback_malformed"})
+            return MutationResult("unknown", {**info, "stage": "client_readback_malformed"})
         same_inbounds = read_wire.get("inboundIds") == inbound_ids
         unrelated_preserved = (
-            after_canonical.enabled == before_canonical.enabled
+            stable and after_canonical.ref == before_canonical.ref
+            and after_canonical.enabled == before_canonical.enabled
             and after_canonical.subscription_id == before_canonical.subscription_id
             and after_canonical.quota_mode == before_canonical.quota_mode
             and after_canonical.quota_bytes == before_canonical.quota_bytes
@@ -986,11 +1055,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             and same_inbounds
         )
         if not central_match or not unrelated_preserved:
-            return MutationResult("unknown", {"stage": "client_readback", "credentials_match": central_match, "unrelated_fields_preserved": unrelated_preserved})
+            return MutationResult("unknown", {**info, "stage": "client_readback", "credentials_match": central_match, "unrelated_fields_preserved": unrelated_preserved})
         inbound_match = await self._verify_inbound_credentials(identifier, inbound_ids, stable_candidate)
         return MutationResult(
             "success" if inbound_match else "unknown",
-            {"stage": "inbound_readback", "client_and_all_inbounds_match": inbound_match,
+            {**info, "stage": "inbound_readback", "client_and_all_inbounds_match": inbound_match,
              "unrelated_fields_preserved": unrelated_preserved, "inbound_count": len(inbound_ids), "fully_disconnected": False,
              "ev03_verified": False},
             {"credentials_rotated": True, "existing_sessions_disconnected": False},
@@ -1757,19 +1826,22 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         try:
             sent = await self._request("POST", endpoint, json_body={"emails": [identifier]})
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "enable_write"})
-        if self._node_apply_unverified(sent):
-            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
-        if not self._api_ok(sent):
-            return MutationResult("unknown", {"stage": "enable_write", "http_status": sent.status_code,
-                                              "partial_application_possible": True})
+            return MutationResult("unknown", {"stage": "enable_write", "ack": "transport_error"})
+        info = self._write_receipt(sent, "enable_write")
+        if not self._api_ok(sent) or info.get("node_apply_unverified"):
+            return MutationResult("unknown", {**info, "partial_application_possible": True})
+        report = sent.payload.get("obj")
+        if isinstance(report, Mapping) and ("changed" in report or "skipped" in report):
+            if (type(report.get("changed")) is not int or report["changed"] != 1
+                    or report.get("skipped") not in (None, [])):
+                return MutationResult("unknown", {**info, "ack": "bulk_incomplete"})
         state, wire, read = await read_client(identifier)
         if state != "found" or wire is None:
-            return MutationResult("unknown", {"stage": "enable_readback", "lookup": state})
+            return MutationResult("unknown", {**info, "stage": "enable_readback", "lookup": state})
         try:
             after = self._canonical(wire)
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "enable_readback_mapping"})
+            return MutationResult("unknown", {**info, "stage": "enable_readback_mapping"})
         matches = after.ref == before.ref and after.enabled is enabled
         if before_write:
             matches = (matches and self._snapshot_inbounds(wire) == bindings
@@ -1777,8 +1849,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                        and after.used_bytes >= before.used_bytes)
         return MutationResult(
             "success" if matches else "unknown",
-            {"stage": "enable_readback", "enable_matches": matches,
-             "http_status": read.status_code if read else None},
+            {**info, "stage": "enable_readback", "enable_matches": matches,
+             "read_status": read.status_code if read else None},
             {"enabled": enabled, "exact_client_ref": before.ref},
         )
 

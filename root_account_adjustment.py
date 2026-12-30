@@ -12,7 +12,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 import config
-from panel_effects import node_application_unverified
+from panel_effects import mutation_receipt, node_application_unverified
 import database
 from confirmation_service import consume_confirmation, create_confirmation
 from crypto_store import encrypt_secret
@@ -401,22 +401,23 @@ async def _panel_change(ctx, operation_id, generation, payload, expected, clock)
                                            before_write=before_write)
     else:
         result = await adapter.set_expiry(email, target["expires_at"], operation_id, before_write=before_write)
+    receipt = mutation_receipt(result.evidence) if mode in CONNECTION else {}
     if node_application_unverified(result.evidence):
-        return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
+        return MutationResult("unknown", {**receipt, "reason": "node_apply_unverified", "node_apply_unverified": True})
     if result.state != "success":
         if result.state == "definite_failure" and result.evidence.get("network_call_made") is False:
             return MutationResult("definite_failure", {"not_applied_proven": True})
-        return MutationResult("unknown", {"reason": "panel_effect_unverified"})
+        return MutationResult("unknown", {**receipt, "reason": "panel_effect_unverified"})
     lookup = await adapter.get_client(email)
     observation = client_effect(lookup.client, account_id=payload["account_id"], panel_id=payload["panel_id"],
                                 identifier=email) if lookup.state == "found" else None
     if (mode in CONNECTION and (not observation or not before_write()
             or _scope_digest(lookup.client, lookup.evidence.get("inbound_ids")) != payload["scope_digest"]
             or observation.get("used_bytes", -1) < payload["before"]["used_bytes"])):
-        return MutationResult("unknown", {"reason": "connection_readback_mismatch"})
+        return MutationResult("unknown", {**receipt, "reason": "connection_readback_mismatch"})
     if exact_effect(target, observation) is None or "enabled" not in observation:
-        return MutationResult("unknown", {"reason": "panel_readback_mismatch"})
-    return MutationResult("success", {}, {**target, "enabled": observation["enabled"]})
+        return MutationResult("unknown", {**receipt, "reason": "panel_readback_mismatch"})
+    return MutationResult("success", receipt, {**target, "enabled": observation["enabled"]})
 
 
 async def confirm(ctx, nonce, *, clock=None):

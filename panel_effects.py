@@ -11,6 +11,32 @@ from panel_adapters.models import CanonicalClient
 _GIB = 1024**3
 
 
+def mutation_receipt(evidence):
+    """Persist only bounded transport facts, independently of effect proof."""
+    allowed = {
+        "contract": {"partial_3_13_0", "legacy_3_11_0"},
+        "ack": {"accepted", "bad_envelope", "bad_success_flag", "http_rejected",
+                "inbound_rejected", "rejected_without_reason", "rejected_unspecified",
+                "transport_error", "bulk_incomplete", "invalid_sub", "duplicate_sub", "invalid_json_type"},
+        "stage": {"version", "scope", "pre_read", "update", "readback", "readback_malformed",
+                  "client_readback", "client_readback_malformed", "inbound_readback",
+                  "enable_pre_read", "enable_write", "enable_readback", "enable_readback_mapping"},
+    }
+    receipt = {k: evidence[k] for k, choices in allowed.items()
+               if isinstance(evidence.get(k), str) and evidence[k] in choices}
+    for key in ("http_status", "read_status"):
+        if type(evidence.get(key)) is int and 100 <= evidence[key] <= 599:
+            receipt[key] = evidence[key]
+    if evidence.get("node_results"):
+        from operation_service import sanitize_node_results
+        nodes = sanitize_node_results(evidence["node_results"])
+        if nodes:
+            receipt["node_results"] = nodes[:100]
+        if evidence.get("nodes_truncated") is True or len(nodes) > 100:
+            receipt["nodes_truncated"] = True
+    return receipt
+
+
 def node_application_unverified(evidence):
     """Recognize the explicit, sanitized adapter marker even after persistence."""
     if isinstance(evidence, str):

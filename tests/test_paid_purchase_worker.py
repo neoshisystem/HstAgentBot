@@ -183,6 +183,23 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
         returned = await desk.back_from_media("v52:account:")
         assert button(returned, "v52:orders:") == f"v52:orders:1:{order_id}"
         assert desk.bot.send_photo.await_count == desk.bot.send_message.await_count == 1
+        from purchase_references import find
+        with database.get_db() as conn:
+            code = find(conn, "S", order_id)
+        async def configs(email):
+            assert email == account["email"]
+            return desk.items
+        desk.ctx.bot_data["panel_adapter_factory"] = SimpleNamespace(
+            resolve_account_adapter=lambda aid: SimpleNamespace(get_client_configs=configs))
+        choices = await desk.page(button(returned, "v52:cfg:"))
+        await desk.tap(button(choices, "v52:qr:"))
+        photo = desk.bot.send_photo.await_args.kwargs
+        assert code and code in photo["caption"] and order_id not in photo["caption"]
+        actions = [b for row in photo["reply_markup"].inline_keyboard for b in row]
+        assert {"تغییر دسترسی کانفیگ", "تغییر دسترسی سابسکریپشن"} <= {b.text for b in actions}
+        assert all(len((b.callback_data or "").encode()) <= 64 for b in actions)
+        if hasattr(__import__("telegram"), "CopyTextButton"):
+            assert any(getattr(b, "copy_text", None) and b.copy_text.text == code for b in actions)
 
     asyncio.run(media_back())
     preview = _press(_button(card, "v52:rotate:sub:"))

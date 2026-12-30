@@ -29,6 +29,8 @@ class Panel:
         self.on_get = None
 
     async def request(self, method, url, **kwargs):
+        if method == "GET" and url.endswith("/server/status"):
+            return self._response({"panelVersion": "3.13.0"})
         if method == "POST" and "/clients/update/" in url:
             self.writes += 1
             payload = kwargs["json"]
@@ -200,13 +202,16 @@ def test_explicit_node_pending_rotation_does_not_finalize_master_only(panel, mon
     async def pending(method,url,**kwargs):
         response=await original(method,url,**kwargs)
         if method=="POST" and "/clients/update/" in url:
-            return panel._response({"nodePending":True,"nodeResults":[{"nodeId":7,"status":"pending"}]})
+            return panel._response({"nodePending":True,"nodeResults":[{"nodeId":7,"status":"pending","reason":"private-node-message"}]})
         return response
     monkeypatch.setattr(panel,"request",pending)
     rotation_service.process_pending(clock=lambda:now)
     assert panel.client["subId"]!=old
     assert _operation()["state"]=="needs_reconciliation"
     assert json.loads(_operation()["evidence_json"])["node_apply_unverified"] is True
+    journal = _select("SELECT evidence_json FROM operation_attempts")[0]
+    assert "private-node-message" not in journal
+    assert json.loads(journal)["node_results"] == [{"node_id": 7, "status": "pending"}]
     reads=panel.reads
     rotation_service.process_pending(clock=lambda:now+31)
     assert _operation()["state"]=="needs_reconciliation"
@@ -357,3 +362,137 @@ def test_gateway_cache_does_not_serve_previous_uuid_after_rotation(panel):
     new = get_configs()
     assert new != old and panel.client["id"] in new
     assert panel.writes == 1 and len(calls) == 2
+
+@pytest.mark.parametrize("kind,outcome,ack", [
+    ("sub", "accepted", "accepted"), ("cred", "accepted", "accepted"),
+    ("sub", "partial", "inbound_rejected"), ("sub", "comment", "accepted"),
+    ("sub", "type_error", "invalid_json_type"),
+    ("sub", "refused", "inbound_rejected"), ("sub", "timeout", "transport_error"),
+    ("sub", "malformed", "bad_success_flag"), ("cred", "drift", "accepted"),
+    ("sub", "drift", "accepted"), ("sub", "stale", "accepted"),
+])
+def test_native_record_rotation_wire_and_receipt(panel, monkeypatch, kind, outcome, ack):
+    # ClientRecord.id is numeric, while the input field id carries the UUID.
+    import time
+    panel.client.update(subId="179ca592-d4aa-4448-9664-d973aa73f122",
+                        flow="xtls-rprx-vision", clientHostRuleIds=[2], reverse=None,
+                        allowedIPs="", inboundIds=[9, 11])
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET sub_id_cipher=? WHERE id=303",
+                     (encrypt_secret(panel.client["subId"], "hstagent/columns/v1"),))
+    old = deepcopy(panel.client)
+    # ClientRecord.allowedIPs is a string; model.Client takes []string.
+    # BuildClientPayloads projects one flow, not every inbound's override.
+    attached = {i: dict(id=old["id"], subId=old["subId"], email=old["email"], flow=flow)
+                for i, flow in [(9, "xtls-rprx-vision"), (11, "")]}
+    initial = deepcopy(attached)
+    sent = []
+    original = panel.request
+
+    async def request(method, url, **kwargs):
+        if method == "GET" and "/clients/get/" in url:
+            rec = deepcopy(panel.client)
+            rec["uuid"] = rec.pop("id")
+            rec["id"] = 42
+            rec.pop("traffic")
+            return panel._response({"inboundIds": rec.pop("inboundIds"), "client": rec})
+        if method == "GET" and url.endswith("/inbounds/list"):
+            return panel._response([{"id": i, "protocol": "vless",
+                                     "settings": json.dumps({"clients": [item]})}
+                                    for i, item in attached.items()])
+        if method == "GET" and "/clients/traffic/" in url:
+            return panel._response({"email": old["email"], **old["traffic"]})
+        if method == "POST":
+            assert url.endswith("/clients/update/v52-account-303%40example.invalid")
+            sent.append(json.loads(json.dumps(kwargs["json"])))
+            if outcome == "type_error" or ("allowedIPs" in sent[-1] and not isinstance(sent[-1]["allowedIPs"], list)):
+                return SimpleNamespace(status_code=200, json=lambda: {
+                    "success": False, "msg": "json: cannot unmarshal string into []string"})
+            if outcome == "timeout":
+                raise TimeoutError("private-provider-data")
+            if outcome in ("malformed", "refused", "partial"):
+                if outcome == "partial":
+                    panel.client.update(sent[-1])
+                    attached[11].update(sent[-1])
+                flag = "false" if outcome == "malformed" else False
+                return SimpleNamespace(status_code=200, json=lambda: {
+                    "success": flag, "msg": "inbound 9: private-provider-data"})
+            if outcome != "stale":
+                panel.client.update(sent[-1])
+                panel.inbound_uuid = panel.client["id"]
+                for item in attached.values():
+                    item.update(sent[-1])
+            if outcome == "comment":
+                panel.client["comment"] = "operator edit"
+            if outcome == "drift":
+                panel.client["subId" if kind == "cred" else "id"] = "0aa8a892-32ca-4b58-a6fc-59097737ade3"
+            return panel._response(None)
+        return await original(method, url, **kwargs)
+
+    monkeypatch.setattr(panel, "request", request)
+    callback = _queue(kind)
+    now = int(time.time())
+    op = _operation()
+    sealed = json.loads(decrypt_secret(op["request_cipher"], "hstagent/columns/v1"))["request"]["candidate"]
+    expected = {"subId": sealed} if kind == "sub" else sealed
+    if kind == "sub":
+        assert len(sealed) == 24 and len(old["subId"]) == 36
+    assert rotation_service.process_pending(clock=lambda: now)
+    assert sent == [expected]
+    row = _operation()
+    evidence = _select("SELECT evidence_json FROM operation_attempts")[0]
+    facts = json.loads(evidence)
+    assert facts["generation"] == 1 and facts["ack"] == ack
+    assert facts["contract"] == "partial_3_13_0"
+    if outcome != "timeout":
+        assert facts["http_status"] == 200
+    for private in [old["email"], old["id"], old["subId"], "private-provider-data", *expected.values()]:
+        assert private not in evidence + row["evidence_json"]
+    if outcome == "accepted":
+        assert row["state"] == "succeeded" and panel.client == {**old, **expected}
+        assert attached == {i: {**item, **expected} for i, item in initial.items()}
+        assert facts["target_seen"] and not facts["collateral_changed"]
+    else:
+        assert row["state"] == "needs_reconciliation"
+        assert database.read_account_sub_id(303) == old["subId"]
+        assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 0
+    _press(callback)
+    assert rotation_service.process_pending(clock=lambda: now + 31)
+    if outcome == "comment":
+        assert _operation()["state"] == "succeeded"
+        assert json.loads(_operation()["evidence_json"])["collateral_changed"]
+        assert panel.client["comment"] == "operator edit"
+    else:
+        assert _operation()["state"] == row["state"]
+    if outcome == "stale":
+        panel.client.update(expected)
+        assert rotation_service.process_pending(clock=lambda: now + 121)
+        assert _operation()["state"] == "succeeded"
+    assert _operation()["generation"] == 1 and sent == [expected]
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+
+
+@pytest.mark.parametrize("change", ["owner", "credential", "inbound", "version"])
+def test_native_rotation_fenced_before_post(panel, monkeypatch, change):
+    _queue("sub")
+    original = panel.request
+
+    async def request(method, url, **kwargs):
+        if url.endswith("/server/status"):
+            if change == "owner":
+                with database.get_db() as conn:
+                    conn.execute("UPDATE accounts SET owner_tg_id=102 WHERE id=303")
+            if change == "version":
+                return panel._response({"panelVersion": "unknown"})
+        if "/clients/get/" in url and panel.reads == 1:
+            if change == "credential":
+                panel.client["subId"] = "operator-changed"
+            if change == "inbound":
+                panel.client["inboundIds"] = [10]
+        return await original(method, url, **kwargs)
+
+    monkeypatch.setattr(panel, "request", request)
+    assert rotation_service.process_pending()
+    assert panel.writes == 0
+    assert _operation()["state"] == ("prepared" if change == "version" else "definite_failure")
+    assert database.read_account_sub_id(303) == "original-link"
