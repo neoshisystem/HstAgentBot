@@ -117,3 +117,47 @@ def test_root_buttons_and_inplace_refresh(monkeypatch):
     assert failed_refresh["edited"] is False
     assert failed_refresh["render_error"] == "telegram_edit_failed"
     assert network_attempts == []
+
+
+def test_connection_block_requires_verified_lift():
+    import sqlite3
+    import json
+    import access_service
+    from root_account_adjustment import _eligible
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE panel_operations(operation_id,actor_tg_id,bot_id,state,expected_effect_json,account_id,kind)")
+    def add(op, mode, state):
+        conn.execute("INSERT INTO panel_operations VALUES(?,1,2,?,?,3,'root_account_adjustment')",
+                     (op, state, json.dumps({"snapshot": {"connection": mode}})))
+    add("one", "suspend", "succeeded")
+    add("two", "lift", "definite_failure")
+    assert access_service.connection_block(conn, 3) == ("suspend", 1, 2)
+    for action in ("rotate", "renew", "transfer", "traffic"):
+        assert not access_service._authorize_row(conn, {"root": True}, {"id": 3}, action)
+    add("three", "lift", "needs_reconciliation")
+    assert access_service.connection_block(conn, 3)[0] == "pending"
+    assert access_service.connection_block(conn, 4) is None
+    conn.execute("UPDATE panel_operations SET state='succeeded' WHERE operation_id='three'")
+    assert access_service.connection_block(conn, 3) is None
+    before = dict(enabled=False, time_mode="dated", expires_at=99, used_bytes=0,
+                  quota_mode="finite", quota_bytes=4)
+    assert _eligible(before, True, 98)
+    assert not _eligible(before, True, 99)
+    assert not _eligible({**before, "used_bytes": 4}, True, 98)
+    assert not _eligible({**before, "used_bytes": False}, True, 98)
+
+
+def test_delivery_summary_uses_only_typed_initial_aggregate(monkeypatch):
+    import json
+    import crypto_store
+    sealed = {"request": {"spec": {"expires_at": 1900000000, "duration_seconds": 86400}}}
+    monkeypatch.setattr(crypto_store, "decrypt_secret", lambda *_: json.dumps(sealed))
+    row = dict(request_cipher="synthetic", created_at=1800000000,
+               spec_json=json.dumps({"spec": {"plan_name": "A&B", "quota_bytes": 10737418240}}))
+    for invalid in (None, False, -1):
+        row["evidence_json"] = json.dumps({"initial_used_bytes": invalid})
+        assert "مصرف: نامعلوم · مانده: نامعلوم" in account_card_service.purchase_summary(row)
+    row["evidence_json"] = json.dumps({"initial_used_bytes": 1073741824})
+    summary = account_card_service.purchase_summary(row)
+    assert "A&B" in summary and "10.00 GiB" in summary and "9.00 GiB" in summary
+    assert "شروع قراردادی: نامعلوم" not in summary

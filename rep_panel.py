@@ -100,8 +100,8 @@ def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: 
     """Build the representative workspace with v5.2 sales, profiles and support."""
     if enforce_readiness or _v52_ui_enabled():
         rows = [
-            [InlineKeyboardButton("سرویس‌های من", callback_data="rep:acc_list:all:1")],
-            [InlineKeyboardButton("صدور سرویس", callback_data="v52:service")],
+            [InlineKeyboardButton("🆕 صدور سرویس", callback_data="v52:service")],
+            [InlineKeyboardButton("📱 سرویس‌های من", callback_data="rep:acc_list:all:1")],
             *([[InlineKeyboardButton("صدور برای مشتری", callback_data="v52:ri")]]
               if str(base_role or "").lower() != "super_admin" else []),
             [InlineKeyboardButton("👤 پروفایل‌ها", callback_data="v52:profiles"),
@@ -114,7 +114,7 @@ def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: 
              InlineKeyboardButton("💰 کیف پول و صورت‌حساب", callback_data="rep:wallet")],
             [InlineKeyboardButton("رزروها", callback_data="rep:reserves"),
              InlineKeyboardButton("آمار سرویس", callback_data="rep:stats")],
-            [InlineKeyboardButton("شبکهٔ من", callback_data="rep:my_network")],
+            [InlineKeyboardButton("👥 کاربران و نمایندگان", callback_data="rep:my_network")],
             [InlineKeyboardButton("🏷 تعرفه‌های همکاری", callback_data="rep:pricing")],
         ]
         rows.extend(_persona_switch_rows(base_role))

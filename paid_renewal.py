@@ -76,6 +76,9 @@ def _may_send_reason(conn, operation, request):
     order = _approved_payment(conn, operation, request, fundable=True)
     if order is None:
         return False, "operator", "approved_payment_unavailable"
+    from access_service import connection_block
+    if connection_block(conn, operation["account_id"]):
+        return False, "operator", "account_connection_blocked"
     account = _account(conn, operation["account_id"])
     if account is None or _binding(account) != request["binding"]:
         return False, "operator", "account_binding_changed"
@@ -604,6 +607,9 @@ def _finish(conn, row, request, *, clock, recovered=None, purchase_client=None, 
                              evidence={"reason": "purchase_effect_could_not_be_matched"}, now=now)
                 return
             mapping = paid_purchase.success_mapping(conn, row, request, order, client)
+            used = getattr(client, "used_bytes", None)
+            if type(used) is int and used >= 0:
+                evidence["initial_used_bytes"] = used
             finalize_success(conn, operation_id=op_id, generation=generation, evidence=evidence,
                              account_mapping=mapping, now=now)
             paid_purchase.assign_account(conn, row, order, request)

@@ -171,3 +171,20 @@ def test_preserve_renewal_does_not_reset_when_zero_quote_has_live_growth():
     }, "op", expected_before={"used_bytes": 0}))
     assert result.state == "success"
     assert not any("resetTraffic" in url for _, url, _ in transport.calls)
+
+
+@pytest.mark.parametrize("allowed,after,state", [
+    (False, wire(False), "definite_failure"), (True, wire(False), "success"),
+    (True, wire(True), "unknown"), (True, wire(False, inbound_ids=[99]), "unknown"),
+    (True, wire(False, client_id="changed"), "unknown"),
+])
+def test_guarded_disable_readback(allowed, after, state):
+    session = Session(Response(200, {"success": True, "obj": wire()}),
+                      Response(200, {"success": True}),
+                      Response(200, {"success": True, "obj": after}))
+    result = asyncio.run(adapter(session).set_client_enabled(
+        "a@example.test", False, "op-test", before_write=lambda c, ids: allowed and c.enabled is True and ids == [7]))
+    assert result.state == state
+    assert [call[0] for call in session.calls] == (["GET", "POST", "GET"] if allowed else ["GET"])
+    if allowed:
+        assert session.calls[1][1].endswith("/clients/bulkDisable")

@@ -100,6 +100,8 @@ def _validate_account(
     if row is None or row["deleted_at"] is not None or not bool(row["enable"]):
         raise OrderError("quoted account is not active")
     import access_service
+    if access_service.connection_block(conn, int(account_id)):
+        raise OrderError("اتصال سرویس متوقف است.")
     from identity_service import active_rep_membership
     member = conn.execute("SELECT is_blocked,rep_id FROM bot_users WHERE telegram_id=?", (actor_tg_id,)).fetchone()
     membership = active_rep_membership(conn, actor_tg_id)

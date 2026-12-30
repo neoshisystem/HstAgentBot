@@ -422,3 +422,38 @@ def test_explicit_node_pending_root_adjustment_keeps_lock(panel,monkeypatch):
     assert _select("SELECT state FROM panel_operations")[0]=="needs_reconciliation"
     assert json.loads(_select("SELECT evidence_json FROM panel_operations")[0])["node_apply_unverified"] is True
     assert _select("SELECT COUNT(*) FROM operation_locks")[0]==1
+
+
+def test_service_connection_private_preview_and_cancel(panel):
+    panel.client["inboundIds"] = [7]
+    card = _press("v52:account:303")
+    pause = _button(card, "v52:traffic:303:pause")
+    assert not any(b.callback_data == "v52:traffic:303:suspend"
+                   for row in card.markup.inline_keyboard for b in row)
+    preview = _press(pause)
+    assert "قطع موقت" in preview.text
+    cancelled = _press(_button(preview, "v52:no:"))
+    assert _button(cancelled, "v52:account:303")
+    assert not _select("SELECT COUNT(*) FROM panel_operations")[0]
+    admin = root_press("v52:account:303")
+    prompt = root_press(_button(admin, "v52:traffic:303:suspend"))
+    assert "دلیل" in prompt.text
+    proposed = enter_text("بررسی درخواست مالک")
+    assert "تعلیق مدیریتی" in proposed.text
+    assert _button(root_press(_button(proposed, "v52:no:")), "v52:account:303")
+    assert panel.writes == 0
+
+
+def test_connection_modes_recheck_direct_rep_and_bot(panel):
+    from root_account_adjustment import connection_modes
+    with database.get_db() as conn:
+        conn.execute("INSERT OR IGNORE INTO bot_users(telegram_id,role) VALUES(303,'rep')")
+        conn.execute("UPDATE accounts SET rep_id=202 WHERE id=303")
+        ctx = dict(actor_tg_id=303, chat_id=303, chat_type="private", bot_id=BOT, persona="rep")
+        assert connection_modes(conn, ctx, 303) == ("pause", "suspend")
+        assert not connection_modes(conn, dict(ctx, chat_type="group"), 303)
+        assert not connection_modes(conn, dict(ctx, actor_tg_id=102, chat_id=102), 303)
+        assert not connection_modes(conn, dict(ctx, persona="user"), 303)
+        conn.execute("UPDATE representatives SET is_active=0 WHERE id=202")
+        assert not connection_modes(conn, ctx, 303)
+    assert panel.writes == 0

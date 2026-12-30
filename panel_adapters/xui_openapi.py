@@ -157,7 +157,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         verified = {
             "verify_connection", "get_client", "list_clients", "get_client_configs",
             "rotate_subscription_url", "rotate_connection_credentials",
-            "set_traffic", "set_expiry", "extend_client", "get_inbound_traffic",
+            "set_client_enabled", "set_traffic", "set_expiry", "extend_client", "get_inbound_traffic",
             "add_traffic_and_days",
         }
         if operation_preflight is not None:
@@ -1732,12 +1732,13 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         diagnostics["client_matches"] = True
         return actual
 
-    async def set_client_enabled(self, identifier: str, enabled: bool, operation_id: str) -> MutationResult:
+    async def set_client_enabled(self, identifier: str, enabled: bool, operation_id: str, *, before_write=None) -> MutationResult:
         if not isinstance(identifier, str) or not identifier or not isinstance(enabled, bool):
             return MutationResult("definite_failure", {"reason": "invalid_enable_request"})
         if not isinstance(operation_id, str) or not operation_id:
             return MutationResult("definite_failure", {"reason": "invalid_operation_id"})
-        lookup, wire, _ = await self._get_wire_client(identifier)
+        read_client = self._get_live_wire_client if before_write else self._get_wire_client
+        lookup, wire, _ = await read_client(identifier)
         if lookup == "not_found":
             return MutationResult("definite_failure", {"reason": "exact_client_not_found", "network_call_made": False})
         if lookup != "found" or wire is None:
@@ -1746,6 +1747,12 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             before = self._canonical(wire)
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "enable_pre_read_mapping"})
+        if before_write:
+            bindings = self._snapshot_inbounds(wire)
+            immutable = {key: wire.get(key) for key in ("email", "uuid", "id", "subId", "password", "flow",
+                                                        "totalGB", "expiryTime", "limitIp")}
+            if not bindings or not before_write(before, bindings):
+                return MutationResult("definite_failure", {"reason": "binding_changed", "network_call_made": False})
         endpoint = "clients/bulkEnable" if enabled else "clients/bulkDisable"
         try:
             sent = await self._request("POST", endpoint, json_body={"emails": [identifier]})
@@ -1756,7 +1763,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if not self._api_ok(sent):
             return MutationResult("unknown", {"stage": "enable_write", "http_status": sent.status_code,
                                               "partial_application_possible": True})
-        state, wire, read = await self._get_wire_client(identifier)
+        state, wire, read = await read_client(identifier)
         if state != "found" or wire is None:
             return MutationResult("unknown", {"stage": "enable_readback", "lookup": state})
         try:
@@ -1764,6 +1771,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "enable_readback_mapping"})
         matches = after.ref == before.ref and after.enabled is enabled
+        if before_write:
+            matches = (matches and self._snapshot_inbounds(wire) == bindings
+                       and all(wire.get(k) == v for k, v in immutable.items())
+                       and after.used_bytes >= before.used_bytes)
         return MutationResult(
             "success" if matches else "unknown",
             {"stage": "enable_readback", "enable_matches": matches,

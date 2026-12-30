@@ -585,7 +585,7 @@ def test_enforced_all_closed_primary_capabilities_remain_visible(lab, monkeypatc
     assert all("غیرفعال" in buttons[route] for route in expected)
     assert not set(gated.values()) & set(buttons)
     if persona == "user":
-        assert buttons["v52:orders"] == "سفارش‌های من"
+        assert buttons["v52:orders"] == "📋 سفارش‌های من"
     if persona == "admin":
         assert buttons["v52:salestatus"] == "وضعیت فروش سرویس"
     assert "user:buy_service" not in buttons

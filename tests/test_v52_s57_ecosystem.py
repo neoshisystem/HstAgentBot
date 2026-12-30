@@ -158,7 +158,7 @@ def test_the_super_admin_menu_carries_one_unified_tariff_entry_point(monkeypatch
     labels = {button.callback_data: button.text
               for row in admin_panel.build_admin_main_keyboard().inline_keyboard
               for button in row}
-    assert labels["v52:plans"] == "تعرفه‌ها"
+    assert labels["v52:plans"] == "🏷 تعرفه‌ها"
     # The old duplicate entry is gone from the v5.2 menu, and its slot now carries a
     # surface that did not exist before rather than a second tariff menu.
     assert "admin:plans" not in labels

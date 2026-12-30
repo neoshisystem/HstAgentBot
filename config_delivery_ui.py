@@ -28,7 +28,7 @@ MAX_CONFIG_PAGES = 100
 # one account, one actor, one cursor and one back target; unknown, expired or
 # cross-account tokens fail closed. The registry is process-local: after a
 # restart an old page button fails closed and the user reopens page one.
-_PAGE_TOKENS: dict[str, tuple[int, str, str, str]] = {}
+_PAGE_TOKENS: dict[str, tuple[int, str, str | None, str, int, bool]] = {}
 _PAGE_TOKEN_LIMIT = 4096
 
 
@@ -93,7 +93,9 @@ def _uri(node: Any) -> str:
 
 def _label(node: Any, index: int) -> str:
     value = node.get("label") if isinstance(node, Mapping) else getattr(node, "label", None)
-    return str(value or f"کانفیگ {index + 1}")
+    get = node.get if isinstance(node, Mapping) else lambda key: getattr(node, key, None)
+    name = get("inbound_remark") or value or f"کانفیگ {index + 1}"
+    return " · ".join(str(v) for v in (name, get("node_name")) if v)
 
 
 def _positive_account_id(account_id: Any) -> int:
@@ -129,22 +131,22 @@ def _config_identity(account_id: int, node: Any) -> str:
     return hashlib.sha256(f"{account_id}\0{identity}".encode("utf-8")).hexdigest()[:16]
 
 
-def _mint_page_token(ctx: Any, account_id: int, cursor: str, back_callback: str) -> str:
+def _mint_page_token(ctx: Any, account_id: int, cursor: str | None, back_callback: str, *, offset=0, qr_only=False) -> str:
     digest = hashlib.sha256(
-        f"{account_id}\0{_actor_key(ctx)}\0{cursor}\0{back_callback}".encode("utf-8")
+        f"{account_id}\0{_actor_key(ctx)}\0{cursor}\0{back_callback}\0{offset}\0{qr_only}".encode("utf-8")
     ).hexdigest()[:16]
     token = f"t_{digest}"
-    _PAGE_TOKENS[token] = (account_id, _actor_key(ctx), str(cursor), back_callback)
+    _PAGE_TOKENS[token] = (account_id, _actor_key(ctx), cursor, back_callback, offset, qr_only)
     while len(_PAGE_TOKENS) > _PAGE_TOKEN_LIMIT:
         _PAGE_TOKENS.pop(next(iter(_PAGE_TOKENS)))
     return token
 
 
-def _resolve_page_token(ctx: Any, account_id: int, token: str) -> tuple[str, str]:
+def _resolve_page_token(ctx: Any, account_id: int, token: str) -> tuple[str | None, str, int, bool]:
     entry = _PAGE_TOKENS.get(str(token))
     if entry is None or entry[0] != account_id or entry[1] != _actor_key(ctx):
         raise ConfigDeliveryError("configuration page expired or does not belong to this account")
-    return entry[2], entry[3]
+    return entry[2:]
 
 
 def _page_result(value: Any) -> tuple[list[Any], str | None]:
@@ -208,6 +210,25 @@ def _subscription_fallback(account: Mapping[str, Any]) -> dict[str, Any] | None:
     return {"uri": url, "label": "لینک اشتراک"}
 
 
+def _subscription_only(item):
+    return isinstance(item, Mapping) and item.get("subscription_only") is True
+
+
+def config_rows(account_id):
+    return [[button(label, callback)] for label, callback in (
+        ("📱 دریافت کانفیگ‌ها", f"v52:cfg:{account_id}"),
+        ("📄 دریافت همه کانفیگ‌ها یکجا", f"v52:allcfg:{account_id}"),
+        ("▦ QR کانفیگ‌ها", f"v52:cfg:{account_id}:qr"),
+    )]
+
+
+def _matches_subscription(aid, observed):
+    try:
+        return bool(observed and database.read_account_sub_id(aid) == observed)
+    except ValueError:
+        return False  # migrated secret required; config retrieval stays independent
+
+
 async def direct_subscription(ctx, aid, *, adapter_factory, message):
     """Resolve only the linked panel host and the currently verified subscription."""
     from sub_manager import get_subscription_url
@@ -224,15 +245,28 @@ async def direct_subscription(ctx, aid, *, adapter_factory, message):
     client = getattr(lookup, "client", None)
     if (getattr(lookup, "state", None) != "found"
             or getattr(client, "ref", None) != (aid,account["panel_id"],account["email"])
-            or not client.subscription_id or database.read_account_sub_id(aid) != client.subscription_id):
+            or not _matches_subscription(aid, client.subscription_id)):
         raise ConfigDeliveryError("subscription binding unavailable")
     url = get_subscription_url(client.subscription_id, account_ref=account)
     if not url:
         raise ConfigDeliveryError("subscription domain unavailable")
     check(account)
+    from checkout_ui import reference_copy_row
+    copy = reference_copy_row("📋 کپی لینک اشتراک", url) if len(url.encode("utf-16-le")) <= 512 else []
     page = render_page("اشتراک مستقیم سرویس", persona=_persona(ctx), body_html=render_uri(url),
-                       rows=[], parent_callback=f"v52:account:{aid}")
-    sent = await message.reply_photo(photo=BytesIO(_qr_bytes(url)), caption="QR اشتراک همین سرویس",
+                       rows=[copy] if copy else [], parent_callback=f"v52:account:{aid}")
+    from qrcode.exceptions import DataOverflowError
+    try:
+        if len(url.encode("utf-16-le")) > 2000:
+            raise DataOverflowError
+        image = _qr_bytes(url)
+    except (ValueError, DataOverflowError):
+        sent = await message.reply_document(document=BytesIO(url.encode()), filename="subscription.txt",
+                                            caption="لینک کامل اشتراک", protect_content=True,
+                                            reply_markup=page.reply_markup)
+        carry_parent(ctx, aid, sent)
+        return page
+    sent = await message.reply_photo(photo=BytesIO(image), caption=render_uri(url) if len(url.encode("utf-16-le")) <= 2000 else "QR اشتراک همین سرویس", parse_mode="HTML",
                               reply_markup=page.reply_markup, protect_content=True)
     carry_parent(ctx, aid, sent)
     return page
@@ -286,14 +320,14 @@ async def _fetch(
         client = getattr(lookup, "client", None)
         if (getattr(lookup, "state", None) != "found" or not client
                 or client.ref != (account_id,account["panel_id"],account["email"])
-                or not client.subscription_id or database.read_account_sub_id(account_id) != client.subscription_id):
+                or not _matches_subscription(account_id, client.subscription_id)):
             return dict(account), [], next_cursor
         require_current(ctx, account)
         if not authorize(ctx, account_id, "view_config"):
             raise PermissionError("configuration access changed")
         fallback = _subscription_fallback(account)
         if fallback is not None:
-            items = [fallback]
+            items = [{**fallback, "subscription_only": True}]
     for item in items:
         _uri(item)
     return dict(account), items, next_cursor
@@ -317,7 +351,7 @@ async def _fetch_all(
             account_id, adapter_factory=adapter_factory, account_loader=account_loader,
             authorizer=authorizer, ctx=ctx, cursor=cursor,
         )
-        items.extend(page_items)
+        items.extend(item for item in page_items if not _subscription_only(item))
         if not next_cursor:
             return account, items
         if next_cursor in seen:
@@ -346,44 +380,70 @@ async def show_configs(
     account_id = _positive_account_id(account_id)
     _require_private_destination(ctx, message)
     page_token: str | None = None
+    offset, qr_only = 0, cursor == 'qr'
     if cursor is not None and str(cursor).startswith("t_"):
         page_token = str(cursor)
-        real_cursor, back_callback = _resolve_page_token(ctx, account_id, page_token)
-    elif cursor is not None:
+        real_cursor, back_callback, offset, qr_only = _resolve_page_token(ctx, account_id, page_token)
+    elif cursor is not None and not qr_only:
         # Legacy verbatim cursor from an already-rendered button.
         real_cursor, back_callback = str(cursor), f"v52:cfg:{account_id}"
     else:
         real_cursor, back_callback = None, f"v52:account:{account_id}"
     current_callback = (
-        f"v52:cfg:{account_id}:{page_token}" if page_token else f"v52:cfg:{account_id}"
+        f"v52:cfg:{account_id}" + (f":{page_token}" if page_token else ":qr" if qr_only else "")
     )
     account, items, next_cursor = await _fetch(
         account_id, adapter_factory=adapter_factory, account_loader=account_loader,
         authorizer=authorizer, ctx=ctx, cursor=real_cursor,
     )
+    direct_only = len(items) == 1 and _subscription_only(items[0])
+    if direct_only:
+        items = []
+    count = len(items)
+    if offset and offset >= count:
+        raise ConfigDeliveryError("configuration page changed")
+    items = items[offset:offset + 4]
+    if qr_only and not page_token:
+        page_token = _mint_page_token(ctx, account_id, real_cursor, f"v52:account:{account_id}", qr_only=True)
     rows = []
-    for index, item in enumerate(items):
+    for index, item in enumerate(items, start=offset):
         identity = _config_identity(account_id, item)
         callback = f"v52:qr:{account_id}:{identity}"
         if page_token:
             callback += f":{page_token}"
         label = _label(item, index)
         short_label = label if len(label) <= 24 else f"{label[:20]}… {index + 1}"
-        rows.append([button(f"QR · {short_label}", callback)])
+        rows.append([button(f"{index + 1} · QR · {short_label}", callback)])
+        if not qr_only and len(_uri(item).encode("utf-16-le")) > 512:
+            token = page_token or _mint_page_token(ctx, account_id, real_cursor, back_callback)
+            rows.append([button(f"📄 فایل کانفیگ {index + 1}", f"v52:qr:{account_id}:{identity}:f_{token[2:]}")])
+        elif not qr_only:
+            from checkout_ui import reference_copy_row
+            copy = reference_copy_row(f"📋 کپی کانفیگ {index + 1}", _uri(item))
+            if copy:
+                rows.append(copy)
     if items:
         all_callback = f"v52:allcfg:{account_id}"
         if page_token:
             all_callback += f":{page_token}"
         rows.append([button("دریافت همه کانفیگ‌ها", all_callback)])
-    if next_cursor:
-        token = _mint_page_token(ctx, account_id, str(next_cursor), current_callback)
+    if offset + len(items) < count or next_cursor:
+        more_here = offset + len(items) < count
+        token = _mint_page_token(ctx, account_id, real_cursor if more_here else str(next_cursor),
+                                 current_callback, offset=offset + len(items) if more_here else 0,
+                                 qr_only=qr_only)
         rows.append([button("صفحه بعد", f"v52:cfg:{account_id}:{token}")])
     body_html = "\n\n".join(
         f"{escape(_label(item, index), quote=True)}\n{render_uri(_uri(item))}"
-        for index, item in enumerate(items)
+        for index, item in enumerate(items, start=offset)
     ) or "برای این حساب کانفیگی در دسترس نیست."
+    if direct_only:
+        body_html = "کانفیگ مستقل دریافت نشد. لینک اشتراک این سرویس را جداگانه باز کنید."
+        rows.append([button("لینک اشتراک و QR", f"v52:direct:{account_id}")])
+    if qr_only and items:
+        body_html = "کانفیگ مورد نظر را برای دریافت QR انتخاب کنید."
     if len(body_html.encode("utf-16-le")) // 2 > 3600:
-        body_html = "برای متن کامل از دریافت همه یا دکمهٔ QR کانفیگ دلخواه استفاده کنید."
+        body_html = "از کپی یا فایل هر کانفیگ استفاده کنید. برای ورود گروهی «دریافت همه» را بزنید."
     page = render_page(
         f"کانفیگ‌های {account.get('account_code') or account_id}",
         persona=_persona(ctx),
@@ -444,6 +504,9 @@ async def deliver_config_qr(
         index = -1
     _require_private_destination(ctx, message)
     back_callback = f"v52:cfg:{aid}"
+    file_only = bool(page_token and page_token.startswith("f_"))
+    if file_only:
+        page_token = "t_" + page_token[2:]
     if page_token:
         _resolve_page_token(ctx, aid, str(page_token))
         back_callback = f"v52:cfg:{aid}:{page_token}"
@@ -466,7 +529,7 @@ async def deliver_config_qr(
         persona=persona,
         parent_callback=back_callback,
     )
-    if index < 0 or index >= len(items):
+    if index < 0 or index >= len(items) or _subscription_only(items[index]):
         return QRDelivery(aid, index, None, None, None, page.reply_markup, "invalid_index")
 
     uri = _uri(items[index])
@@ -480,6 +543,11 @@ async def deliver_config_qr(
         rows.append([button("تمدید سرویس", f"v52:renew:{aid}")])
     rows.append([button("⬅️ بازگشت", back_callback), button("🏠 خانه", f"v52:home:{persona}")])
     markup = InlineKeyboardMarkup(rows)
+    if file_only:
+        if message is not None:
+            await _send_private(ctx, aid, message.reply_document, document=BytesIO(uri.encode()),
+                                filename="config.txt", reply_markup=markup, caption=f"کانفیگ {index + 1}")
+        return QRDelivery(aid, index, uri, None, None, markup, "document")
     from qrcode.exceptions import DataOverflowError
     try:
         # Version 40-M byte capacity. Some qrcode versions raise ValueError
@@ -537,7 +605,7 @@ async def deliver_all_configs(
         button("⬅️ بازگشت", back_callback),
         button("🏠 خانه", f"v52:home:{_persona(ctx)}"),
     ]])
-    text = "\n\n".join(render_uri(_uri(item)) for item in items)
+    text = render_uri(payload.decode("utf-8")) if items else ""
     if len(payload) > TELEGRAM_TEXT_LIMIT or len(text.encode("utf-16-le")) // 2 > TELEGRAM_TEXT_LIMIT:
         filename = f"account-{aid}-configs.txt"
         if message is not None:

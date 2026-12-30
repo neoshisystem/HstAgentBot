@@ -1862,13 +1862,13 @@ def _v52_cancel_confirmation(ctx, persona: str, nonce: str):
             row = conn.execute(
                 "SELECT target_id,action FROM action_confirmations WHERE nonce=? AND actor_tg_id=? AND bot_id=? "
                 "AND ((action='profile.create' AND target_type='account_form') OR "
-                "action IN ('rotate_connection_credentials','rotate_subscription_url'))", (nonce, actor_id, bot_id),
+                "action IN ('rotate_connection_credentials','rotate_subscription_url','account.adjust'))", (nonce, actor_id, bot_id),
             ).fetchone()
             confirmation_service.cancel_confirmation(
                 conn, nonce=nonce, actor_tg_id=actor_id, bot_id=bot_id, now=int(time.time()),
             )
             if row is not None and int(row[0]) > 0:
-                surface = "account" if row[1] in _ROTATION_FEATURES else "sub"
+                surface = "sub" if row[1] == "profile.create" else "account"
                 parent = f"v52:{surface}:{int(row[0])}"
     except (PermissionError, confirmation_service.ConfirmationError):
         return render_error("لغو برای این درخواست تأیید امکان‌پذیر نیست.",
@@ -2358,7 +2358,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 page = render_error("دسترسی یا تازگی کانفیگ تأیید نشد. کارت را دوباره بررسی کنید.",
                                     persona=persona, parent_callback=f"v52:account:{match.group(1)}")
         else:
-            match = re.fullmatch(r"v52:qr:([1-9][0-9]{0,17}):(?:([0-9]{1,4})|([0-9a-f]{16})(?::(t_[0-9a-f]{16}))?)", data)
+            match = re.fullmatch(r"v52:qr:([1-9][0-9]{0,17}):(?:([0-9]{1,4})|([0-9a-f]{16})(?::([tf]_[0-9a-f]{16}))?)", data)
             if match:
                 import config_delivery_ui
                 try:
@@ -2382,7 +2382,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     await query.answer(notice, show_alert=True)
                     return True
                 await query.answer("QR کانفیگ ارسال شد." if result.status == "ok" else
-                                   "کانفیگ کامل به‌صورت فایل ارسال شد؛ QR ساخته نشد." if result.status == "document" else
+                                   "فایل کامل کانفیگ ارسال شد." if result.status == "document" else
                                    "شماره کانفیگ معتبر نیست.")
                 return True
             match = re.fullmatch(r"v52:allcfg:([1-9][0-9]{0,17})(?::(t_[0-9a-f]{16}))?", data)
@@ -2853,12 +2853,18 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             elif name == "begin_ticket":
                 import support_ui
                 account_id = int(params["account_id"])
+                import support_service
+                if ctx.get("chat_type") != "private" or ctx.get("chat_id") != ctx["actor_tg_id"]:
+                    raise PermissionError("پشتیبانی سرویس در گفت‌وگوی خصوصی در دسترس است.")
+                with database.get_db() as conn:
+                    support_service.require_service_context(conn, ctx, account_id)
+                parent = f"v52:account:{account_id}"
                 v52_router.DEFAULT_FSM.set(
                     ctx, "support_ticket_body",
                     payload={"kind": "ticket", "account_id": account_id, "ticket_type": "disorder"},
-                    parent_callback=data, now=int(time.time()),
+                    parent_callback=parent, now=int(time.time()),
                 )
-                page = support_ui.begin_ticket(ctx, account_id, ticket_type="disorder", submit=False, parent_callback="v52:tickets")
+                page = support_ui.begin_ticket(ctx, account_id, ticket_type="disorder", submit=False, parent_callback=parent)
             elif name == "begin_abuse":
                 import support_ui
                 v52_router.DEFAULT_FSM.set(

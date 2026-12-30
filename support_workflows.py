@@ -91,6 +91,7 @@ async def observation(ctx, account_id):
     if not authorize_account(ctx, account_id, "view_stats"):
         raise PermissionError("دسترسی به حساب مجاز نیست.")
     with database.get_db() as conn:
+        support.require_service_context(conn, ctx, account_id)
         account = conn.execute("SELECT panel_id,email,account_code FROM accounts WHERE id=? AND deleted_at IS NULL", (account_id,)).fetchone()
     if account is None:
         raise support.SupportError("حساب در دسترس نیست.")
@@ -184,7 +185,7 @@ async def submit(ctx, state, payload, *, body="", file_id=None):
     return await runtime_workers.run_in_thread(lambda: support_ui.begin_ticket(
         ctx, aid, body=body, attachment_file_id=file_id,
         ticket_type=str(payload.get("ticket_type", "general")), submit=True,
-        panel_reader=reader if aid else None, parent_callback="v52:tickets"))
+        panel_reader=reader if aid else None, parent_callback=f"v52:account:{aid}" if aid else "v52:tickets"))
 
 
 MAX_SUPPORT_IMAGE_BYTES = 10 * 1024 * 1024

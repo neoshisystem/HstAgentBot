@@ -500,6 +500,9 @@ def decision_binding(conn, *, operation_id, actor_id, bot_id, chat_id, chat_type
     row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (operation_id,)).fetchone()
     if row is None or row["bot_id"] != bot_id or row["state"] != "needs_reconciliation":
         raise ReconciliationError("عملیات در بات صادرکننده منتظر بررسی نیست.")
+    if (row["kind"] == "root_account_adjustment"
+            and _evidence_dict(row["expected_effect_json"]).get("snapshot", {}).get("connection")):
+        raise ReconciliationError("وضعیت اتصال نیازمند بازخوانی معتبر است؛ تصمیم دستی مجاز نیست.")
     rec = recovery_state(row["evidence_json"])
     if not (rec.get("escalated_at") or rec.get("dead_letter_at")
             or now - int(rec.get("first_unknown_at") or row["created_at"]) >= unknown_policy().escalate_after_seconds):

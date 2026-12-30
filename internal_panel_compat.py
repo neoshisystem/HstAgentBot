@@ -676,6 +676,9 @@ def _operation_matches(binding: Mapping[str, Any], operation_id: str, *kinds: st
         return False
     db = _database()
     with db.get_db() as conn:
+        from access_service import connection_block
+        if connection_block(conn, binding["id"]):
+            return False
         row = conn.execute(
             "SELECT account_id,panel_id,kind,state,request_cipher FROM panel_operations WHERE operation_id=?",
             (operation_id,),

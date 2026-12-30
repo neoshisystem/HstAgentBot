@@ -209,6 +209,44 @@ def require_current(ctx, account):
             raise AccountCardDenied("account changed")
 
 
+def owned_purchase(conn, bot_id, aid, recipient):
+    from paid_renewal_delivery import _purchase_account
+    if not all(database._table_present(conn, t) for t in ("panel_operations", "payment_orders", "quotes")):
+        return None
+    linked = conn.execute(
+        "SELECT p.account_id,p.panel_id,p.request_cipher,p.evidence_json,q.spec_json,o.* "
+        "FROM panel_operations p JOIN payment_orders o ON p.order_id=o.order_id AND p.bot_id=o.bot_id "
+        "JOIN quotes q ON q.quote_id=o.quote_id AND q.bot_id=o.bot_id WHERE o.bot_id=? AND "
+        "o.purpose='vpn_buy' AND o.status='completed' AND p.kind='vpn_buy' AND "
+        "p.state='succeeded' AND p.account_id=? LIMIT 2", (bot_id, aid),
+    ).fetchall()
+    if len(linked) == 1 and _purchase_account(conn, linked[0], linked[0], recipient) == aid:
+        return linked[0]
+    return None
+
+
+def purchase_summary(record):
+    """Immutable terms and verified initial aggregate only. No per-inbound estimates."""
+    import json
+    from crypto_store import decrypt_secret
+    spec = json.loads(record["spec_json"]).get("spec", {})
+    envelope = json.loads(decrypt_secret(record["request_cipher"], "hstagent/columns/v1"))
+    creation = envelope.get("request", {}).get("spec", {})
+    end, duration = creation.get("expires_at"), creation.get("duration_seconds")
+    start = end - duration if type(end) is int and type(duration) is int and duration > 0 else None
+    total = spec.get("quota_bytes")
+    used = json.loads(record["evidence_json"] or "{}").get("initial_used_bytes")
+    unlimited = type(total) is int and total == 0
+    quota = "نامحدود" if unlimited else _format_bytes(total)
+    remaining = "نامحدود" if unlimited else "نامعلوم"
+    if type(total) is int and total > 0 and type(used) is int and used >= 0:
+        remaining = _format_bytes(max(0, total - used))
+    return (f"طرح: {str(spec.get('plan_name') or 'نامعلوم')[:80]} · حجم خرید: {quota}\n"
+            f"خرید: {_format_epoch(record['created_at']) or 'نامعلوم'} · شروع قراردادی: {_format_epoch(start) or 'نامعلوم'}\n"
+            f"انقضای اولیه: {_format_epoch(end) or 'نامعلوم'}\n"
+            f"بازخوانی اولیه پنل · مصرف: {_format_bytes(used)} · مانده: {remaining}")
+
+
 async def build_account_card(
     ctx: Any,
     account_id: int,
@@ -294,6 +332,13 @@ async def build_account_card(
     label = escape(str(account.get("account_code") or f"#{exact_id}"), quote=True)
     if status == "fresh":
         enabled_label = "فعال" if enabled is True else "غیرفعال" if enabled is False else "نامعلوم"
+        if type(expires_at) is int and time_mode == "dated" and expires_at <= observed:
+            enabled_label = "منقضی"
+        elif (quota_mode == "finite" and type(quota_bytes) is int and type(used_bytes) is int
+              and used_bytes >= quota_bytes > 0):
+            enabled_label = "اتمام حجم"
+        elif time_mode == "on_hold":
+            enabled_label = "در انتظار شروع"
         quota_label = "نامحدود" if quota_mode == "unlimited" else _format_bytes(quota_bytes)
         used_label = _format_bytes(used_bytes)
         if time_mode == "unlimited":
@@ -330,18 +375,58 @@ async def build_account_card(
             body = "دریافت اطلاعات از پنل ممکن نشد؛ مقادیر مصرف و انقضا نامعلوم‌اند."
 
     parent_callback = remember_parent(ctx, exact_id, parent_callback)
+    from config_delivery_ui import config_rows, _matches_subscription
     rows = [[button("تازه‌سازی", f"v52:account:{exact_id}")],
-            [button("کانفیگ‌ها و QR", f"v52:cfg:{exact_id}")],
+            *config_rows(exact_id),
             [button("لینک سرویس و QR", f"v52:direct:{exact_id}")],
             [button("پروفایل‌های تجمیعی", f"v52:sub:{exact_id}")],
-            [button("پشتیبانی سرویس", f"v52:support:{exact_id}")]]
+            [button("🎫 درخواست پشتیبانی برای این سرویس", f"v52:support:{exact_id}")]]
+    body += "\nراهنما: لینک اشتراک را در برنامه وارد کنید یا از فایل کانفیگ استفاده کنید."
+    block = None
+    if account_loader is None:
+        from root_account_adjustment import connection_modes, CONNECTION
+        from panel_adapters.xui_openapi import XUIOpenAPIAdapter
+        with database.get_db() as conn:
+            block = access_service.connection_block(conn, exact_id)
+            if block:
+                state = CONNECTION.get(block[0], "نتیجهٔ تغییر اتصال نامعلوم")
+                body = f"محدودیت ثبت‌شده: {state} · برای پیگیری از پشتیبانی استفاده کنید.\n" + body
+            if (status == "fresh" and isinstance(adapter, XUIOpenAPIAdapter)
+                    and adapter.capabilities.supports("set_client_enabled")):
+                try:
+                    modes = connection_modes(conn, ctx, exact_id)
+                except (PermissionError, ValueError):
+                    modes = ()
+                for mode in modes:
+                    if enabled is (mode in ("pause", "suspend")):
+                        rows.append([button(CONNECTION[mode], f"v52:traffic:{exact_id}:{mode}")])
     if authorize(ctx, exact_id, "rotate"):
-        rows.extend([[button("چرخش لینک", f"v52:rotate:sub:{exact_id}")],
-                     [button("تغییر UUID", f"v52:rotate:cred:{exact_id}")]])
+        rows.extend([[button("تغییر دسترسی سابسکریپشن", f"v52:rotate:sub:{exact_id}")],
+                     [button("تغییر دسترسی کانفیگ", f"v52:rotate:cred:{exact_id}")]])
     if authorize(ctx, exact_id, "renew"):
         rows.extend([[button("تمدید سرویس", f"v52:renew:{exact_id}")],
                      [button("افزونهٔ سرویس", f"v52:addon:{exact_id}")]])
-    if _is_root(ctx):
+    if account_loader is None and account.get("owner_tg_id") == _actor_id(ctx):
+        from checkout_ui import reference_copy_row
+        from purchase_references import find, display
+        with database.get_db() as conn:
+            linked = owned_purchase(conn, ctx["bot_id"], exact_id, _actor_id(ctx))
+            if linked:
+                body += "\n" + purchase_summary(linked)
+                ref = find(conn, "S", linked["order_id"])
+                if ref:
+                    body += f"\nکد خرید: {display(ref)}"
+                    copy = reference_copy_row("📋 کپی کد خرید", ref)
+                    if copy:
+                        rows.append(copy)
+        if _matches_subscription(exact_id, subscription_id):
+            from sub_manager import get_subscription_url
+            url = get_subscription_url(subscription_id, account_ref=account)
+            if url and len(url.encode("utf-16-le")) <= 512:
+                copy = reference_copy_row("📋 کپی لینک اشتراک", url)
+                if copy:
+                    rows.append(copy)
+    if _is_root(ctx) and not block:
         rows.append([button("ترافیک", f"v52:traffic:{exact_id}"),
                      button("زمان", f"v52:expiry:{exact_id}")])
     page = render_page(f"حساب {label}", body, persona=persona, root=False,

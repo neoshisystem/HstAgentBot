@@ -43,7 +43,7 @@ class FakeMessage:
 
 
 def _callbacks(markup):
-    return [item.callback_data for row in markup.inline_keyboard for item in row]
+    return [item.callback_data for row in markup.inline_keyboard for item in row if item.callback_data]
 
 
 def test_two_configs_qr_and_long_payload(monkeypatch):
@@ -404,3 +404,42 @@ def test_qr_selection_survives_reorder_or_fails_closed():
     ))
     assert gone.status == "invalid_index" and gone.uri is None
     assert rendered == [configs_a[2].uri]
+
+
+@pytest.mark.parametrize("count", [4, 10])
+def test_config_pages_and_lossless_single_file(count):
+    import v52_router
+    ctx = dict(actor_tg_id=12, bot_id=31, chat_id=12, chat_type="private", persona="user")
+    values = ["vless://" + str(i) + "x" * (250 if i == 0 else 247) for i in range(count)]
+    configs = [dict(uri=value, inbound_remark="تهران", node_name="غرب") for value in values]
+    options = dict(adapter_factory=FakeFactory(FakeAdapter(configs)),
+                   account_loader=lambda aid: dict(id=aid, email="a@test.invalid"),
+                   authorizer=lambda _, aid, action: action == "view_config")
+    seen = []
+    cursor = None
+    while True:
+        page = asyncio.run(config_delivery_ui.show_configs(ctx, 303, cursor=cursor, **options))
+        assert len(page.configs) <= 4 and "تهران · غرب" in page.text
+        _assert_callbacks_bounded(page.reply_markup, values)
+        seen.extend(c["uri"] for c in page.configs)
+        if not cursor:
+            msg = FakeMessage()
+            route = v52_router.route_callback(_button_callback(page.reply_markup, "فایل کانفیگ"))
+            result = asyncio.run(config_delivery_ui.deliver_config_qr(ctx, message=msg, **options, **route.params))
+            assert result.status == "document" and msg.documents[0][1] == values[0].encode()
+            assert not msg.photos
+            with pytest.raises(config_delivery_ui.ConfigDeliveryError):
+                asyncio.run(config_delivery_ui.deliver_config_qr({**ctx, "bot_id": 32}, **options, **route.params))
+            copies = [b.copy_text.text for row in page.reply_markup.inline_keyboard for b in row
+                      if getattr(b, "copy_text", None)]
+            import telegram
+            if hasattr(telegram, "CopyTextButton"):
+                assert copies == values[1:4]
+        if len(seen) >= count:
+            break
+        cursor = _button_callback(page.reply_markup, "صفحه بعد").split(":")[-1]
+    assert seen == values
+    result = asyncio.run(config_delivery_ui.deliver_all_configs(ctx, 303, **options))
+    assert result["payload"] == "\n".join(values).encode()
+    qr = asyncio.run(config_delivery_ui.show_configs(ctx, 303, cursor="qr", **options))
+    assert all(value not in qr.text for value in values)

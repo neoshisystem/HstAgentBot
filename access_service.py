@@ -89,6 +89,28 @@ def _is_parent_of_seller(
     return row is not None
 
 
+def connection_block(conn, aid, *, excluding=None):
+    """Only a verified inverse transition lifts an earlier stop. Pending stays locked."""
+    import json
+    if not database._table_present(conn, "panel_operations"):
+        return None
+    rows = conn.execute(
+        "SELECT operation_id,actor_tg_id,bot_id,state,expected_effect_json FROM panel_operations "
+        "WHERE account_id=? AND kind='root_account_adjustment' AND state IN "
+        "('prepared','dispatching','needs_reconciliation','succeeded') ORDER BY rowid DESC", (aid,))
+    for op, actor, bot, state, raw in rows:
+        if op == excluding:
+            continue
+        snapshot = json.loads(raw or "{}").get("snapshot", {})
+        mode = snapshot.get("connection")
+        if not mode:
+            continue
+        if state != "succeeded":
+            return ("pending", actor, bot)
+        return None if mode in ("resume", "lift") else (mode, actor, bot)
+    return None
+
+
 def _authorize_row(
     conn: sqlite3.Connection,
     actor: dict,
@@ -98,6 +120,8 @@ def _authorize_row(
     if action not in _ACTIONS:
         raise ValueError(f"unsupported account action: {action}")
     if account is None:
+        return False
+    if action not in ("view_stats", "view_config") and connection_block(conn, account["id"]):
         return False
     if actor["blocked"] and not actor["root"]:
         return False

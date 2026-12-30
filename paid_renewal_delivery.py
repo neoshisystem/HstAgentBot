@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
+from html import escape
+from io import BytesIO
 import time
 
 import database
@@ -225,6 +228,34 @@ def _resource(conn, row):
     notice = _resolve(conn, row)
     if notice is None:
         raise ValueError("notice route changed")
+    aid = notice.get("account_id")
+    if not aid:
+        return notice
+    record = conn.execute(
+        "SELECT a.sub_id_cipher,p.evidence_json,a.expiry_time,q.spec_json,o.created_at,"
+        " p.request_cipher FROM accounts a JOIN panel_operations p ON p.account_id=a.id "
+        "AND p.panel_id=a.panel_id JOIN payment_orders o ON o.order_id=p.order_id "
+        "JOIN quotes q ON q.quote_id=o.quote_id AND q.bot_id=o.bot_id "
+        "WHERE a.id=? AND a.owner_tg_id=? AND a.deleted_at IS NULL "
+        "AND p.operation_id=? AND p.kind='vpn_buy' AND p.state='succeeded' "
+        "AND p.bot_id=? AND o.bot_id=p.bot_id AND o.status='completed'",
+        (aid, row["chat_id"], row["resource_id"], row["bot_id"]),
+    ).fetchone()
+    if not record:
+        return notice
+    from account_card_service import purchase_summary
+    from crypto_store import decrypt_secret
+    from sub_manager import get_subscription_url
+
+    notice["text"] += "\n" + purchase_summary(record)
+    notice["purchase"] = True
+    pending = conn.execute(
+        "SELECT 1 FROM panel_operations WHERE account_id=? AND kind='rotate_subscription_url' "
+        "AND state IN ('prepared','dispatching','needs_reconciliation') LIMIT 1", (aid,),
+    ).fetchone()
+    if record["sub_id_cipher"] and not pending:
+        sid = decrypt_secret(record["sub_id_cipher"], "hstagent/columns/v1")
+        notice["url"] = get_subscription_url(sid, account_ref=aid)
     return notice
 
 
@@ -262,7 +293,38 @@ async def deliver_pending(bot, *, clock=time.time, limit=5):
             message["reply_markup"] = InlineKeyboardMarkup([[
                 InlineKeyboardButton("باز کردن حساب", callback_data=f"v52:account:{account_id}"),
             ]])
-        result = asyncio.run_coroutine_threadsafe(bot.send_message(**message), loop)
+        sender = bot.send_message
+        if resource.get("purchase") and account_id:
+            from checkout_ui import reference_copy_row
+            from config_delivery_ui import _qr_bytes, config_rows
+            from qrcode.exceptions import DataOverflowError
+            from ui_v52 import render_uri
+
+            manage = [InlineKeyboardButton("⚙️ مدیریت سرویس", callback_data=f"v52:account:{account_id}")]
+            rows = config_rows(account_id)
+            url = resource.get("url")
+            message["protect_content"] = True
+            if url:
+                copy = reference_copy_row("📋 کپی لینک اشتراک", url) if len(url.encode("utf-16-le")) <= 512 else []
+                link = copy or [InlineKeyboardButton("لینک اشتراک", callback_data=f"v52:direct:{account_id}")]
+                caption = escape(message["text"]) + "\n" + render_uri(url)
+                try:
+                    photo = _qr_bytes(url) if len(url.encode()) <= 2331 else None
+                except (ValueError, DataOverflowError):
+                    photo = None
+                if photo:
+                    sender = bot.send_photo
+                    message.pop("text")
+                    message.update(photo=BytesIO(photo), parse_mode="HTML",
+                                   caption=caption if len(caption.encode("utf-16-le")) <= 2048 else escape(resource["text"]))
+                else:
+                    message["text"] += "\nمتن لینک از کارت سرویس در دسترس است."
+                rows = [link, *rows, manage]
+            else:
+                rows = [manage, *rows]
+                message["text"] += "\nلینک اشتراک فعلاً در دسترس نیست."
+            message["reply_markup"] = InlineKeyboardMarkup(rows)
+        result = asyncio.run_coroutine_threadsafe(sender(**message), loop)
         try:
             return result.result(timeout=30)
         except RetryAfter:
