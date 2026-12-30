@@ -323,7 +323,9 @@ def _start_panel_url_step(panel_id: int) -> None:
     )
 
 
-def test_panel_credential_save_answers_with_the_next_step_buttons(s49):
+def test_panel_credential_save_answers_with_the_next_step_buttons(s49, monkeypatch):
+    # Skipping the optional domain still probes the saved panel. Keep the wizard offline.
+    monkeypatch.setattr(xui_openapi, "XUIOpenAPIAdapter", _UnreachableAdapter)
     _set_persona("admin")
     panel_id = _seed_panel()
     _start_panel_url_step(panel_id)
@@ -366,7 +368,9 @@ def test_panel_credential_save_answers_with_the_next_step_buttons(s49):
     assert token_message.deleted is True, "the credential message must be removed"
 
 
-def test_panel_credential_wizard_accepts_a_bare_api_token(s49):
+def test_panel_credential_wizard_accepts_a_bare_api_token(s49, monkeypatch):
+    # Skipping the optional domain still probes the saved panel. Keep the wizard offline.
+    monkeypatch.setattr(xui_openapi, "XUIOpenAPIAdapter", _UnreachableAdapter)
     _set_persona("admin")
     panel_id = _seed_panel()
     _start_panel_url_step(panel_id)
