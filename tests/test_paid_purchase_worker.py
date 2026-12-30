@@ -196,13 +196,18 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
         photo = desk.bot.send_photo.await_args.kwargs
         assert code and code in photo["caption"] and order_id not in photo["caption"]
         actions = [b for row in photo["reply_markup"].inline_keyboard for b in row]
-        assert {"تغییر دسترسی کانفیگ", "تغییر دسترسی سابسکریپشن"} <= {b.text for b in actions}
+        assert not any((b.callback_data or "").startswith(("v52:rotate:", "v52:renew:")) for b in actions)
+        assert button(photo["reply_markup"], "v52:account:") == f"v52:account:{account['id']}"
         assert all(len((b.callback_data or "").encode()) <= 64 for b in actions)
         if hasattr(__import__("telegram"), "CopyTextButton"):
             assert any(getattr(b, "copy_text", None) and b.copy_text.text == code for b in actions)
 
     asyncio.run(media_back())
-    preview = _press(_button(card, "v52:rotate:sub:"))
+    controls = _press(_button(card, "v52:account:access:"))
+    labels = {b.text for row in controls.markup.inline_keyboard for b in row}
+    assert {"🔑 تغییر دسترسی کانفیگ", "🔗 تغییر دسترسی سابسکریپشن"} <= labels
+    assert _button(controls, "v52:account:") == f"v52:account:{account['id']}"
+    preview = _press(_button(controls, "v52:rotate:sub:"))
     confirm = _press(_button(preview, "v52:rotate:confirm:sub:"))
     cancel = _press(_button(confirm, "v52:no:"))
     assert _button(cancel, "v52:account:") == f"v52:account:{account['id']}"
@@ -484,6 +489,8 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
     bot_id = OTHER_BOT if dedicated else BOT
     with database.get_db() as conn:
         _tree(conn)
+        if dedicated:
+            conn.execute("UPDATE pricing_plans SET gb=10,name='طرح نمونه' WHERE plan_code='20gb_30d'")
         conn.execute("UPDATE bot_registry SET rep_id=?,token_cipher=? WHERE bot_id=?",
                      (REP2, encrypt_secret("synthetic-owner-delivery", "hstagent/columns/v1"), OTHER_BOT))
         conn.execute("UPDATE bot_registry SET token_cipher=? WHERE bot_id=?",
@@ -593,7 +600,37 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
         with database.get_db() as conn:
             reference = find(conn, "S", accepted["order_id"])
         assert reference in card.text and reference in msg["caption"]
+        assert "بازخوانی اولیه" not in card.text and "خرید:" in card.text
+        assert len(msg["caption"].encode("utf-16-le")) <= 2048
+        assert "طرح:" in msg["caption"] and "حجم خرید:" in msg["caption"]
+        assert sum(map(len, card.markup.inline_keyboard)) <= 14
+        assert rows[2][0].callback_data.endswith(":card")
+        # The receipt is historical. Refresh reads the account again, even after an extension.
+        from account_card_service import _format_epoch, owned_purchase, purchase_summary
+        initial = msg["caption"]
+        assert "حجم خرید: 10.00 GiB" in initial and "مانده: 10.00 GiB" in initial
+        old_expiry = purchase_panel.created["expiryTime"]
+        new_expiry = old_expiry + 7 * 86_400_000
+        purchase_panel.created.update(totalGB=15 << 30, traffic={"up": 1 << 30, "down": 2 << 30},
+                                      expiryTime=new_expiry)
+        refreshed = _press(_button(card, callback), bot=bot_id)
+        assert "حجم: 15.00 GiB · مصرف: 3.00 GiB · مانده: 12.00 GiB" in refreshed.text
+        assert _format_epoch(new_expiry) in refreshed.text and _format_epoch(old_expiry) not in refreshed.text
+        assert "10.00 GiB" not in refreshed.text and refreshed.text.count("مصرف:") == 1
+        with monkeypatch.context() as offline:
+            offline.setattr(purchase_panel, "request", AsyncMock(return_value=purchase_panel.response(status=503)))
+            stale = _press(_button(refreshed, callback), bot=bot_id)
+        assert "مصرف و ماندهٔ جاری نامعلوم" in stale.text and "مصرف: 0" not in stale.text
+        assert "بازخوانی اولیه" not in stale.text and reference in stale.text
+        with database.get_db() as conn:
+            record = owned_purchase(conn, bot_id, account["id"], OWNER)
+            assert purchase_summary(record) in initial and _format_epoch(old_expiry) in initial
+        assert purchase_panel.writes == 1 and _state() == ("complete", "completed", "succeeded")
+        assert _select("SELECT COUNT(*) FROM financial_ledger WHERE order_id=? AND transaction_type='debit'",
+                       (accepted["order_id"],))[0] == 2
         direct = _press(callback, bot=bot_id, actor=REP2_TG, role="rep")
+        assert reference not in direct.text and url not in direct.text
+        assert not any(getattr(b, "copy_text", None) for row in direct.markup.inline_keyboard for b in row)
         assert _button(direct, callback) == callback
         parent = _press(callback, bot=bot_id, actor=REP1_TG, role="rep")
         assert all(not (b.callback_data or "").startswith("v52:cfg:")

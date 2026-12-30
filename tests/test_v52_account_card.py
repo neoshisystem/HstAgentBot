@@ -98,7 +98,19 @@ def test_root_buttons_and_inplace_refresh(monkeypatch):
     root_callbacks = [
         item.callback_data for row in root.reply_markup.inline_keyboard for item in row
     ]
-    assert {"v52:traffic:303", "v52:expiry:303"} <= set(root_callbacks)
+    assert "v52:account:access:303" in root_callbacks
+    assert "v52:account:access:303" not in viewer_callbacks
+    for actor in (9001, 101, 202):
+        controls = asyncio.run(account_card_service.build_account_card(
+            {"actor_tg_id": actor, "persona": "admin" if actor == 9001 else "user"}, 303,
+            adapter_factory=factory, account_loader=lambda _id: account, access_view=True,
+            authorizer=authorizer, now=1_800_000_200,
+        ))
+        callbacks = {b.callback_data for row in controls.reply_markup.inline_keyboard for b in row}
+        assert "v52:account:303" in callbacks
+        assert ({"v52:traffic:303", "v52:expiry:303"} & callbacks) == (
+            {"v52:traffic:303", "v52:expiry:303"} if actor == 9001 else set())
+        assert ("v52:rotate:sub:303" in callbacks) == (actor != 202)
     assert "fresh-panel-sub-id" not in root.text
     assert "never-render-this" not in root.text
 
@@ -161,3 +173,19 @@ def test_delivery_summary_uses_only_typed_initial_aggregate(monkeypatch):
     summary = account_card_service.purchase_summary(row)
     assert "A&B" in summary and "10.00 GiB" in summary and "9.00 GiB" in summary
     assert "شروع قراردادی: نامعلوم" not in summary
+
+
+def test_current_aggregate_is_distinct_from_purchase_snapshot():
+    for mode, total, used, remaining in [
+            ("finite", 1000, 0, "1000 B"), ("finite", 1000, 1200, "0 B"),
+            ("unlimited", None, 0, "نامحدود"), ("unknown", 0, None, "نامعلوم"),
+            ("finite", 1000, False, "نامعلوم")]:
+        client = SimpleNamespace(quota_mode=mode, quota_bytes=total, used_bytes=used,
+                                 observed_at=1800000123, enabled=True)
+        card = asyncio.run(account_card_service.build_account_card(
+            {"actor_tg_id": 101}, 303, adapter_factory=Factory(FakeAdapter(LookupResult("found", client))),
+            account_loader=lambda _: {"email": "example.invalid"}, authorizer=lambda *args: True))
+        assert f"مانده: {remaining}" in card.text and card.text.count("مصرف:") == 1
+        assert "خوانش پنل:" in card.text and "تهران" in card.text
+        if mode == "unknown":
+            assert "حجم: نامعلوم" in card.text and "0 B" not in card.text

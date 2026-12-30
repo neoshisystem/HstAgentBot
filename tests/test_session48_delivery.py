@@ -23,15 +23,15 @@ def test_caption_and_full_uri(length):
     if length >= 1024:
         # The full URI remains available without a second unsolicited send.
         callback = photos[0]['reply_markup'].inline_keyboard[0][0].callback_data
-        assert callback == "v52:allcfg:1"
-        sent = []
-        async def text(**kw): sent.append(kw)
-        full = asyncio.run(delivery.deliver_all_configs(
+        match = re.fullmatch(r"v52:qr:1:([0-9a-f]{16}):(f_[0-9a-f]{16})", callback)
+        assert match and len(callback.encode()) <= 64
+        full = asyncio.run(delivery.deliver_config_qr(
             {"actor_tg_id":101,"chat_id":101,"chat_type":"private"}, 1, adapter_factory=factory,
+            config_key=match[1], page_token=match[2],
             account_loader=lambda _: {'email':'fake'}, authorizer=lambda *a:True,
-            message=SimpleNamespace(reply_text=text)))
-        assert full['payload'] == uri.encode() and len(sent) == 1
-        assert sent[0]['protect_content'] and sent[0]['text'] == f'<code>{uri}</code>'
+            message=SimpleNamespace(reply_document=document)))
+        assert full.status == "document" and len(documents) == 1 and len(photos) == 1
+        assert documents[0]["protect_content"] and documents[0]["document"].getvalue() == uri.encode()
 
 
 def test_capacity_fallback():
@@ -113,7 +113,8 @@ def test_exact_caption_boundary(size):
     assert len(caption.encode('utf-16-le')) // 2 <= 1024
     assert (item['uri'] in caption) == (size == 1024)
     buttons = [b.callback_data for row in photos[0]['reply_markup'].inline_keyboard for b in row]
-    assert ('v52:allcfg:1' in buttons) == (size > 1024)
+    assert "v52:allcfg:1" not in buttons
+    assert any(":f_" in (cb or "") for cb in buttons) == (size > 1024)
 
 
 def test_nested_html_and_literal_slashes(monkeypatch):

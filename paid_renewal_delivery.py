@@ -132,7 +132,8 @@ def _rotation_access(conn, row):
             return None
     except (ValueError, TypeError, KeyError, PermissionError):
         return None
-    return {"text":"دسترسی سرویس تغییر کرد. اطلاعات فعلی را از کارت سرویس بگیرید.",
+    from account_actions_ui import _action_label
+    return {"text": _action_label(record["kind"]) + " تأیید شد. دسترسی تازه را از کارت سرویس بگیرید.",
             "account_id":record["id"]}
 
 
@@ -297,7 +298,7 @@ async def deliver_pending(bot, *, clock=time.time, limit=5):
         message = {"chat_id": chat_id, "text": resource["text"]}
         if account_id := resource.get("account_id"):
             message["reply_markup"] = InlineKeyboardMarkup([[
-                InlineKeyboardButton("باز کردن حساب", callback_data=f"v52:account:{account_id}"),
+                InlineKeyboardButton("⚙️ مدیریت سرویس", callback_data=f"v52:account:{account_id}"),
             ]])
         sender = bot.send_message
         if resource.get("purchase") and account_id:
@@ -314,6 +315,8 @@ async def deliver_pending(bot, *, clock=time.time, limit=5):
                 copy = reference_copy_row("📋 کپی لینک اشتراک", url) if len(url.encode("utf-16-le")) <= 512 else []
                 link = copy or [InlineKeyboardButton("لینک اشتراک", callback_data=f"v52:direct:{account_id}")]
                 caption = escape(message["text"]) + "\n" + render_uri(url)
+                if len(caption.encode("utf-16-le")) > 2048:
+                    caption = escape(resource["text"]) + "\nلینک کامل با دکمهٔ اشتراک در دسترس است."
                 try:
                     photo = _qr_bytes(url) if len(url.encode()) <= 2331 else None
                 except (ValueError, DataOverflowError):
@@ -322,7 +325,7 @@ async def deliver_pending(bot, *, clock=time.time, limit=5):
                     sender = bot.send_photo
                     message.pop("text")
                     message.update(photo=BytesIO(photo), parse_mode="HTML",
-                                   caption=caption if len(caption.encode("utf-16-le")) <= 2048 else escape(resource["text"]))
+                                   caption=caption)
                 else:
                     message["text"] += "\nمتن لینک از کارت سرویس در دسترس است."
                 rows = [link, *rows, manage]

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from html import escape
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 import access_service
 import database
@@ -95,7 +96,17 @@ def _label(node: Any, index: int) -> str:
     value = node.get("label") if isinstance(node, Mapping) else getattr(node, "label", None)
     get = node.get if isinstance(node, Mapping) else lambda key: getattr(node, key, None)
     name = get("inbound_remark") or value or f"کانفیگ {index + 1}"
-    return " · ".join(str(v) for v in (name, get("node_name")) if v)
+    port = get("port")
+    if type(port) is not int or not 0 < port <= 65535:
+        try:
+            # clients/links supplies URIs, not an authoritative join to node IDs.
+            port = urlsplit(_uri(node)).port
+        except ValueError:
+            port = None
+    parts = [" ".join(str(v).split())[:64] for v in (name, get("node_name")) if v]
+    if port:
+        parts.append(str(port))
+    return " · ".join(parts)
 
 
 def _positive_account_id(account_id: Any) -> int:
@@ -214,10 +225,15 @@ def _subscription_only(item):
     return isinstance(item, Mapping) and item.get("subscription_only") is True
 
 
+def _config_file_callback(ctx, aid, identity, page_token=None):
+    token = page_token or _mint_page_token(ctx, aid, None, f"v52:account:{aid}")
+    return f"v52:qr:{aid}:{identity}:f_{token[2:]}"
+
+
 def config_rows(account_id):
     return [[button(label, callback)] for label, callback in (
         ("📱 دریافت کانفیگ‌ها", f"v52:cfg:{account_id}"),
-        ("📄 دریافت همه کانفیگ‌ها یکجا", f"v52:allcfg:{account_id}"),
+        ("📄 دریافت همه کانفیگ‌ها یکجا", f"v52:allcfg:{account_id}:card"),
         ("▦ QR کانفیگ‌ها", f"v52:cfg:{account_id}:qr"),
     )]
 
@@ -253,11 +269,12 @@ async def direct_subscription(ctx, aid, *, adapter_factory, message):
     check(account)
     from checkout_ui import reference_copy_row
     copy = reference_copy_row("📋 کپی لینک اشتراک", url) if len(url.encode("utf-16-le")) <= 512 else []
+    caption = "🔗 لینک اشتراک\n" + render_uri(url)
     page = render_page("اشتراک مستقیم سرویس", persona=_persona(ctx), body_html=render_uri(url),
                        rows=[copy] if copy else [], parent_callback=f"v52:account:{aid}")
     from qrcode.exceptions import DataOverflowError
     try:
-        if len(url.encode("utf-16-le")) > 2000:
+        if len(caption.encode("utf-16-le")) > 2048:
             raise DataOverflowError
         image = _qr_bytes(url)
     except (ValueError, DataOverflowError):
@@ -266,7 +283,7 @@ async def direct_subscription(ctx, aid, *, adapter_factory, message):
                                             reply_markup=page.reply_markup)
         carry_parent(ctx, aid, sent)
         return page
-    sent = await message.reply_photo(photo=BytesIO(image), caption=render_uri(url) if len(url.encode("utf-16-le")) <= 2000 else "QR اشتراک همین سرویس", parse_mode="HTML",
+    sent = await message.reply_photo(photo=BytesIO(image), caption=caption, parse_mode="HTML",
                               reply_markup=page.reply_markup, protect_content=True)
     carry_parent(ctx, aid, sent)
     return page
@@ -414,19 +431,18 @@ async def show_configs(
         label = _label(item, index)
         short_label = label if len(label) <= 24 else f"{label[:20]}… {index + 1}"
         rows.append([button(f"{index + 1} · QR · {short_label}", callback)])
-        if not qr_only and len(_uri(item).encode("utf-16-le")) > 512:
-            token = page_token or _mint_page_token(ctx, account_id, real_cursor, back_callback)
-            rows.append([button(f"📄 فایل کانفیگ {index + 1}", f"v52:qr:{account_id}:{identity}:f_{token[2:]}")])
-        elif not qr_only:
+        if not qr_only:
             from checkout_ui import reference_copy_row
-            copy = reference_copy_row(f"📋 کپی کانفیگ {index + 1}", _uri(item))
-            if copy:
-                rows.append(copy)
+            uri = _uri(item)
+            copy = (reference_copy_row(f"📋 کپی کانفیگ {index + 1}", uri)
+                    if len(uri.encode("utf-16-le")) <= 512 else [])
+            rows.append(copy or [button(f"📄 فایل کانفیگ {index + 1}",
+                                        _config_file_callback(ctx, account_id, identity, page_token))])
     if items:
         all_callback = f"v52:allcfg:{account_id}"
         if page_token:
             all_callback += f":{page_token}"
-        rows.append([button("دریافت همه کانفیگ‌ها", all_callback)])
+        rows.append([button("📄 دریافت همه کانفیگ‌ها", all_callback)])
     if offset + len(items) < count or next_cursor:
         more_here = offset + len(items) < count
         token = _mint_page_token(ctx, account_id, real_cursor if more_here else str(next_cursor),
@@ -434,16 +450,17 @@ async def show_configs(
                                  qr_only=qr_only)
         rows.append([button("صفحه بعد", f"v52:cfg:{account_id}:{token}")])
     body_html = "\n\n".join(
-        f"{escape(_label(item, index), quote=True)}\n{render_uri(_uri(item))}"
+        f"{index + 1} · {escape(_label(item, index), quote=True)}\n{render_uri(_uri(item))}"
         for index, item in enumerate(items, start=offset)
     ) or "برای این حساب کانفیگی در دسترس نیست."
     if direct_only:
         body_html = "کانفیگ مستقل دریافت نشد. لینک اشتراک این سرویس را جداگانه باز کنید."
         rows.append([button("لینک اشتراک و QR", f"v52:direct:{account_id}")])
-    if qr_only and items:
-        body_html = "کانفیگ مورد نظر را برای دریافت QR انتخاب کنید."
-    if len(body_html.encode("utf-16-le")) // 2 > 3600:
-        body_html = "از کپی یا فایل هر کانفیگ استفاده کنید. برای ورود گروهی «دریافت همه» را بزنید."
+    if items and (qr_only or len(body_html.encode("utf-16-le")) // 2 > 3600):
+        names = "\n".join(f"{i + 1} · {escape(_label(item, i))}" for i, item in enumerate(items, offset))
+        prompt = ("برای دریافت QR یک کانفیگ را انتخاب کنید." if qr_only else
+                  "برای ورود تکی از کپی یا فایل همان کانفیگ و برای ورود گروهی از دریافت همه استفاده کنید.")
+        body_html = f"{prompt}\n{names}"
     page = render_page(
         f"کانفیگ‌های {account.get('account_code') or account_id}",
         persona=_persona(ctx),
@@ -493,7 +510,7 @@ async def deliver_config_qr(
     config_key: str | None = None,
     page_token: str | None = None,
 ) -> QRDelivery:
-    """Build a unified photo message with QR code, account info, config code block and self-service buttons.
+    """Send one exact QR or file. Management stays on the authorized card.
 
     ``config_key`` selects one exact config of this account across all pages
     and fails closed when it is missing or ambiguous; a legacy positional
@@ -533,11 +550,7 @@ async def deliver_config_qr(
         return QRDelivery(aid, index, None, None, None, page.reply_markup, "invalid_index")
 
     uri = _uri(items[index])
-    authorize = authorizer or access_service.authorize_account
     rows = []
-    if authorize(ctx, aid, "rotate"):
-        rows.extend([[button("تغییر دسترسی کانفیگ", f"v52:rotate:cred:{aid}")],
-                     [button("تغییر دسترسی سابسکریپشن", f"v52:rotate:sub:{aid}")]])
     ref_line = ""
     actor = _actor_value(ctx, "actor_tg_id") or _actor_value(ctx, "telegram_id")
     if account_loader is None and account.get("owner_tg_id") == actor:
@@ -552,9 +565,7 @@ async def deliver_config_qr(
             copy = reference_copy_row("📋 کپی کد خرید", ref)
             if copy:
                 rows.append(copy)
-    can_renew = authorize(ctx, aid, "renew")
-    if can_renew:
-        rows.append([button("تمدید سرویس", f"v52:renew:{aid}")])
+    rows.append([button("⚙️ مدیریت سرویس", f"v52:account:{aid}")])
     rows.append([button("⬅️ بازگشت", back_callback), button("🏠 خانه", f"v52:home:{persona}")])
     markup = InlineKeyboardMarkup(rows)
     if file_only:
@@ -576,17 +587,17 @@ async def deliver_config_qr(
                                 caption="داده از ظرفیت QR بیشتر است؛ کانفیگ کامل در فایل UTF-8 است.")
         return QRDelivery(aid, index, uri, None, None, markup, "document")
 
-    label = escape(str(account.get("account_code") or f"#{aid}"))
+    label = escape(str(account.get("account_code") or "سرویس")[:48])
     enabled = account.get("enable")
     status = "فعال" if enabled == 1 else "غیرفعال" if enabled == 0 else "نامعلوم"
-    caption = (f"{ref_line}حساب: {label}\nآخرین ثبت محلی: {status}\nحجم: {_quota_text(account)}\n"
-               f"انقضا: {_expiry_text(account)}\nکانفیگ {index + 1}:\n{render_uri(uri)}")
-    if not can_renew:
-        caption += "\nتمدید این حساب از این چت در دسترس نیست."
-    if len(caption.encode("utf-16-le")) // 2 > 1024:
-        caption = ref_line + "QR کانفیگ؛ برای متن کامل، «دریافت همه کانفیگ‌ها» را بزنید."
-        all_configs = f"v52:allcfg:{aid}" + (f":{page_token}" if page_token else "")
-        markup = InlineKeyboardMarkup([[button("دریافت همه کانفیگ‌ها", all_configs)], *rows])
+    name = escape(_label(items[index], index)[:80])
+    heading = f"{ref_line}کانفیگ {index + 1} · {name}"
+    caption = (f"{heading}\nحساب: {label}\nآخرین ثبت محلی: {status}\nحجم: {_quota_text(account)}\n"
+               f"انقضا: {_expiry_text(account)}\n{render_uri(uri)}")
+    if len(caption.encode("utf-16-le")) > 2048:
+        caption = heading + "\nبرای ورود به برنامه فایل همین کانفیگ را بگیرید."
+        callback = _config_file_callback(ctx, aid, _config_identity(aid, items[index]), page_token)
+        markup = InlineKeyboardMarkup([[button("📄 فایل همین کانفیگ", callback)], *rows])
     if message is not None:
         await _send_private(ctx, aid, message.reply_photo, photo=BytesIO(image), caption=caption,
                             reply_markup=markup, parse_mode="HTML")
@@ -607,7 +618,9 @@ async def deliver_all_configs(
     aid = _positive_account_id(account_id)
     _require_private_destination(ctx, message)
     back_callback = f"v52:cfg:{aid}"
-    if page_token is not None:
+    if page_token == "card":
+        back_callback = f"v52:account:{aid}"
+    elif page_token is not None:
         _resolve_page_token(ctx, aid, page_token)
         back_callback += f":{page_token}"
     account, items = await _fetch_all(

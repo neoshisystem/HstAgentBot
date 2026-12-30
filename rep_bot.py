@@ -1739,7 +1739,7 @@ def _rotation_unavailable(context, bot_id):
     settings = getattr(context, "bot_data", {})
     if ((settings.get("enforce_v52_readiness") or settings.get("require_service_workers"))
             and not runtime_workers.rotation_ready(bot_id)):
-        return "پردازش چرخش یا اعلان این بات آماده نیست. کمی بعد دوباره از کارت سرویس اقدام کنید."
+        return "پردازش تغییر دسترسی یا اعلان این بات آماده نیست. کمی بعد دوباره از کارت سرویس اقدام کنید."
     return None
 
 
@@ -1756,8 +1756,8 @@ def _v52_account_rotation(ctx, persona, row, nonce):
         "prepared": "در صف پردازش پنل است.",
         "dispatching": "در حال بررسی نتیجهٔ پنل است.",
         "needs_reconciliation": "نتیجه هنوز قطعی نیست و با بازخوانی پنل بررسی می‌شود.",
-        "definite_failure": "چرخش انجام نشد. درخواست تازه را از کارت حساب شروع کنید.",
-        "succeeded": "اثر چرخش با بازخوانی پنل تأیید شد.",
+        "definite_failure": "تغییر دسترسی انجام نشد. درخواست تازه را از کارت حساب شروع کنید.",
+        "succeeded": "تغییر دسترسی با بازخوانی پنل تأیید شد.",
     }
     if state == "definite_failure":
         from panel_effects import version_guidance
@@ -1766,7 +1766,7 @@ def _v52_account_rotation(ctx, persona, row, nonce):
     if state == "succeeded" and row["action"] == "rotate_connection_credentials":
         body += "\nوضعیت قطع نشست‌های قبلی باید جداگانه بررسی شود."
     return render_page(
-        "وضعیت چرخش حساب", body, persona=persona, page_kind="result",
+        "وضعیت تغییر دسترسی", body, persona=persona, page_kind="result",
         parent_callback=f"v52:account:{int(row['target_id'])}",
         rows=[[button("به‌روزرسانی وضعیت", f"v52:ok:{nonce}")]]
         if state in {"prepared", "dispatching", "needs_reconciliation"} else
@@ -2388,7 +2388,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                                    "فایل کامل کانفیگ ارسال شد." if result.status == "document" else
                                    "شماره کانفیگ معتبر نیست.")
                 return True
-            match = re.fullmatch(r"v52:allcfg:([1-9][0-9]{0,17})(?::(t_[0-9a-f]{16}))?", data)
+            match = re.fullmatch(r"v52:allcfg:([1-9][0-9]{0,17})(?::(card|t_[0-9a-f]{16}))?", data)
             if match:
                 import config_delivery_ui
                 try:
@@ -3052,7 +3052,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     require_native(account, rtype)
                 page = account_actions_ui.preview_rotation(
                     ctx, aid, rtype,
-                    parent_callback=f"v52:account:{aid}",
+                    parent_callback=f"v52:account:access:{aid}",
                     next_callback=f"v52:rotate:confirm:{rtype}:{aid}",
                 )
             elif name == "show_grants":
@@ -3242,7 +3242,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 import config_delivery_ui
                 from ui_v52 import render_error
                 try:
-                    page = await config_delivery_ui.direct_subscription(
+                    await config_delivery_ui.direct_subscription(
                         ctx, params["account_id"], message=query.message,
                         adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
                 except (PermissionError, ValueError, RuntimeError, TelegramError, OverflowError) as exc:
@@ -3250,10 +3250,15 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                                    "transport" if isinstance(exc, TelegramError) else "validation")
                     page = render_error("لینک یا QR تأیید نشد. دسترسی و دامنهٔ سرویس را بررسی کنید.",
                                         persona=persona, parent_callback=f"v52:account:{params['account_id']}")
+                else:
+                    # The protected photo/file already carries the complete link and navigation.
+                    await query.answer("اشتراک ارسال شد.")
+                    return True
             elif name == "show_account_card":
                 import account_card_service
                 card = await account_card_service.build_account_card(
-                    ctx, params["account_id"], adapter_factory=admin_panel._get_admin_panel_adapter_factory(context))
+                    ctx, params["account_id"], adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+                    access_view=params.get("access_view", False))
                 page = type("V52Page", (), {"text": card.text, "reply_markup": card.reply_markup})()
             elif name == "open_account_profiles":
                 import subscription_ui

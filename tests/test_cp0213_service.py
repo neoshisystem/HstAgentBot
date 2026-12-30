@@ -258,7 +258,9 @@ def test_native_rotation_from_service_without_session_evidence(panel, monkeypatc
     async def confirm():
         listing = await desk.page("user:services")
         card = await desk.page(button(listing, "v52:account:"))
-        action = button(card, f"v52:rotate:{kind}:")
+        access = await desk.page(button(card, "v52:account:access:"))
+        assert button(access, "v52:account:") == "v52:account:303"
+        action = button(access, f"v52:rotate:{kind}:")
         cold = await desk.tap(action)
         assert "آماده نیست" in cold.answer.await_args.args[0]
         try:
@@ -301,7 +303,8 @@ def test_native_rotation_from_service_without_session_evidence(panel, monkeypatc
         else:
             desk.ctx.bot_data["panel_adapter_factory"] = NS(resolve_account_adapter=lambda aid: database._get_panel_adapter(9))
             link = await desk.tap(button(page, "v52:direct:"))
-            body = link.edit_message_text.await_args.args[0]
+            link.edit_message_text.assert_not_awaited()
+            body = desk.bot.send_photo.await_args.kwargs["caption"]
             assert panel.client["subId"] in body and "original-link" not in body
         back = await desk.page(button(page, "v52:account:"))
         assert button(back, "user:services") == "user:services"
@@ -381,9 +384,50 @@ def test_config_import_dispatch(panel, count):
         returned = await desk.back_from_media("v52:cfg:")
         assert button(returned, selected) == selected
         await desk.tap(button(card, "v52:allcfg:"))
+        exported = desk.bot.send_document if count == 10 else desk.bot.send_message
+        assert button(exported.await_args.kwargs["reply_markup"], "v52:account:") == "v52:account:303"
         payload = "\n".join(uri(i) for i in range(count))
         if count == 10:
             assert desk.bot.send_document.await_args.kwargs["document"].getvalue() == payload.encode()
         else:
             assert desk.bot.send_message.await_args.kwargs["text"] == "<code>" + payload + "</code>"
+    asyncio.run(run())
+
+
+def test_single_long_qr_file_returns_to_selected_page(panel):
+    async def run():
+        desk = Desk()
+        desk.items = [NS(uri=f"vless://entry{i}@demo.invalid:443?x=" + "a" * 1250,
+                         inbound_remark="آزمایش <A>", node_name="نود ۲", node_key=str(i)) for i in range(10)]
+        card = await desk.page(button(await desk.page("user:services"), "v52:account:"))
+        page = await desk.page(button(card, "v52:cfg:303:qr"))
+        second = button(page, "v52:cfg:303:t_")
+        page = await desk.page(second)
+        selected = button(page, "v52:qr:")
+        assert "443" in page.inline_keyboard[0][0].text and "نود ۲" in page.inline_keyboard[0][0].text
+        await desk.tap(selected)
+        photo = desk.bot.send_photo.await_args.kwargs
+        assert photo["protect_content"] and desk.bot.send_document.await_count == 0
+        assert len(photo["caption"].encode("utf-16-le")) <= 2048 and "&lt;A&gt;" in photo["caption"]
+        expected = desk.items[4].uri.encode()
+        assert decode_fixture_png(photo["photo"]) == expected
+        markup = photo["reply_markup"]
+        assert button(markup, "v52:cfg:") == second
+        download = button(markup, "v52:qr:")
+        assert ":f_" in download and "فایل همین کانفیگ" in markup.inline_keyboard[0][0].text
+        assert not any((b.callback_data or "").startswith(("v52:allcfg:", "v52:rotate:", "v52:renew:"))
+                       for row in markup.inline_keyboard for b in row)
+        await desk.tap(download, desk.photo)
+        doc = desk.bot.send_document.await_args.kwargs
+        assert doc["document"].getvalue() == expected and doc["protect_content"]
+        assert button(doc["reply_markup"], "v52:cfg:") == second
+        returned = await desk.back_from_media("v52:cfg:", desk.doc)
+        assert button(returned, "v52:qr:") == selected
+        prior = await desk.page(button(returned, "v52:cfg:303:qr"), desk.sent)
+        card = await desk.page(button(prior, "v52:account:"), desk.sent)
+        assert button(card, "user:services") == "user:services"
+        desk.items[4].uri += "stale"
+        await desk.tap(download, desk.photo)
+        assert desk.bot.send_document.await_count == desk.bot.send_photo.await_count == 1
+        assert panel.writes == 0
     asyncio.run(run())

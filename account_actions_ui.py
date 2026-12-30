@@ -16,11 +16,11 @@ from ui_v52 import button, render_error, render_page
 #: is never rendered.
 _ACTIONS = {
     "rotate_subscription_url": (
-        "تغییر لینک سابسکریپشن",
+        "تغییر دسترسی سابسکریپشن",
         "لینک اشتراک فعلی باطل و لینک تازه‌ای صادر می‌شود؛ کانفیگ قبلی همچنان کار می‌کند.",
     ),
     "rotate_connection_credentials": (
-        "تغییر کد دسترسی (UUID)",
+        "تغییر دسترسی کانفیگ",
         "کد دسترسی (UUID) حساب تغییر می‌کند و دریافت کانفیگ جدید الزامی است.",
     ),
     "reset_usage": (
@@ -123,8 +123,8 @@ def preview_rotation(
         if not _authorized(ctx, aid, "rotate"):
             raise PermissionError("actor cannot rotate this account")
         if kind == "sub":
-            title = "پیش‌نمایش چرخش لینک اشتراک"
             action = "rotate_subscription_url"
+            title = "پیش‌نمایش " + _action_label(action)
             body = (
                 f"حساب: {aid}\nعملیات: {_action_label(action)}\n{_action_description(action)}\n"
                 "هشدار: لینک قبلی برای دریافت‌های آینده به‌روزرسانی نخواهد شد؛ "
@@ -132,8 +132,8 @@ def preview_rotation(
                 "این صفحه هیچ درخواست پنلی ارسال نمی‌کند."
             )
         else:
-            title = "پیش‌نمایش چرخش اعتبارنامه"
             action = "rotate_connection_credentials"
+            title = "پیش‌نمایش " + _action_label(action)
             body = (
                 f"حساب: {aid}\nعملیات: {_action_label(action)}\n{_action_description(action)}\n"
                 "هشدار: اعتبارنامهٔ اتصال تغییر می‌کند و ممکن است نیاز به دریافت دوبارهٔ کانفیگ باشد.\n"

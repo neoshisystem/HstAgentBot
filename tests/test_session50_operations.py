@@ -427,6 +427,7 @@ def test_explicit_node_pending_root_adjustment_keeps_lock(panel,monkeypatch):
 def test_service_connection_private_preview_and_cancel(panel):
     panel.client["inboundIds"] = [7]
     card = _press("v52:account:303")
+    card = _press(_button(card, "v52:account:access:"))
     pause = _button(card, "v52:traffic:303:pause")
     assert not any(b.callback_data == "v52:traffic:303:suspend"
                    for row in card.markup.inline_keyboard for b in row)
@@ -436,6 +437,7 @@ def test_service_connection_private_preview_and_cancel(panel):
     assert _button(cancelled, "v52:account:303")
     assert not _select("SELECT COUNT(*) FROM panel_operations")[0]
     admin = root_press("v52:account:303")
+    admin = root_press(_button(admin, "v52:account:access:"))
     prompt = root_press(_button(admin, "v52:traffic:303:suspend"))
     assert "دلیل" in prompt.text
     proposed = enter_text("بررسی درخواست مالک")
@@ -482,7 +484,8 @@ def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown, version):
 
     def preview(mode, press=_press):
         card = press("v52:account:303")
-        form = press(_button(card, "v52:traffic:303:" + mode))
+        controls = press(_button(card, "v52:account:access:"))
+        form = press(_button(controls, "v52:traffic:303:" + mode))
         if mode in ("suspend", "lift"):
             form = enter_text("بررسی وضعیت اتصال")
         return _button(form, "v52:ok:")
@@ -507,6 +510,9 @@ def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown, version):
         _press(stale)
         card = _press("v52:account:303")
         assert "تعلیق مدیریتی" in card.text
+        assert _button(card, "v52:support:") and not any((b.callback_data or "").startswith(
+            ("v52:account:access:", "v52:renew:", "v52:addon:")) for row in card.markup.inline_keyboard for b in row)
+        card = _press("v52:account:access:303")
         assert not any((b.callback_data or "").startswith(("v52:renew:", "v52:addon:", "v52:rotate:", "v52:traffic:"))
                        for row in card.markup.inline_keyboard for b in row)
         root_press(preview("lift", root_press))

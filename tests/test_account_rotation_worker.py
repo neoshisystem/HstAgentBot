@@ -280,9 +280,12 @@ def test_private_direct_qr_after_link_change_requires_fresh_binding(panel,monkey
                            effective_message=msg,callback_query=query)
     def open_link():
         asyncio.run(rep_bot._dispatch_v52_callback(update,ctx,role="user"))
-        return query.edit_message_text.await_args.args[0]
+        if query.edit_message_text.await_args:
+            return query.edit_message_text.await_args.args[0]
+        return msg.reply_photo.await_args.kwargs["caption"]
     url="https://fixture.invalid/sub/"+panel.client["subId"]
     assert url in open_link()
+    query.edit_message_text.assert_not_awaited()
     assert msg.reply_photo.await_args.kwargs["photo"].getvalue().startswith(b"\x89PNG")
     with monkeypatch.context() as patch:
         def fail_qr(*args):
@@ -313,7 +316,9 @@ def test_root_rotation_notifies_bound_owner_without_secrets(panel):
                  if b.callback_data.startswith("v52:p360acc:303:")]
     card = press(callback)
     assert _button(card, "p360:view:") == f"p360:view:{OWNER}:users:1"
-    first = _button(press(_button(card, "v52:rotate:sub:")), "v52:rotate:confirm:")
+    controls = press(_button(card, "v52:account:access:"))
+    assert _button(controls, "v52:account:") == "v52:account:303"
+    first = _button(press(_button(controls, "v52:rotate:sub:")), "v52:rotate:confirm:")
     ok = _button(press(first), "v52:ok:")
     assert "در صف" in press(ok).text
     rotation_service.process_pending()

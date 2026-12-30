@@ -5,7 +5,6 @@ import inspect
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from html import escape
 from typing import Any, Callable, Mapping
 
 import access_service
@@ -70,13 +69,17 @@ def _load_account(account_id: int) -> dict[str, Any] | None:
         account = dict(row)
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='account_sync_observations'").fetchone():
             columns={r[1] for r in conn.execute('PRAGMA table_info(account_sync_observations)')}
-            if 'state_json' in columns:
-                meta=conn.execute('SELECT state_json FROM account_sync_observations WHERE account_id=?',(account_id,)).fetchone()
+            if {'state_json', 'observed_at'} <= columns:
+                meta = conn.execute(
+                    "SELECT state_json,observed_at FROM account_sync_observations WHERE account_id=?",
+                    (account_id,),
+                ).fetchone()
                 if meta and meta[0]:
                     import json
                     value=json.loads(meta[0])
                     if value.get('account_revision')==account.get('revision'):
-                        account['_sync_observation']=value
+                        account['_sync_observation'] = value
+                        account['_sync_time'] = meta[1]
         return account
 
 
@@ -145,6 +148,7 @@ def _cached_lines(account: Mapping[str, Any], now: int) -> list[str]:
     lines: list[str] = []
     meta=account.get('_sync_observation')
     if isinstance(meta, Mapping):
+        lines.append("زمان ثبت محلی: " + (_format_epoch(account.get("_sync_time")) or "نامعلوم"))
         enabled=meta.get('enabled')
         lines.append('وضعیت: '+('فعال' if enabled is True else 'غیرفعال' if enabled is False else 'نامعلوم'))
         quota='نامحدود' if meta.get('quota_mode')=='unlimited' else _format_bytes(meta.get('quota_bytes')) if meta.get('quota_mode')=='finite' else 'نامعلوم'
@@ -157,14 +161,16 @@ def _cached_lines(account: Mapping[str, Any], now: int) -> list[str]:
     if enabled is not None:
         lines.append("وضعیت: " + ("فعال" if int(enabled) else "غیرفعال"))
     total_gb = account.get("total_gb")
-    if total_gb is not None:
-        lines.append(f"حجم خریداری‌شده: {float(total_gb):g} گیگابایت")
+    if type(total_gb) in (int, float) and total_gb > 0:
+        lines.append(f"حجم خریداری‌شده: {total_gb:g} گیگابایت")
+    elif total_gb is not None:
+        lines.append("حجم خریداری‌شده: نامعلوم")
     expiry = account.get("expiry_time")
     human = _format_epoch(expiry)
     if human:
         lines.append(f"انقضا: {human} ({_remaining_days(expiry, now)})")
     elif expiry is not None:
-        lines.append(f"انقضا: {expiry}")
+        lines.append("انقضا: نامحدود" if type(expiry) is int and expiry == 0 else "انقضا: نامعلوم")
     return lines
 
 
@@ -225,11 +231,14 @@ def owned_purchase(conn, bot_id, aid, recipient):
     return None
 
 
-def purchase_summary(record):
+def purchase_summary(record, *, initial=True):
     """Immutable terms and verified initial aggregate only. No per-inbound estimates."""
     import json
     from crypto_store import decrypt_secret
     spec = json.loads(record["spec_json"]).get("spec", {})
+    plan = " ".join(str(spec.get("plan_name") or "نامعلوم").split())[:64]
+    if not initial:
+        return f"طرح خرید: {plan} · خرید: {_format_epoch(record['created_at']) or 'نامعلوم'}"
     envelope = json.loads(decrypt_secret(record["request_cipher"], "hstagent/columns/v1"))
     creation = envelope.get("request", {}).get("spec", {})
     end, duration = creation.get("expires_at"), creation.get("duration_seconds")
@@ -241,9 +250,9 @@ def purchase_summary(record):
     remaining = "نامحدود" if unlimited else "نامعلوم"
     if type(total) is int and total > 0 and type(used) is int and used >= 0:
         remaining = _format_bytes(max(0, total - used))
-    return (f"طرح: {str(spec.get('plan_name') or 'نامعلوم')[:80]} · حجم خرید: {quota}\n"
-            f"خرید: {_format_epoch(record['created_at']) or 'نامعلوم'} · شروع قراردادی: {_format_epoch(start) or 'نامعلوم'}\n"
-            f"انقضای اولیه: {_format_epoch(end) or 'نامعلوم'}\n"
+    terms = (f"طرح: {plan} · حجم خرید: {quota}\n"
+             f"خرید: {_format_epoch(record['created_at']) or 'نامعلوم'} · شروع قراردادی: {_format_epoch(start) or 'نامعلوم'}")
+    return (f"{terms}\nانقضای اولیه: {_format_epoch(end) or 'نامعلوم'}\n"
             f"بازخوانی اولیه پنل · مصرف: {_format_bytes(used)} · مانده: {remaining}")
 
 
@@ -256,6 +265,7 @@ async def build_account_card(
     authorizer: Callable[[Any, int, str], bool] | None = None,
     now: int | None = None,
     parent_callback: str | None = None,
+    access_view: bool = False,
 ) -> AccountCard:
     """Read this account's own panel only; an unavailable read remains unknown.
 
@@ -329,7 +339,7 @@ async def build_account_card(
         "adapter_revision": adapter_revision,
     }
     persona = "admin" if _is_root(ctx) else "rep" if isinstance(ctx, Mapping) and ctx.get("persona") == "rep" else "user"
-    label = escape(str(account.get("account_code") or f"#{exact_id}"), quote=True)
+    label = str(account.get("account_code") or "سرویس")
     if status == "fresh":
         enabled_label = "فعال" if enabled is True else "غیرفعال" if enabled is False else "نامعلوم"
         if type(expires_at) is int and time_mode == "dated" and expires_at <= observed:
@@ -339,27 +349,28 @@ async def build_account_card(
             enabled_label = "اتمام حجم"
         elif time_mode == "on_hold":
             enabled_label = "در انتظار شروع"
-        quota_label = "نامحدود" if quota_mode == "unlimited" else _format_bytes(quota_bytes)
+        quota_label = ("نامحدود" if quota_mode == "unlimited" else
+                       _format_bytes(quota_bytes) if quota_mode in {"finite", "limited"} else "نامعلوم")
         used_label = _format_bytes(used_bytes)
         if time_mode == "unlimited":
             expiry_label = "نامحدود"
         elif time_mode == "on_hold":
             expiry_label = "در انتظار"
-        elif expires_at is None:
+        elif time_mode not in {"dated", "limited"} or expires_at is None:
             expiry_label = "نامعلوم"
         else:
             human = _format_epoch(expires_at)
             expiry_label = (f"{human} ({_remaining_days(expires_at, observed)})"
-                            if human else str(expires_at))
-        seen_label = _format_epoch(seen_at) or str(seen_at)
+                            if human else "نامعلوم")
+        seen_label = _format_epoch(getattr(client, "observed_at", None)) or "زمان نامعلوم"
         remaining = "نامعلوم"
         if quota_mode == "unlimited":
             remaining = "نامحدود"
         elif (type(quota_bytes) is int and type(used_bytes) is int
               and quota_bytes >= 0 and used_bytes >= 0 and quota_mode in {"finite","limited"}):
             remaining = _format_bytes(max(0, quota_bytes-used_bytes))
-        body = (f"وضعیت: {enabled_label}\nحجم: {quota_label}\nمصرف: {used_label}\nمانده: {remaining}\n"
-                f"انقضا: {expiry_label}\nمشاهده: {seen_label} · پنل، ساعت تهران")
+        body = (f"وضعیت: {enabled_label}\nحجم: {quota_label} · مصرف: {used_label} · مانده: {remaining}\n"
+                f"انقضا: {expiry_label}\nخوانش پنل: {seen_label} · تهران")
     elif status == "not_found":
         body = "این حساب در پنل متصل پیدا نشد؛ مقادیر مصرف و انقضا نامعلوم‌اند."
     else:
@@ -369,19 +380,16 @@ async def build_account_card(
         # purpose and must keep seeing the plain notice.
         cached = _cached_lines(account, observed) if account_loader is None else []
         if cached:
-            body = ("بازخوانی پنل ممکن نشد؛ آخرین ثبت محلی (ماندهٔ جاری نامعلوم):\n"
+            body = ("بازخوانی پنل ممکن نشد؛ مصرف و ماندهٔ جاری نامعلوم‌اند. آخرین ثبت محلی:\n"
                     + "\n".join(cached))
         else:
             body = "دریافت اطلاعات از پنل ممکن نشد؛ مقادیر مصرف و انقضا نامعلوم‌اند."
 
     parent_callback = remember_parent(ctx, exact_id, parent_callback)
     from config_delivery_ui import config_rows, _matches_subscription
-    rows = [[button("تازه‌سازی", f"v52:account:{exact_id}")],
-            *config_rows(exact_id),
-            [button("لینک سرویس و QR", f"v52:direct:{exact_id}")],
-            [button("پروفایل‌های تجمیعی", f"v52:sub:{exact_id}")],
-            [button("🎫 درخواست پشتیبانی برای این سرویس", f"v52:support:{exact_id}")]]
-    body += "\nراهنما: لینک اشتراک را در برنامه وارد کنید یا از فایل کانفیگ استفاده کنید."
+    card_callback = f"v52:account:{exact_id}"
+    rows = [[button("🔗 لینک و QR اشتراک", f"v52:direct:{exact_id}")], *config_rows(exact_id)]
+    controls = []
     block = None
     if account_loader is None:
         from root_account_adjustment import connection_modes, CONNECTION
@@ -399,20 +407,31 @@ async def build_account_card(
                     modes = ()
                 for mode in modes:
                     if enabled is (mode in ("pause", "suspend") and not block):
-                        rows.append([button(CONNECTION[mode], f"v52:traffic:{exact_id}:{mode}")])
+                        icon = {"pause": "⏸", "resume": "▶️", "suspend": "⛔", "lift": "🔓"}[mode]
+                        controls.append([button(f"{icon} {CONNECTION[mode]}", f"v52:traffic:{exact_id}:{mode}")])
     if authorize(ctx, exact_id, "rotate"):
-        rows.extend([[button("تغییر دسترسی سابسکریپشن", f"v52:rotate:sub:{exact_id}")],
-                     [button("تغییر دسترسی کانفیگ", f"v52:rotate:cred:{exact_id}")]])
+        from account_actions_ui import _action_label
+        controls[:0] = [
+            [button("🔑 " + _action_label("rotate_connection_credentials"), f"v52:rotate:cred:{exact_id}")],
+            [button("🔗 " + _action_label("rotate_subscription_url"), f"v52:rotate:sub:{exact_id}")],
+        ]
+    if _is_root(ctx) and not block:
+        controls.append([button("📊 ترافیک", f"v52:traffic:{exact_id}"),
+                         button("📅 زمان", f"v52:expiry:{exact_id}")])
     if authorize(ctx, exact_id, "renew"):
-        rows.extend([[button("تمدید سرویس", f"v52:renew:{exact_id}")],
-                     [button("افزونهٔ سرویس", f"v52:addon:{exact_id}")]])
+        rows.append([button("🔄 تمدید", f"v52:renew:{exact_id}"),
+                     button("➕ حجم و زمان", f"v52:addon:{exact_id}")])
+    rows.append([button("🎫 درخواست پشتیبانی برای این سرویس", f"v52:support:{exact_id}")])
+    if controls:
+        rows.append([button("🔐 مدیریت دسترسی", f"v52:account:access:{exact_id}")])
+    rows.append([button("🗂 پروفایل‌های تجمیعی", f"v52:sub:{exact_id}")])
     if account_loader is None and account.get("owner_tg_id") == _actor_id(ctx):
         from checkout_ui import reference_copy_row
         from purchase_references import find, display
         with database.get_db() as conn:
             linked = owned_purchase(conn, ctx["bot_id"], exact_id, _actor_id(ctx))
             if linked:
-                body += "\n" + purchase_summary(linked)
+                body += "\n" + purchase_summary(linked, initial=False)
                 ref = find(conn, "S", linked["order_id"])
                 if ref:
                     body += f"\nکد خرید: {display(ref)}"
@@ -425,11 +444,18 @@ async def build_account_card(
             if url and len(url.encode("utf-16-le")) <= 512:
                 copy = reference_copy_row("📋 کپی لینک اشتراک", url)
                 if copy:
-                    rows.append(copy)
-    if _is_root(ctx) and not block:
-        rows.append([button("ترافیک", f"v52:traffic:{exact_id}"),
-                     button("زمان", f"v52:expiry:{exact_id}")])
-    page = render_page(f"حساب {label}", body, persona=persona, root=False,
+                    rows.insert(0, copy)
+    if access_view:
+        rows = controls
+        parent_callback = card_callback
+        title = f"🔐 مدیریت دسترسی · {label}"
+        if not controls:
+            body += "\nدر وضعیت فعلی تغییری برای شما مجاز نیست."
+    else:
+        title = f"📱 سرویس {label}"
+        rows.append([button("🔄 تازه‌سازی", card_callback)])
+        body += "\nبرای اتصال، لینک اشتراک یا کانفیگ را در برنامه وارد کنید."
+    page = render_page(title, body, persona=persona, root=False,
                        parent_callback=parent_callback or f"v52:home:{persona}",
                        rows=rows)
     return AccountCard(exact_id, page.text, page.reply_markup, snapshot, status, seen_at)
