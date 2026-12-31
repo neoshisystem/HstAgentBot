@@ -76,7 +76,9 @@ class RenewalPanel(Panel):
 @pytest.fixture
 def panel(db, monkeypatch):
     transport = RenewalPanel()
+    # Existing immediate-renewal tests explicitly use a critical time window.
     transport.client["expiryTime"] = (int(time.time()) + 5 * 86400) * 1000
+    database.set_setting("reserve_lead_sec", 6 * 86400)
     with database.get_db() as conn:
         conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'admin')", (ROOT,))
         conn.execute("UPDATE bot_registry SET token_cipher=? WHERE bot_id=?",

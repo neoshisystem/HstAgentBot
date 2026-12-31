@@ -467,3 +467,260 @@ def test_rep_own_personal_wallet_never_becomes_edge(panel, desk):
     _press(_button(preview, "v52:ok:"), role=desk)
     assert tuple(_select("SELECT source_key,amount_toman FROM financial_holds")) == (f"wallet:root:{OWNER}", _quote_amount())
     assert _select("SELECT COUNT(*) FROM financial_holds")[0] == 1
+
+
+def _healthy(panel):
+    import time
+    now = int(time.time())
+    database.set_setting("reserve_lead_sec", 600)
+    panel.client.update(totalGB=10*1024**3, traffic={"up": 8*1024**3, "down": 0},
+                        expiryTime=(now+15*86400)*1000, enable=True)
+    return now
+
+
+def _cycle(now):
+    import rep_bot
+    return asyncio.run(rep_bot._watchdog_cycle(SimpleNamespace(bot=SimpleNamespace(id=BOT)),
+                                               now=now, reservations_only=True))
+
+
+@pytest.mark.parametrize("trigger", ["time", "volume", "crash", "card"])
+def test_reservation_from_dispatch_to_owner_notice(panel, monkeypatch, trigger):
+    import paid_renewal_delivery
+    from test_paid_renewal_worker import _approve_card
+    from telegram.error import RetryAfter
+    now = _healthy(panel)
+    before = (panel.client["id"], panel.client["subId"])
+    page = _press(RENEW)
+    assert "رزرو اجباری" in page.text, page.text
+    if trigger == "card":
+        _approve_card(_press(_button(page, "v52:order:")))
+        debits = 0
+    else:
+        _fund(_quote_amount()*2)
+        confirm = _confirm_button(page)
+        other = _confirm_button(_press(RENEW))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(_press, (confirm, other)))
+        _press(confirm)
+        debits = 1
+    assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 1
+    assert _order_status() == "accepted" and _capture_count() == debits
+    assert _select("SELECT COUNT(*) FROM reserved_packages WHERE status='pending' AND order_id IS NOT NULL")[0] == 1
+    assert _select("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='fulfill_order'")[0] == 0
+    assert "رزرو در انتظار" in _press("v52:account:303").text
+    assert database.cancel_reservation(_select("SELECT id FROM reserved_packages")[0], actor_id=ROOT) is None
+    paid_renewal.process_pending(clock=lambda: now+2)
+    panel.client["traffic"]["up"] = 10*1024**3-int(.15*1024**3)-1
+    panel.client["expiryTime"] = (now+601)*1000
+    _cycle(now)
+    panel.client["enable"] = False
+    panel.client["expiryTime"] = (now+120)*1000
+    _cycle(now)
+    assert panel.writes == panel.resets == 0
+    panel.client["enable"] = True
+    if trigger != "time":
+        panel.client["expiryTime"] = (now+86400)*1000
+        panel.client["traffic"]["up"] = 10*1024**3-100*1024**2
+    if trigger == "crash":
+        panel.interrupt = True
+        with pytest.raises(ProcessInterrupted):
+            _cycle(now)
+        assert _order_status() == "accepted"
+        panel.interrupt = False
+        panel.client["subId"] = "wrong"
+        _cycle(now+121)
+        assert _order_status() == "accepted"
+        panel.client["subId"] = before[1]
+        _cycle(now+122)
+    else:
+        assert _cycle(now)["activated"] == 1
+    _cycle(now+400)
+    assert panel.writes == panel.resets == 1
+    assert (panel.client["id"], panel.client["subId"]) == before
+    assert panel.client["traffic"] == {"up": 0, "down": 0}
+    assert panel.client["totalGB"] == 20*1024**3 and panel.client["expiryTime"] == (now+30*86400)*1000
+    assert _capture_count() == debits and _order_status() == "completed"
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+    assert _select("SELECT status FROM reserved_packages")[0] == "activated"
+    monkeypatch.setattr("outbox_worker._default_rate_delay", lambda *_: 0)
+    messages = []
+    async def send(**msg):
+        assert msg["chat_id"] == OWNER
+        messages.append(msg)
+        if len(messages) == 1:
+            raise RetryAfter(1)
+        return SimpleNamespace(message_id=77)
+    bot = SimpleNamespace(id=BOT, token="offline-telegram-token", send_message=send)
+    for offset in (500, 900, 1200):
+        asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now+offset))
+    assert len(messages) == 2 and "رزرو فعال" in messages[-1]["text"]
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE state='sent' AND chat_id=?", (OWNER,))[0] == 1
+
+
+def test_exempt_reservation_needs_bound_root_confirmation(panel):
+    now = _healthy(panel)
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET owner_tg_id=?,is_personal_use=1,seller_key='root' WHERE id=303", (ROOT,))
+    menu = _press("v52:renew:303", actor=ROOT, role="super_admin")
+    assert any(b.callback_data == RENEW and "· 0 تومان" in b.text
+               for line in menu.markup.inline_keyboard for b in line), menu.text
+    page = _press(RENEW, actor=ROOT, role="super_admin")
+    assert "رزرو" in page.text, page.text
+    confirm = _button(page, "v52:ok:")
+    _press(confirm)
+    assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
+    for _ in range(2):
+        _press(confirm, actor=ROOT, role="super_admin")
+    assert tuple(_select("SELECT payment_rail,status,amount_toman FROM payment_orders")) == ("exempt","accepted",0)
+    assert _select("SELECT COUNT(*) FROM reserved_packages")[0] == 1
+    assert _capture_count() == panel.writes == 0
+    panel.client["expiryTime"] = (now+20)*1000
+    assert _cycle(now)["activated"] == 1
+    assert _order_status() == "completed" and _capture_count() == 0
+
+
+def test_watchdog_runtime_and_threshold_validation(panel, monkeypatch):
+    import rep_bot
+    import runtime_workers
+    _healthy(panel)
+    for key, value in [("reserve_lead_sec", 299), ("reserve_trigger_gb", "nan"), ("watchdog_interval_sec", 601)]:
+        with pytest.raises(ValueError):
+            database.set_setting(key, value)
+    assert database.get_setting("watchdog_interval_sec", cast_type=int) == 300
+    app = SimpleNamespace(bot=SimpleNamespace(id=BOT), bot_data={})
+    async def run():
+        ctx = {"require_service_workers": True}
+        with pytest.raises(ValueError):
+            runtime_workers.require_watchdog(ctx)
+        factories = [("watchdog", lambda: rep_bot.watchdog_worker(app, reservations_only=True))]
+        state = runtime_workers.start(app, factories, stage_contract=True)
+        try:
+            assert runtime_workers.start(app, factories) is state and len(state["tasks"]) == 1
+            for _ in range(100):
+                await asyncio.sleep(.005)
+                if "watchdog" in state["stages"]:
+                    break
+            runtime_workers.require_watchdog(ctx)
+            assert app.bot_data["scheduler"]["watchdog_last_success_at"]
+            assert runtime_workers.health(app)["watchdog"]["checks"]["watchdog"]["ok"]
+            assert runtime_workers.workers_ready(app, ["watchdog"])
+            state["stages"]["watchdog"] = (True, -99999)
+            assert not runtime_workers.workers_ready(app, ["watchdog"])
+            with pytest.raises(ValueError):
+                runtime_workers.require_watchdog(ctx)
+        finally:
+            await runtime_workers.stop(app)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["suspend", "foreign", "subscription", "missing", "hold", "blocked"])
+def test_reservation_waits_on_changed_or_unverified_scope(panel, change, monkeypatch):
+    now = _healthy(panel)
+    page = _press(RENEW)
+    _fund(_quote_amount())
+    _press(_confirm_button(page))
+    panel.client["expiryTime"] = (now+60)*1000
+    if change == "suspend":
+        import access_service
+        monkeypatch.setattr(access_service, "connection_block", lambda *a, **kw: ("suspend", ROOT, BOT))
+    elif change == "foreign":
+        with database.get_db() as conn:
+            conn.execute("UPDATE accounts SET owner_tg_id=102 WHERE id=303")
+    elif change == "subscription":
+        panel.client["subId"] = ""
+    elif change == "missing":
+        panel.client["traffic"] = {"up": 1}
+    elif change == "hold":
+        panel.client["expiryTime"] = -60000
+    else:
+        with database.get_db() as conn:
+            conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=?", (OWNER,))
+    _cycle(now)
+    assert panel.writes == panel.resets == 0
+    assert _order_status() == "accepted" and _capture_count() == 1
+    assert _select("SELECT status FROM reserved_packages")[0] == "pending"
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_reserve_timely_receipt_reviewed_after_deadline(panel, partial):
+    from test_paid_renewal_worker import submit_receipt, create_confirmation, approve_order_receipt
+    _healthy(panel)
+    checkout = _press(_button(_press(RENEW), "v52:order:"))
+    _press(_button(checkout, "v52:pay:"))
+    order = _select("SELECT * FROM payment_orders")
+    attempt = _select("SELECT attempt_id FROM payment_attempts")[0]
+    later = order["expires_at"] + 40
+    with database.get_db() as conn:
+        receipt = submit_receipt(conn, attempt_id=attempt, actor_tg_id=OWNER, bot_id=BOT,
+                                 amount_toman=order["amount_toman"]-int(partial),
+                                 receipt_photo_id="offline-receipt", now=order["created_at"]+1)
+        conn.execute("BEGIN IMMEDIATE")
+        nonce = create_confirmation(conn, actor_tg_id=ROOT, bot_id=BOT, action="receipt.approve",
+                                    target_type="receipt", target_id=receipt["receipt_id"],
+                                    expected_revision=1, payload={}, now=later)
+    with database.get_db() as conn:
+        result = approve_order_receipt(conn, receipt_id=receipt["receipt_id"], reviewer_tg_id=ROOT,
+                                       bot_id=BOT, nonce=nonce["nonce"], now=later+1)
+    assert result["status"] == ("exception" if partial else "accepted")
+    assert _select("SELECT COUNT(*) FROM reserved_packages WHERE status='pending'")[0] == int(not partial)
+    assert _select("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='fulfill_order'")[0] == 0
+    assert _capture_count() == panel.writes == 0
+
+
+def test_reserve_rep_dedicated_scope_owner_notice(panel):
+    from test_cp0166_auth_finance import EDGE1, EDGE2, REP2, REP2_TG, _tree
+    from crypto_store import encrypt_secret
+    now = _healthy(panel)
+    with database.get_db() as conn:
+        _tree(conn)
+        conn.execute("UPDATE accounts SET seller_key=?,rep_id=? WHERE id=303", (f"rep:{REP2}", REP2))
+        conn.execute("UPDATE rep_edges SET credit_limit_toman=1000000 WHERE id IN (?,?)", (EDGE1, EDGE2))
+        conn.execute("UPDATE bot_registry SET rep_id=?,token_cipher=? WHERE bot_id=?",
+                     (REP2, encrypt_secret("dedicated-offline", "hstagent/columns/v1"), OTHER_BOT))
+    kwargs = dict(actor=REP2_TG, role="rep", bot=OTHER_BOT)
+    page = _press(RENEW, **kwargs)
+    confirm = _button(_press(_button(page, "v52:wallet:"), **kwargs), "v52:ok:")
+    _press(confirm, actor=REP2_TG, role="rep", bot=BOT)
+    assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
+    _press(confirm, **kwargs)
+    assert _order_status() == "accepted" and panel.writes == 0
+    panel.client["expiryTime"] = (now+120)*1000
+    assert _cycle(now)["activated"] == 1
+    assert tuple(_select("SELECT bot_id,actor_tg_id FROM panel_operations")) == (OTHER_BOT, REP2_TG)
+    assert tuple(_select("SELECT bot_id,chat_id FROM delivery_outbox WHERE event_key LIKE '%:reservation_owner'")) == (OTHER_BOT, OWNER)
+    assert _select("SELECT COUNT(*) FROM financial_holds WHERE source_key LIKE 'wallet:%'")[0] == 0
+    assert _select("SELECT COUNT(*) FROM financial_holds WHERE state='captured'")[0] == 2
+
+def test_reservation_manual_checks_scope_threshold_and_locks(panel):
+    import reservation_dispatch
+    now = _healthy(panel)
+    page = _press(RENEW)
+    _fund(_quote_amount())
+    _press(_confirm_button(page))
+    rid = _select("SELECT id FROM reserved_packages")[0]
+    ctx = dict(actor_tg_id=ROOT, chat_id=ROOT, chat_type="private", bot_id=BOT)
+    for change in (dict(bot_id=OTHER_BOT), dict(chat_type="group"), dict(actor_tg_id=OWNER, chat_id=OWNER)):
+        with pytest.raises(PermissionError):
+            asyncio.run(reservation_dispatch.activate_manual(rid, {**ctx, **change}))
+    assert asyncio.run(reservation_dispatch.activate_manual(rid, ctx))["state"] == "waiting"
+    assert panel.writes == 0
+    panel.client["expiryTime"] = (now+120)*1000
+    assert asyncio.run(reservation_dispatch.activate_manual(rid, ctx))["state"] == "success"
+    _cycle(now+301)
+    assert panel.writes == _capture_count() == 1 and _order_status() == "completed"
+
+
+def test_watchdog_knobs_are_independent_and_validated(panel):
+    import reservation_service
+    _healthy(panel)
+    for key, value in (("reserve_lead_sec", 299), ("reserve_trigger_gb", "NaN"), ("watchdog_interval_sec", 601)):
+        with pytest.raises(ValueError):
+            database.set_setting(key, value)
+    with database.get_db() as conn:
+        assert reservation_service.thresholds(conn) == (int(.15*1024**3), 600, 300)
+    database.set_setting("watchdog_interval_sec", 120)
+    database.set_setting("reserve_lead_sec", 120)
+    database.set_setting("reserve_trigger_gb", "0.25")
+    with database.get_db() as conn:
+        assert reservation_service.thresholds(conn) == (256*1024**2, 120, 120)

@@ -830,6 +830,12 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                     f"• اکانت: `{r['account_code']}` | پلن: **{r['plan_name']}** ({r['gb']}G / {r['days']}D)\n"
                     f"  هزینه: `{r['charge_amount']:,} ت` | ثبت: `{r['created_at'][:16]}`"
                 )
+                if r.get("order_id"):
+                    lines.append("  فعال‌سازی فقط در آستانهٔ حجم یا زمان · عودت از اعتبار نمایندگی مجاز نیست.")
+                    callback = f"rep:confirm_force_res:{r['id']}:{r['account_code']}"
+                    if len(callback.encode()) <= 64:
+                        extra_btns.append([InlineKeyboardButton(f"🔎 بررسی آستانه · {r['account_code']}", callback_data=callback)])
+                    continue
                 extra_btns.append([
                     InlineKeyboardButton(f"🚀 فعال‌سازی {r['account_code']}", callback_data=f"rep:confirm_force_res:{r['id']}:{r['account_code']}"),
                     InlineKeyboardButton(f"🗑 لغو و عودت {r['account_code']}", callback_data=f"rep:confirm_cancel_res:{r['id']}:{r['account_code']}")
@@ -864,10 +870,13 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             await query.answer("⛔️ رزرو در انتظار و متعلق به نمایندگی شما یافت نشد.", show_alert=True)
             return
 
+        if res_item.get("order_id") and action == "confirm_cancel_res":
+            await query.answer("عودت این سفارش از مسیر قدیمی نمایندگی مجاز نیست.", show_alert=True)
+            return
         if action == "confirm_force_res":
             confirm_keyboard = InlineKeyboardMarkup([
                 [InlineKeyboardButton(
-                    "🚀 تأیید فعال‌سازی فوری (بسته فعلی مصرف می‌شود)",
+                    "بررسی و فعال‌سازی در آستانه" if res_item.get("order_id") else "🚀 تأیید فعال‌سازی فوری (بسته فعلی مصرف می‌شود)",
                     callback_data=f"rep:do_force_res:{res_id}:{acc_code}"
                 )],
                 [InlineKeyboardButton("❌ انصراف / بازگشت به صف", callback_data="rep:reserves")]
@@ -878,6 +887,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"پلن رزرو: **{res_item['plan_name']}** ({res_item['gb']}G / {res_item['days']}D)\n\n"
                 "با تأیید، بسته فعلی اکانت کنار گذاشته می‌شود و درخواست تمدید فوراً به پنل ارسال خواهد شد."
             )
+            if res_item.get("order_id"):
+                confirm_text = (f"بررسی رزرو حساب `{acc_code}`\n"
+                          "در صورت رسیدن به آستانه، حجم و زمان قبلی جایگزین و مصرف صفر می‌شود.")
         else:
             confirm_keyboard = InlineKeyboardMarkup([
                 [InlineKeyboardButton(
@@ -920,12 +932,13 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         if action == "do_force_res":
             import reservation_dispatch
             try:
-                result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or 'Rep','rep_id':rep['id']})
+                request = reservation_dispatch.manual_context(update, context, user, rep)
+                result = await reservation_dispatch.activate_manual(res_id, request)
             except Exception:
                 await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
                 return
             if result['state']!='success':
-                message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
+                message='هنوز زمان فعال‌سازی نرسیده یا وضعیت قابل تأیید نیست.' if result['state']=='waiting' else 'رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
                 if result.get('reason')=='local_finalization_failed': message='پنل بسته را فعال کرد اما ثبت محلی انجام نشد؛ قفل برای بررسی محفوظ است.'
                 await query.answer(message,show_alert=True)
                 return

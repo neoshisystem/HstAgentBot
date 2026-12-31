@@ -105,6 +105,9 @@ def _accept(conn, quote, order, nonce, now):
     accepted = _existing(conn, quote["quote_id"], actor_id, bot_id)
     if changed.rowcount != 1 or not valid_payment(conn, accepted, "wallet", None, fundable=True):
         raise ValueError("رزرو کامل و معتبر کیف پول برای این سفارش برقرار نشد.")
+    from reservation_service import accept
+    if accept(conn, accepted, now):
+        return dict(accepted)
     job_key = f"fulfill:order:{order_id}"
     payload = json.dumps({"order_id": order_id, "source": "wallet"}, sort_keys=True, separators=(",", ":"))
     conn.execute(
@@ -136,6 +139,9 @@ async def confirm(ctx, row):
         from runtime_workers import require_service_admission
 
         require_service_admission(ctx, frozen["purpose"])
+        if frozen["purpose"] == "vpn_renew" and frozen["spec"].get("mode") == "reserve":
+            from runtime_workers import require_watchdog
+            require_watchdog(ctx)
         if existing is not None:
             if frozen["purpose"] == "digital_product_buy":
                 from runtime_workers import require_digital_admission

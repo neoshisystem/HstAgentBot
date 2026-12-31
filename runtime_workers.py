@@ -20,7 +20,7 @@ def stage_result(stage, *, ok):
     if path is not None:
         _, state = path
         state["stages"][stage] = (bool(ok), time.monotonic())
-        if task.get_name() == "account-rotation":
+        if task.get_name() in {"account-rotation", "watchdog"}:
             info = state["health"][task.get_name()]
             info.setdefault("checks", {})[stage] = {"ok":bool(ok),"checked_at":int(time.time()),
                                                     "error":None if ok else "processing_failed"}
@@ -80,6 +80,28 @@ def digital_ready(bot_id):
     return _delivery_ready(bot_id, "digital")
 
 
+def _watchdog_fresh(state):
+    from rep_bot import _watchdog_interval
+    ok, last = state.get("stages", {}).get("watchdog", (False, 0))
+    return ok and 0 <= time.monotonic() - last <= 2 * _watchdog_interval() + 30
+
+
+def require_watchdog(ctx):
+    if not ctx.get("require_service_workers"):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        raise ValueError("دیده‌بان رزرو فعال نیست.") from None
+    for task, (_, state) in list(_delivery_paths.items()):
+        if (task.get_name() == "watchdog" and task.get_loop() is loop
+                and not task.done() and not task.cancelling()
+                and state["health"]["watchdog"]["status"] == "running"):
+            if _watchdog_fresh(state):
+                return
+    raise ValueError("دیده‌بان رزرو آماده نیست. پس از بررسی مدیر دوباره اقدام کنید.")
+
+
 def require_service_admission(ctx, purpose):
     if (ctx.get("require_service_workers") and purpose in {"vpn_buy", "vpn_renew", "vpn_addon"}
             and not _delivery_ready(ctx["bot_id"], "service")):
@@ -128,6 +150,8 @@ def start(application, factories, *, restart_limit=3, backoff_seconds=5.0,
     async def supervised(name, factory):
         attempts = 0
         while True:
+            if name == "watchdog":
+                state["stages"].pop("watchdog", None)
             if name == "account-rotation":
                 for stage in ("rotation", "compat"):
                     state["stages"].pop(stage, None)
@@ -141,7 +165,7 @@ def start(application, factories, *, restart_limit=3, backoff_seconds=5.0,
                                      "last_error_type": None, "failed_at": None}
             try:
                 await factory()
-                if name in _PERSISTENT_DELIVERY or name == 'account-rotation':
+                if name in _PERSISTENT_DELIVERY or name in {"account-rotation", "watchdog"}:
                     raise RuntimeError("persistent delivery worker stopped")
                 state["health"][name] = {"status": "complete", "restarts": attempts,
                                          "last_error_type": None, "failed_at": None}
@@ -174,7 +198,7 @@ def start(application, factories, *, restart_limit=3, backoff_seconds=5.0,
     for name, factory in factories:
         task = asyncio.create_task(supervised(name, factory), name=name)
         state["tasks"].append(task)
-        if name in {"paid-fulfillment", "order-notices", "account-rotation"}:
+        if name in {"paid-fulfillment", "order-notices", "account-rotation", "watchdog"}:
             _delivery_paths[task] = (getattr(getattr(application, "bot", None), "id", None), state)
     return state
 
@@ -184,7 +208,10 @@ def health(application):
     state = application.bot_data.get(KEY) if hasattr(application, "bot_data") else None
     if not state:
         return {}
-    return {name: dict(info) for name, info in state.get("health", {}).items()}
+    snapshot = {name: dict(info) for name, info in state.get("health", {}).items()}
+    if "watchdog" in snapshot:
+        snapshot["watchdog"]["fresh"] = _watchdog_fresh(state)
+    return snapshot
 
 
 def workers_ready(application, names=None):
@@ -192,6 +219,7 @@ def workers_ready(application, names=None):
     selected = names if names is not None else snapshot.keys()
     return bool(snapshot) and all(
         snapshot.get(name, {}).get("status") in ({"running"} if name in _PERSISTENT_DELIVERY else {"running", "complete"})
+        and (name != "watchdog" or snapshot[name]["fresh"])
         and all(check["ok"] for check in snapshot.get(name, {}).get("checks", {}).values())
         for name in selected)
 

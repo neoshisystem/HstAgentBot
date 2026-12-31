@@ -24,6 +24,7 @@ _TEHRAN = ZoneInfo("Asia/Tehran")
 #: a raw English identifier, and an unknown token is exactly the case where the
 #: operator must fall back to the support route.
 _PAYMENT_STATES_FA = {
+    "exempt": "مصرف شخصی مدیر · بدون برداشت",
     "awaiting_payment": "در انتظار پرداخت",
     "pending": "در انتظار پرداخت",
     "paid": "پرداخت‌شده",
@@ -408,8 +409,13 @@ def preview_renew(
         if after is not None and frozen.get("after") is not None and dict(after) != dict(frozen["after"]):
             raise ValueError("after snapshot differs from the frozen quote")
         lines = [f"تعرفه: {_clean_spec_text(spec.get('plan_name') or 'تمدید سرویس')}", *_quote_lines(amount, quote, edges),
-                 *_renewal_side_fa("وضعیت پیش از تمدید", selected_before),
-                 *_renewal_side_fa("وضعیت پس از تمدید", selected_after)]
+                 *_renewal_side_fa("وضعیت پیش از تمدید", selected_before)]
+        if spec.get("mode") == "reserve":
+            lines.extend(["📦 رزرو اجباری · اکنون سرویس تغییر نمی‌کند.",
+                          f"پس از تمدید: {spec['plan_quota_bytes']/1024**3:g} گیگ، {spec['days']} روز از فعال‌سازی",
+                          "با رسیدن حجم یا زمان به آستانه، بسته جایگزین و مصرف صفر می‌شود. مانده منتقل نمی‌شود."])
+        else:
+            lines.extend(_renewal_side_fa("وضعیت پس از تمدید", selected_after))
         callback = redirect_callback or f"v52:renew:{aid}:{code}"
         if wallet_balance is not None:
             balance = _money(wallet_balance, "wallet_balance")
@@ -421,6 +427,8 @@ def preview_renew(
         else:
             rep_funded = (spec.get("account_checkout") or {}).get("buyer_rep") is not None
             rows = [] if rep_funded else [[button("ادامه", callback)]]
+            if spec.get("personal_use") is True and amount == 0:
+                rows = [[button("تأیید رزرو شخصی مدیر · رایگان", callback)]]
             if wallet := wallet_option(ctx, quote):
                 rows.append(wallet)
         if coupon := coupon_option(quote):
@@ -770,6 +778,10 @@ def _order_payment_state(conn, order):
     import json
 
     order_id = order["order_id"]
+    if (order["payment_rail"] == "exempt" and order["purpose"] == "vpn_renew"
+            and order["amount_toman"] == 0 and order["status"] in {"accepted", "completed"}
+            and conn.execute("SELECT 1 FROM reserved_packages WHERE order_id=?", (order_id,)).fetchone()):
+        return "exempt"
     if order["payment_rail"] == "wallet":
         quote = conn.execute(
             "SELECT price_edges_json FROM quotes WHERE quote_id=? AND actor_tg_id=? AND bot_id=? "
@@ -881,7 +893,7 @@ def order_detail(ctx, order_id, page=1, *, snapshot=None):
                 raise PermissionError("اطلاعات سفارش تغییر کرده است. فهرست را دوباره باز کنید.")
             payment = _order_payment_state(conn, order)
             op = conn.execute(
-                "SELECT operation_id,state FROM panel_operations WHERE order_id=? AND bot_id=? "
+                "SELECT operation_id,state,idempotency_key FROM panel_operations WHERE order_id=? AND bot_id=? "
                 f"AND actor_tg_id IN ({placeholders(actors)}) ORDER BY created_at DESC,operation_id DESC LIMIT 1",
                 (order_id, bot, *actors),
             ).fetchone()
@@ -898,6 +910,8 @@ def order_detail(ctx, order_id, page=1, *, snapshot=None):
                     resource, purpose = ("operation", "panel_operation_result")
                     key = op["operation_id"] if op else None
                     result = {"succeeded": "succeeded", "definite_failure": "failed"}.get(op["state"] if op else None)
+                    if result == "succeeded" and str(op["idempotency_key"]).startswith("reservation:"):
+                        result = "reservation_owner"
                     event = f"panel-operation:{key}:{result}" if key and result else None
                 notice = conn.execute(
                     "SELECT state,message_id,resource_id FROM delivery_outbox "
@@ -917,6 +931,9 @@ def order_detail(ctx, order_id, page=1, *, snapshot=None):
                         if delivery == "sent":
                             delivery = ("notice_sent" if resource == "operation" else "delivered") if notice["message_id"] else "unknown"
             snapshot = dict(order)
+            if not op and order["purpose"] == "vpn_renew" and order["status"] == "accepted":
+                snapshot["reserved"] = bool(conn.execute(
+                    "SELECT 1 FROM reserved_packages WHERE order_id=? AND status='pending'", (order_id,)).fetchone())
             asset = None
             if order["purpose"] == "digital_product_buy" and delivery == "delivered" and order["status"] in {"accepted", "completed"}:
                 from uuid import UUID
@@ -948,7 +965,9 @@ def _render_order(ctx, order, payment_state, operation_state, delivery_state, pa
         f"وضعیت عملیات: {_label_fa(operation_state, _OPERATION_STATES_FA)}",
         f"وضعیت تحویل: {_label_fa(delivery_state, _DELIVERY_STATES_FA)}",
     ]
-    if any(state in {"unknown", "needs_reconciliation", "operator_review", "delivery_unknown", "exception"}
+    if order.get("reserved"):
+        lines[-2:] = ["📦 بسته رزرو شده است. فعال‌سازی خودکار با رسیدن به آستانهٔ حجم یا زمان انجام می‌شود."]
+    elif any(state in {"unknown", "needs_reconciliation", "operator_review", "delivery_unknown", "exception"}
            for state in (payment_state, operation_state, delivery_state)):
         lines.append("برای پیگیری وضعیت، دکمهٔ پشتیبانی سفارش را بزنید.")
     if payment_state == "rejected":

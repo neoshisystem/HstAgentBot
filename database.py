@@ -139,6 +139,7 @@ DEFAULT_SETTINGS = [
     ("rollover_max_gb", "2.0", "سقف رول‌اوور حجم (GB)", "سقف حجم مجاز باقیمانده برای تمدید مستقیم تجمیعی به گیگابایت"),
     ("rollover_max_days", "2.0", "سقف رول‌اوور زمان (روز)", "سقف زمان مجاز باقیمانده برای تمدید مستقیم تجمیعی به روز (معادل ۴۸ ساعت)"),
     ("reserve_trigger_gb", "0.15", "آستانه فعال‌سازی رزرو (GB)", "آستانه اتمام حجم جهت فعال‌سازی خودکار بسته رزرو به گیگابایت"),
+    ("reserve_lead_sec", "600", "آستانه زمانی رزرو (ثانیه)", "فعال‌سازی پیش از انقضا؛ حداقل برابر فاصله بررسی دیده‌بان"),
     ("watchdog_interval_sec", "300", "فاصله بررسی دیده‌بان (ثانیه)", "فاصله زمانی اجرای دیده‌بان بسته رزرو به ثانیه (پیش‌فرض ۳۰۰ ثانیه)"),
     ("renewal_lock_ttl_sec", "20", "قفل ضد دابل‌کلیک (ثانیه)", "زمان قفل ضد کلیک تکراری به ثانیه"),
     ("pool_warning_threshold", "10", "آستانه هشدار استخر آزاد", "حداقل تعداد اکانت‌های آماده استخر آزاد قبل از هشدار"),
@@ -1077,6 +1078,8 @@ def init_db():
         provision_purchase_references(conn)
         from radar_incidents import ensure_schema as ensure_radar_schema
         ensure_radar_schema(conn)
+        from reservation_service import ensure_schema
+        ensure_schema(conn)
         ensure_ticket_statuses_table(conn)
         import inventory_import_service
         inventory_import_service.ensure_staging_table(conn)
@@ -1645,6 +1648,10 @@ def set_setting(key: str, value, actor_id=0, actor_name="admin"):
         # makes every send target a chat that does not exist.
         str_val = str(normalize_group_chat_id(str_val))
     with get_db() as conn:
+        if key in {"reserve_lead_sec", "reserve_trigger_gb", "watchdog_interval_sec"}:
+            from reservation_service import thresholds
+            conn.execute("BEGIN IMMEDIATE")
+            thresholds(conn, {key: str_val})
         if key in {"v52_ui_enabled", "v52_multi_bot_enabled"} and str_val.lower() in {
             "1", "true", "yes", "on", "enabled"
         }:
@@ -1955,6 +1962,8 @@ def activate_reservation(res_id: int, actor_id=0, actor_name="system"):
         ).fetchone()
         if not row:
             return None
+        if dict(row).get("order_id"):
+            raise ValueError("رزرو سفارش فقط با بازخوانی تأییدشده فعال می‌شود.")
         cur.execute("""
             UPDATE reserved_packages
             SET status = 'activated', activated_at = CURRENT_TIMESTAMP
@@ -1994,6 +2003,8 @@ def resolve_reservation_activation(
         if not row:
             raise ValueError("Reservation not found")
         reservation = dict(row)
+        if reservation.get("order_id"):
+            raise ValueError("تطبیق این سفارش به بازخوانی همان عملیات نیاز دارد.")
         if reservation["status"] not in ("pending", "activated"):
             raise ValueError(f"Reservation is already {reservation['status']} and cannot be activation-resolved")
 
@@ -2092,6 +2103,9 @@ def cancel_reservation(res_id: int, actor_id=0, actor_name="admin"):
             return None
 
         res_data = dict(row)
+        if res_data.get("order_id"):
+            # Never convert a captured order into a legacy representative credit.
+            return None
         cur.execute(
             "UPDATE reserved_packages SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
             (res_id,)

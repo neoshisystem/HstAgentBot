@@ -249,6 +249,14 @@ def create_order(
 
         amount = int(quote["amount_toman"])
         purpose = str(quote["purpose"])
+        if purpose == "vpn_renew" and quote["spec"].get("mode"):
+            from reservation_service import pending
+            account = conn.execute("SELECT * FROM accounts WHERE id=?", (quote["account_id"],)).fetchone()
+            if pending(conn, account) or conn.execute(
+                "SELECT 1 FROM payment_orders o JOIN quotes q USING(quote_id) WHERE q.account_id=? "
+                "AND o.purpose='vpn_renew' AND o.status IN ('awaiting_payment','pending_review','accepted')",
+                (account["id"],)).fetchone():
+                raise OrderConflict("تمدید یا رزرو قبلی این سرویس هنوز باز است.")
         if purpose == "vpn_buy":
             from purchase_checkout import validate_issuance_rail
 

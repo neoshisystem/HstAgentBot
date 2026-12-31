@@ -142,6 +142,23 @@ def _notice(conn, row):
         return None
     if row["event_key"] == f"panel-operation:{row['resource_id']}:beneficiary":
         return _beneficiary_notice(conn, row)
+    if row["event_key"] == f"panel-operation:{row['resource_id']}:reservation_owner":
+        account = conn.execute(
+            "SELECT a.*, b.is_primary, b.rep_id AS bot_rep FROM panel_operations p JOIN accounts a "
+            "ON a.id=p.account_id AND p.panel_id=a.panel_id JOIN bot_registry b ON b.bot_id=p.bot_id "
+            "JOIN bot_users u ON u.telegram_id=a.owner_tg_id WHERE p.operation_id=? AND p.bot_id=? "
+            "AND a.owner_tg_id=? AND a.deleted_at IS NULL AND b.status='active' AND u.is_blocked=0 "
+            "AND p.state='succeeded' AND p.kind='renew_client' AND p.idempotency_key LIKE 'reservation:%'",
+            (row["resource_id"], row["bot_id"], row["chat_id"])).fetchone()
+        if not account or (not account["is_primary"] and (not account["bot_rep"]
+                or not database.account_in_tenant(dict(account), account["bot_rep"]))):
+            return None
+        from authorization_policy import current
+        try:
+            current(conn, row["chat_id"], bot_id=row["bot_id"])
+        except PermissionError:
+            return None
+        return {"account_id": account["id"], "text": "✅ بستهٔ رزرو فعال شد. اعتبار و حجم تازه را در کارت سرویس ببینید."}
     if row["event_key"].endswith(":rotation_owner"):
         return _rotation_access(conn, row)
     operation = conn.execute(

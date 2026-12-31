@@ -302,6 +302,11 @@ def create_card_attempt(
         from runtime_workers import require_service_admission
 
         require_service_admission({"bot_id": bot_id, "require_service_workers": require_service_workers}, order[7])
+        if order[7] == "vpn_renew" and require_service_workers and conn.execute(
+                "SELECT 1 FROM payment_orders o JOIN quotes q USING(quote_id) WHERE o.order_id=? "
+                "AND json_extract(q.spec_json,'$.spec.mode')='reserve'", (order_id,)).fetchone():
+            from runtime_workers import require_watchdog
+            require_watchdog({"require_service_workers": True})
         if order[7] == "digital_product_buy":
             from runtime_workers import require_digital_admission
             require_digital_admission(bot_id)
@@ -1100,6 +1105,12 @@ def _approve_order_receipt(
                 conn, order_id=order_id, quote_id=quote_id,
                 actor_tg_id=int(row[13]), bot_id=bot_id, now=now,
             )
+            if purpose == "vpn_renew":
+                from reservation_service import accept
+                paid = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
+                if accept(conn, paid, now, receipt_id):
+                    return {"receipt_id": receipt_id, "order_id": order_id, "status": "accepted",
+                            "wallet_credit": 0, "panel_job": False}
             _queue_fulfillment(
                 conn, order_id=order_id, receipt_id=receipt_id, now=now
             )

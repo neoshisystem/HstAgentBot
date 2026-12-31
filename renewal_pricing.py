@@ -36,11 +36,18 @@ def menu(ctx, persona, account_id, *, show_all=False, page=1):
         if account is None:
             raise ValueError("اکانت موردنظر یافت نشد.")
         plans = conn.execute("SELECT * FROM pricing_plans WHERE is_active=1 ORDER BY sort_order,plan_code").fetchall()
+        import config
+        exempt = (persona == "admin" and ctx.get("is_root") and actor == int(config.ADMIN_TELEGRAM_ID)
+                  and account["is_personal_use"] and account["owner_tg_id"] == actor
+                  and account["seller_key"] == "root" and conn.execute(
+                      "SELECT 1 FROM bot_registry WHERE bot_id=? AND is_primary=1 AND status='active' AND rep_id IS NULL",
+                      (ctx["bot_id"],)).fetchone() is not None)
         priced = []
         for plan in plans:
             try:
                 pricing = price_for_renewal(conn,binding=dict(account),actor_tg_id=actor,bot_id=int(ctx["bot_id"]),
-                                            role="rep" if persona=="rep" else "user",plan_code=plan["plan_code"])
+                                            role="rep" if persona=="rep" else "user",plan_code=plan["plan_code"],
+                                            root_personal=bool(exempt))
             except PricingError:
                 continue
             priced.append({**dict(plan),"amount_toman":pricing["amount_toman"]})

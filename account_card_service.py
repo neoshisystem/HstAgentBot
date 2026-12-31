@@ -407,6 +407,10 @@ async def build_account_card(
         from root_account_adjustment import connection_modes, CONNECTION
         from panel_adapters.xui_openapi import XUIOpenAPIAdapter
         with database.get_db() as conn:
+            from reservation_service import pending
+            package = pending(conn, account)
+            if package:
+                body += f"\n📦 رزرو در انتظار فعال‌سازی · {package['gb']:g} گیگ · {package['days']} روز"
             block = access_service.connection_block(conn, exact_id)
             if block:
                 state = CONNECTION.get(block[0], "نتیجهٔ تغییر اتصال نامعلوم")

@@ -235,6 +235,8 @@ def _prepare(conn, order_id, *, clock, owner=None):
             _job_state(conn, order_id, "running", owner=owner)
             return op_id
         spec = quote["spec"]
+        if kind == "vpn_renew" and spec.get("mode") == "reserve":
+            raise RenewalReview("reserved package belongs to watchdog")
         before, target, addon, method = _terms(spec, kind, quote["created_at"])
         now = int(clock())
         if not _target_still_current(target, addon, now):

@@ -1147,7 +1147,7 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
             if retired(conn, actor_id) or (existing and current(conn, existing["actor_tg_id"]) != actor_id):
                 raise PermissionError("سفارش به این هویت تعلق ندارد.")
             purpose = conn.execute(
-                "SELECT purpose FROM quotes WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
+                "SELECT purpose,json_extract(spec_json,'$.spec.mode') FROM quotes WHERE quote_id=? AND actor_tg_id=? AND bot_id=?",
                 (quote_id, actor_id, bot_id),
             ).fetchone()
         if purpose is not None and purpose[0] in {"vpn_buy", "digital_product_buy"}:
@@ -1159,6 +1159,8 @@ async def _v52_begin_order(ctx, persona: str, quote_id: str):
         else:
             if purpose is not None:
                 runtime_workers.require_service_admission(ctx, purpose[0])
+                if purpose[0] == "vpn_renew" and purpose[1] == "reserve":
+                    runtime_workers.require_watchdog(ctx)
             if purpose is not None and purpose[0] == "vpn_buy":
                 from purchase_checkout import create_sale_order
                 def require_card(conn, order, checked_at):
@@ -3765,6 +3767,16 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     }
                     page = render_page("نتیجهٔ تنظیم حساب", messages.get(state, "نتیجه نامطمئن است؛ قفل حساب حفظ شد."),
                                        persona=persona, parent_callback=f"v52:account:{row['target_id']}")
+                elif row is not None and row["action"] == "renew.personal":
+                    import reservation_service
+                    import checkout_ui
+                    row = _v52_bound_confirmation(ctx, nonce)
+                    if not ctx["is_root"] or persona != "admin" or _v52_feature_is_blocked(context, "corefinance"):
+                        raise PermissionError("تأیید شخصی مدیر معتبر نیست.")
+                    runtime_workers.require_watchdog(ctx)
+                    with database.get_db() as conn:
+                        oid = reservation_service.confirm_personal(conn, ctx, row, int(time.time()))
+                    page = checkout_ui.order_detail(ctx, oid)
                 elif row is not None and row["action"] == "wallet.checkout":
                     import checkout_ui
                     import wallet_checkout
@@ -6046,7 +6058,6 @@ async def _create_v52_renewal_checkout(
 
     from renewal_calculator import calculate_renewal
     from quote_service import create_quote
-    from order_service import create_order
     import checkout_ui
 
     now = int(time.time())
@@ -6066,16 +6077,18 @@ async def _create_v52_renewal_checkout(
     if type(current.enabled) is not bool or not current.subscription_id or not current.credential_revision:
         raise ValueError("وضعیت و هویت اتصال حساب برای تمدید قابل تأیید نیست.")
 
-    remaining_bytes = max(int(current.quota_bytes or 0) - int(current.used_bytes or 0), 0)
-    remaining_days = max(int(current.expires_at or now) - now, 0) / 86400
-    rollover_gb = database.get_setting("rollover_max_gb", default=2.0, cast_type=float)
-    rollover_days = database.get_setting("rollover_max_days", default=2.0, cast_type=float)
-    if root_personal or not bool(binding["rollover_enabled"]):
-        method = "reset_volume_time"
-    elif remaining_bytes <= int(float(rollover_gb) * (1024 ** 3)) and remaining_days <= float(rollover_days):
-        method = "add_both"
-    else:
-        method = "reset_volume_add_time"
+    import reservation_service
+    root_personal = (_is_root_personal_renewal(user, role, binding)
+                     and int(user.id) == int(ADMIN_TELEGRAM_ID))
+    with database.get_db() as conn:
+        settings = reservation_service.thresholds(conn)
+        if reservation_service.pending(conn, binding):
+            raise ValueError("یک بستهٔ رزرو روی این سرویس در انتظار فعال‌سازی است.")
+    due = reservation_service.due(current, now, settings)
+    if due is None:
+        raise ValueError("وضعیت مصرف، اعتبار یا اتصال قابل تأیید نیست.")
+    reserve = root_personal or not due
+    method = "reset_volume_time"
     after = calculate_renewal(
         current, {"quota_bytes": plan_bytes, "days": int(days)}, method, now,
     )
@@ -6084,6 +6097,8 @@ async def _create_v52_renewal_checkout(
         ("quota_mode", "quota_bytes", "used_bytes", "time_mode", "expires_at", "enabled")
     }
 
+    if reserve:
+        public_after.pop("expires_at")  # duration starts at activation
     from renewal_pricing import price_for_renewal
     with database.get_db() as conn:
         pricing = price_for_renewal(
@@ -6102,6 +6117,8 @@ async def _create_v52_renewal_checkout(
                 "seller_key": pricing["account_checkout"]["funding_seller"],
                 "before": before, "after": public_after,
                 "renewal_method": method, "days": int(days),
+                "mode": "reserve" if reserve else "immediate", "personal_use": root_personal,
+                "lead_seconds": settings[1], "trigger_bytes": settings[0],
                 "plan_name": str((database.get_plan(plan_code) or {}).get("name") or "تمدید سرویس"),
                 "plan_quota_bytes": plan_bytes,
                 "account_revision": int(binding["revision"]),
@@ -6112,9 +6129,14 @@ async def _create_v52_renewal_checkout(
             account_id=account_id, plan_code=plan_code,
             panel_id=int(binding["panel_id"]), now=now,
         )
-        if pricing["amount_toman"] == 0:
-            create_order(conn, quote_id=quote["quote_id"], actor_tg_id=int(user.id),
-                         bot_id=bot_id, payment_rail="exempt", now=now)
+        if root_personal:
+            from confirmation_service import create_confirmation
+            proof = create_confirmation(
+                conn, actor_tg_id=int(user.id), bot_id=bot_id, action="renew.personal",
+                target_type="quote", target_id=quote["quote_id"], expected_revision=1,
+                payload={"quote_fingerprint": quote["fingerprint"]}, now=now)
+        elif pricing["amount_toman"] <= 0:
+            raise PermissionError("قیمت تمدید معتبر نیست.")
 
     persona = "admin" if role == "super_admin" else "rep" if role == "rep" else "user"
     ctx = {
@@ -6124,7 +6146,7 @@ async def _create_v52_renewal_checkout(
         "is_root": int(user.id) == int(ADMIN_TELEGRAM_ID),
     }
     redirect = (
-        f"v52:order:{quote['quote_id']}" if pricing["amount_toman"] > 0 else f"v52:home:{persona}"
+        proof["callback_ok"] if root_personal else f"v52:order:{quote['quote_id']}"
     )
     page = checkout_ui.preview_renew(
         ctx, account_id, plan_code, quote=quote,
@@ -8189,12 +8211,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         import reservation_dispatch
         try:
-            result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or user.username,'rep_id':rep['id'] if rep else None})
+            request = reservation_dispatch.manual_context(update, context, user, rep)
+            result = await reservation_dispatch.activate_manual(res_id, request)
         except Exception:
             await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
             return
         if result['state']!='success':
-            message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
+            message='هنوز زمان فعال‌سازی نرسیده یا وضعیت قابل تأیید نیست.' if result['state']=='waiting' else 'رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
             await query.answer(message,show_alert=True)
             return
         res_email=res_item['email']
@@ -8394,7 +8417,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- Background Reserve Queue Watchdog Task ---
 
 
-async def _watchdog_cycle(application: Application, *, now: int | None = None) -> dict:
+async def _watchdog_cycle(application: Application, *, now: int | None = None, reservations_only=False) -> dict:
     """One panel-scoped reservation sweep; all panel I/O occurs outside DB transactions."""
     import reservation_dispatch
     import reservation_service
@@ -8402,11 +8425,13 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
     from renewal_calculator import calculate_renewal
 
     timestamp = int(time.time()) if now is None else int(now)
-    trigger_gb = database.get_setting("reserve_trigger_gb", default=0.15, cast_type=float)
+    with database.get_db() as conn:
+        settings = reservation_service.thresholds(conn)
+    interval = settings[2]
     pending = database.get_all_pending_reservations()
     result = {"read": 0, "triggered": 0, "activated": 0, "maintenance_skipped": 0,
               "unknown": 0, "failed": 0, "expiry_warnings": 0}
-    period = str(timestamp // 300)
+    period = str(timestamp // interval)
     locked, recovered = await reservation_dispatch.recover_pending(now=timestamp)
     result["activated"] += recovered
 
@@ -8420,38 +8445,32 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
             account_code=reservation.get("account_code"),
         )
         if not binding or not binding.get("panel_id"):
+            result["failed"] += 1
             logger.warning("Watchdog skipped reservation %s: account/panel binding is ambiguous", reservation_id)
             continue
 
         try:
             adapter = database.get_panel_adapter_for_account(int(binding["id"]))
-            lookup = await adapter.get_client(str(binding["email"]))
+            lookup = await asyncio.wait_for(adapter.get_client(str(binding["email"])), 30)
         except Exception:
-            logger.exception("Watchdog panel read failed for reservation %s", reservation_id)
+            result["failed"] += 1
+            logger.warning("Watchdog panel read failed for reservation %s", reservation_id)
             continue
         if getattr(lookup, "state", None) != "found" or getattr(lookup, "client", None) is None:
+            result["failed"] += 1
             continue
 
         client = lookup.client
         result["read"] += 1
-        if client.time_mode == "on_hold" or client.time_mode == "unknown" or client.quota_mode == "unknown":
+        if (client.ref != (binding["id"], binding["panel_id"], binding["email"])
+                or not reservation_service.due(client, timestamp, settings)):
             continue
-
-        trigger = client.enabled is False
-        reason = "غیرفعال بودن سرویس"
-        if client.time_mode == "dated" and client.expires_at is not None and int(client.expires_at) <= timestamp:
-            trigger, reason = True, "پایان اعتبار زمانی"
-        if client.quota_mode == "finite" and client.quota_bytes is not None and client.used_bytes is not None:
-            remaining_bytes = max(int(client.quota_bytes) - int(client.used_bytes), 0)
-            if remaining_bytes <= int(float(trigger_gb) * (1024 ** 3)):
-                trigger, reason = True, f"اتمام حجم (باقیمانده: {remaining_bytes / (1024 ** 3):.2f} GB)"
-        if not trigger:
-            continue
+        reason = "رسیدن حجم یا زمان به آستانه"
         result["triggered"] += 1
 
         # Read/reconciliation above is allowed in maintenance. No activation write
         # is attempted until the account's own panel is explicitly active.
-        if str(binding.get("lifecycle") or "") != "active":
+        if str(binding.get("lifecycle") or "") not in {"active", "capacity"}:
             result["maintenance_skipped"] += 1
             continue
 
@@ -8461,7 +8480,7 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
                     conn, kind="reservation_watchdog",
                     target=f"{int(binding['panel_id'])}:{reservation_id}",
                     period=period, due_at=timestamp, now=timestamp,
-                    lease_seconds=300,
+                    lease_seconds=min(interval, 3600),
                 )
             if claim is None:
                 continue
@@ -8472,7 +8491,7 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
             if prepared is None:
                 continue
         except Exception:
-            logger.exception("Watchdog could not claim activation for reservation %s", reservation_id)
+            logger.warning("Watchdog could not claim activation for reservation %s", reservation_id)
             result["failed"] += 1
             continue
 
@@ -8496,7 +8515,7 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
                     clock=time.time if now is None else lambda: timestamp,
                 )
         except Exception:
-            logger.exception("Watchdog activation result is unknown for reservation %s", reservation_id)
+            logger.warning("Watchdog activation result is unknown for reservation %s", reservation_id)
             outcome = "unknown"
 
         try:
@@ -8504,12 +8523,14 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
                 finalized = reservation_service.finish_activation(conn, prepared, outcome=outcome)
         except Exception:
             # A failed local finalization after panel success remains locked for reconciliation.
-            logger.exception("Watchdog could not finalize reservation %s", reservation_id)
+            logger.warning("Watchdog could not finalize reservation %s", reservation_id)
             result["unknown"] += 1
             continue
 
         if outcome == "success" and finalized.get("state") == "success":
             result["activated"] += 1
+            if reservation.get("order_id") or reservations_only:
+                continue
             rep_info = database.get_rep_by_id(reservation.get("rep_id"))
             message = (
                 f"🚀 **فعال‌سازی خودکار بسته رزرو (Watchdog):**\n\n"
@@ -8533,6 +8554,8 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None) -
         else:
             result["failed"] += 1
 
+    if reservations_only:
+        return result
     try:
         import expiry_delivery
         with database.get_db() as conn:
@@ -8620,17 +8643,31 @@ async def operational_report_worker():
         await asyncio.sleep(config.WORKER_OPERATIONAL_REPORT_INTERVAL_SECONDS)
 
 
-async def watchdog_worker(application: Application):
-    logger.info("Starting panel-scoped reservation watchdog (300-second interval)...")
+async def watchdog_worker(application: Application, *, reservations_only=False):
+    logger.info("Starting panel-scoped reservation watchdog")
     while True:
         try:
-            await runtime_workers.finish_on_cancel(_watchdog_cycle(application))
-            import usage_monitor
-            await runtime_workers.run_in_thread(usage_monitor.process_pending)
+            cycle = (_watchdog_cycle(application, reservations_only=True) if reservations_only
+                     else _watchdog_cycle(application))
+            result = await runtime_workers.finish_on_cancel(cycle)
+            ok = isinstance(result, dict) and not result["failed"]
+            runtime_workers.stage_result("watchdog", ok=ok)
+            scheduler = getattr(application, "bot_data", {}).setdefault("scheduler", {})
+            scheduler["watchdog_checked_at"] = int(time.time())
+            if ok:
+                scheduler["watchdog_last_success_at"] = scheduler["watchdog_checked_at"]
+                scheduler["watchdog_result"] = dict(result)
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("Watchdog cycle failed")
+            runtime_workers.stage_result("watchdog", ok=False)
+            logger.error("Watchdog cycle failed")
+        if not reservations_only:
+            try:
+                import usage_monitor
+                await runtime_workers.run_in_thread(usage_monitor.process_pending)
+            except Exception:
+                logger.error("Usage monitoring failed")
         interval = _watchdog_interval()
         scheduler = getattr(application, "bot_data", {}).get("scheduler")
         if isinstance(scheduler, dict):

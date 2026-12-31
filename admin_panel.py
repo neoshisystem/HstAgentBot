@@ -42,7 +42,7 @@ SETTINGS_CATEGORIES = (
       "referral_budget_toman", "referral_reward_cap_toman",
       "referral_referrer_cap_toman", "sub_profile_limit")),
     ("finance", "💰 آستانه‌های مالی، رزرو و قوانین تمدید (Rollover)",
-     ("rollover_max_gb", "rollover_max_days", "reserve_trigger_gb", "renewal_lock_ttl_sec")),
+     ("rollover_max_gb", "rollover_max_days", "reserve_trigger_gb", "reserve_lead_sec", "renewal_lock_ttl_sec")),
     ("monitoring", "🔍 تنظیمات مانیتورینگ، دیده‌بان (Watchdog) و استخر آزاد",
      ("watchdog_interval_sec", "pool_warning_threshold", "critical_audit_gb", "critical_audit_days", "dm_alert_new_ticket", "dm_alert_new_receipt")),
     ("features", "🎛 قابلیت‌های رابط کاربری و چندباتی (v5.2 Features)",
@@ -1801,7 +1801,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         else:
             lines = [
                 f"📦 **صف بسته‌های رزرو در انتظار ({len(pending_list)} بسته):**\n",
-                "این بسته‌ها با اتمام حجم یا زمان اکانت فعلی به صورت خودکار فعال خواهند شد:\n"
+                "این بسته‌ها با رسیدن حجم یا زمان به آستانهٔ تنظیم‌شده به صورت خودکار فعال خواهند شد:\n"
             ]
             extra_btns = []
             for r in pending_list:
@@ -1810,6 +1810,12 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
                     f"  پلن: **{r['plan_name']}** ({r['gb']}G / {r['days']}D)\n"
                     f"  ثبت: `{r['created_at'][:16]}` | فاکتور: `{r['charge_amount']:,} ت`"
                 )
+                if r.get("order_id"):
+                    lines.append("  فعال‌سازی فقط در آستانهٔ حجم یا زمان · عودت از اعتبار نمایندگی مجاز نیست.")
+                    callback = f"admin:confirm_force_res:{r['id']}:{r['account_code']}"
+                    if len(callback.encode()) <= 64:
+                        extra_btns.append([InlineKeyboardButton(f"🔎 بررسی آستانه · {r['account_code']}", callback_data=callback)])
+                    continue
                 extra_btns.append([
                     InlineKeyboardButton(f"🚀 فعال‌سازی فوری {r['account_code']}", callback_data=f"admin:confirm_force_res:{r['id']}:{r['account_code']}"),
                     InlineKeyboardButton(f"🗑 لغو و عودت {r['account_code']}", callback_data=f"admin:confirm_cancel_res:{r['id']}:{r['account_code']}")
@@ -1844,10 +1850,13 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             )
             return
 
+        if res_item.get("order_id") and action == "confirm_cancel_res":
+            await query.answer("عودت این سفارش از مسیر قدیمی نمایندگی مجاز نیست.", show_alert=True)
+            return
         if action == "confirm_force_res":
             buttons = InlineKeyboardMarkup([
                 [InlineKeyboardButton(
-                    "🚀 تأیید فعال‌سازی فوری در پنل",
+                    "بررسی و فعال‌سازی در آستانه" if res_item.get("order_id") else "🚀 تأیید فعال‌سازی فوری در پنل",
                     callback_data=f"admin:do_force_res:{res_id}:{acc_code}"
                 )],
                 [InlineKeyboardButton("❌ انصراف / بازگشت به صف", callback_data="admin:reserves")]
@@ -1858,6 +1867,9 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
                 f"پلن: **{res_item['plan_name']}** ({res_item['gb']}G / {res_item['days']}D)\n\n"
                 "با تأیید، درخواست تمدید فوراً به پنل X-UI ارسال می‌شود."
             )
+            if res_item.get("order_id"):
+                prompt = (f"بررسی رزرو حساب `{acc_code}`\n"
+                          "در صورت رسیدن به آستانه، حجم و زمان قبلی جایگزین و مصرف صفر می‌شود.")
         else:
             buttons = InlineKeyboardMarkup([
                 [InlineKeyboardButton(
@@ -1896,12 +1908,13 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
 
         import reservation_dispatch
         try:
-            result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or 'Admin'})
+            request = reservation_dispatch.manual_context(update, context, user)
+            result = await reservation_dispatch.activate_manual(res_id, request)
         except Exception:
             await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
             return
         if result['state']!='success':
-            message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'نتیجه نامعلوم است؛ رزرو و قفل‌های تطبیق حفظ شدند.'
+            message='هنوز زمان فعال‌سازی نرسیده یا وضعیت قابل تأیید نیست.' if result['state']=='waiting' else 'رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'نتیجه نامعلوم است؛ رزرو و قفل‌های تطبیق حفظ شدند.'
             await query.answer(message,show_alert=True)
             return
         await query.answer(f"🚀 بسته رزرو اکانت {acc_code} فعال شد.", show_alert=True)
