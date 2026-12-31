@@ -168,7 +168,8 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
     assert _button(card, "v52:orders:") == f"v52:orders:1:{order_id}"
     assert _button(card, "v52:direct:") == f"v52:direct:{account['id']}"
     from test_cp0213_service import Desk, button
-    monkeypatch.setattr("sub_manager._panel_subscription_base", lambda *_: "https://fixture.invalid/sub")
+    with database.get_db() as conn:
+        conn.execute("UPDATE panels SET sub_base_url='https://fixture.invalid/sub' WHERE id=9")
 
     async def media_back():
         desk = Desk()
@@ -577,7 +578,8 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
         return SimpleNamespace(message_id=76)
 
     if dedicated:
-        monkeypatch.setattr("sub_manager._panel_subscription_base", lambda *_: "https://qa.invalid/sub")
+        with database.get_db() as conn:
+            conn.execute("UPDATE panels SET sub_base_url='https://qa.invalid/sub' WHERE id=9")
     bot = SimpleNamespace(id=bot_id, token="synthetic-owner-delivery", send_message=send_message, send_photo=send_message)
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 1))
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 2))

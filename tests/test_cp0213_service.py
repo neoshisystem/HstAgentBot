@@ -434,10 +434,10 @@ def test_single_long_qr_file_returns_to_selected_page(panel):
 
 
 def test_old_protected_card_replies_fresh_and_scoped_rep_can_export(panel, monkeypatch):
-    from test_cp0166_auth_finance import _tree, REP2, REP2_TG, REP1_TG
-    monkeypatch.setattr("sub_manager._panel_subscription_base", lambda *_: "https://fixture.invalid/sub")
+    from test_cp0166_auth_finance import _tree, REP2, REP2_TG, REP1_TG, REP1
     with database.get_db() as conn:
         _tree(conn)
+        conn.execute("UPDATE panels SET sub_base_url='https://fixture.invalid/sub' WHERE id=9")
         conn.execute("UPDATE accounts SET rep_id=?,seller_key=? WHERE id=303", (REP2, f"rep:{REP2}"))
 
     async def run():
@@ -457,4 +457,13 @@ def test_old_protected_card_replies_fresh_and_scoped_rep_can_export(panel, monke
         denied = Desk(REP1_TG)
         await denied.tap("v52:direct:303")
         denied.bot.send_photo.assert_not_awaited()
+        for rep in (REP1, REP2):
+            with database.get_db() as conn:
+                conn.execute("DELETE FROM panel_rep_assignments WHERE panel_id=9")
+                conn.execute("INSERT INTO panel_rep_assignments(panel_id,rep_id,effect,include_sub_reps,assigned_by) "
+                             "VALUES(9,?,'deny',1,?)", (rep, ROOT))
+            for actor in (OWNER, REP2_TG):
+                blocked = Desk(actor)
+                await blocked.tap("v52:direct:303")
+                blocked.bot.send_photo.assert_not_awaited()
     asyncio.run(run())
