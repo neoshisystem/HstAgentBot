@@ -1953,7 +1953,7 @@ async def _switch_v52_persona(update, context, target: str, role=None, rep=None)
     return True
 
 
-async def _send_v52_page(query, page, notice="", *, ctx=None, account_id=None):
+async def _send_v52_page(query, page, notice="", *, ctx=None, account_id=None, service=False):
     if page is None:
         from ui_v52 import render_error
         page = render_error("مسیر v5.2 در دسترس نیست.", parent_callback="v52:home:user")
@@ -1965,7 +1965,9 @@ async def _send_v52_page(query, page, notice="", *, ctx=None, account_id=None):
         fallback = render_error("پاسخ UI قابل نمایش نیست.", parent_callback="v52:home:user")
         text_value, markup = fallback.text, fallback.reply_markup
     message = getattr(query, "message", None)
-    if message_edit.is_media_message(message):
+    from account_card_service import shareable_service
+    share = service and shareable_service(ctx, account_id)
+    if message_edit.is_media_message(message) or (share and getattr(message, "has_protected_content", False) is True):
         chat = getattr(message, "chat", None)
         if (ctx is None or getattr(chat, "type", None) != "private"
                 or chat.id != ctx["actor_tg_id"] or ctx["chat_id"] != chat.id):
@@ -1973,7 +1975,7 @@ async def _send_v52_page(query, page, notice="", *, ctx=None, account_id=None):
             return
         from account_card_service import carry_parent
         sent = await message.reply_text(text_value, reply_markup=markup, parse_mode="HTML",
-                                        protect_content=True)
+                                        protect_content=not share)
         carry_parent(ctx, account_id, sent)
         await query.answer(notice or "صفحهٔ تازه")
         return
@@ -2921,8 +2923,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
                     parent_callback=profile_360.profile_callback(
                         "view", user_id, origin, ref))
-                page = type("V52Page", (), {"text": card.text,
-                                            "reply_markup": card.reply_markup})()
+                page = card
             elif name in {"p360_issue_service", "p360_transfer_ownership"}:
                 # The two management actions the 360-degree card offers at every
                 # level. Both are re-authorised here: the card is not the only way
@@ -3167,7 +3168,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     ctx, aid, adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
                     parent_callback=f"v52:orders:{params['page']}:{params['order_id']}",
                 )
-                page = type("V52Page", (), {"text": card.text, "reply_markup": card.reply_markup})()
+                page = card
             elif name == "list_sales_orders":
                 import checkout_ui
                 page = checkout_ui.audience_orders_page(ctx, int(params.get("page", 1)), persona=persona)
@@ -3259,7 +3260,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 card = await account_card_service.build_account_card(
                     ctx, params["account_id"], adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
                     access_view=params.get("access_view", False))
-                page = type("V52Page", (), {"text": card.text, "reply_markup": card.reply_markup})()
+                page = card
             elif name == "open_account_profiles":
                 import subscription_ui
                 _v52_confirmation_identity(ctx)
@@ -3938,7 +3939,12 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
         page = render_error("callback در registry یا Bridge مجاز W18 شناخته نشد؛ عملیات قدیمی اجرا نشد.",
                             persona=persona, parent_callback="v52:home:" + persona)
     aid = registered.params.get("account_id") if isinstance(registered, v52_router.Route) else None
-    await _send_v52_page(query, page, ctx=ctx, account_id=aid)
+    from account_card_service import AccountCard
+    from config_delivery_ui import ConfigPage
+    service = isinstance(page, (AccountCard, ConfigPage))
+    if service:
+        aid = page.account_id
+    await _send_v52_page(query, page, ctx=ctx, account_id=aid, service=service)
     return True
 
 
@@ -6021,10 +6027,12 @@ async def _create_v52_renewal_checkout(
     from eligibility_service import can_renew_existing
     if not authorize_account({"actor_tg_id": user.id}, account_id, "renew"):
         raise PermissionError("اختیار تمدید این حساب وجود ندارد.")
+    from checkout_identity import representative_funding
     with database.get_db() as conn:
+        sponsored = representative_funding(conn, binding, user.id)
         if not can_renew_existing(
-            conn, panel_id=int(binding["panel_id"]), actor_type="rep" if role == "rep" else "end_user",
-            rep_id=rep.get("id") if isinstance(rep, dict) else None,
+            conn, panel_id=int(binding["panel_id"]), actor_type="rep" if sponsored else "end_user",
+            rep_id=binding["rep_id"] if sponsored else None,
         ):
             raise PermissionError("شرایط فعلی پنل اجازهٔ تمدید این حساب را نمی‌دهد.")
     adapter = database.get_panel_adapter_for_account(account_id)

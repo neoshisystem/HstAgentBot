@@ -83,10 +83,10 @@ class Desk:
     async def back_from_media(self, prefix, media=None):
         sender = self.bot.send_document if media is self.doc else self.bot.send_photo
         body = sender.await_args.kwargs
-        assert body["protect_content"] and body["chat_id"] == self.actor.id
+        assert body["protect_content"] == (self.actor.id == ROOT) and body["chat_id"] == self.actor.id
         await self.tap(button(body["reply_markup"], prefix), media or self.photo)
         fresh = self.bot.send_message.await_args.kwargs
-        assert fresh["protect_content"] and fresh["chat_id"] == self.actor.id
+        assert fresh["protect_content"] == (self.actor.id == ROOT) and fresh["chat_id"] == self.actor.id
         return fresh["reply_markup"]
 
 
@@ -407,7 +407,7 @@ def test_single_long_qr_file_returns_to_selected_page(panel):
         assert "443" in page.inline_keyboard[0][0].text and "نود ۲" in page.inline_keyboard[0][0].text
         await desk.tap(selected)
         photo = desk.bot.send_photo.await_args.kwargs
-        assert photo["protect_content"] and desk.bot.send_document.await_count == 0
+        assert not photo["protect_content"] and desk.bot.send_document.await_count == 0
         assert len(photo["caption"].encode("utf-16-le")) <= 2048 and "&lt;A&gt;" in photo["caption"]
         expected = desk.items[4].uri.encode()
         assert decode_fixture_png(photo["photo"]) == expected
@@ -419,7 +419,7 @@ def test_single_long_qr_file_returns_to_selected_page(panel):
                        for row in markup.inline_keyboard for b in row)
         await desk.tap(download, desk.photo)
         doc = desk.bot.send_document.await_args.kwargs
-        assert doc["document"].getvalue() == expected and doc["protect_content"]
+        assert doc["document"].getvalue() == expected and not doc["protect_content"]
         assert button(doc["reply_markup"], "v52:cfg:") == second
         returned = await desk.back_from_media("v52:cfg:", desk.doc)
         assert button(returned, "v52:qr:") == selected
@@ -430,4 +430,31 @@ def test_single_long_qr_file_returns_to_selected_page(panel):
         await desk.tap(download, desk.photo)
         assert desk.bot.send_document.await_count == desk.bot.send_photo.await_count == 1
         assert panel.writes == 0
+    asyncio.run(run())
+
+
+def test_old_protected_card_replies_fresh_and_scoped_rep_can_export(panel, monkeypatch):
+    from test_cp0166_auth_finance import _tree, REP2, REP2_TG, REP1_TG
+    monkeypatch.setattr("sub_manager._panel_subscription_base", lambda *_: "https://fixture.invalid/sub")
+    with database.get_db() as conn:
+        _tree(conn)
+        conn.execute("UPDATE accounts SET rep_id=?,seller_key=? WHERE id=303", (REP2, f"rep:{REP2}"))
+
+    async def run():
+        for actor in (OWNER, REP2_TG):
+            desk = Desk(actor)
+            old = desk.message(33, has_protected_content=True)
+            q = await desk.tap("v52:account:303", old)
+            q.edit_message_text.assert_not_awaited()
+            fresh = desk.bot.send_message.await_args.kwargs
+            assert not fresh["protect_content"] and fresh["chat_id"] == actor
+            await desk.tap(button(fresh["reply_markup"], "v52:direct:"), desk.sent)
+            photo = desk.bot.send_photo.await_args.kwargs
+            assert not photo["protect_content"] and photo["chat_id"] == actor
+            assert photo["reply_markup"].inline_keyboard[0][0].copy_text.text.endswith("original-link")
+            await desk.tap("v52:allcfg:303", desk.sent)
+            assert not desk.bot.send_message.await_args.kwargs["protect_content"]
+        denied = Desk(REP1_TG)
+        await denied.tap("v52:direct:303")
+        denied.bot.send_photo.assert_not_awaited()
     asyncio.run(run())

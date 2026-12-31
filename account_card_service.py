@@ -214,6 +214,19 @@ def require_current(ctx, account):
             raise AccountCardDenied("account changed")
 
 
+def shareable_service(ctx, aid):
+    """Only an owner or current direct seller can export a private service message."""
+    if not ctx or ctx.get("chat_type") != "private" or not aid:
+        return False
+    account = _load_account(aid)
+    if not account or not access_service.authorize_account(ctx, aid, "view_config"):
+        return False
+    require_current(ctx, account)
+    with database.get_db() as conn:
+        return (account["owner_tg_id"] == _actor_id(ctx)
+                or access_service._is_direct_seller(conn, account, _actor_id(ctx)))
+
+
 def owned_purchase(conn, bot_id, aid, recipient):
     from paid_renewal_delivery import _purchase_account
     if not all(database._table_present(conn, t) for t in ("panel_operations", "payment_orders", "quotes")):
@@ -408,7 +421,15 @@ async def build_account_card(
                     if enabled is (mode in ("pause", "suspend") and not block):
                         icon = {"pause": "⏸", "resume": "▶️", "suspend": "⛔", "lift": "🔓"}[mode]
                         controls.append([button(f"{icon} {CONNECTION[mode]}", f"v52:traffic:{exact_id}:{mode}")])
-    if authorize(ctx, exact_id, "rotate"):
+    rotate = authorize(ctx, exact_id, "rotate")
+    if rotate and account_loader is None:
+        from rotation_service import _binding, _require_scope, RotationError
+        with database.get_db() as conn:
+            try:
+                _require_scope(conn, _binding(conn, exact_id), _actor_id(ctx), ctx["bot_id"])
+            except RotationError:
+                rotate = False
+    if rotate:
         from account_actions_ui import _action_label
         controls[:0] = [
             [button("🔑 " + _action_label("rotate_connection_credentials"), f"v52:rotate:cred:{exact_id}")],
@@ -437,6 +458,8 @@ async def build_account_card(
                     copy = reference_copy_row("📋 کپی کد خرید", ref)
                     if copy:
                         rows.append(copy)
+    if account_loader is None and shareable_service(ctx, exact_id):
+        from checkout_ui import reference_copy_row
         if _matches_subscription(exact_id, subscription_id):
             from sub_manager import get_subscription_url
             url = get_subscription_url(subscription_id, account_ref=account)

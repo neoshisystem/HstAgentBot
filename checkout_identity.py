@@ -52,6 +52,12 @@ def purchase_dispatch_authorized(conn, order, identity):
     return True
 
 
+def representative_funding(conn, account, actor_id):
+    """The owner uses personal funding even when opening a card from the rep desk."""
+    from access_service import _is_direct_seller
+    return account["owner_tg_id"] != actor_id and _is_direct_seller(conn, account, actor_id)
+
+
 def account_checkout_identity(conn, *, actor_id, bot_id, account, as_rep):
     """Bind service ownership separately from the payer and registered bot."""
     from access_service import _actor, _authorize_row

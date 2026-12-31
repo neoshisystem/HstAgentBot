@@ -634,7 +634,32 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         filter_type = parts[2] if len(parts) > 2 else "all"
         page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1
 
-        accs, total, total_pages = database.get_rep_accounts_paginated(rep["id"], filter_type=filter_type, page=page, page_size=10)
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("فهرست سرویس را در گفت‌وگوی خصوصی باز کنید.", show_alert=True)
+            return
+        from rep_bot import _v52_actor_context
+        ctx = _v52_actor_context(update, context, "rep", rep)
+        if filter_type not in {"personal", "all", "active", "critical", "reserved"} or not ctx["bot_id"]:
+            await query.answer("فهرست را دوباره باز کنید.", show_alert=True)
+            return
+        from registration_service import registration_tenant
+        with database.get_db() as conn:
+            if registration_tenant(conn, ctx["bot_id"]) not in (None, rep["id"]):
+                raise PermissionError("دامنهٔ نمایندگی معتبر نیست.")
+        personal = database.get_user_accounts(user.id, ctx["bot_id"])
+        mine = filter_type == "personal"
+        accs, total, total_pages = database.get_rep_accounts_paginated(
+            rep["id"], filter_type="all" if mine else filter_type, page=page,
+            page_size=10, exclude_owner=user.id)
+        customer_count = total if mine or filter_type == "all" else database.get_rep_accounts_paginated(
+            rep["id"], page_size=1, exclude_owner=user.id)[1]
+        if mine:
+            total = len(personal)
+            total_pages = max(1, (total + 9) // 10)
+            page = max(1, min(page, total_pages))
+            accs = personal[(page - 1)*10:page*10]
+        page = max(1, min(page, total_pages))
+        category = "سرویس‌های شخصی" if mine else "سرویس‌های مشتریان"
 
         filter_row = [
             InlineKeyboardButton("✅ همه" if filter_type == "all" else "همه", callback_data=f"rep:acc_list:all:1"),
@@ -644,20 +669,25 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         ]
 
         lines = [
-            f"📋 **لیست اکانت‌های تحت پوشش ({total} اکانت - صفحه {page} از {total_pages}):**\n",
+            f"📋 **{category} ({total} اکانت - صفحه {page} از {total_pages}):**\n",
             ("برای مدیریت، سرویس را انتخاب کنید.\n" if accs else
              "در این فیلتر سرویسی پیدا نشد.\n" if filter_type != "all" else
              "فعلاً سرویسی تحت پوشش این نمایندگی نیست.\n")
         ]
 
-        acc_buttons = [filter_row]
+        acc_buttons = [
+            [InlineKeyboardButton(f"👤 سرویس‌های شخصی ({len(personal)})", callback_data="rep:acc_list:personal:1")],
+            [InlineKeyboardButton(f"👥 سرویس‌های مشتریان ({customer_count})", callback_data="rep:acc_list:all:1")],
+        ]
+        if not mine:
+            acc_buttons.append(filter_row)
         row = []
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
             status_dot = "🟢" if a.get("enable") else "🛑"
             from account_card_service import remember_parent
             from rep_bot import _v52_actor_context
-            surface = filter_type if filter_type in ("all", "active", "critical", "reserved") else "all"
+            surface = filter_type
             remember_parent(_v52_actor_context(update, context, "rep", rep), a["id"],
                             f"rep:acc_list:{surface}:{max(1,min(page,total_pages))}")
             acc_buttons.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
@@ -674,7 +704,6 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             acc_buttons.append(nav_row)
 
         if chat.type == "private" and chat.id == user.id:
-            lines.append("برای خریدهای شخصی به پورتال کاربری بروید و «سرویس‌های من» را بزنید.")
             acc_buttons.append([InlineKeyboardButton("👤 پورتال کاربری · خریدهای شخصی", callback_data="v52:persona:user")])
         keyboard = build_back_to_rep_keyboard(acc_buttons)
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
@@ -701,7 +730,8 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 _v52_actor_context(update, context, "rep", rep), matches[0][0],
                 adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
                 parent_callback="rep:acc_list:all:1")
-            await _send_v52_page(query, card)
+            await _send_v52_page(query, card, ctx=_v52_actor_context(update, context, "rep", rep),
+                                 account_id=matches[0][0], service=True)
         except (PermissionError, ValueError, account_card_service.AccountCardError):
             await query.answer("کارت سرویس در این گفتگو در دسترس نیست.", show_alert=True)
 
@@ -1171,34 +1201,32 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
     if action == "awaiting_search_query":
         if not msg_text:
             return await _reply_fsm_validation_error(update, context, rep_state, "کد اکانت یا ایمیل برای جستجو خالی است.")
+        from rep_bot import _v52_actor_context
+        import account_card_service
+        import admin_panel
+        ctx = _v52_actor_context(update, context, "rep", rep)
+        error = "سرویس در محدوده ثبت‌شده نمایندگی شما یافت نشد. کد یا ایمیل دقیق را در گفت‌وگوی خصوصی بفرستید."
+        if ctx["chat_type"] != "private" or ctx["chat_id"] != ctx["actor_tg_id"]:
+            return await _reply_fsm_validation_error(update, context, rep_state, error)
+        with database.get_db() as conn:
+            matches = conn.execute(
+                "SELECT id,owner_tg_id FROM accounts WHERE deleted_at IS NULL "
+                "AND (rep_id=? OR owner_tg_id=?) AND (account_code=? COLLATE NOCASE OR email=?) LIMIT 2",
+                (rep["id"], ctx["actor_tg_id"], msg_text, msg_text)).fetchall()
+        if len(matches) != 1:
+            return await _reply_fsm_validation_error(update, context, rep_state, error)
+        aid, owner = matches[0]
+        category = "personal" if owner == ctx["actor_tg_id"] else "all"
         try:
-            insp = await asyncio.to_thread(
-                xui_manager.inspect_client, msg_text,
-                scope=rep.get("scope_filter", "all"), by_code_only=False
-            )
-        except Exception:
-            logger.exception("Representative account search failed")
-            return await _reply_fsm_validation_error(update, context, rep_state, "جستجوی سرویس موقتاً ممکن نشد؛ دوباره تلاش کنید.")
-        if not isinstance(insp, dict) or insp.get("status") != "ok":
-            return await _reply_fsm_validation_error(
-                update, context, rep_state, f"اکانت {msg_text} در پنل یا محدوده ثبت‌شده نمایندگی شما یافت نشد."
-            )
-        client_info = insp.get("data") or {}
-        owned_account = database.is_account_in_rep_scope(rep["id"], client_info.get("email", ""))
-        if not owned_account:
-            return await _reply_fsm_validation_error(
-                update, context, rep_state, f"اکانت {msg_text} در محدوده ثبت‌شده نمایندگی شما یافت نشد."
-            )
+            card = await account_card_service.build_account_card(
+                ctx, aid, adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+                parent_callback=f"rep:acc_list:{category}:1")
+        except (PermissionError, ValueError, account_card_service.AccountCardError):
+            return await _reply_fsm_validation_error(update, context, rep_state, error)
         context.user_data.pop("rep_state", None)
-        acc_code = owned_account["account_code"]
-        report_text = xui_manager.format_status_report(client_info, is_admin=False)
-        pending_res = database.get_pending_reservation(acc_code)
-        keyboard = _build_account_keyboard(
-            acc_code, update.effective_user.id,
-            is_enabled=bool(client_info.get("raw", {}).get("enable", True)),
-            role="rep", pending_res=pending_res,
-        )
-        await update.message.reply_text(report_text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+        sent = await update.message.reply_text(card.text, parse_mode="HTML", reply_markup=card.reply_markup,
+                                               protect_content=not account_card_service.shareable_service(ctx, aid))
+        account_card_service.carry_parent(ctx, aid, sent)
         return True
 
     # Unknown/stale FSM states must never consume text or leave a dead-end form open.

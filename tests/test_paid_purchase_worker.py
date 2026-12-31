@@ -589,7 +589,7 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
         url = "https://qa.invalid/sub/" + purchase_panel.created["subId"]
         assert decode_fixture_png(msg["photo"]) == url.encode()
         assert url in msg["caption"] and "خرید:" in msg["caption"] and "انقضای اولیه:" in msg["caption"]
-        assert "مصرف: 0" in msg["caption"] and msg["protect_content"]
+        assert "مصرف: 0" in msg["caption"] and not msg["protect_content"]
         rows = msg["reply_markup"].inline_keyboard
         assert len(rows) == 5 and rows[0][0].copy_text.text == url
         callback = rows[-1][0].callback_data
@@ -630,7 +630,7 @@ def test_purchase_binding_keeps_payer_owner_seller_and_bot_tenant_distinct(purch
                        (accepted["order_id"],))[0] == 2
         direct = _press(callback, bot=bot_id, actor=REP2_TG, role="rep")
         assert reference not in direct.text and url not in direct.text
-        assert not any(getattr(b, "copy_text", None) for row in direct.markup.inline_keyboard for b in row)
+        assert [b.copy_text.text for row in direct.markup.inline_keyboard for b in row if getattr(b, "copy_text", None)] == [url]
         assert _button(direct, callback) == callback
         parent = _press(callback, bot=bot_id, actor=REP1_TG, role="rep")
         assert all(not (b.callback_data or "").startswith("v52:cfg:")
@@ -675,7 +675,7 @@ def test_personal_services_survive_rep_desk_switch_and_reentry(purchase_panel, p
         call = update.callback_query.edit_message_text.await_args
         assert call, (data, update.callback_query.answer.await_args)
         if data == "rep:acc_list:all:1":
-            assert "«سرویس‌های من»" in call.args[0]
+            assert "سرویس‌های مشتریان" in call.args[0]
         if count is not None:
             assert f"تعداد سرویس‌های متصل: **{count} سرویس**" in call.args[0]
         return call.kwargs["reply_markup"]
@@ -705,6 +705,9 @@ def test_personal_services_survive_rep_desk_switch_and_reentry(purchase_panel, p
     desk = press("rep:main")
     coverage = press(button(desk, "rep:acc_list:"))
     assert accounts(coverage) == set()
+    own = press(button(coverage, "rep:acc_list:personal:"))
+    assert accounts(own) == {"v52:account:303", fresh}
+    assert button(press(fresh), "rep:acc_list:personal:") == "rep:acc_list:personal:1"
     assert "سرویس‌های تحت پوشش" in next(b.text for row in desk.inline_keyboard for b in row
                                           if b.callback_data == "rep:acc_list:all:1")
     portal = press(button(coverage, "v52:persona:user"), count=2)

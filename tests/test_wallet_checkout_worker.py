@@ -446,3 +446,24 @@ def test_representative_renewal_charges_its_own_edge_and_preserves_customer(pane
     assert _select("SELECT COUNT(*) FROM financial_ledger WHERE order_id=? AND ledger_scope='edge' AND transaction_type='debit'",
                    (order["order_id"],))[0] == 2
     assert panel.writes == 1
+
+
+@pytest.mark.parametrize("desk", ["user", "rep"])
+def test_rep_own_personal_wallet_never_becomes_edge(panel, desk):
+    import json
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO representatives(id,rep_code,name,telegram_id,scope_filter,is_active) "
+                     "VALUES(205,'SELF','Test',?,'self',1)", (OWNER,))
+        conn.execute("UPDATE bot_users SET role='rep',rep_id=205 WHERE telegram_id=?", (OWNER,))
+        conn.execute("UPDATE accounts SET rep_id=NULL,seller_key='root' WHERE id=303")
+    page = _press(RENEW, role=desk)
+    scope = json.loads(_select("SELECT spec_json FROM quotes")[0])["spec"]["account_checkout"]
+    assert scope["buyer_rep"] is None and scope["payer"] == scope["owner"] == OWNER
+    import addon_checkout
+    with database.get_db() as conn:
+        assert addon_checkout._scope(conn, {"actor_tg_id": OWNER, "bot_id": BOT, "persona": desk}, 303)[1] == scope
+    _fund(_quote_amount())
+    preview = _press(_button(page, "v52:wallet:"), role=desk)
+    _press(_button(preview, "v52:ok:"), role=desk)
+    assert tuple(_select("SELECT source_key,amount_toman FROM financial_holds")) == (f"wallet:root:{OWNER}", _quote_amount())
+    assert _select("SELECT COUNT(*) FROM financial_holds")[0] == 1

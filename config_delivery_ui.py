@@ -19,7 +19,7 @@ from telegram import InlineKeyboardMarkup
 
 from ui_v52 import button, persona_name, render_page, render_uri
 
-from account_card_service import _format_bytes, _format_epoch, require_current, carry_parent
+from account_card_service import _format_bytes, _format_epoch, require_current, carry_parent, shareable_service
 
 TELEGRAM_TEXT_LIMIT = 3800
 MAX_CONFIG_PAGES = 100
@@ -279,12 +279,12 @@ async def direct_subscription(ctx, aid, *, adapter_factory, message):
         image = _qr_bytes(url)
     except (ValueError, DataOverflowError):
         sent = await message.reply_document(document=BytesIO(url.encode()), filename="subscription.txt",
-                                            caption="لینک کامل اشتراک", protect_content=True,
+                                            caption="لینک کامل اشتراک", protect_content=not shareable_service(ctx, aid),
                                             reply_markup=page.reply_markup)
         carry_parent(ctx, aid, sent)
         return page
     sent = await message.reply_photo(photo=BytesIO(image), caption=caption, parse_mode="HTML",
-                              reply_markup=page.reply_markup, protect_content=True)
+                              reply_markup=page.reply_markup, protect_content=not shareable_service(ctx, aid))
     carry_parent(ctx, aid, sent)
     return page
 
@@ -469,7 +469,7 @@ async def show_configs(
     result = ConfigPage(account_id, page.text, tuple(items), page.reply_markup, next_cursor)
     if message is not None:
         await _await(message.reply_text(
-            result.text, reply_markup=result.reply_markup, parse_mode="HTML", protect_content=True
+            result.text, reply_markup=result.reply_markup, parse_mode="HTML", protect_content=account_loader is not None or not shareable_service(ctx, account_id)
         ))
     return result
 
@@ -492,8 +492,8 @@ def _expiry_text(account: Mapping[str, Any]) -> str:
     return _format_epoch(raw) or "نامعلوم"
 
 
-async def _send_private(ctx, aid, sender, **kwargs):
-    sent = await _await(sender(protect_content=True, **kwargs))
+async def _send_private(ctx, aid, sender, *, account_loader, **kwargs):
+    sent = await _await(sender(protect_content=account_loader is not None or not shareable_service(ctx, aid), **kwargs))
     carry_parent(ctx, aid, sent)
 
 
@@ -570,7 +570,7 @@ async def deliver_config_qr(
     markup = InlineKeyboardMarkup(rows)
     if file_only:
         if message is not None:
-            await _send_private(ctx, aid, message.reply_document, document=BytesIO(uri.encode()),
+            await _send_private(ctx, aid, message.reply_document, account_loader=account_loader, document=BytesIO(uri.encode()),
                                 filename="config.txt", reply_markup=markup, caption=f"کانفیگ {index + 1}")
         return QRDelivery(aid, index, uri, None, None, markup, "document")
     from qrcode.exceptions import DataOverflowError
@@ -582,7 +582,7 @@ async def deliver_config_qr(
         image = _qr_bytes(uri, qr_factory)
     except DataOverflowError:
         if message is not None:
-            await _send_private(ctx, aid, message.reply_document, document=BytesIO(uri.encode("utf-8")),
+            await _send_private(ctx, aid, message.reply_document, account_loader=account_loader, document=BytesIO(uri.encode("utf-8")),
                                 filename=f"account-{aid}-config.txt", reply_markup=markup,
                                 caption="داده از ظرفیت QR بیشتر است؛ کانفیگ کامل در فایل UTF-8 است.")
         return QRDelivery(aid, index, uri, None, None, markup, "document")
@@ -599,7 +599,7 @@ async def deliver_config_qr(
         callback = _config_file_callback(ctx, aid, _config_identity(aid, items[index]), page_token)
         markup = InlineKeyboardMarkup([[button("📄 فایل همین کانفیگ", callback)], *rows])
     if message is not None:
-        await _send_private(ctx, aid, message.reply_photo, photo=BytesIO(image), caption=caption,
+        await _send_private(ctx, aid, message.reply_photo, account_loader=account_loader, photo=BytesIO(image), caption=caption,
                             reply_markup=markup, parse_mode="HTML")
     return QRDelivery(aid, index, uri, uri, image, markup, "ok")
 
@@ -636,12 +636,12 @@ async def deliver_all_configs(
     if len(payload) > TELEGRAM_TEXT_LIMIT or len(text.encode("utf-16-le")) // 2 > TELEGRAM_TEXT_LIMIT:
         filename = f"account-{aid}-configs.txt"
         if message is not None:
-            await _send_private(ctx, aid, message.reply_document, document=BytesIO(payload), filename=filename,
+            await _send_private(ctx, aid, message.reply_document, account_loader=account_loader, document=BytesIO(payload), filename=filename,
                                 reply_markup=markup, caption="کانفیگ‌های سرویس")
         return {"status": "document", "payload": payload, "filename": filename,
                 "reply_markup": markup}
     if message is not None:
-        await _send_private(ctx, aid, message.reply_text, text=text or "کانفیگی در دسترس نیست.",
+        await _send_private(ctx, aid, message.reply_text, account_loader=account_loader, text=text or "کانفیگی در دسترس نیست.",
                             parse_mode="HTML", reply_markup=markup)
     return {"status": "text", "payload": payload, "text": text, "reply_markup": markup}
 

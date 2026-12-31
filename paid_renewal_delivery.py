@@ -310,7 +310,7 @@ async def deliver_pending(bot, *, clock=time.time, limit=5):
             manage = [InlineKeyboardButton("⚙️ مدیریت سرویس", callback_data=f"v52:account:{account_id}")]
             rows = config_rows(account_id)
             url = resource.get("url")
-            message["protect_content"] = True
+            message["protect_content"] = False
             if url:
                 copy = reference_copy_row("📋 کپی لینک اشتراک", url) if len(url.encode("utf-16-le")) <= 512 else []
                 link = copy or [InlineKeyboardButton("لینک اشتراک", callback_data=f"v52:direct:{account_id}")]

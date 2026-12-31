@@ -6845,7 +6845,7 @@ def update_plan_specs(plan_code: str, name: str, gb: float, days: int, rep_price
             """, (name, gb, days, plan_code))
         if cur.rowcount != 1:
             raise ValueError("Plan not found")
-def get_rep_accounts_paginated(rep_id: int, filter_type: str = 'all', page: int = 1, page_size: int = 10) -> tuple[list, int, int]:
+def get_rep_accounts_paginated(rep_id: int, filter_type: str = 'all', page: int = 1, page_size: int = 10, *, exclude_owner=None) -> tuple[list, int, int]:
     import time
     page_size = max(1, min(int(page_size), 100))
     page = max(1, int(page))
@@ -6853,10 +6853,15 @@ def get_rep_accounts_paginated(rep_id: int, filter_type: str = 'all', page: int 
     with get_db() as conn:
         cur = conn.cursor()
         base_where = "rep_id = ?"
+        if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")):
+            base_where += " AND deleted_at IS NULL"
         params = [rep_id]
+        if exclude_owner is not None:
+            base_where += " AND owner_tg_id IS NOT ?"
+            params.append(exclude_owner)
 
         if filter_type == "active":
-            base_where += " AND enable = 1 AND total_gb > 0 AND (expiry_time = 0 OR expiry_time > ?)"
+            base_where += " AND enable = 1 AND total_gb >= 0 AND (expiry_time = 0 OR expiry_time > ?)"
             params.append(now_ms)
         elif filter_type == "critical":
             base_where += " AND (enable = 0 OR (expiry_time > 0 AND expiry_time <= ?))"

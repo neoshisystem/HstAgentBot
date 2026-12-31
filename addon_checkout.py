@@ -36,8 +36,10 @@ def _scope(conn, ctx, account_id):
         raise PermissionError("افزونه برای این حساب و بات در دسترس نیست.")
     # CP0166 SVC-06: rep authority/tier from the active membership row only.
     membership = active_rep_membership(conn, ctx["actor_tg_id"])
-    persona = str(ctx.get("persona") or "").strip().lower()
-    rep = bool(membership) and persona not in {"user", "end_user", "customer"}
+    from checkout_identity import representative_funding
+    rep = representative_funding(conn, account, ctx["actor_tg_id"])
+    if rep and not membership:
+        raise PermissionError("عضویت نمایندگی قابل تأیید نیست.")
     actor = _actor({"actor_tg_id": ctx["actor_tg_id"],
                     "rep_id": membership["rep_id"] if membership else None})
     if not _authorize_row(conn, actor, account, "renew") or not can_renew_existing(
