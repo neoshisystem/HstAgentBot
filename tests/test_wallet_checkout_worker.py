@@ -511,7 +511,9 @@ def test_reservation_from_dispatch_to_owner_notice(panel, monkeypatch, trigger):
     card = _press("v52:account:303")
     assert "رزرو در انتظار" in card.text
     queue = _press(_button(card, "v52:account:reserved:"))
-    assert "در انتظار (1)" in queue.text and queue.markup.inline_keyboard[0][0].callback_data == "v52:account:303"
+    assert "در انتظار (1)" in queue.text and queue.markup.inline_keyboard[0][0].callback_data == f"v52:rq:303:1:1:{_select('SELECT id FROM reserved_packages')[0]}"
+    detail = _press(_button(queue, "v52:rq:303:1:1:"))
+    assert "جزئیات رزرو" in detail.text and _button(detail,"v52:rq:303:1:1") == "v52:rq:303:1:1"
     assert database.cancel_reservation(_select("SELECT id FROM reserved_packages")[0], actor_id=ROOT) is None
     paid_renewal.process_pending(clock=lambda: now+2)
     panel.client["traffic"]["up"] = 10*1024**3-int(.15*1024**3)-1
@@ -763,7 +765,27 @@ def test_cancel_accepted_reservation(panel, rail):
         _press(_button(_press(_button(page, "v52:wallet:"), **kwargs), "v52:ok:"), **kwargs)
     assert _order_status() == "accepted"
     card = _press("v52:account:303", **kwargs)
-    preview = _press(_button(card, "v52:cancelres:"), **kwargs)
+    queue = _press(_button(card,"v52:account:reserved:"), **kwargs)
+    detail = _press(_button(queue,"v52:rq:303:1:1:"), **kwargs)
+    if rail == "wallet":
+        declined = _press(_button(detail, "v52:cancelres:"))
+        back = _press(_button(declined, "v52:no:"))
+        assert _button(back, "v52:rq:303:1:1:") == _button(queue,"v52:rq:303:1:1:")
+        with database.get_db() as conn:
+            for i in range(304,313):
+                conn.execute("INSERT INTO accounts(id,account_code,email,owner_tg_id,panel_id,seller_key) VALUES(?,?,?,?,9,'root')",
+                             (i, str(i), f"{i}@example.invalid", OWNER if i < 312 else 102))
+                conn.execute("INSERT INTO reserved_packages(account_id,account_code,email,plan_code,plan_name,gb,days,charge_amount,actor_id)"
+                             " VALUES(?,?,?,'test','Second',20,30,0,?)", (i,str(i),f"{i}@example.invalid",OWNER))
+        listing = _press("v52:rq:u:2:1")
+        assert "در انتظار (9)" in listing.text and "312" not in listing.text
+        last = _press(_button(listing, "v52:rq:u:2:2"))
+        assert "311" in last.text and _button(last, "user:services:2")
+        assert "در انتظار (1)" in _press("v52:rq:303:1:1").text
+        other = _button(last,"v52:rq:u:2:2:")
+        assert "Second" not in _press(other.replace(":u:", ":303:")).text
+        assert "Second" not in _press(other, actor=102).text
+    preview = _press(_button(detail, "v52:cancelres:"), **kwargs)
     ok = _button(preview, "v52:ok:")
     _press(ok, actor=102)
     _press(ok, bot=OTHER_BOT, **kwargs)
@@ -861,7 +883,9 @@ def test_cancel_customer_card_reverses_both_edges_in_issuing_bot(panel):
     _approve_card(_press(_button(page, "v52:order:"), bot=OTHER_BOT), bot=OTHER_BOT)
     assert _order_status() == "accepted"
     card = _press("v52:account:303", bot=OTHER_BOT)
-    ok = _button(_press(_button(card, "v52:cancelres:"), bot=OTHER_BOT), "v52:ok:")
+    queue = _press(_button(card,"v52:account:reserved:"), bot=OTHER_BOT)
+    detail = _press(_button(queue,"v52:rq:303:1:1:"), bot=OTHER_BOT)
+    ok = _button(_press(_button(detail, "v52:cancelres:"), bot=OTHER_BOT), "v52:ok:")
     _press(ok, bot=BOT)
     assert _order_status() == "accepted"
     _press(ok, bot=OTHER_BOT)

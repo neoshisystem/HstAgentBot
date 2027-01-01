@@ -660,22 +660,15 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             accs = personal[(page - 1)*10:page*10]
         page = max(1, min(page, total_pages))
         category = "سرویس‌های شخصی" if mine else "سرویس‌های مشتریان"
+        from account_card_service import reservation_page, reservation_button, send_service_list
         if filter_type == "reserved":
-            from reservation_service import visible_pending
-            packages = visible_pending(ctx)
-            total = len(packages)
-            total_pages = max(1, (total + 9) // 10)
-            page = min(max(1, int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1), total_pages)
-            category = "رزروهای شخصی و مشتریان"
-            accs = [dict(id=item["account_id"], account_code=item["code"],
-                         customer_name="شخصی" if item["mine"] else "مشتری")
-                    for item in packages[(page-1)*10:page*10]]
+            from rep_bot import _send_v52_page
+            return await _send_v52_page(query, reservation_page(ctx, "r", page), ctx=ctx)
 
         filter_row = [
             InlineKeyboardButton("✅ همه" if filter_type == "all" else "همه", callback_data=f"rep:acc_list:all:1"),
             InlineKeyboardButton("✅ 🟢 فعال" if filter_type == "active" else "🟢 فعال", callback_data=f"rep:acc_list:active:1"),
             InlineKeyboardButton("✅ 🔴 بحرانی" if filter_type == "critical" else "🔴 بحرانی", callback_data=f"rep:acc_list:critical:1"),
-            InlineKeyboardButton("✅ 📦 رزرو" if filter_type == "reserved" else "📦 رزرو", callback_data=f"rep:acc_list:reserved:1"),
         ]
 
         lines = [
@@ -705,6 +698,7 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         if row:
             acc_buttons.append(row)
 
+        acc_buttons.append([reservation_button(ctx, filter_type, page)])
         nav_row = []
         if page > 1:
             nav_row.append(InlineKeyboardButton("⬅️ صفحه قبل", callback_data=f"rep:acc_list:{filter_type}:{page - 1}"))
@@ -716,8 +710,7 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         if chat.type == "private" and chat.id == user.id:
             acc_buttons.append([InlineKeyboardButton("👤 پورتال کاربری · خریدهای شخصی", callback_data="v52:persona:user")])
         keyboard = build_back_to_rep_keyboard(acc_buttons)
-        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        await query.answer("لیست اکانت‌ها")
+        await send_service_list(query, ctx, accs, lines, keyboard)
 
     # 3.1 View Specific Account Card
     elif action == "view_acc":
@@ -835,35 +828,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         from reservation_service import visible_pending
         from rep_bot import _v52_actor_context
         scope = _v52_actor_context(update, context, "rep", rep)
-        res_list = visible_pending(scope)
-        lines = [f"⏳ **صف بسته‌های رزرو من ({len(res_list)} بسته در انتظار):**\n"]
-        extra_btns = []
-        if not res_list:
-            lines.append("• در حال حاضر هیچ بسته رزرو فعالی در صف انتظار شما نیست.")
-        else:
-            for index, r in enumerate(res_list):
-                label = "شخصی" if r["mine"] else "مشتری"
-                extra_btns.append([InlineKeyboardButton(
-                    f"{label} · {str(r['code'])[:18]} · {r['gb']:g} گیگ / {r['days']} روز",
-                    callback_data=f"v52:account:{r['account_id']}")])
-                if r["manage"]:
-                    actions = []
-                    for mode, title in (("force", "بررسی فعال‌سازی"), ("cancel", "لغو و عودت")):
-                        if mode == "cancel" and r["order_id"]:
-                            continue
-                        cb = f"rep:confirm_{mode}_res:{r['id']}:{r['code']}"
-                        if len(cb.encode()) <= 64 and ":" not in str(r["code"]):
-                            actions.append(InlineKeyboardButton(title, callback_data=cb))
-                    if actions:
-                        extra_btns.append(actions)
-                if index == 7:
-                    if len(res_list) > 8:
-                        extra_btns.append([InlineKeyboardButton("صفحه بعد", callback_data=f"v52:account:reserved:{r['account_id']}:2")])
-                    break
-
-        keyboard = build_back_to_rep_keyboard(extra_btns)
-        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        await query.answer("صف بسته‌های رزرو")
+        from account_card_service import reservation_page
+        from rep_bot import _send_v52_page
+        await _send_v52_page(query, reservation_page(scope, "r", 1), ctx=scope)
 
     # 6.1 Legacy single-click reservation callbacks are read-only.
     elif action in ("force_res", "cancel_res"):

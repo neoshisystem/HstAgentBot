@@ -21,7 +21,8 @@ class Updater:
 class App:
     def __init__(self,token):
         self.bot=SimpleNamespace(id=int(token.split(':')[0]), set_my_commands=AsyncMock(return_value=True),
-                                 set_chat_menu_button=AsyncMock(return_value=True))
+                                 set_chat_menu_button=AsyncMock(return_value=True),
+                                 get_my_commands=AsyncMock(return_value=()), get_chat_menu_button=AsyncMock())
         self.bot_data={};self.user_data={};self.handlers=[]
         self.running=False;self.updater=Updater(self);self.events=[];self.fail_start=False;self.fail_shutdown=False
     async def initialize(self):self.events.append(('initialize',asyncio.get_running_loop()))
@@ -387,7 +388,7 @@ def test_r026_runner_reconciles_every_five_seconds_with_real_handlers_and_worker
     for app in made:
         app.bot.set_my_commands.assert_awaited_once()
         assert [event for event, _ in app.events].count("poll") == 1
-    made[0].bot.set_chat_menu_button.assert_not_awaited()
+    made[0].bot.set_chat_menu_button.assert_awaited_once()
     made[1].bot.set_chat_menu_button.assert_awaited_once()
     assert worker_events[0][:2]==worker_events[1][:2]==(BOT,True)
     assert worker_events[0][2] is worker_events[1][2]

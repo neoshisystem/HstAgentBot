@@ -102,6 +102,10 @@ def test_rep_reservation_queue_buttons_open_confirmation_screens(monkeypatch):
         for row in keyboard.inline_keyboard
         for button in row
     ]
+    assert "v52:rq:r:1:1:7" in callbacks
+    from account_card_service import reservation_page
+    detail = reservation_page({"persona":"rep"}, "r", 1, rid=7)
+    callbacks = [b.callback_data for row in detail.reply_markup.inline_keyboard for b in row]
     assert "rep:confirm_force_res:7:ABCD" in callbacks
     assert "rep:confirm_cancel_res:7:ABCD" in callbacks
 

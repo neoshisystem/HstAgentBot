@@ -501,13 +501,35 @@ async def _private_menu_command(update, context):
     if chat.type != "private" or chat.id != update.effective_user.id:
         return
     role, _ = _persona_aware_role(update.effective_user, chat, None)
-    if role not in ("rep", "end_user"):
+    if role not in ("rep", "end_user", "super_admin"):
         return await start_cmd(update, context)
     key = update.message.text.split()[0].split("@")[0][1:].lower()
     title, personal, business = _PRIVATE_MENU[key]
+    if role == "super_admin":
+        title, personal = {"buy": ("وضعیت فروش سرویس", "v52:salestatus"),
+                           "services": ("مدیریت کاربران", "admin:users"),
+                           "shop": ("فروشگاه", "v52:shop"), "orders": ("سفارش‌های فروش", "v52:salesorders"),
+                           "support": ("پشتیبانی", "v52:tickets")}[key]
     await update.message.reply_text(title, reply_markup=InlineKeyboardMarkup([
         [InlineKeyboardButton(title, callback_data=business if role == "rep" else personal)],
-        [InlineKeyboardButton("🏠 خانه", callback_data="rep:main" if role == "rep" else "user:main")]]))
+        [InlineKeyboardButton("🏠 خانه", callback_data={"rep":"rep:main","super_admin":"admin:main"}.get(role,"user:main"))]]))
+
+
+async def _private_home(update, context):
+    from telegram import BotCommandScopeChat
+    chat = update.effective_chat
+    if chat.type == "private" and chat.id == update.effective_user.id:
+        try:
+            menu = await context.bot.get_chat_menu_button(chat_id=chat.id)
+            scope = BotCommandScopeChat(chat.id)
+            overrides = bool(await context.bot.get_my_commands(scope=scope))
+            if update.effective_user.language_code == "fa":
+                overrides |= bool(await context.bot.get_my_commands(scope=scope, language_code="fa"))
+            if overrides or menu.type not in ("default", "commands"):
+                logger.warning("Private menu override detected")
+        except TelegramError as exc:
+            logger.warning("Private menu override check: %s", type(exc).__name__)
+    return await start_cmd(update, context)
 
 
 async def _install_private_menu(app):
@@ -515,11 +537,29 @@ async def _install_private_menu(app):
     commands = [BotCommand("start", "شروع"), BotCommand("menu", "خانه"),
                 *(BotCommand(key, item[0]) for key, item in _PRIVATE_MENU.items()),
                 BotCommand("wallet", "کیف پول")]
+    scope = BotCommandScopeAllPrivateChats()
+    status = app.bot_data["private_menu"] = {}
+    for key, setter, getter, expected in (
+        ("commands", lambda: app.bot.set_my_commands(commands, scope=scope),
+         lambda: app.bot.get_my_commands(scope=scope), tuple(commands)),
+        ("button", lambda: app.bot.set_chat_menu_button(menu_button=MenuButtonCommands()),
+         lambda: app.bot.get_chat_menu_button(), MenuButtonCommands()),
+    ):
+        try:
+            accepted = await setter()
+            actual = await getter()
+            if key == "commands":
+                actual = tuple(actual)
+            status[key] = "verified" if accepted is True and actual == expected else "mismatch"
+        except TelegramError as exc:
+            status[key] = type(exc).__name__
+        if status[key] != "verified":
+            logger.warning("Private menu %s: %s", key, status[key])
     try:
-        await app.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
-        await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
-    except TelegramError:
-        logger.warning("Private command menu registration failed")
+        localized = await app.bot.get_my_commands(scope=scope, language_code="fa")
+        status["fa"] = "different" if localized and tuple(localized) != tuple(commands) else "compatible"
+    except TelegramError as exc:
+        status["fa"] = type(exc).__name__
 
 
 def _register_application_handlers(application: Application, bot_id: int | None = None):
@@ -528,7 +568,7 @@ def _register_application_handlers(application: Application, bot_id: int | None 
     application.add_handler(CommandHandler("start", start_cmd))
     application.add_handler(CommandHandler("admin", start_cmd))
     application.add_handler(CommandHandler("panel", start_cmd))
-    application.add_handler(CommandHandler("menu", start_cmd))
+    application.add_handler(CommandHandler("menu", _private_home))
     application.add_handler(CommandHandler(list(_PRIVATE_MENU), _command_gate(_private_menu_command)))
     application.add_handler(CommandHandler("cancel", cancel_cmd))
     for name, handler in (
@@ -1906,14 +1946,19 @@ def _v52_cancel_confirmation(ctx, persona: str, nonce: str):
         with database.get_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT target_id,action FROM action_confirmations WHERE nonce=? AND actor_tg_id=? AND bot_id=? "
+                "SELECT target_id,action,payload_json FROM action_confirmations WHERE nonce=? AND actor_tg_id=? AND bot_id=? "
                 "AND ((action='profile.create' AND target_type='account_form') OR "
-                "action IN ('rotate_connection_credentials','rotate_subscription_url','account.adjust'))", (nonce, actor_id, bot_id),
+                "action IN ('rotate_connection_credentials','rotate_subscription_url','account.adjust','reservation.cancel'))", (nonce, actor_id, bot_id),
             ).fetchone()
             confirmation_service.cancel_confirmation(
                 conn, nonce=nonce, actor_tg_id=actor_id, bot_id=bot_id, now=int(time.time()),
             )
             if row is not None and int(row[0]) > 0:
+                if row[1] == "reservation.cancel":
+                    import json
+                    proof = json.loads(row[2])
+                    queue = proof.get("queue") or f"v52:rq:{proof['aid']}:1:1"
+                    return render_page("انصراف از لغو", persona=persona, parent_callback=f"{queue}:{row[0]}")
                 surface = "sub" if row[1] == "profile.create" else "account"
                 parent = f"v52:{surface}:{int(row[0])}"
     except (PermissionError, confirmation_service.ConfirmationError):
@@ -3301,11 +3346,21 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     # The protected photo/file already carries the complete link and navigation.
                     await query.answer("اشتراک ارسال شد.")
                     return True
+            elif name == "reservation_queue":
+                import account_card_service
+                page = account_card_service.reservation_page(ctx, params["scope"], params["page"],
+                                                             params["origin"], params["rid"])
             elif name == "preview_reservation_cancel":
                 import reservation_service
                 if _v52_feature_is_blocked(context, "corefinance"):
                     raise PermissionError("عملیات مالی در دسترس نیست.")
-                page = reservation_service.cancel_pending(ctx, params["rid"])
+                queue = None
+                if params.get("scope"):
+                    from account_card_service import reservation_items
+                    if not any(p["id"] == params["rid"] for p in reservation_items(ctx, params["scope"])):
+                        raise PermissionError("رزرو در دسترس نیست.")
+                    queue = f"v52:rq:{params['scope']}:{params['origin']}:{params['page']}"
+                page = reservation_service.cancel_pending(ctx, params["rid"], queue=queue)
             elif name == "show_account_card":
                 import account_card_service
                 if params.get("reserved_page"):

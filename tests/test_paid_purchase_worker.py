@@ -206,8 +206,8 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
         assert not any((b.callback_data or "").startswith(("v52:rotate:", "v52:renew:")) for b in actions)
         assert button(photo["reply_markup"], "v52:account:") == f"v52:account:{account['id']}"
         assert all(len((b.callback_data or "").encode()) <= 64 for b in actions)
-        if hasattr(__import__("telegram"), "CopyTextButton"):
-            assert any(getattr(b, "copy_text", None) and b.copy_text.text == code for b in actions)
+        assert f"<code>{code}</code>" in photo["caption"] and photo["parse_mode"] == "HTML"
+        assert not any(getattr(b, "copy_text", None) and b.copy_text.text == code for b in actions)
 
     asyncio.run(media_back())
     controls = _press(_button(card, "v52:account:access:"))
@@ -383,6 +383,18 @@ def test_explicit_node_pending_purchase_keeps_capacity_and_never_delivers_master
     assert all(m == "GET" for m, _u in purchase_panel.calls[calls:])  # SVC-53 read-only probe
     assert purchase_panel.writes==1
 
+
+
+def test_service_catalogue_long_names(purchase_panel):
+    import purchase_checkout
+    ctx = {"actor_tg_id": OWNER, "bot_id": BOT, "persona": "user"}
+    for policy, label in (("immediate", "روزشمار"), ("first_usage", "اولین مصرف")):
+        with database.get_db() as conn:
+            conn.execute("UPDATE pricing_plans SET name=?, start_policy=? WHERE plan_code='20gb_30d'",
+                         ("طرح اینترنت ویژه با نام طولانی برای مشتری", policy))
+        _, rows = purchase_checkout.catalogue(ctx, query="20gb_30d")
+        choice = next(b for row in rows for b in row if b.callback_data.startswith("v52:buy:20gb_30d:9"))
+        assert label in choice.text and len(choice.text) <= 25
 
 
 def test_service_catalogue_distinguishes_pool_maintenance_and_mint_without_dispatch(purchase_panel):
@@ -683,7 +695,7 @@ def test_personal_services_survive_rep_desk_switch_and_reentry(purchase_panel, p
         call = update.callback_query.edit_message_text.await_args
         assert call, (data, update.callback_query.answer.await_args)
         if data == "rep:acc_list:all:1":
-            assert "سرویس‌های مشتریان" in call.args[0]
+            assert "سرویس‌های مشتریان" in call.kwargs["text"]
         if count is not None:
             assert f"تعداد سرویس‌های متصل: **{count} سرویس**" in call.args[0]
         return call.kwargs["reply_markup"]

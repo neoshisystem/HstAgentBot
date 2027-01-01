@@ -497,7 +497,16 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         if accs is None:
             await query.answer("فهرست در دسترس نیست. از گفت‌وگوی خصوصی بات معتبر وارد شوید.", show_alert=True)
             return
+        from account_card_service import reservation_button, send_service_list
+        from rep_bot import _v52_actor_context
+        scope = _v52_actor_context(update, context, "user")
+        total = len(accs)
+        pages = max(1, (total + 9) // 10)
+        raw = parts[2] if len(parts) > 2 else "1"
+        page = max(1, min(pages, int(raw))) if raw.isdecimal() and len(raw) <= 8 else 1
+        accs = accs[(page-1)*10:page*10]
         service_tools = [
+            [reservation_button(scope, "u", page)],
             [InlineKeyboardButton("اتصال حساب", callback_data="user:prompt_link"),
              InlineKeyboardButton("تعرفه‌ها", callback_data="user:pricing")],
         ]
@@ -518,12 +527,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                  else f"برای دیدن تعرفه‌های قابل خرید، «{purchase.text}» را بزنید."),
             ]
             keyboard = build_back_to_user_keyboard(extra_btns + service_tools)
-            await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-            await query.answer()
+            await send_service_list(query, scope, accs, lines, keyboard)
             return
 
         lines = [
-            f"📱 **سرویس‌های شما ({len(accs)} سرویس):**\n",
+            f"📱 **سرویس‌های شما ({total} سرویس) · صفحه {page} از {pages}:**\n",
             "جهت مشاهده وضعیت، تمدید، دریافت لینک یا QR، روی سرویس مورد نظر کلیک فرمایید:\n"
         ]
         extra_btns = []
@@ -533,15 +541,16 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             status_dot = "🟢" if a.get("enable") else "🛑"
             from account_card_service import remember_parent
             from rep_bot import _v52_actor_context
-            remember_parent(_v52_actor_context(update, context, "user"), a["id"], "user:services")
+            remember_parent(scope, a["id"], "user:services" if page == 1 else f"user:services:{page}")
             extra_btns.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
                                                     callback_data=f"v52:account:{int(a['id'])}:summary")])
-        if row:
-            extra_btns.append(row)
+        nav = [InlineKeyboardButton(label, callback_data=f"user:services:{n}")
+               for label,n in (("قبلی",page-1),("بعدی",page+1)) if 1 <= n <= pages]
+        if nav:
+            extra_btns.append(nav)
 
         keyboard = build_back_to_user_keyboard(extra_btns + service_tools)
-        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        await query.answer("لیست سرویس‌ها")
+        await send_service_list(query, scope, accs, lines, keyboard)
 
     # 2.1 View Specific Service — beautiful Account Card
     elif action == "view_acc":

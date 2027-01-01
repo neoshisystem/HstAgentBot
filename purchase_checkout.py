@@ -299,7 +299,8 @@ def catalogue(ctx, *, page=1, page_size=8, query=None, owner_tg_id=None, after=0
                     continue
                 entries.append((plan_sort(plan), label, callback))
                 name = " ".join(str(plan["name"]).split())
-                option_labels[callback] = name if 0 < len(name) <= 25 else f"{volume} | {int(plan['days'])} روزه"
+                policy = "اولین مصرف" if dict(plan).get("start_policy") == "first_usage" else "روزشمار"
+                option_labels[callback] = name if 0 < len(name) <= 25 else f"{name[:12] or volume} · {policy}"
     total = len(entries)
     pages = max(1, (total + page_size - 1) // page_size)
     page = min(page, pages)

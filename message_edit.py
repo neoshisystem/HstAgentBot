@@ -103,6 +103,7 @@ async def render_page(
     text: str,
     reply_markup: Any = None,
     parse_mode: Any = None,
+    on_sent=None,
 ) -> str:
     """Show a new page in response to a callback, whatever the source message is.
 
@@ -137,7 +138,9 @@ async def render_page(
     if thread_id:
         send_kwargs["message_thread_id"] = thread_id
     send_kwargs.update(kwargs)
-    await bot.send_message(**send_kwargs)
+    sent = await bot.send_message(**send_kwargs)
+    if on_sent:
+        on_sent(sent)
     return SENT_NEW
 
 

@@ -579,10 +579,7 @@ async def deliver_config_qr(
             purchase = owned_purchase(conn, _actor_value(ctx, "bot_id"), aid, actor)
             ref = find(conn, "S", purchase["order_id"]) if purchase else None
         if ref:
-            ref_line = f"کد خرید: {display(ref)}\n"
-            copy = reference_copy_row("📋 کپی کد خرید", ref)
-            if copy:
-                rows.append(copy)
+            ref_line = f"کد خرید: <code>{escape(ref)}</code>\n"
     rows.append([button("⚙️ مدیریت سرویس", f"v52:account:{aid}")])
     rows.append([button("⬅️ بازگشت", back_callback), button("🏠 خانه", f"v52:home:{persona}")])
     markup = InlineKeyboardMarkup(rows)

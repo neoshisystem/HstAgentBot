@@ -65,7 +65,7 @@ def pending(conn, account):
                         (account["id"], account["account_code"], account["email"])).fetchone()
 
 
-def visible_pending(ctx):
+def visible_pending(ctx, *, account_id=None, account_filter=None):
     """Same pending binding as the service card; never expose the funding record."""
     import access_service
     import database
@@ -73,11 +73,24 @@ def visible_pending(ctx):
     actor = ctx["actor_tg_id"]
     if ctx.get("chat_type") != "private" or ctx.get("chat_id") != actor or not ctx.get("bot_id"):
         raise PermissionError("private service queue required")
+    import time
+    now_ms = int(time.time() * 1000)
     admin = ctx.get("persona") == "admin" and _is_root(ctx)
     result = {}
     with database.get_db() as conn:
-        for account in access_service.list_visible_accounts(ctx):
+        if account_id is None:
+            accounts = access_service.list_visible_accounts(ctx)
+        else:
+            row = conn.execute("SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL", (account_id,)).fetchone()
+            accounts = [dict(row)] if row and access_service.authorize_account(ctx, account_id, "view_config") else []
+        for account in accounts:
             if "id" not in account:
+                continue
+            expiry = account.get("expiry_time")
+            if account_filter == "active" and not (account.get("enable") == 1
+                    and (account.get("total_gb") or 0) >= 0 and expiry is not None and (expiry == 0 or expiry > now_ms)):
+                continue
+            if account_filter == "critical" and not (account.get("enable") == 0 or 0 < (expiry or 0) <= now_ms):
                 continue
             mine = account["owner_tg_id"] == actor
             if not (mine or admin or (ctx.get("persona") == "rep" and ctx.get("rep_id")
@@ -94,7 +107,14 @@ def visible_pending(ctx):
                     "SELECT COUNT(*) FROM accounts WHERE deleted_at IS NULL AND account_code=? COLLATE NOCASE "
                     "AND email=? COLLATE NOCASE", (account["account_code"], account["email"])).fetchone()[0] != 1:
                 continue
-            result[package["id"]] = dict(account_id=account["id"], code=account["account_code"],
+            if package["order_id"] and not conn.execute(
+                    "SELECT 1 FROM payment_orders WHERE order_id=? AND bot_id=? AND status='accepted'",
+                    (package["order_id"], ctx["bot_id"])).fetchone():
+                continue
+            allowed = cancel_scope(conn, ctx, package, account)
+            result[package["id"]] = dict(name=package["plan_name"], delayed=package["on_first_connect"],
+                                         cancel=allowed, amount=package["charge_amount"] if allowed else None,
+                                         account_id=account["id"], code=account["account_code"],
                                          mine=mine, gb=package["gb"], days=package["days"],
                                          manage=not mine and ctx.get("rep_id") == package["rep_id"]
                                          and bool(package["rep_id"]), id=package["id"],
@@ -237,7 +257,7 @@ def cancel_scope(conn, ctx, package, account):
     return ctx.get("persona") == "rep" and authorize_manual(conn, ctx, package, account)
 
 
-def cancel_pending(ctx, rid, *, nonce=None):
+def cancel_pending(ctx, rid, *, nonce=None, queue=None):
     """Preview or CAS-cancel a witnessed reservation under the activation writer lock."""
     import database, json
     from confirmation_service import create_confirmation, consume_confirmation
@@ -281,6 +301,13 @@ def cancel_pending(ctx, rid, *, nonce=None):
         binding = dict(actor_tg_id=actor, bot_id=bot, action="reservation.cancel",
                        target_type="reservation", target_id=rid, expected_revision=order["revision"], now=now)
         parent = f"v52:account:{aid}"
+        if nonce is not None:
+            saved = conn.execute("SELECT payload_json FROM action_confirmations WHERE nonce=? AND actor_tg_id=? AND bot_id=?",
+                                 (nonce, actor, bot)).fetchone()
+            queue = json.loads(saved[0]).get("queue") if saved else None
+        if queue:
+            proof["queue"] = queue
+            parent = queue if nonce else f"{queue}:{rid}"
         if nonce is None:
             form = create_confirmation(conn, payload=proof, **binding)
             effect = {"wallet":"برگشت به منابع اصلی", "card_to_card":"واریز به کیف پول پرداخت‌کننده و برگشت تعهدات",

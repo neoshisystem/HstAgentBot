@@ -483,15 +483,55 @@ def test_old_protected_card_replies_fresh_and_scoped_rep_can_export(panel, monke
 
 def test_private_commands_registration_and_service_picker(monkeypatch):
     desk = Desk()
-    desk.bot.set_my_commands = AsyncMock()
-    desk.bot.set_chat_menu_button = AsyncMock()
+    desk.bot.set_my_commands = AsyncMock(return_value=True)
+    desk.bot.set_chat_menu_button = AsyncMock(return_value=True)
+    desk.bot.get_my_commands = AsyncMock(side_effect=lambda **kw: desk.bot.set_my_commands.await_args.args[0])
+    desk.bot.get_chat_menu_button = AsyncMock(side_effect=lambda: desk.bot.set_chat_menu_button.await_args.kwargs["menu_button"])
     asyncio.run(rep_bot._install_private_menu(desk.ctx))
+    assert desk.ctx.bot_data["private_menu"] == {"commands":"verified","button":"verified","fa":"compatible"}
+    assert desk.bot.get_my_commands.await_args.kwargs["scope"].type == "all_private_chats"
     call = desk.bot.set_my_commands.await_args
     assert call.kwargs["scope"].type == "all_private_chats"
     assert {c.command for c in call.args[0]} == {"start", "menu", "services", "orders", "support", "buy", "wallet", "shop"}
     assert desk.bot.set_chat_menu_button.await_args.kwargs["menu_button"].type == "commands"
-    for role, target in (("rep", "rep:acc_list:all:1"), ("end_user", "user:services")):
+    desk.bot.get_my_commands = AsyncMock(return_value=[])
+    desk.bot.get_chat_menu_button = AsyncMock(return_value=NS(type="web_app"))
+    asyncio.run(rep_bot._install_private_menu(desk.ctx))
+    assert desk.ctx.bot_data["private_menu"]["commands"] == "mismatch"
+    home = AsyncMock()
+    monkeypatch.setattr(rep_bot, "start_cmd", home)
+    asyncio.run(rep_bot._private_home(NS(effective_chat=desk.chat, effective_user=NS(id=desk.chat.id, language_code="fa")), desk.ctx))
+    home.assert_awaited_once()
+    assert desk.bot.get_my_commands.await_args.kwargs["scope"].chat_id == desk.chat.id
+    for role, target in (("rep", "rep:acc_list:all:1"), ("end_user", "user:services"), ("super_admin", "admin:users")):
         monkeypatch.setattr(rep_bot, "_persona_aware_role", lambda *_: (role, None))
         msg = NS(text="/services", reply_text=AsyncMock())
         asyncio.run(rep_bot._private_menu_command(NS(effective_chat=desk.chat, effective_user=desk.actor, message=msg), desk.ctx))
         assert msg.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == target
+
+
+@pytest.mark.parametrize("count", [0, 10, 11, 101])
+def test_private_service_pages(panel, monkeypatch, count):
+    desk = Desk()
+    monkeypatch.setattr(user_portal, "ensure_portal_customer_rows", lambda *_: None)
+    monkeypatch.setattr(user_portal, "_personal_services", lambda *_: [
+        dict(id=i, account_code=str(i), enable=True) for i in range(1,count+1)])
+
+    async def check():
+        pages = max(1, (count+9)//10)
+        seen = []
+        for n in range(1,pages+1):
+            markup = await desk.page(f"user:services:{n if n < pages else 999}")
+            ids = [b.callback_data for row in markup.inline_keyboard for b in row
+                   if (b.callback_data or "").startswith("v52:account:")]
+            assert len(ids) <= 10
+            seen.extend(ids)
+            assert button(markup,"v52:rq:") == f"v52:rq:u:{n}:1"
+            if n > 1:
+                assert button(markup,f"user:services:{n-1}")
+        assert seen == [f"v52:account:{i}:summary" for i in range(1,count+1)]
+        for _ in range(2):
+            await desk.tap("user:services:999",desk.photo)
+            if count:
+                assert any(key[-2:] == (desk.sent.message_id,count) for key in desk.ctx.user_data["service_parents"])
+    asyncio.run(check())

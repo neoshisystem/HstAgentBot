@@ -292,6 +292,8 @@ class ForumBot:
         self.creates = []
         self.edits = []
         self.timeout, self.rights = timeout, rights
+        self.get_my_commands = AsyncMock(return_value=())
+        self.get_chat_menu_button = AsyncMock()
         self.set_my_commands = AsyncMock(return_value=True)
         self.set_chat_menu_button = AsyncMock(return_value=True)
         self.get_me = AsyncMock(return_value=SimpleNamespace(id=BOT, username="synthetic_primary"))

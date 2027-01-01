@@ -527,9 +527,10 @@ def _operations_queue_available(update, context):
         ).fetchone() is not None
 
 
-def build_admin_main_keyboard(*, enforce_readiness: bool = False,
+def build_admin_main_keyboard(*, reserve_count=None, enforce_readiness: bool = False,
                               show_operations: bool = False) -> InlineKeyboardMarkup:
     """Return the focused v5.2 admin workspace after rollout."""
+    reserve_title = "📦 بسته‌های رزرو" + (f" ({reserve_count})" if reserve_count is not None else " در انتظار")
     if enforce_readiness or _v52_admin_enabled():
         return InlineKeyboardMarkup(available_menu_rows([
             # Service operations
@@ -537,7 +538,7 @@ def build_admin_main_keyboard(*, enforce_readiness: bool = False,
              InlineKeyboardButton("🏷 تعرفه‌ها", callback_data="v52:plans")],
             [InlineKeyboardButton("وضعیت فروش سرویس", callback_data="v52:salestatus"),
              InlineKeyboardButton("🏊 استخر آزاد", callback_data="admin:pool")],
-            [InlineKeyboardButton("📦 بسته‌های رزرو در انتظار", callback_data="admin:reserves")],
+            [InlineKeyboardButton(reserve_title, callback_data="admin:reserves")],
             [InlineKeyboardButton("📦 تخصیص و اسکوپ", callback_data="admin:scope")],
             *([_operations_queue_row()] if show_operations else []),
             [InlineKeyboardButton("🔄 همگام‌سازی و آمار", callback_data="admin:sync"),
@@ -572,7 +573,7 @@ def build_admin_main_keyboard(*, enforce_readiness: bool = False,
          InlineKeyboardButton("🔄 همگام‌سازی و آمار", callback_data="admin:sync")],
         [InlineKeyboardButton("⚠️ مانیتورینگ اکانت‌های بحرانی", callback_data="admin:audit"),
          InlineKeyboardButton("🏊 استخر آزاد", callback_data="admin:pool")],
-        [InlineKeyboardButton("📦 بسته‌های رزرو در انتظار", callback_data="admin:reserves"),
+        [InlineKeyboardButton(reserve_title, callback_data="admin:reserves"),
          InlineKeyboardButton("🛠 تنظیمات پیشرفته سامانه", callback_data="admin:settings")],
         [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
         *([_operations_queue_row()] if show_operations else []),
@@ -711,7 +712,11 @@ async def show_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYP
         "👇 بخش مورد نظر را از دکمه‌های زیر انتخاب کنید:"
     )
     
+    from rep_bot import _v52_actor_context
+    from reservation_service import visible_pending
+    scope = _v52_actor_context(update, context, "admin")
     keyboard = build_admin_main_keyboard(
+        reserve_count=len(visible_pending(scope)) if scope["bot_id"] and scope["is_root"] else None,
         enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")),
         show_operations=_operations_queue_available(update, context),
     )
@@ -1791,41 +1796,10 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
 
     # 12. Reserved Packages Queue Watcher
     elif action == "reserves":
-        pending_list = database.get_all_pending_reservations()
-        if not pending_list:
-            text = (
-                "📦 **صف بسته‌های رزرو در انتظار (Reserve Queue):**\n\n"
-                "✅ در حال حاضر هیچ بسته رزرو فعالی در صف انتظار نیست.\n"
-                "کلیه تمدیدها و اکانت‌ها در وضعیت نرمال قرار دارند."
-            )
-            keyboard = build_back_to_admin_keyboard()
-            await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-            await query.answer("صف بسته‌های رزرو")
-        else:
-            lines = [
-                f"📦 **صف بسته‌های رزرو در انتظار ({len(pending_list)} بسته):**\n",
-                "این بسته‌ها با رسیدن حجم یا زمان به آستانهٔ تنظیم‌شده به صورت خودکار فعال خواهند شد:\n"
-            ]
-            extra_btns = []
-            for r in pending_list:
-                lines.append(
-                    f"• اکانت: `{r['account_code']}` ({r.get('rep_name') or 'عمومی'})\n"
-                    f"  پلن: **{r['plan_name']}** ({r['gb']}G / {r['days']}D)\n"
-                    f"  ثبت: `{r['created_at'][:16]}` | فاکتور: `{r['charge_amount']:,} ت`"
-                )
-                if r.get("order_id"):
-                    lines.append("  فعال‌سازی فقط در آستانهٔ حجم یا زمان · عودت از اعتبار نمایندگی مجاز نیست.")
-                    callback = f"admin:confirm_force_res:{r['id']}:{r['account_code']}"
-                    if len(callback.encode()) <= 64:
-                        extra_btns.append([InlineKeyboardButton(f"🔎 بررسی آستانه · {r['account_code']}", callback_data=callback)])
-                    continue
-                extra_btns.append([
-                    InlineKeyboardButton(f"🚀 فعال‌سازی فوری {r['account_code']}", callback_data=f"admin:confirm_force_res:{r['id']}:{r['account_code']}"),
-                    InlineKeyboardButton(f"🗑 لغو و عودت {r['account_code']}", callback_data=f"admin:confirm_cancel_res:{r['id']}:{r['account_code']}")
-                ])
-            keyboard = build_back_to_admin_keyboard(extra_btns)
-            await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-            await query.answer("صف بسته‌های رزرو")
+        from account_card_service import reservation_page
+        from rep_bot import _send_v52_page, _v52_actor_context
+        scope = _v52_actor_context(update, context, "admin")
+        await _send_v52_page(query, reservation_page(scope, "a", 1), ctx=scope)
 
     # 13. Reservation actions require a separate confirmation click.
     elif action in ("force_res", "cancel_res"):

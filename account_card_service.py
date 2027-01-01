@@ -272,22 +272,73 @@ def purchase_summary(record, *, initial=True):
             f"بازخوانی اولیه پنل · مصرف: {_format_bytes(used)} · مانده: {remaining}")
 
 
-def reservation_page(ctx, account_id, page):
+async def send_service_list(query, ctx, accounts, lines, keyboard):
+    import message_edit
+    def transfer(sent):
+        for account in accounts:
+            carry_parent(ctx, account["id"], sent)
+    await message_edit.render_page(query, text="\n".join(lines), parse_mode="Markdown",
+                                   reply_markup=keyboard, on_sent=transfer)
+    await query.answer()
+
+
+def reservation_items(ctx, scope):
     from reservation_service import visible_pending
-    if not access_service.authorize_account(ctx, account_id, "view_config"):
-        raise AccountCardDenied("account denied")
-    require_current(ctx, _load_account(account_id))
-    packages = visible_pending(ctx)
+    scope = str(scope)
+    if scope.isdigit():
+        aid = int(scope)
+        if not access_service.authorize_account(ctx, aid, "view_config"):
+            raise AccountCardDenied("account denied")
+        require_current(ctx, _load_account(aid))
+    elif scope not in {"user": ("u",), "rep": ("personal","all","active","critical","r"),
+                       "admin": ("a",)}.get(ctx["persona"], ()):
+        raise PermissionError("reservation scope changed")
+    items = (visible_pending(ctx, account_id=int(scope)) if scope.isdigit() else
+             visible_pending(ctx, account_filter=scope) if scope in ('active', 'critical') else visible_pending(ctx))
+    return [p for p in items if
+            (str(p["account_id"]) == scope if scope.isdigit() else
+             scope in ("a","r") or p["mine"] == (scope in ("u","personal")))]
+
+
+def reservation_button(ctx, scope, origin=1):
+    count = len(reservation_items(ctx, scope))
+    return button(f"📦 بسته‌های رزرو ({count})", f"v52:rq:{scope}:{origin}:1")
+
+
+def reservation_page(ctx, account_id, page, origin=1, rid=None):
+    scope = str(account_id)
+    packages = reservation_items(ctx, scope)
     page = min(page, max(1, (len(packages) + 7) // 8))
-    rows = []
-    for pkg in packages[(page-1)*8:page*8]:
-        kind = "شخصی" if pkg["mine"] else "مشتری"
-        rows.append([button(f"{kind} · {str(pkg['code'])[:18]} · {pkg['gb']:g} گیگ / {pkg['days']} روز",
-                            f"v52:account:{pkg['account_id']}")])
-    nav = [button(label, f"v52:account:reserved:{account_id}:{n}") for label, n in
-           (("قبلی", page-1), ("بعدی", page+1)) if n > 0 and (n-1)*8 < len(packages)]
-    return render_page(f"📦 بسته‌های در انتظار ({len(packages)})", persona=ctx["persona"],
-                       rows=rows + ([nav] if nav else []), parent_callback=f"v52:account:{account_id}")
+    prefix = f"v52:rq:{scope}:{origin}:"
+    persona = ctx["persona"]
+    if rid:
+        pkg = next((p for p in packages if p["id"] == rid), None)
+        if not pkg:
+            raise PermissionError("رزرو در دسترس نیست.")
+        start = "اولین مصرف" if pkg.get("delayed") else "تحویل"
+        body = (f"{pkg['code']} · {pkg.get('name') or 'بسته'}\n{pkg['gb']:g} گیگ · {pkg['days']} روز"
+                f" · آغاز از {start}\nدر انتظار فعال‌سازی")
+        rows = []
+        if pkg.get("cancel"):
+            body += f"\n{pkg['amount']:,} تومان"
+            rows.append([button("لغو بستهٔ رزرو", f"v52:cancelres:{rid}:{scope}:{origin}:{page}")])
+        if persona == "admin" or (persona == "rep" and pkg["manage"]):
+            for mode, title in (("force","بررسی فعال‌سازی"), ("cancel","لغو و عودت")):
+                cb = f"{persona}:confirm_{mode}_res:{rid}:{pkg['code']}"
+                if (mode == "force" or not pkg["order_id"]) and len(cb.encode()) <= 64 and ":" not in pkg["code"]:
+                    rows.append([button(title, cb)])
+        return render_page("📦 جزئیات رزرو", body, persona=persona, rows=rows, parent_callback=prefix+str(page))
+    parent = (f"v52:account:{scope}" if scope.isdigit() else
+              {"u":"user:services" if origin == 1 else f"user:services:{origin}","a":"admin:main","r":"rep:main"}.get(scope, f"rep:acc_list:{scope}:{origin}"))
+    rows, lines = [], []
+    for p in packages[(page-1)*8:page*8]:
+        kind = "شخصی" if p["mine"] else "مشتری"
+        lines.append(f"{kind} · {str(p['code'])[:40]} · {str(p.get('name') or 'بسته')[:45]} · {p['gb']:g} گیگ / {p['days']} روز")
+        rows.append([button(f"📦 {str(p['code'])[:20]} · {p['gb']:g} گیگ", prefix+f"{page}:{p['id']}")])
+    nav = [button(label, prefix+str(n)) for label,n in (("قبلی",page-1),("بعدی",page+1))
+           if n > 0 and (n-1)*8 < len(packages)]
+    return render_page(f"📦 بسته‌های در انتظار ({len(packages)})", "\n".join(lines) or "رزروی در انتظار نیست.",
+                       persona=persona, rows=rows+([nav] if nav else []), parent_callback=parent)
 
 
 async def build_account_card(
@@ -431,17 +482,16 @@ async def build_account_card(
     card_callback = f"v52:account:{exact_id}"
     rows = [[button("🔗 لینک و QR اشتراک", f"v52:direct:{exact_id}"), config_rows(exact_id)[0][0]]]
     controls = []
-    block = None
+    block = package = None
     if account_loader is None:
         from root_account_adjustment import connection_modes, CONNECTION
         from panel_adapters.xui_openapi import XUIOpenAPIAdapter
         with database.get_db() as conn:
             from reservation_service import pending
             package = pending(conn, account)
+            if package and not reservation_items(ctx, exact_id):
+                package = None
             if package:
-                from reservation_service import cancel_scope
-                if cancel_scope(conn, ctx, package, account):
-                    rows.append([button("لغو بستهٔ رزرو", f"v52:cancelres:{package['id']}")])
                 body += f"\n📦 رزرو در انتظار فعال‌سازی · {package['gb']:g} گیگ · {package['days']} روز"
             block = access_service.connection_block(conn, exact_id)
             if block:
@@ -478,7 +528,7 @@ async def build_account_card(
         rows.insert(0, [button("🔄 تمدید", f"v52:renew:{exact_id}"),
                      button("➕ افزایش حجم/زمان", f"v52:addon:{exact_id}")])
     rows.append([button("🎫 درخواست پشتیبانی برای این سرویس", f"v52:support:{exact_id}")])
-    packages = [button("📦 بسته‌های رزرو", f"v52:account:reserved:{exact_id}:1")]
+    packages = [button(f"📦 بسته‌های رزرو ({int(bool(package))})", f"v52:account:reserved:{exact_id}:1")]
     if controls:
         packages.append(button("🔐 مدیریت دسترسی", f"v52:account:access:{exact_id}"))
     rows.insert(-1, packages)
@@ -501,7 +551,7 @@ async def build_account_card(
             if url and len(url.encode("utf-16-le")) <= 512:
                 copy = reference_copy_row("📋 کپی لینک اشتراک", url)
                 if copy:
-                    rows.insert(0, copy)
+                    rows.insert(1, copy)
     if access_view:
         rows = controls
         parent_callback = card_callback
