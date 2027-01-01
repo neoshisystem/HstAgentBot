@@ -60,7 +60,7 @@ def prepare(conn, order, quote, source, receipt_id, now):
         "checkout_identity": identity,
         "spec": {"operation_id": op_id, "email": email, "quota_mode": "finite" if quota else "unlimited",
                  "quota_bytes": quota or None, "duration_seconds": duration,
-                 "on_first_connect": False, "inbound_ids": inbounds, "comment": "",
+                 "on_first_connect": terms.get("start_policy") == "first_usage", "inbound_ids": inbounds, "comment": "",
                  "candidate_credentials": build_candidate_credentials(), "enable": True},
     }
     expected = {"snapshot": {"account_id": account_id, "panel_id": panel_id},
@@ -167,7 +167,8 @@ async def dispatch(conn, row, claim, request, *, clock, ready, approved_payment)
     with _atomic(conn):
         if not may_write():
             return not_written("purchase_scope_changed_before_write")
-        spec["expires_at"] = int(clock()) + spec["duration_seconds"]
+        spec["expires_at"] = (-spec["duration_seconds"] if spec.get("on_first_connect")
+                              else int(clock()) + spec["duration_seconds"])
         changed = conn.execute(
             "UPDATE panel_operations SET request_cipher=? WHERE operation_id=? "
             "AND state='dispatching' AND generation=?",
@@ -230,7 +231,8 @@ async def verify(conn, row, request, *, diagnostics=None):
     if client.quota_mode != spec["quota_mode"] \
             or (spec["quota_bytes"] is not None
                 and client.quota_bytes != spec["quota_bytes"]) \
-            or client.expires_at != spec["expires_at"] \
+            or (not (client.time_mode == "on_hold" and client.on_hold_expiry_ms == spec["expires_at"] * 1000)
+                if spec.get("on_first_connect") else client.expires_at != spec["expires_at"]) \
             or client.enabled is not True:
         return None
     return client
@@ -248,7 +250,7 @@ def success_mapping(conn, row, request, order, client):
     if not _provisional(conn, row, request, identity["seller"]):
         raise OperationConflict("provisional purchase account is no longer available")
     return {"enable": True, "total_gb": (client.quota_bytes or 0) / GIB,
-            "expiry_time": client.expires_at * 1000, "sub_id": client.subscription_id}
+            "expiry_time": client.on_hold_expiry_ms if client.time_mode == "on_hold" else client.expires_at * 1000, "sub_id": client.subscription_id}
 
 
 def assign_account(conn, row, order, request):

@@ -116,7 +116,7 @@ def _expiry_fa(snapshot: Mapping[str, Any]) -> str:
     if mode == "unlimited":
         return _UNLIMITED_FA
     if mode == "on_hold":
-        return "حساب معلق است و زمان‌بندی فعال ندارد"
+        return "در انتظار اولین مصرف"
     epoch = _digits(snapshot.get("expires_at"))
     if epoch is None:
         return _UNKNOWN_FA
@@ -250,7 +250,8 @@ def service_spec_lines(spec: Mapping[str, Any]) -> list[str]:
             inbound = "، ".join(selected)
     location = spec.get("location") or spec.get("node_name") or spec.get("node")
     delivery = spec.get("delivery_method") or spec.get("delivery") or "لینک اشتراک و کانفیگ پس از تحویل موفق"
-    expiry_basis = spec.get("expiry_basis") or "از زمان تحویل موفق سرویس"
+    expiry_basis = ("از اولین مصرف" if spec.get("start_policy") == "first_usage" else
+                    spec.get("expiry_basis") or "از زمان تحویل موفق سرویس")
     return [
         f"مدت سرویس: {duration}",
         f"حجم سرویس: {volume}",
@@ -410,12 +411,15 @@ def preview_renew(
             raise ValueError("after snapshot differs from the frozen quote")
         lines = [f"تعرفه: {_clean_spec_text(spec.get('plan_name') or 'تمدید سرویس')}", *_quote_lines(amount, quote, edges),
                  *_renewal_side_fa("وضعیت پیش از تمدید", selected_before)]
+        start = "اولین مصرف" if spec.get("start_policy") == "first_usage" else "فعال‌سازی"
         if spec.get("mode") == "reserve":
             lines.extend(["📦 رزرو اجباری · اکنون سرویس تغییر نمی‌کند.",
-                          f"پس از تمدید: {spec['plan_quota_bytes']/1024**3:g} گیگ، {spec['days']} روز از فعال‌سازی",
+                          f"پس از تمدید: {spec['plan_quota_bytes']/1024**3:g} گیگ، {spec['days']} روز از {start}",
                           "با رسیدن حجم یا زمان به آستانه، بسته جایگزین و مصرف صفر می‌شود. مانده منتقل نمی‌شود."])
         else:
             lines.extend(_renewal_side_fa("وضعیت پس از تمدید", selected_after))
+            if spec.get("start_policy") == "first_usage":
+                lines.append(f"{spec['days']} روز از اولین مصرف")
         callback = redirect_callback or f"v52:renew:{aid}:{code}"
         if wallet_balance is not None:
             balance = _money(wallet_balance, "wallet_balance")

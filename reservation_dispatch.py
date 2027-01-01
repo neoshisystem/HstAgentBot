@@ -102,7 +102,9 @@ def prepare(conn, ticket, binding, target, *, now):
             bot_id, actor_id = order["bot_id"], order["actor_tg_id"]
             if (not ticket.get("baseline") or target.get("method") != "reset_volume_time"
                     or target.get("used_bytes") != 0 or target.get("quota_bytes") != reservation["gb"] * 1024**3
-                    or target.get("expires_at") != target["observed_at"] + 86400 * reservation["days"]):
+                    or (target.get("time_mode"), target.get("expires_at"), target.get("on_hold_expiry_ms")) != (
+                        ("on_hold", None, -86400000 * reservation["days"]) if reservation["on_first_connect"]
+                        else ("dated", target["observed_at"] + 86400 * reservation["days"], None))):
                 raise ValueError("reservation requires live identity and exact replacement terms")
         else:
             bot = conn.execute("SELECT bot_id FROM bot_registry WHERE is_primary=1 AND status='active' ORDER BY bot_id LIMIT 1").fetchone()
@@ -111,6 +113,8 @@ def prepare(conn, ticket, binding, target, *, now):
             bot_id, actor_id = bot[0], int((ticket.get("requester") or {}).get("actor_tg_id") or config.ADMIN_TELEGRAM_ID)
         operation_id = str(uuid.uuid4())
         effect = {k: target[k] for k in ('quota_mode', 'quota_bytes', 'time_mode', 'expires_at', 'used_bytes')}
+        if effect['time_mode'] == 'on_hold':
+            effect['on_hold_expiry_ms'] = target['on_hold_expiry_ms']
         request = {'candidate_id': binding['email'], 'account_id': account['id'], 'panel_id': binding['panel_id'],
                    'request': {'binding': {'email': binding['email'],
                                             'version': account_binding(conn, account['id'], binding['panel_id']),
@@ -164,7 +168,7 @@ def _dispatch(ticket, binding, target, send, clock):
                 # Exact quota/expiry; used_bytes directional (traffic
                 # increase is legitimate, SVC-53).
                 matched = exact_effect({key: expected[key] for key in
-                                        ("quota_bytes", "expires_at")}, actual)
+                                        ("quota_bytes", "expires_at", "on_hold_expiry_ms") if key in expected}, actual)
                 if matched is not None:
                     used = actual.get("used_bytes") if isinstance(actual, dict) else None
                     if type(used) is not int or used < expected["used_bytes"]:
@@ -212,6 +216,8 @@ async def activate(adapter, ticket, binding, target, *, clock=time.time):
                 "used_bytes", "time_mode", "expires_at", "enabled")}
             target = calculate_renewal(client, {"quota_bytes": round(package["gb"] * 1024**3),
                                                "days": package["days"]}, "reset_volume_time", now)
+            from renewal_calculator import apply_start_policy
+            apply_start_policy(target, "first_usage" if package["on_first_connect"] else "immediate", package["days"])
             target.update(usage_intent="reset", renewal_method="reset_volume_time")
         except Exception:
             return "definite_failure"  # no operation or wire write yet
@@ -236,7 +242,8 @@ async def activate(adapter, ticket, binding, target, *, clock=time.time):
             read = await adapter.get_client(email)
             if (read.state != "found" or not _matches_identity(read.client, baseline)
                     or read.client.ref != (binding["id"], binding["panel_id"], email)
-                    or read.client.quota_mode != "finite" or read.client.time_mode != "dated"
+                    or read.client.quota_mode != "finite" or read.client.time_mode != sealed["time_mode"]
+                    or getattr(read.client, "on_hold_expiry_ms", None) != sealed.get("on_hold_expiry_ms")
                     or read.client.quota_bytes != sealed["quota_bytes"] or read.client.expires_at != sealed["expires_at"]
                     or type(read.client.used_bytes) is not int or read.client.used_bytes < 0
                     or (read.client.used_bytes and not result.evidence.get("reset_zero_observed"))):
@@ -293,7 +300,7 @@ async def activate_manual(reservation_id, ctx):
     with database.get_db() as conn:
         account=conn.execute('SELECT * FROM accounts WHERE id=?',(binding['id'],)).fetchone()
         if not authorize_manual(conn,ctx,reservation,account): raise PermissionError('reservation is outside operator scope')
-    if reservation.get('on_first_connect'): return {'state':'definite_failure'}
+    if reservation.get('on_first_connect') and not reservation.get('order_id'): return {'state':'definite_failure'}
     adapter=database.get_panel_adapter_for_account(binding['id'])
     lookup=await adapter.get_client(binding['email'])
     if getattr(lookup,'state',None)!='found' or lookup.client is None: return {'state':'unknown'}
@@ -337,6 +344,8 @@ def _recovery_ticket(conn, row, now):
     expected = json.loads(row["expected_effect_json"])
     target = expected["target"]
     keys = {"quota_mode", "quota_bytes", "time_mode", "expires_at", "used_bytes"}
+    if target.get("time_mode") == "on_hold":
+        keys.add("on_hold_expiry_ms")
     if (type(rid) is not int or rid <= 0 or set(target) != keys
             or exact_effect(target, body["params"]) is None
             or request["account_id"] != aid or request["panel_id"] != pid

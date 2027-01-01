@@ -245,7 +245,7 @@ def _matches_subscription(aid, observed):
         return False  # migrated secret required; config retrieval stays independent
 
 
-async def direct_subscription(ctx, aid, *, adapter_factory, message):
+async def direct_subscription(ctx, aid, *, adapter_factory, message, summary=None):
     """Resolve only the linked panel host and the currently verified subscription."""
     from sub_manager import get_subscription_url
     _require_private_destination(ctx, message)
@@ -272,12 +272,20 @@ async def direct_subscription(ctx, aid, *, adapter_factory, message):
     caption = "🔗 لینک اشتراک\n" + render_uri(url)
     page = render_page("اشتراک مستقیم سرویس", persona=_persona(ctx), body_html=render_uri(url),
                        rows=[copy] if copy else [], parent_callback=f"v52:account:{aid}")
+    if summary is not None:
+        from account_card_service import remember_parent
+        caption = summary.text + "\n" + render_uri(url)
+        page = render_page("خلاصه سرویس", persona=_persona(ctx),
+                           rows=([copy] if copy else []) + [[button("⚙️ مدیریت سرویس", f"v52:account:{aid}")]],
+                           parent_callback=remember_parent(ctx, aid) or f"v52:home:{_persona(ctx)}")
     from qrcode.exceptions import DataOverflowError
     try:
         if len(caption.encode("utf-16-le")) > 2048:
             raise DataOverflowError
         image = _qr_bytes(url)
     except (ValueError, DataOverflowError):
+        if summary is not None:
+            raise ConfigDeliveryError("summary unavailable") from None
         sent = await message.reply_document(document=BytesIO(url.encode()), filename="subscription.txt",
                                             caption="لینک کامل اشتراک", protect_content=not shareable_service(ctx, aid),
                                             reply_markup=page.reply_markup)
@@ -439,6 +447,8 @@ async def show_configs(
             rows.append(copy or [button(f"📄 فایل کانفیگ {index + 1}",
                                         _config_file_callback(ctx, account_id, identity, page_token))])
     if items:
+        if not qr_only and not page_token:
+            rows.append(config_rows(account_id)[2])
         all_callback = f"v52:allcfg:{account_id}"
         if page_token:
             all_callback += f":{page_token}"

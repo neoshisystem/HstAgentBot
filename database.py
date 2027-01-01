@@ -1141,6 +1141,8 @@ def ensure_plan_catalog_schema(conn) -> None:
         if "category_key" not in columns:
             conn.execute(
                 "ALTER TABLE pricing_plans ADD COLUMN category_key TEXT NOT NULL DEFAULT ''")
+        if "start_policy" not in columns:
+            conn.execute("ALTER TABLE pricing_plans ADD COLUMN start_policy TEXT NOT NULL DEFAULT 'immediate' CHECK(start_policy IN ('immediate','first_usage'))")
         if "plan_kind" not in columns:
             conn.execute(
                 "ALTER TABLE pricing_plans ADD COLUMN plan_kind TEXT NOT NULL DEFAULT 'fixed'")
@@ -2180,7 +2182,7 @@ def update_plan_price(plan_code, rep_price=None, user_price=None):
         if cur.rowcount != 1:
             return None
     return get_plan(plan_code)
-def add_or_update_plan(plan_code, name, gb, days, rep_price, user_price, is_quick=0):
+def add_or_update_plan(plan_code, name, gb, days, rep_price, user_price, is_quick=0, *, start_policy=None):
     plan_code = str(plan_code or "").strip()
     name = str(name or "").strip()
     gb = float(gb)
@@ -2202,6 +2204,8 @@ def add_or_update_plan(plan_code, name, gb, days, rep_price, user_price, is_quic
             user_price = excluded.user_price,
             is_quick = excluded.is_quick
         """, (plan_code, name, gb, days, rep_price, user_price, int(bool(is_quick))))
+        if start_policy is not None:
+            conn.execute("UPDATE pricing_plans SET start_policy=? WHERE plan_code=?", (start_policy, plan_code))
         conn.commit()
         log_audit(
             rep_id=None, account_code=plan_code, email=None, action="add_or_update_plan",
@@ -6832,7 +6836,7 @@ def set_plan_active_status(
         return value
 
 
-def update_plan_specs(plan_code: str, name: str, gb: float, days: int, rep_price: int = None, user_price: int = None):
+def update_plan_specs(plan_code: str, name: str, gb: float, days: int, rep_price: int = None, user_price: int = None, *, start_policy=None):
     name = str(name or "").strip()
     gb = float(gb)
     if type(days) is not int or not 1 <= days <= 3650:
@@ -6859,6 +6863,8 @@ def update_plan_specs(plan_code: str, name: str, gb: float, days: int, rep_price
             """, (name, gb, days, plan_code))
         if cur.rowcount != 1:
             raise ValueError("Plan not found")
+        if start_policy is not None:
+            conn.execute("UPDATE pricing_plans SET start_policy=? WHERE plan_code=?", (start_policy, plan_code))
 def get_rep_accounts_paginated(rep_id: int, filter_type: str = 'all', page: int = 1, page_size: int = 10, *, exclude_owner=None) -> tuple[list, int, int]:
     import time
     page_size = max(1, min(int(page_size), 100))

@@ -1324,6 +1324,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             f"⚙️ **مشخصات و مدیریت پلن: {escape_markdown(plan.get('name') or '')}**\n",
             f"• کد پلن: `{escape_markdown_code(plan['plan_code'])}`",
             f"• مشخصات: **{plan['gb']} گیگابایت / {plan['days']} روز**",
+            "• آغاز اعتبار: " + ("اولین مصرف" if plan.get("start_policy") == "first_usage" else "تحویل"),
             f"• قیمت نماینده: **{plan['rep_price']:,} تومان**",
             f"• قیمت کاربر نهایی: **{plan['user_price']:,} تومان**",
             f"• حالت نمایش: **{quick_text}**",
@@ -1362,6 +1363,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             f"⚙️ **مشخصات و مدیریت پلن: {escape_markdown(plan.get('name') or '')}**\n",
             f"• کد پلن: `{escape_markdown_code(plan['plan_code'])}`",
             f"• مشخصات: **{plan['gb']} گیگابایت / {plan['days']} روز**",
+            "• آغاز اعتبار: " + ("اولین مصرف" if plan.get("start_policy") == "first_usage" else "تحویل"),
             f"• قیمت نماینده: **{plan['rep_price']:,} تومان**",
             f"• قیمت کاربر نهایی: **{plan['user_price']:,} تومان**",
             f"• حالت نمایش: **{quick_text}**",
@@ -1411,6 +1413,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             f"⚙️ **مشخصات و مدیریت پلن: {escape_markdown(plan.get('name') or '')}**\n",
             f"• کد پلن: `{escape_markdown_code(plan['plan_code'])}`",
             f"• مشخصات: **{plan['gb']} گیگابایت / {plan['days']} روز**",
+            "• آغاز اعتبار: " + ("اولین مصرف" if plan.get("start_policy") == "first_usage" else "تحویل"),
             f"• قیمت نماینده: **{plan['rep_price']:,} تومان**",
             f"• قیمت کاربر نهایی: **{plan['user_price']:,} تومان**",
             f"• سطح کاربری: **{'🌐 عمومی' if not tier_val else f'🎖 {tier_val}'}**",
@@ -3515,7 +3518,7 @@ def _register_plan_wizards() -> None:
         plan_code = str(values["plan_code"])
         database.add_or_update_plan(
             plan_code, str(values["name"]), float(values["gb"]), int(values["days"]),
-            int(values["rep_price"]), int(values["user_price"]))
+            int(values["rep_price"]), int(values["user_price"]), start_policy=values.get("start_policy"))
         linked = _apply_plan_selection(plan_code, values)
         return (f"تعرفه {values['name']} با کد {plan_code} ثبت شد.\n"
                 f"مشخصات: {float(values['gb']):g} گیگ / {int(values['days'])} روز\n"
@@ -3541,6 +3544,8 @@ def _register_plan_wizards() -> None:
             ui_v52.WizardStep("gb", "حجم (گیگابایت)", parse=lambda raw: _wz_gb(raw)),
             ui_v52.WizardStep("days", "مدت (روز)",
                               parse=lambda raw: _wz_int(raw, "مدت", minimum=1, maximum=3650)),
+            ui_v52.WizardStep("start_policy", "آغاز اعتبار", choices=(
+                ("از تحویل", "immediate"), ("از اولین مصرف · 3.13.0 یا 3.13.5", "first_usage"))),
             ui_v52.WizardStep("rep_price", "قیمت پایه نماینده (تومان)",
                               parse=lambda raw: _wz_int(raw, "قیمت نماینده", minimum=0)),
             ui_v52.WizardStep("user_price", "قیمت پایه کاربر (تومان)",
@@ -3559,6 +3564,7 @@ def _register_plan_wizards() -> None:
             f"• کد: <code>{_wz_escape(v.get('plan_code'))}</code>",
             f"• نوع: <b>{_wz_escape(PLAN_KIND_FA_FALLBACK.get(str(v.get('plan_kind')), v.get('plan_kind')))}</b>",
             f"• حجم و مدت: <b>{float(v.get('gb') or 0):g} گیگ / {int(v.get('days') or 0)} روز</b>",
+            "• آغاز اعتبار: " + ("اولین مصرف" if v.get("start_policy") == "first_usage" else "تحویل"),
             f"• قیمت نماینده: <b>{_wz_money(v.get('rep_price'))}</b>",
             f"• قیمت کاربر: <b>{_wz_money(v.get('user_price'))}</b>",
             f"• دسته‌بندی: {_wz_escape(_wz_category_titles(v.get('categories')))}",
@@ -3611,7 +3617,7 @@ def _register_plan_wizards() -> None:
     def commit_specs(values, actor):
         plan_code = str(values["plan_code"])
         database.update_plan_specs(plan_code, str(values["name"]),
-                                   float(values["gb"]), int(values["days"]))
+                                   float(values["gb"]), int(values["days"]), start_policy=values.get("start_policy"))
         return (f"حجم، زمان و نام تعرفه {values['name']} به‌روز شد.\n"
                 f"مشخصات جدید: {float(values['gb']):g} گیگ / {int(values['days'])} روز")
 
@@ -3621,6 +3627,8 @@ def _register_plan_wizards() -> None:
             ui_v52.WizardStep("gb", "حجم جدید (گیگابایت)", parse=lambda raw: _wz_gb(raw)),
             ui_v52.WizardStep("days", "مدت جدید (روز)",
                               parse=lambda raw: _wz_int(raw, "مدت", minimum=1, maximum=3650)),
+            ui_v52.WizardStep("start_policy", "آغاز اعتبار", choices=(
+                ("از تحویل", "immediate"), ("از اولین مصرف · 3.13.0 یا 3.13.5", "first_usage"))),
             ui_v52.WizardStep("name", "نام فارسی تعرفه",
                               parse=lambda raw: _wz_text(raw, "نام تعرفه")),
         ),
@@ -3629,6 +3637,7 @@ def _register_plan_wizards() -> None:
             f"(<code>{_wz_escape(v.get('plan_code'))}</code>)",
             f"• حجم قبلی ← جدید: {_wz_escape(v.get('previous_gb'))} ← <b>{float(v.get('gb') or 0):g}</b> گیگ",
             f"• مدت قبلی ← جدید: {_wz_escape(v.get('previous_days'))} ← <b>{int(v.get('days') or 0)}</b> روز",
+            "• آغاز اعتبار: " + ("اولین مصرف" if v.get("start_policy") == "first_usage" else "تحویل"),
             f"• نام: {_wz_escape(v.get('previous_name'))} ← <b>{_wz_escape(v.get('name'))}</b>",
         ]),
         commit=commit_specs,

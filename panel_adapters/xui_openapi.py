@@ -1312,7 +1312,17 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 return MutationResult("definite_failure", {"reason": "invalid_renewal_quota"})
             target_expiry = renewal_result.get("expires_at")
             try:
-                panel_expiry = expiry_seconds_to_panel_ms(target_expiry)
+                if renewal_result.get("time_mode") == "on_hold":
+                    from .models import supports_first_usage
+                    panel_expiry = renewal_result.get("on_hold_expiry_ms")
+                    if (not supports_first_usage(status) or target_expiry is not None
+                            or type(panel_expiry) is not int or not -3650 * 86400000 <= panel_expiry < 0
+                            or panel_expiry % 86400000 or renewal_result.get("usage_intent") != "reset"
+                            or renewal_result.get("renewal_method") != "reset_volume_time"):
+                        return MutationResult("definite_failure", {"reason": "unsupported_delayed_reset",
+                                                                   "network_call_made": False})
+                else:
+                    panel_expiry = expiry_seconds_to_panel_ms(target_expiry)
             except (TypeError, ValueError):
                 return MutationResult("definite_failure", {"reason": "invalid_renewal_expiry"})
 
@@ -1422,11 +1432,12 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
 
             expected_quota_mode, expected_quota = normalize_volume(panel_quota, zero_is_unlimited=True)
             expected_time_mode, expected_expiry = normalize_expiry(panel_expiry, zero_is_unlimited=True)
+            expiry_matches = (after.time_mode == expected_time_mode and after.expires_at == expected_expiry
+                              and (panel_expiry >= 0 or after.on_hold_expiry_ms == panel_expiry))
             matches = (
                 after.quota_mode == expected_quota_mode
                 and after.quota_bytes == expected_quota
-                and after.time_mode == expected_time_mode
-                and after.expires_at == expected_expiry
+                and expiry_matches
                 and after.enabled == expected_enabled
                 and after.subscription_id == before.subscription_id
                 and after.credential_revision == before.credential_revision
@@ -1437,12 +1448,13 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 "success" if matches else "unknown",
                 {"stage": "readback", "renewal_matches": matches,
                  "quota_matches": after.quota_mode == expected_quota_mode and after.quota_bytes == expected_quota,
-                 "expiry_matches": after.time_mode == expected_time_mode and after.expires_at == expected_expiry,
+                 "expiry_matches": expiry_matches,
                  "usage_matches": reset_needed or actual_used >= before.used_bytes,
                  "reset_zero_observed": reset_needed,
                  "enable_preserved_or_panel_reset_effect": after.enabled == expected_enabled,
                  "http_status": read.status_code if read else None},
                 {"quota_bytes": expected_quota, "expires_at": expected_expiry,
+                 **({"on_hold_expiry_ms": panel_expiry} if panel_expiry < 0 else {}),
                  "used_bytes": target_used,
                  "may_reenable_if_depleted": bool(reset_needed and before.quota_mode == "finite"
                                                    and before.quota_bytes is not None
@@ -1666,8 +1678,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         on_first_connect = spec.get("on_first_connect")
         if not isinstance(on_first_connect, bool):
             return MutationResult("definite_failure", {"reason": "on_first_connect_must_be_explicit"})
-        if on_first_connect:
-            # The published create schema has no documented first-connect timer.
+        if on_first_connect and (type(spec.get("duration_seconds")) is not int
+                                 or not 86400 <= spec["duration_seconds"] <= 3650 * 86400
+                                 or spec["duration_seconds"] % 86400
+                                 or spec.get("expires_at") != -spec["duration_seconds"]):
             return MutationResult("definite_failure", {
                 "reason": "first_connect_expiry_requires_evidence",
                 "network_call_made": False,
@@ -1717,7 +1731,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
 
         now_s = int(self._clock())
         expires_at = spec.get("expires_at", now_s + duration)
-        if now_s <= 0 or type(expires_at) is not int or not now_s < expires_at <= 253402300799:
+        if on_first_connect:
+            from .models import supports_first_usage
+            if not supports_first_usage(await self._update_status()):
+                return MutationResult("definite_failure", {"stage": "version", "network_call_made": False})
+        if now_s <= 0 or type(expires_at) is not int or (not on_first_connect and not now_s < expires_at <= 253402300799):
             return MutationResult("definite_failure", {"reason": "invalid_expiry", "network_call_made": False})
 
         stable_request = {
@@ -1817,7 +1835,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             "identity_mismatch": actual.ref[2] != email,
             "enable_mismatch": actual.enabled is not enabled,
             "volume_mismatch": (actual.quota_mode, actual.quota_bytes) != (quota_mode, quota_bytes),
-            "expiry_mismatch": ((actual.time_mode, actual.expires_at) != ("dated", expires_at)
+            "expiry_mismatch": ((actual.time_mode, actual.expires_at, actual.on_hold_expiry_ms) != (
+                                    ("on_hold", None, expires_at * 1000) if expires_at < 0 else ("dated", expires_at, None))
                                 or wire.get("expiryTime") != expires_at * 1000),
             "comment_mismatch": wire.get("comment") != comment,
             "inbounds_mismatch": (not isinstance(inbound_readback, list)

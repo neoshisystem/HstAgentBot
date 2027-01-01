@@ -535,7 +535,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             from rep_bot import _v52_actor_context
             remember_parent(_v52_actor_context(update, context, "user"), a["id"], "user:services")
             extra_btns.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
-                                                    callback_data=f"v52:account:{int(a['id'])}")])
+                                                    callback_data=f"v52:account:{int(a['id'])}:summary")])
         if row:
             extra_btns.append(row)
 

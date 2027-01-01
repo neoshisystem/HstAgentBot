@@ -325,8 +325,8 @@ def build_create_spec(ticket: Mapping[str, Any], *, credentials: Mapping[str, An
                       comment: str = "") -> dict[str, Any]:
     """Translate a ticket into the adapter's ``ClientCreateSpec``.
 
-    ``on_first_connect`` is always ``False``: the published create schema has no
-    documented first-connect timer, and the adapter refuses a ``True`` value.
+    Direct tickets lack a frozen plan policy. Only paid_purchase seals
+    a delayed expiry from a version-checked quote.
     """
     gb = float(ticket.get("gb") or 0)
     if type(ticket.get("days")) is not int or not 1 <= ticket["days"] <= 3650:

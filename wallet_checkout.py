@@ -122,6 +122,8 @@ async def confirm(ctx, row):
     quote_id, nonce = row["target_id"], row["nonce"]
     if (row["action"], row["target_type"], row["actor_tg_id"], row["bot_id"]) != (ACTION, "quote", actor, bot):
         raise PermissionError("تأیید کیف‌پولی به این کاربر و بات تعلق ندارد.")
+    from quote_service import verify_renewal_start
+    await verify_renewal_start(quote_id, actor, bot)
     with database.get_db() as conn, _atomic(conn):
         existing = _existing(conn, quote_id, actor, bot)
         latest = conn.execute("SELECT consumed_at,operation_id,expires_at FROM action_confirmations WHERE nonce=?",

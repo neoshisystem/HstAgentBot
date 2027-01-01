@@ -107,7 +107,12 @@ def test_private_config_photo_document_back_and_home(panel, monkeypatch, origin)
         else:
             callback = button(await desk.page("user:services"), "v52:account:")
             parent = "user:services"
-        card = await desk.page(callback)
+        if origin == "services":
+            await desk.tap(callback)
+            card = await desk.back_from_media("v52:account:")
+            desk.source = desk.sent
+        else:
+            card = await desk.page(callback)
         assert button(card, parent) == parent
         configs = await desk.page(button(card, "v52:cfg:"))
         qr = button(configs, "v52:qr:")
@@ -126,17 +131,17 @@ def test_private_config_photo_document_back_and_home(panel, monkeypatch, origin)
         assert "معتبر نیست" in stale.answer.await_args.args[0]
         pages = await desk.page(button(card, "v52:cfg:"), desk.sent)
         await desk.tap(button(pages, "v52:qr:"), desk.sent)
-        assert desk.bot.send_photo.await_count == 2
+        assert desk.bot.send_photo.await_count == (3 if origin == "services" else 2)
         doc = desk.bot.send_document.await_args.kwargs
         assert doc["document"].getvalue() == desk.items[0].uri.encode()
         assert desk.bot.send_document.await_count == 1
         returned = await desk.back_from_media("v52:cfg:", desk.doc)
         await desk.tap(button(returned, "v52:allcfg:"), desk.sent)
         assert desk.bot.send_document.await_count == 2
-        assert desk.bot.send_message.await_count == 3
+        assert desk.bot.send_message.await_count == (4 if origin == "services" else 3)
         if origin == "services":
             await desk.tap(button(doc["reply_markup"], "v52:home:"), desk.doc)
-            assert desk.bot.send_message.await_count == 4
+            assert desk.bot.send_message.await_count == 5
             assert button(desk.bot.send_message.await_args.kwargs["reply_markup"], "user:services")
     asyncio.run(journey())
 
@@ -257,7 +262,9 @@ def test_native_rotation_from_service_without_session_evidence(panel, monkeypatc
     desk.ctx.bot_data["enforce_v52_readiness"] = True
     async def confirm():
         listing = await desk.page("user:services")
-        card = await desk.page(button(listing, "v52:account:"))
+        await desk.tap(button(listing, "v52:account:"))
+        card = await desk.back_from_media("v52:account:")
+        desk.source = desk.sent
         access = await desk.page(button(card, "v52:account:access:"))
         assert button(access, "v52:account:") == "v52:account:303"
         action = button(access, f"v52:rotate:{kind}:")
@@ -374,7 +381,7 @@ def test_config_import_dispatch(panel, count):
         file = next(b.callback_data for row in page.inline_keyboard for b in row if "فایل کانفیگ 2" in b.text)
         await desk.tap(file)
         assert desk.bot.send_document.await_args.kwargs["document"].getvalue() == uri(1).encode()
-        qr = await desk.page(button(card, "v52:cfg:303:qr"))
+        qr = await desk.page(button(page, "v52:cfg:303:qr"))
         for _ in range((count-1)//4):
             qr = await desk.page(button(qr, "v52:cfg:303:t_"))
         selected = [b.callback_data for row in qr.inline_keyboard for b in row
@@ -383,9 +390,9 @@ def test_config_import_dispatch(panel, count):
         assert decode_fixture_png(desk.bot.send_photo.await_args.kwargs["photo"]) == uri(count-1).encode()
         returned = await desk.back_from_media("v52:cfg:")
         assert button(returned, selected) == selected
-        await desk.tap(button(card, "v52:allcfg:"))
+        await desk.tap(button(page, "v52:allcfg:"))
         exported = desk.bot.send_document if count == 10 else desk.bot.send_message
-        assert button(exported.await_args.kwargs["reply_markup"], "v52:account:") == "v52:account:303"
+        assert button(exported.await_args.kwargs["reply_markup"], "v52:cfg:") == "v52:cfg:303"
         payload = "\n".join(uri(i) for i in range(count))
         if count == 10:
             assert desk.bot.send_document.await_args.kwargs["document"].getvalue() == payload.encode()
@@ -400,7 +407,8 @@ def test_single_long_qr_file_returns_to_selected_page(panel):
         desk.items = [NS(uri=f"vless://entry{i}@demo.invalid:443?x=" + "a" * 1250,
                          inbound_remark="آزمایش <A>", node_name="نود ۲", node_key=str(i)) for i in range(10)]
         card = await desk.page(button(await desk.page("user:services"), "v52:account:"))
-        page = await desk.page(button(card, "v52:cfg:303:qr"))
+        configs = await desk.page(button(card, "v52:cfg:"))
+        page = await desk.page(button(configs, "v52:cfg:303:qr"))
         second = button(page, "v52:cfg:303:t_")
         page = await desk.page(second)
         selected = button(page, "v52:qr:")
@@ -448,6 +456,10 @@ def test_old_protected_card_replies_fresh_and_scoped_rep_can_export(panel, monke
             q.edit_message_text.assert_not_awaited()
             fresh = desk.bot.send_message.await_args.kwargs
             assert not fresh["protect_content"] and fresh["chat_id"] == actor
+            await desk.tap("v52:account:303:summary", desk.sent)
+            preview = desk.bot.send_photo.await_args.kwargs
+            assert "وضعیت" in preview["caption"] and "original-link" in preview["caption"]
+            assert button(preview["reply_markup"], "v52:account:") == "v52:account:303"
             await desk.tap(button(fresh["reply_markup"], "v52:direct:"), desk.sent)
             photo = desk.bot.send_photo.await_args.kwargs
             assert not photo["protect_content"] and photo["chat_id"] == actor
@@ -467,3 +479,19 @@ def test_old_protected_card_replies_fresh_and_scoped_rep_can_export(panel, monke
                 await blocked.tap("v52:direct:303")
                 blocked.bot.send_photo.assert_not_awaited()
     asyncio.run(run())
+
+
+def test_private_commands_registration_and_service_picker(monkeypatch):
+    desk = Desk()
+    desk.bot.set_my_commands = AsyncMock()
+    desk.bot.set_chat_menu_button = AsyncMock()
+    asyncio.run(rep_bot._install_private_menu(desk.ctx))
+    call = desk.bot.set_my_commands.await_args
+    assert call.kwargs["scope"].type == "all_private_chats"
+    assert {c.command for c in call.args[0]} == {"start", "menu", "services", "orders", "support", "buy", "wallet", "shop"}
+    assert desk.bot.set_chat_menu_button.await_args.kwargs["menu_button"].type == "commands"
+    for role, target in (("rep", "rep:acc_list:all:1"), ("end_user", "user:services")):
+        monkeypatch.setattr(rep_bot, "_persona_aware_role", lambda *_: (role, None))
+        msg = NS(text="/services", reply_text=AsyncMock())
+        asyncio.run(rep_bot._private_menu_command(NS(effective_chat=desk.chat, effective_user=desk.actor, message=msg), desk.ctx))
+        assert msg.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == target

@@ -108,3 +108,24 @@ def panel_version_support(version, *, multi_node: bool | None = False) -> dict:
         support, reason = "unknown_needs_review", "panel version unavailable or malformed"
     return {"version": normalized, "support": support, "contract": contract,
             "mutations_allowed": contract is not None, "reason": reason}
+
+
+def supports_first_usage(status):
+    # Reviewed delayedExpiry and inbound_traffic.adjustTraffics, not a version range.
+    version = panel_version_support(getattr(status, "panel_version", None))["version"]
+    return (getattr(status, "reachable", False) is True
+            and version in {"3.13.0", "3.13.5"}
+            and getattr(status, "update_contract", None) == PARTIAL_UPDATES[version])
+
+
+async def check_plan_start(adapter, plan):
+    policy = dict(plan).get("start_policy", "immediate")
+    if policy == "immediate":
+        return policy
+    try:
+        status = await adapter.verify_connection()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("نسخهٔ پنل برای آغاز از اولین مصرف تأیید نشد.") from exc
+    if policy != "first_usage" or not supports_first_usage(status):
+        raise ValueError("آغاز از اولین مصرف فقط روی پنل تأییدشدهٔ 3.13.0 یا 3.13.5 امکان دارد.")
+    return policy

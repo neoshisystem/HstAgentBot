@@ -508,7 +508,10 @@ def test_reservation_from_dispatch_to_owner_notice(panel, monkeypatch, trigger):
     assert _order_status() == "accepted" and _capture_count() == debits
     assert _select("SELECT COUNT(*) FROM reserved_packages WHERE status='pending' AND order_id IS NOT NULL")[0] == 1
     assert _select("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='fulfill_order'")[0] == 0
-    assert "رزرو در انتظار" in _press("v52:account:303").text
+    card = _press("v52:account:303")
+    assert "رزرو در انتظار" in card.text
+    queue = _press(_button(card, "v52:account:reserved:"))
+    assert "در انتظار (1)" in queue.text and queue.markup.inline_keyboard[0][0].callback_data == "v52:account:303"
     assert database.cancel_reservation(_select("SELECT id FROM reserved_packages")[0], actor_id=ROOT) is None
     paid_renewal.process_pending(clock=lambda: now+2)
     panel.client["traffic"]["up"] = 10*1024**3-int(.15*1024**3)-1
@@ -724,3 +727,227 @@ def test_watchdog_knobs_are_independent_and_validated(panel):
     database.set_setting("reserve_trigger_gb", "0.25")
     with database.get_db() as conn:
         assert reservation_service.thresholds(conn) == (256*1024**2, 120, 120)
+
+
+@pytest.mark.parametrize("rail", ["wallet", "card", "exempt", "edge", "mixed"])
+def test_cancel_accepted_reservation(panel, rail):
+    from test_paid_renewal_worker import _approve_card
+    from test_cp0166_auth_finance import EDGE1, EDGE2, REP1, REP2, REP2_TG, _tree
+    _healthy(panel)
+    kwargs = {}
+    with database.get_db() as conn:
+        if rail == "exempt":
+            conn.execute("UPDATE accounts SET owner_tg_id=?,is_personal_use=1,seller_key='root' WHERE id=303", (ROOT,))
+            kwargs = dict(actor=ROOT, role="super_admin")
+        if rail in ("edge","mixed"):
+            _tree(conn)
+            conn.execute("UPDATE accounts SET seller_key=?,rep_id=? WHERE id=303", (f"rep:{REP2}", REP2))
+            conn.execute("UPDATE rep_edges SET credit_limit_toman=1000000 WHERE id IN (?,?)", (EDGE1, EDGE2))
+            if rail == "mixed":
+                conn.execute("UPDATE rep_edges SET billing_mode='prepaid_wallet' WHERE id=?", (EDGE2,))
+                post_entry(conn, rep_id=REP2, user_id=None, transaction_type="credit", amount=200000,
+                           balance_after=-200000, description="fixture", actor_id=ROOT, business_key="fixture:prepaid",
+                           merchant_key=f"rep:{REP1}", ledger_scope="edge", edge_id=EDGE2)
+                from financial_service import _sync_projection_cache
+                _sync_projection_cache(conn, ledger_scope="edge", merchant_key=f"rep:{REP1}", edge_id=EDGE2)
+            kwargs = dict(actor=REP2_TG, role="rep")
+    page = _press(RENEW, **kwargs)
+    amount = _quote_amount()
+    if rail == "card":
+        _approve_card(_press(_button(page, "v52:order:")))
+    elif rail == "exempt":
+        _press(_button(page, "v52:ok:"), **kwargs)
+    else:
+        if rail == "wallet":
+            _fund(amount)
+        _press(_button(_press(_button(page, "v52:wallet:"), **kwargs), "v52:ok:"), **kwargs)
+    assert _order_status() == "accepted"
+    card = _press("v52:account:303", **kwargs)
+    preview = _press(_button(card, "v52:cancelres:"), **kwargs)
+    ok = _button(preview, "v52:ok:")
+    _press(ok, actor=102)
+    _press(ok, bot=OTHER_BOT, **kwargs)
+    assert _order_status() == "accepted"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: _press(ok, **kwargs), range(2)))
+    assert _order_status() == ("cancelled" if rail == "exempt" else "closed_refunded")
+    assert _select("SELECT status FROM reserved_packages")[0] == "cancelled"
+    assert _select("SELECT COUNT(*) FROM financial_ledger WHERE reversal_of IS NOT NULL")[0] == {"mixed":2,"edge":2,"wallet":1}.get(rail,0)
+    if rail in ("wallet", "card"):
+        assert _select("SELECT balance_toman FROM user_wallets WHERE user_id=?", (OWNER,))[0] == amount
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE event_key LIKE 'reservation-cancel:%'")[0] == (2 if rail in ("edge","mixed") else 1)
+    if rail in ("edge","mixed"):
+        assert _select("SELECT debt_toman FROM rep_edges WHERE id=?", (EDGE1,))[0] == 0
+        assert _select("SELECT debt_toman FROM rep_edges WHERE id=?", (EDGE2,))[0] == (-200000 if rail == "mixed" else 0)
+    assert panel.writes == 0
+
+@pytest.mark.parametrize("block", ["claim", "unknown", "source", "replay", "abort", "stale", "race"])
+def test_cancel_reserve_conflict(panel, block):
+    import reservation_service
+    now = _healthy(panel)
+    page = _press(RENEW)
+    _fund(_quote_amount())
+    _press(_confirm_button(page))
+    rid = _select("SELECT id FROM reserved_packages")[0]
+    ok = _button(_press(f"v52:cancelres:{rid}"), "v52:ok:")
+    if block == "race":
+        from threading import Barrier
+        barrier = Barrier(2)
+        def compete(cancel):
+            barrier.wait()
+            if cancel:
+                return _press(ok)
+            with database.get_db() as conn:
+                return reservation_service.prepare_activation(conn, 303, rid, now=now)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claim, _ = pool.map(compete, (False, True))
+        assert _order_status() == ("accepted" if claim else "closed_refunded")
+        assert _select("SELECT COUNT(*) FROM financial_ledger WHERE reversal_of IS NOT NULL")[0] == int(not claim)
+        assert panel.writes == 0
+        return
+    if block == "stale":
+        with database.get_db() as conn:
+            conn.execute("UPDATE accounts SET acl_revision=acl_revision+1 WHERE id=303")
+    elif block == "claim":
+        with database.get_db() as conn:
+            assert reservation_service.prepare_activation(conn, 303, rid, now=now)
+    elif block == "unknown":
+        panel.client["expiryTime"] = (now+120)*1000
+        panel.interrupt = True
+        with pytest.raises(ProcessInterrupted):
+            _cycle(now)
+    elif block == "source":
+        with database.get_db() as conn:
+            conn.execute("UPDATE financial_holds SET captured_ledger_id=NULL")
+    elif block == "abort":
+        with database.get_db() as conn:
+            conn.execute("CREATE TRIGGER fail_notice BEFORE INSERT ON delivery_outbox BEGIN SELECT RAISE(ABORT,'failure'); END")
+    else:
+        import paid_renewal_delivery
+        _press(ok)
+        with database.get_db() as conn:
+            assert not reservation_service.prepare_activation(conn, 303, rid, now=now)
+        sent = []
+        async def send(**msg):
+            sent.append(msg)
+            return SimpleNamespace(message_id=50)
+        bot = SimpleNamespace(id=BOT, token="offline-telegram-token", send_message=send)
+        for n in (100, 200):
+            asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now+n))
+        assert len(sent) == 1 and "لغو شد" in sent[0]["text"] and sent[0]["chat_id"] == OWNER
+        return
+    before = panel.writes
+    _press(ok)
+    assert panel.writes == before and _order_status() == "accepted"
+    assert _select("SELECT status FROM reserved_packages")[0] == "pending"
+    assert _select("SELECT COUNT(*) FROM financial_ledger WHERE reversal_of IS NOT NULL")[0] == 0
+    assert _select("SELECT consumed_at FROM action_confirmations WHERE action='reservation.cancel'")[0] is None
+
+
+def test_cancel_customer_card_reverses_both_edges_in_issuing_bot(panel):
+    from test_cp0166_auth_finance import _tree, _card, REP2, EDGE1, EDGE2
+    from test_paid_renewal_worker import _approve_card
+    from crypto_store import encrypt_secret
+    _healthy(panel)
+    merchant = f"rep:{REP2}"
+    with database.get_db() as conn:
+        _tree(conn)
+        _card(conn, 42, merchant)
+        conn.execute("UPDATE accounts SET seller_key=?,rep_id=? WHERE id=303", (merchant, REP2))
+        conn.execute("UPDATE rep_edges SET credit_limit_toman=1000000 WHERE id IN (?,?)", (EDGE1, EDGE2))
+        conn.execute("UPDATE bot_registry SET rep_id=?,token_cipher=? WHERE bot_id=?",
+                     (REP2, encrypt_secret("dedicated-offline", "hstagent/columns/v1"), OTHER_BOT))
+    page = _press(RENEW, bot=OTHER_BOT)
+    _approve_card(_press(_button(page, "v52:order:"), bot=OTHER_BOT), bot=OTHER_BOT)
+    assert _order_status() == "accepted"
+    card = _press("v52:account:303", bot=OTHER_BOT)
+    ok = _button(_press(_button(card, "v52:cancelres:"), bot=OTHER_BOT), "v52:ok:")
+    _press(ok, bot=BOT)
+    assert _order_status() == "accepted"
+    _press(ok, bot=OTHER_BOT)
+    assert _order_status() == "closed_refunded"
+    assert _select("SELECT balance_toman FROM merchant_wallets WHERE merchant_key=? AND user_tg_id=?", (merchant, OWNER))[0] == _quote_amount()
+    assert _select("SELECT COUNT(*) FROM financial_ledger WHERE reversal_of IS NOT NULL AND ledger_scope='edge'")[0] == 2
+    assert _select("SELECT COUNT(*) FROM rep_edges WHERE id IN (?,?) AND debt_toman=0", (EDGE1, EDGE2))[0] == 2
+    assert panel.writes == 0
+
+
+@pytest.mark.parametrize("reserve", [True, False])
+@pytest.mark.parametrize("version", ["3.13.0", "v3.13.5"])
+def test_first_usage_reset(panel, reserve, version):
+    panel.version = version
+    now = _healthy(panel)
+    with database.get_db() as conn:
+        conn.execute("UPDATE pricing_plans SET start_policy='first_usage'")
+    if not reserve:
+        panel.client["expiryTime"] = (now+120)*1000
+    page = _press(RENEW)
+    assert "اولین مصرف" in page.text, page.text
+    _fund(_quote_amount()*2)
+    _press(_confirm_button(page))
+    with database.get_db() as conn:
+        conn.execute("UPDATE pricing_plans SET start_policy='immediate',days=90")
+    if reserve:
+        assert _select("SELECT on_first_connect FROM reserved_packages")[0] == 1
+        panel.client["expiryTime"] = (now+120)*1000
+        _cycle(now)
+    else:
+        paid_renewal.process_pending(clock=lambda: now+1)
+    assert panel.client["expiryTime"] == -30 * 86400000
+    assert _order_status() == "completed" and _capture_count() == 1
+
+
+def test_first_usage_version_changed_before_payment(panel):
+    _healthy(panel)
+    database.update_plan_specs("20gb_30d", "Delayed", 20, 30, start_policy="first_usage")
+    page = _press(RENEW)
+    _fund(_quote_amount()*2)
+    confirm = _confirm_button(page)
+    panel.version = "unknown"
+    _press(confirm)
+    _press(_button(page, "v52:order:"))
+    assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
+    assert _capture_count() == panel.writes == panel.resets == 0
+
+
+@pytest.mark.parametrize("level,tier", [(0,"normal"), (0,"vip"), (1,"silver"), (2,"gold"), (3,"custom")])
+def test_renewal_tier_menu_quote_debit(panel, level, tier):
+    from test_cp0166_auth_finance import REP1, REP1_TG, REP2, REP2_TG, _tree
+    from tier_service import set_tier_plan_price
+    rep = {1: REP1, 2: REP2}.get(level)
+    actor = {0: OWNER, 1: REP1_TG, 2: REP2_TG, 3: ROOT}[level]
+    role = "rep" if rep else "super_admin" if actor == ROOT else "user"
+    scope = "rep" if rep else "end_user"
+    with database.get_db() as conn:
+        database.ensure_tier_plan_prices_table(conn)
+        if rep:
+            _tree(conn)
+            conn.execute("UPDATE rep_edges SET credit_limit_toman=1000000")
+            conn.execute("UPDATE representatives SET tier=? WHERE id=?", (tier,rep))
+            conn.execute("UPDATE bot_users SET assigned_rep_id=? WHERE telegram_id=?", (rep,OWNER))
+            conn.execute("UPDATE accounts SET seller_key=?,rep_id=? WHERE id=303", (f"rep:{rep}",rep))
+        else:
+            conn.execute("UPDATE bot_users SET tier=? WHERE telegram_id=?", (tier,OWNER))
+            post_entry(conn, rep_id=None, user_id=actor, transaction_type="credit", amount=200000,
+                       balance_after=200000, description="Offline", actor_id=ROOT,
+                       business_key=f"fixture-wallet:root:{actor}", merchant_key="root", ledger_scope="wallet")
+        conn.execute("UPDATE pricing_plans SET is_quick=1 WHERE plan_code='20gb_30d'")
+        conn.execute("INSERT INTO tier_policies(actor_type,tier_code,title_fa,rank,discount_bps) "
+                     "VALUES(?,?,'Fixture',0,1500) ON CONFLICT(actor_type,tier_code) DO UPDATE SET discount_bps=1500",
+                     (scope,tier))
+        set_tier_plan_price(conn, scope, tier, "20gb_30d", 166777)
+    def press(cb):
+        return _press(cb, actor=actor, role=role)
+    menu = press("v52:renew:303")
+    choice = next(b for row in menu.markup.inline_keyboard for b in row if b.callback_data == RENEW)
+    assert "166,777" in choice.text
+    preview = press(choice.callback_data)
+    assert "166,777" in preview.text and _quote_amount() == 166777
+    press(_button(press(_button(preview, "v52:wallet:")), "v52:ok:"))
+    order = _select("SELECT * FROM payment_orders")
+    assert order["actor_tg_id"] == actor and order["amount_toman"] == 166777
+    paid_renewal.process_pending(clock=lambda: order["created_at"] + 1)
+    assert _order_status() == "completed"
+    assert _select("SELECT COUNT(*) FROM financial_ledger WHERE transaction_type='debit' "
+                   "AND order_id=? AND amount=166777 AND ledger_scope=?",
+                   (order["order_id"], "edge" if rep else "wallet"))[0] == 1

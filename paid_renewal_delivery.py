@@ -30,6 +30,21 @@ def _audience_notice(conn, row):
     order = conn.execute("SELECT * FROM payment_orders WHERE order_id=?", (row["resource_id"],)).fetchone()
     if order is None:
         return None
+    if row["event_key"] == f"reservation-cancel:{order['order_id']}":
+        from authorization_policy import current
+        from checkout_ui import display_reference
+        if (order["bot_id"] != row["bot_id"] or order["purpose"] != "vpn_renew"
+                or order["status"] not in ("closed_refunded", "cancelled")
+                or not conn.execute("SELECT 1 FROM reserved_packages r JOIN accounts a ON a.id=r.account_id "
+                                    "WHERE r.order_id=? AND r.status='cancelled' AND ? IN (?,a.owner_tg_id)",
+                                    (order["order_id"], row["chat_id"], order["actor_tg_id"])).fetchone()):
+            return None
+        try:
+            current(conn, row["chat_id"], bot_id=row["bot_id"])
+        except PermissionError:
+            return None
+        ref = display_reference("S", order["order_id"], conn=conn)
+        return {"text": f"رزرو سفارش {ref} لغو شد. سرویس فعال تغییر نکرد."}
     parts = str(row["event_key"]).split(":")
     if len(parts) != 4 or parts[0] != "order-audience" or parts[1] != str(order["order_id"]):
         return None

@@ -126,6 +126,21 @@ def test_the_days_remaining_are_reported():
     assert account_card_service._remaining_days(1_700_000_000, NOW) == "1158 روز گذشته"
 
 
+def test_connection_status_uses_panel_evidence():
+    def show(enabled, mode, last=None):
+        return _card(_Factory(_Lookup(_Client(enabled=enabled, time_mode=mode,
+                     last_connected_at=last, used_bytes=0))), account=_account_row()).text
+    assert "🟡 در انتظار اولین مصرف" in show(True, "on_hold")
+    waiting = _Client(enabled=True, time_mode="on_hold", on_hold_expiry_ms=-30*86400000)
+    assert "30 روز از اولین مصرف" in _card(_Factory(_Lookup(waiting)), account=_account_row()).text
+    assert "🔴 غیرفعال" in show(False, "on_hold")
+    assert "⚪ نامعلوم" in show(None, "unknown")
+    assert "آخرین اتصال" not in show(True, "unlimited")
+    assert "آخرین اتصال" not in show(True, "unlimited", NOW)
+    live = show(True, "unlimited", NOW - 100)
+    assert "🟢 فعال" in live and "آخرین اتصال" in live
+
+
 def test_a_fresh_card_shows_a_date_and_the_days_left():
     card = _card(_Factory(_Lookup(_Client(
         enabled=True, quota_mode="limited", quota_bytes=1024 ** 3, used_bytes=1024 ** 2,

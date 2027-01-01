@@ -374,3 +374,17 @@ def _load_quote(conn, quote_id, actor_tg_id, bot_id, *, now, require_current):
         "spec": snapshot["spec"],
         "price_edges": edges,
     }
+
+
+async def verify_renewal_start(quote_id, actor, bot):
+    """Recheck the frozen policy before accepting payment, outside the write transaction."""
+    import database
+    with database.get_db() as conn:
+        row = conn.execute(
+            "SELECT account_id FROM quotes WHERE quote_id=? AND actor_tg_id=? AND bot_id=? "
+            "AND purpose='vpn_renew' AND json_extract(spec_json,'$.spec.start_policy')='first_usage' "
+            "AND NOT EXISTS (SELECT 1 FROM payment_orders o WHERE o.quote_id=quotes.quote_id "
+            "AND o.status!='awaiting_payment')", (quote_id, actor, bot)).fetchone()
+    if row:
+        from panel_adapters.models import check_plan_start
+        await check_plan_start(database.get_panel_adapter_for_account(row[0]), {"start_policy": "first_usage"})

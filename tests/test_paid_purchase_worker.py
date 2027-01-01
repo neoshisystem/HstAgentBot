@@ -36,6 +36,8 @@ class PurchasePanel:
 
     async def request(self, method, url, **kwargs):
         self.calls.append((method, url))
+        if method == "GET" and url.endswith("/server/status"):
+            return self.response({"panelVersion": getattr(self, "version", "3.13.0")})
         if method == "GET" and url.endswith("/clients/list"):
             return self.response(deepcopy(list(self.clients.values())))
         if method == "GET" and url.endswith("/inbounds/list"):
@@ -179,11 +181,15 @@ def test_approved_purchase_allocates_once_and_delivers_the_bound_account(purchas
                 ref=(account["id"], account["panel_id"], email), subscription_id=purchase_panel.created["subId"]))
         desk.ctx.bot_data["panel_adapter_factory"] = SimpleNamespace(
             resolve_account_adapter=lambda aid: SimpleNamespace(get_client=lookup))
-        opened = await desk.page(_button(order_card, "v52:oa:"))
-        await desk.tap(button(opened, "v52:direct:"))
+        await desk.tap(_button(order_card, "v52:oa:"))
+        preview = desk.bot.send_photo.await_args.kwargs
+        assert "وضعیت" in preview["caption"] and purchase_panel.created["subId"] in preview["caption"]
+        opened = await desk.back_from_media("v52:account:")
+        assert button(opened, "v52:orders:") == f"v52:orders:1:{order_id}"
+        await desk.tap(button(opened, "v52:direct:"), desk.sent)
         returned = await desk.back_from_media("v52:account:")
         assert button(returned, "v52:orders:") == f"v52:orders:1:{order_id}"
-        assert desk.bot.send_photo.await_count == desk.bot.send_message.await_count == 1
+        assert desk.bot.send_photo.await_count == desk.bot.send_message.await_count == 2
         from purchase_references import find
         with database.get_db() as conn:
             code = find(conn, "S", order_id)
@@ -683,7 +689,7 @@ def test_personal_services_survive_rep_desk_switch_and_reentry(purchase_panel, p
         return call.kwargs["reply_markup"]
 
     def accounts(markup):
-        return {b.callback_data for row in markup.inline_keyboard for b in row
+        return {b.callback_data.removesuffix(":summary") for row in markup.inline_keyboard for b in row
                 if (b.callback_data or "").startswith("v52:account:")}
 
     home = press("v52:home:user")
@@ -705,6 +711,15 @@ def test_personal_services_survive_rep_desk_switch_and_reentry(purchase_panel, p
     assert _select("SELECT active_persona FROM user_settings WHERE user_id=?", (OWNER,))[0] == "rep"
     state.clear()
     desk = press("rep:main")
+    from unittest.mock import AsyncMock
+    update, context = _event("", actor=OWNER)
+    update.callback_query = None
+    update.message = update.effective_message
+    update.message.text = "v52-account-303"
+    update.message.reply_to_message = None
+    update.message.reply_text = AsyncMock()
+    asyncio.run(rep_bot.handle_message(update, context))
+    assert accounts(update.message.reply_text.await_args.kwargs["reply_markup"]) == {"v52:account:303"}
     coverage = press(button(desk, "rep:acc_list:"))
     assert accounts(coverage) == set()
     own = press(button(coverage, "rep:acc_list:personal:"))
@@ -739,3 +754,40 @@ def test_personal_services_survive_rep_desk_switch_and_reentry(purchase_panel, p
     assert accounts(press("user:services")) == {fresh}
     assert purchase_panel.writes == 1
     assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+
+
+@pytest.mark.parametrize("version", ["v3.13.0", "3.13.5"])
+def test_first_usage_purchase(purchase_panel, version):
+    with database.get_db() as conn:
+        conn.execute("UPDATE pricing_plans SET start_policy='first_usage'")
+    purchase_panel.version = "3.13.6"
+    denied = _press("v52:buy:20gb_30d")
+    assert "3.13.0" in denied.text, denied.text
+    assert not purchase_panel.writes
+    purchase_panel.version = version
+    now = _approve_purchase()
+    with database.get_db() as conn:
+        conn.execute("UPDATE pricing_plans SET start_policy='immediate',days=90")
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert purchase_panel.created["expiryTime"] == _account()["expiry_time"] == -30 * 86400000
+    from account_card_service import _format_epoch
+    callback = f"v52:account:{_account()['id']}"
+    waiting = _press(callback)
+    assert "30 روز از اولین مصرف" in waiting.text
+    deadline = (now + 60 + 30 * 86400) * 1000
+    purchase_panel.created.update(traffic={"up": 100, "down": 1}, expiryTime=deadline)
+    refreshed = _press(_button(waiting, callback))
+    assert _format_epoch(deadline) in refreshed.text and "در انتظار اولین مصرف" not in refreshed.text
+
+
+@pytest.mark.parametrize("expiry", [-29 * 86400000, 1900000000000])
+def test_first_usage_wrong_duration_or_unwitnessed_start(purchase_panel, expiry):
+    database.update_plan_specs("20gb_30d", "Delayed", 20, 30, start_policy="first_usage")
+    purchase_panel.normalized_record = True
+    purchase_panel.readback_changes = {"expiryTime": expiry}
+    now = _approve_purchase()
+    paid_renewal.process_pending(clock=lambda: now)
+    paid_renewal.process_pending(clock=lambda: now+45)
+    _assert_pending()
+    assert purchase_panel.writes == 1

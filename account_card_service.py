@@ -264,8 +264,30 @@ def purchase_summary(record, *, initial=True):
         remaining = _format_bytes(max(0, total - used))
     terms = (f"طرح: {plan} · حجم خرید: {quota}\n"
              f"خرید: {_format_epoch(record['created_at']) or 'نامعلوم'} · شروع قراردادی: {_format_epoch(start) or 'نامعلوم'}")
+    if creation.get("on_first_connect") and type(duration) is int and end == -duration:
+        return (f"طرح: {plan} · حجم خرید: {quota}\n"
+                f"خرید: {_format_epoch(record['created_at']) or 'نامعلوم'} · {duration // 86400} روز از اولین مصرف\n"
+                f"بازخوانی اولیه پنل · مصرف: {_format_bytes(used)} · مانده: {remaining}")
     return (f"{terms}\nانقضای اولیه: {_format_epoch(end) or 'نامعلوم'}\n"
             f"بازخوانی اولیه پنل · مصرف: {_format_bytes(used)} · مانده: {remaining}")
+
+
+def reservation_page(ctx, account_id, page):
+    from reservation_service import visible_pending
+    if not access_service.authorize_account(ctx, account_id, "view_config"):
+        raise AccountCardDenied("account denied")
+    require_current(ctx, _load_account(account_id))
+    packages = visible_pending(ctx)
+    page = min(page, max(1, (len(packages) + 7) // 8))
+    rows = []
+    for pkg in packages[(page-1)*8:page*8]:
+        kind = "شخصی" if pkg["mine"] else "مشتری"
+        rows.append([button(f"{kind} · {str(pkg['code'])[:18]} · {pkg['gb']:g} گیگ / {pkg['days']} روز",
+                            f"v52:account:{pkg['account_id']}")])
+    nav = [button(label, f"v52:account:reserved:{account_id}:{n}") for label, n in
+           (("قبلی", page-1), ("بعدی", page+1)) if n > 0 and (n-1)*8 < len(packages)]
+    return render_page(f"📦 بسته‌های در انتظار ({len(packages)})", persona=ctx["persona"],
+                       rows=rows + ([nav] if nav else []), parent_callback=f"v52:account:{account_id}")
 
 
 async def build_account_card(
@@ -353,21 +375,24 @@ async def build_account_card(
     persona = "admin" if _is_root(ctx) else "rep" if isinstance(ctx, Mapping) and ctx.get("persona") == "rep" else "user"
     label = str(account.get("account_code") or "سرویس")
     if status == "fresh":
-        enabled_label = "فعال" if enabled is True else "غیرفعال" if enabled is False else "نامعلوم"
-        if type(expires_at) is int and time_mode == "dated" and expires_at <= observed:
+        enabled_label = "🟢 فعال" if enabled is True else "🔴 غیرفعال" if enabled is False else "⚪ نامعلوم"
+        if type(expires_at) is int and time_mode in {"dated", "limited"} and expires_at <= observed:
             enabled_label = "منقضی"
-        elif (quota_mode == "finite" and type(quota_bytes) is int and type(used_bytes) is int
+        elif (quota_mode in {"finite", "limited"} and type(quota_bytes) is int and type(used_bytes) is int
               and used_bytes >= quota_bytes > 0):
             enabled_label = "اتمام حجم"
-        elif time_mode == "on_hold":
-            enabled_label = "در انتظار شروع"
+        elif time_mode == "on_hold" and enabled is True:
+            enabled_label = "🟡 در انتظار اولین مصرف"
         quota_label = ("نامحدود" if quota_mode == "unlimited" else
                        _format_bytes(quota_bytes) if quota_mode in {"finite", "limited"} else "نامعلوم")
         used_label = _format_bytes(used_bytes)
         if time_mode == "unlimited":
             expiry_label = "نامحدود"
         elif time_mode == "on_hold":
-            expiry_label = "در انتظار"
+            duration = getattr(client, "on_hold_expiry_ms", None)
+            expiry_label = (f"{-duration // 86400000} روز از اولین مصرف"
+                            if type(duration) is int and duration < 0 and duration % 86400000 == 0
+                            else "در انتظار")
         elif time_mode not in {"dated", "limited"} or expires_at is None:
             expiry_label = "نامعلوم"
         else:
@@ -383,6 +408,9 @@ async def build_account_card(
             remaining = _format_bytes(max(0, quota_bytes-used_bytes))
         body = (f"وضعیت: {enabled_label}\nحجم: {quota_label} · مصرف: {used_label} · مانده: {remaining}\n"
                 f"انقضا: {expiry_label}\nخوانش پنل: {seen_label} · تهران")
+        last = getattr(client, "last_connected_at", None)
+        if type(last) is int and 0 < last <= seen_at and _format_epoch(last):
+            body += f"\nآخرین اتصال: {_format_epoch(last)} · تهران"
     elif status == "not_found":
         body = "این حساب در پنل متصل پیدا نشد؛ مقادیر مصرف و انقضا نامعلوم‌اند."
     else:
@@ -400,7 +428,7 @@ async def build_account_card(
     parent_callback = remember_parent(ctx, exact_id, parent_callback)
     from config_delivery_ui import config_rows, _matches_subscription
     card_callback = f"v52:account:{exact_id}"
-    rows = [[button("🔗 لینک و QR اشتراک", f"v52:direct:{exact_id}")], *config_rows(exact_id)]
+    rows = [[button("🔗 لینک و QR اشتراک", f"v52:direct:{exact_id}"), config_rows(exact_id)[0][0]]]
     controls = []
     block = None
     if account_loader is None:
@@ -410,6 +438,9 @@ async def build_account_card(
             from reservation_service import pending
             package = pending(conn, account)
             if package:
+                from reservation_service import cancel_scope
+                if cancel_scope(conn, ctx, package, account):
+                    rows.append([button("لغو بستهٔ رزرو", f"v52:cancelres:{package['id']}")])
                 body += f"\n📦 رزرو در انتظار فعال‌سازی · {package['gb']:g} گیگ · {package['days']} روز"
             block = access_service.connection_block(conn, exact_id)
             if block:
@@ -443,14 +474,16 @@ async def build_account_card(
         controls.append([button("📊 ترافیک", f"v52:traffic:{exact_id}"),
                          button("📅 زمان", f"v52:expiry:{exact_id}")])
     if authorize(ctx, exact_id, "renew"):
-        rows.append([button("🔄 تمدید", f"v52:renew:{exact_id}"),
+        rows.insert(0, [button("🔄 تمدید", f"v52:renew:{exact_id}"),
                      button("➕ حجم و زمان", f"v52:addon:{exact_id}")])
     rows.append([button("🎫 درخواست پشتیبانی برای این سرویس", f"v52:support:{exact_id}")])
+    packages = [button("📦 بسته‌های رزرو", f"v52:account:reserved:{exact_id}:1")]
     if controls:
-        rows.append([button("🔐 مدیریت دسترسی", f"v52:account:access:{exact_id}")])
+        packages.append(button("🔐 مدیریت دسترسی", f"v52:account:access:{exact_id}"))
+    rows.insert(-1, packages)
     rows.append([button("🗂 پروفایل‌های تجمیعی", f"v52:sub:{exact_id}")])
+    ref = None
     if account_loader is None and account.get("owner_tg_id") == _actor_id(ctx):
-        from checkout_ui import reference_copy_row
         from purchase_references import find, display
         with database.get_db() as conn:
             linked = owned_purchase(conn, ctx["bot_id"], exact_id, _actor_id(ctx))
@@ -459,9 +492,6 @@ async def build_account_card(
                 ref = find(conn, "S", linked["order_id"])
                 if ref:
                     body += f"\nکد خرید: {display(ref)}"
-                    copy = reference_copy_row("📋 کپی کد خرید", ref)
-                    if copy:
-                        rows.append(copy)
     if account_loader is None and shareable_service(ctx, exact_id):
         from checkout_ui import reference_copy_row
         if _matches_subscription(exact_id, subscription_id):
@@ -479,9 +509,13 @@ async def build_account_card(
             body += "\nدر وضعیت فعلی تغییری برای شما مجاز نیست."
     else:
         title = f"📱 سرویس {label}"
-        rows.append([button("🔄 تازه‌سازی", card_callback)])
+        rows[-1].append(button("🔄 تازه‌سازی", card_callback))
         body += "\nبرای اتصال، لینک اشتراک یا کانفیگ را در برنامه وارد کنید."
-    page = render_page(title, body, persona=persona, root=False,
+    from html import escape
+    safe_body = escape(body, quote=False)
+    if ref:
+        safe_body = safe_body.replace(f"کد خرید: {display(ref)}", f"کد خرید: <code>{escape(ref)}</code>")
+    page = render_page(title, body_html=safe_body, persona=persona, root=False,
                        parent_callback=parent_callback or f"v52:home:{persona}",
                        rows=rows)
     return AccountCard(exact_id, page.text, page.reply_markup, snapshot, status, seen_at)

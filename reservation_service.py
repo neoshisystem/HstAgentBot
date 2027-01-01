@@ -65,6 +65,43 @@ def pending(conn, account):
                         (account["id"], account["account_code"], account["email"])).fetchone()
 
 
+def visible_pending(ctx):
+    """Same pending binding as the service card; never expose the funding record."""
+    import access_service
+    import database
+    from account_card_service import require_current, _is_root
+    actor = ctx["actor_tg_id"]
+    if ctx.get("chat_type") != "private" or ctx.get("chat_id") != actor or not ctx.get("bot_id"):
+        raise PermissionError("private service queue required")
+    admin = ctx.get("persona") == "admin" and _is_root(ctx)
+    result = {}
+    with database.get_db() as conn:
+        for account in access_service.list_visible_accounts(ctx):
+            if "id" not in account:
+                continue
+            mine = account["owner_tg_id"] == actor
+            if not (mine or admin or (ctx.get("persona") == "rep" and ctx.get("rep_id")
+                                      and ctx["rep_id"] == account["rep_id"])):
+                continue
+            package = pending(conn, account)
+            if not package:
+                continue
+            try:
+                require_current(ctx, account)
+            except (PermissionError, ValueError):
+                continue
+            if package["account_id"] is None and conn.execute(
+                    "SELECT COUNT(*) FROM accounts WHERE deleted_at IS NULL AND account_code=? COLLATE NOCASE "
+                    "AND email=? COLLATE NOCASE", (account["account_code"], account["email"])).fetchone()[0] != 1:
+                continue
+            result[package["id"]] = dict(account_id=account["id"], code=account["account_code"],
+                                         mine=mine, gb=package["gb"], days=package["days"],
+                                         manage=not mine and ctx.get("rep_id") == package["rep_id"]
+                                         and bool(package["rep_id"]), id=package["id"],
+                                         order_id=package["order_id"])
+    return list(result.values())
+
+
 def root_exempt(conn, quote):
     import config
     aid, actor = quote["account_id"], quote["actor_tg_id"]
@@ -133,10 +170,10 @@ def accept(conn, order, now, receipt_id=None):
         capture_holds(conn, order_id=order["order_id"], actor_id=order["actor_tg_id"], now=now, complete_order=False)
     conn.execute("INSERT INTO reserved_packages(order_id,account_id,panel_id,rep_id,account_code,email,"
                  "plan_code,plan_name,gb,days,on_first_connect,charge_amount,actor_id,status) "
-                 "VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,'pending')",
+                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
                  (order["order_id"], account["id"], account["panel_id"], account["rep_id"],
                   account["account_code"], account["email"], quote["plan_code"], spec["plan_name"],
-                  spec["plan_quota_bytes"]/1024**3, spec["days"], order["amount_toman"], order["actor_tg_id"]))
+                  spec["plan_quota_bytes"]/1024**3, spec["days"], int(spec.get("start_policy") == "first_usage"), order["amount_toman"], order["actor_tg_id"]))
     return True
 
 
@@ -153,6 +190,7 @@ def authorized_order(conn, reservation, account):
             or order["actor_tg_id"] != reservation["actor_id"] or order["amount_toman"] != reservation["charge_amount"]
             or quote["account_id"] != account["id"] or quote["panel_id"] != account["panel_id"]
             or spec.get("mode") != "reserve" or spec["plan_quota_bytes"] != reservation["gb"] * 1024**3
+            or reservation["on_first_connect"] != int(spec.get("start_policy") == "first_usage")
             or spec["days"] != reservation["days"] or account["rep_id"] != reservation["rep_id"]
             or (order["payment_rail"] == "exempt" and not root_exempt(conn, quote))):
         raise ReservationActivationError("reservation scope changed")
@@ -172,6 +210,149 @@ def authorized_order(conn, reservation, account):
         if not valid_payment(conn, order, order["payment_rail"], receipt_id, hold_state="captured"):
             raise ReservationActivationError("reservation funding mismatch")
     return order
+
+
+def cancel_scope(conn, ctx, package, account):
+    from authorization_policy import current
+    from access_service import _actor, _authorize_row
+    from registration_service import registration_tenant
+    from reservation_dispatch import authorize_manual
+    import database
+    actor, bot = ctx["actor_tg_id"], ctx["bot_id"]
+    if (not package or not account or not package["order_id"] or package["status"] != "pending"
+            or package["account_id"] != account["id"] or account["deleted_at"] is not None
+            or ctx.get("chat_type") != "private" or ctx.get("chat_id") != actor
+            or not database.account_in_tenant(dict(account), registration_tenant(conn, bot))
+            or not conn.execute("SELECT 1 FROM payment_orders WHERE order_id=? AND bot_id=? AND status='accepted'",
+                                (package["order_id"], bot)).fetchone()):
+        return False
+    current(conn, actor, bot_id=bot)
+    identity = _actor(ctx)
+    if identity["root"]:
+        return ctx.get("persona") == "admin" and authorize_manual(conn, ctx, package, account)
+    if actor != package["actor_id"]:
+        return False
+    if account["owner_tg_id"] == actor:
+        return _authorize_row(conn, identity, account, "renew")
+    return ctx.get("persona") == "rep" and authorize_manual(conn, ctx, package, account)
+
+
+def cancel_pending(ctx, rid, *, nonce=None):
+    """Preview or CAS-cancel a witnessed reservation under the activation writer lock."""
+    import database, json
+    from confirmation_service import create_confirmation, consume_confirmation
+    from order_service import _atomic, release_order_resources
+    from operation_service import account_operation_busy
+    from financial_service import panel_reversal_blocked
+    from quote_service import load_accepted_order_quote
+    from crypto_store import encrypt_secret
+    from ui_v52 import render_page, button
+    actor, bot = ctx["actor_tg_id"], ctx["bot_id"]
+    with database.get_db() as conn, _atomic(conn):
+        now = int(time.time())
+        r = conn.execute("SELECT * FROM reserved_packages WHERE id=?", (rid,)).fetchone()
+        a = conn.execute("SELECT * FROM accounts WHERE id=?", (r["account_id"],)).fetchone() if r else None
+        if not cancel_scope(conn, ctx, r, a):
+            raise PermissionError("لغو این رزرو مجاز نیست.")
+        aid, oid = a["id"], r["order_id"]
+        if (any(a[k] != r[k] for k in ("email", "panel_id", "account_code"))
+                or account_operation_busy(conn, aid, a["account_code"], now)
+                or panel_reversal_blocked(conn, oid)
+                or (database._table_present(conn, "reservation_activation_claims") and conn.execute(
+                    "SELECT 1 FROM reservation_activation_claims WHERE reservation_id=? OR account_id=?",
+                    (rid, aid)).fetchone())
+                or conn.execute("SELECT 1 FROM operation_locks WHERE lock_key IN (?,?)",
+                                (f"reservation-activation:{rid}", f"account:{aid}")).fetchone()
+                or conn.execute("SELECT 1 FROM panel_operations WHERE order_id=? AND state!='definite_failure'",
+                                (oid,)).fetchone()):
+            raise ValueError("وضعیت فعال‌سازی باید بررسی شود.")
+        order = authorized_order(conn, r, a)
+        q = load_accepted_order_quote(conn, order)
+        rail, payer = order["payment_rail"], order["actor_tg_id"]
+        if q["spec"].get("payer_tg_id") != payer or rail not in ("wallet","card_to_card","exempt"):
+            raise ValueError("منبع پرداخت نامعتبر است.")
+        captures = [list(item) for item in conn.execute(
+            "SELECT source_key,amount_toman,captured_ledger_id FROM financial_holds WHERE order_id=? ORDER BY source_key",
+            (oid,))]
+        from payment_service import approved_card_receipts
+        receipt = approved_card_receipts(conn, order)[0][0] if rail == "card_to_card" else None
+        proof = dict(captures=captures, receipt=receipt, order=oid, fingerprint=q["fingerprint"], rail=rail, aid=aid,
+                     revision=a["revision"], acl=a["acl_revision"], persona=ctx["persona"])
+        binding = dict(actor_tg_id=actor, bot_id=bot, action="reservation.cancel",
+                       target_type="reservation", target_id=rid, expected_revision=order["revision"], now=now)
+        parent = f"v52:account:{aid}"
+        if nonce is None:
+            form = create_confirmation(conn, payload=proof, **binding)
+            effect = {"wallet":"برگشت به منابع اصلی", "card_to_card":"واریز به کیف پول پرداخت‌کننده و برگشت تعهدات",
+                      "exempt":"بدون گردش مالی"}[rail]
+            return render_page("لغو بستهٔ رزرو", f"{r['gb']:g} گیگ · {r['days']} روز · {r['charge_amount']:,} تومان\n{effect}؛ سرویس فعال تغییر نمی‌کند.",
+                               persona=ctx["persona"], parent_callback=parent,
+                               rows=[[button("تأیید لغو رزرو", form["callback_ok"])],
+                                     [button("انصراف", form["callback_no"])]])
+        result = consume_confirmation(conn, nonce=nonce, operation_id=f"cancel-reserve:{oid}", **binding)
+        if result["replayed"] or json.loads(conn.execute(
+                "SELECT payload_json FROM action_confirmations WHERE nonce=?", (nonce,)).fetchone()[0]) != proof:
+            raise PermissionError("تأیید لغو معتبر نیست.")
+        _reverse_captures(conn, order, q, actor)
+        release_order_resources(conn, order_id=oid, now=now)
+        if (conn.execute("UPDATE reserved_packages SET status='cancelled' WHERE id=? AND status='pending' AND order_id=?",
+                         (rid,oid)).rowcount != 1 or conn.execute(
+                "UPDATE payment_orders SET status=?,revision=revision+1 WHERE order_id=? AND status='accepted' AND revision=?",
+                ("cancelled" if rail=="exempt" else "closed_refunded",oid,order["revision"])).rowcount != 1):
+            raise ValueError("رزرو تغییر کرد.")
+        for recipient in {payer, a["owner_tg_id"]} - {None}:
+            conn.execute("INSERT INTO delivery_outbox(event_key,bot_id,chat_id,purpose,resource_type,resource_id,state,next_attempt_at) "
+                         "VALUES(?,?,?,'order_audience_notice','order',?,'pending',0)",
+                         (f"reservation-cancel:{oid}",bot,recipient,encrypt_secret(oid,"hstagent/columns/v1")))
+    return render_page("رزرو لغو شد", "سرویس فعال تغییر نکرد.", persona=ctx["persona"], parent_callback=parent)
+
+
+def _reverse_captures(conn, order, quote, actor):
+    import financial_service as ledger
+    from order_service import _quote_holds
+    oid, rail = order["order_id"], order["payment_rail"]
+    expected = _quote_holds(quote)
+    external = None
+    if rail == "card_to_card":
+        from payment_service import approved_card_receipts
+        receipt_id = approved_card_receipts(conn, order)[0][0]
+        if conn.execute("SELECT 1 FROM financial_ledger WHERE business_key=?",
+                        (f"receipt:{receipt_id}:wallet-credit",)).fetchone():
+            raise ValueError("فیش قبلاً به کیف پول منتقل شده است.")
+        external = f"wallet:{order['merchant_key']}:{order['actor_tg_id']}"
+        if expected.pop(external, None) != order["amount_toman"] or any(not k.startswith("edge:") for k in expected):
+            raise ValueError("منبع فیش مبهم است.")
+    holds = conn.execute("SELECT * FROM financial_holds WHERE order_id=?", (oid,)).fetchall()
+    if (any(h["state"] != "captured" or not h["captured_ledger_id"] for h in holds)
+            or len(holds) != len(expected)
+            or {h["source_key"]: h["amount_toman"] for h in holds} != expected
+            or conn.execute("SELECT COUNT(*) FROM financial_ledger WHERE order_id=? AND ledger_scope IN ('wallet','edge')",
+                            (oid,)).fetchone()[0] != len(holds)):
+        raise ValueError("تطبیق منابع رزرو ناموفق بود.")
+    for key, original in ([(h["source_key"],h["captured_ledger_id"]) for h in holds]
+                          + ([(external,None)] if external else [])):
+        scope, *source = ledger._source(key)
+        amount = expected[key] if original is not None else order["amount_toman"]
+        if scope == "wallet":
+            merchant, rep, user = source
+            rep, edge = rep or None, None
+            after = ledger._wallet_balance(conn, merchant, user) + amount
+        else:
+            edge, user = source[0], None
+            rep, merchant = conn.execute("SELECT child_rep_id,parent_key FROM rep_edges WHERE id=?", (edge,)).fetchone()
+            after = ledger._edge_debt(conn, edge) - amount
+        if original is not None and not conn.execute(
+                "SELECT 1 FROM financial_ledger l WHERE id=? AND order_id=? AND ledger_scope=? AND merchant_key=? "
+                "AND user_id IS ? AND rep_id IS ? AND edge_id IS ? AND amount=? AND transaction_type='debit' "
+                "AND business_key=? AND NOT EXISTS (SELECT 1 FROM financial_ledger WHERE reversal_of=l.id)",
+                (original,oid,scope,merchant,user,rep,edge,amount,f"order:{oid}:capture:{key}")).fetchone():
+            raise ValueError("سند برداشت معتبر نیست.")
+        ledger.post_entry(conn, rep_id=rep, user_id=user, ledger_scope=scope, edge_id=edge, merchant_key=merchant,
+                          amount=amount, transaction_type="credit", balance_after=after, actor_id=actor,
+                          order_id=oid, reversal_of=original, operation_id=f"cancel-reserve:{oid}",
+                          business_key=(f"order:{oid}:reverse:{original}" if original is not None
+                                        else f"receipt:{receipt_id}:wallet-credit"), description="لغو بستهٔ رزرو")
+        ledger._sync_projection_cache(conn, ledger_scope=scope, merchant_key=merchant, user_id=user, edge_id=edge)
 
 
 def _positive_id(value: Any, label: str) -> int:

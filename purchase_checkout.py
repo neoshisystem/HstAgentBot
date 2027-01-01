@@ -327,9 +327,18 @@ def catalogue(ctx, *, page=1, page_size=8, query=None, owner_tg_id=None, after=0
 async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None, issuance_page=1, issuance_after=0):
     actor_id, bot_id = ctx["actor_tg_id"], ctx["bot_id"]
     with database.get_db() as conn:
-        _, _, choices, _, _ = _scope(conn, actor_id, bot_id, plan_code, panel_id, persona=ctx.get("persona"), owner_tg_id=owner_tg_id)
+        _, chosen_plan, choices, _, _ = _scope(conn, actor_id, bot_id, plan_code, panel_id, persona=ctx.get("persona"), owner_tg_id=owner_tg_id)
+    from panel_adapters.models import check_plan_start
+    policy = dict(chosen_plan).get("start_policy", "immediate")
+    start_error = None
     for panel in choices:
         panel_id = panel["id"]
+        if policy != "immediate":
+            try:
+                await check_plan_start(database._get_panel_adapter(panel_id), chosen_plan)
+            except ValueError as exc:
+                start_error = exc
+                continue
         try:
             protocols, labels = {}, {}
             visible, _, enabled = await _observe(panel_id, count_required=bool(panel["max_clients"]),
@@ -350,6 +359,8 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None, issuance_pag
             if current["max_clients"] and _effective_panel_count(conn, panel_id, visible) + inflight >= current["max_clients"]:
                 continue
             now = int(time.time())
+            if dict(plan).get("start_policy", "immediate") != policy:
+                raise ValueError("سیاست آغاز اعتبار تغییر کرد؛ دوباره انتخاب کنید.")
             from eligibility_service import valid_plan_days
             plan_days = valid_plan_days(plan["days"])
             quota_bytes = int(plan["gb"] * GIB)
@@ -366,11 +377,13 @@ async def quote(ctx, plan_code, *, panel_id=None, owner_tg_id=None, issuance_pag
                 spec={**navigation, "plan_code": plan_code, "panel_id": panel_id, "panel_revision": panel["revision"],
                       "panel_name": panel["name"], "plan_name": plan["name"], "seller_key": scope["seller_key"],
                       "buyer_rep_id": scope["buyer_rep_id"], "owner_tg_id": scope["owner_tg_id"],
-                      "quota_bytes": quota_bytes, "duration_seconds": duration, "inbound_ids": list(inbound_ids),
+                      "quota_bytes": quota_bytes, "duration_seconds": duration, "start_policy": policy, "inbound_ids": list(inbound_ids),
                       "inbound_labels": {str(i): labels[str(i)] for i in inbound_ids if str(i) in labels},
                       "inbound_protocols": {str(i): next(iter(protocols[i])) for i in inbound_ids
                                             if len(protocols.get(i, ())) == 1}},
             )
+    if start_error:
+        raise start_error
     raise CapacityUnavailable("ظرفیت یا ورودی قابل فروش برای این تعرفه تأیید نشد.")
 
 
@@ -391,6 +404,9 @@ async def create_sale_order(ctx, quote_id, *, payment_rail="card_to_card", final
             raise CapacityUnavailable("پنل خرید در دسترس نیست.")
         limit = limits["max_clients"]
         allocated = _allocated_count(conn, panel_id) if limit else None
+    if frozen["spec"].get("start_policy") == "first_usage":
+        from panel_adapters.models import check_plan_start
+        await check_plan_start(database._get_panel_adapter(panel_id), frozen["spec"])
     visible, observed_at, enabled = await _observe(panel_id, count_required=bool(limit))
     with database.get_db() as conn, _atomic(conn):
         now = int(time.time())

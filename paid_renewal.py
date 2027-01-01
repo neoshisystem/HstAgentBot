@@ -186,6 +186,10 @@ def _terms(spec, kind, quoted_at):
             before, {"quota_bytes": spec.get("plan_quota_bytes"), "days": spec.get("days")},
             spec.get("renewal_method", ""), quoted_at,
         )
+        from renewal_calculator import apply_start_policy
+        apply_start_policy(calculated, spec.get("start_policy", "immediate"), spec.get("days"))
+        if calculated["time_mode"] == "on_hold":
+            fields += ("on_hold_expiry_ms",)
     target = {key: spec["after"].get(key) for key in fields}
     if type(before["enabled"]) is not bool or target != {key: calculated[key] for key in fields} or before == target:
         raise RenewalReview("the approved target is inconsistent")

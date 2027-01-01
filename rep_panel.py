@@ -660,6 +660,16 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             accs = personal[(page - 1)*10:page*10]
         page = max(1, min(page, total_pages))
         category = "سرویس‌های شخصی" if mine else "سرویس‌های مشتریان"
+        if filter_type == "reserved":
+            from reservation_service import visible_pending
+            packages = visible_pending(ctx)
+            total = len(packages)
+            total_pages = max(1, (total + 9) // 10)
+            page = min(max(1, int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1), total_pages)
+            category = "رزروهای شخصی و مشتریان"
+            accs = [dict(id=item["account_id"], account_code=item["code"],
+                         customer_name="شخصی" if item["mine"] else "مشتری")
+                    for item in packages[(page-1)*10:page*10]]
 
         filter_row = [
             InlineKeyboardButton("✅ همه" if filter_type == "all" else "همه", callback_data=f"rep:acc_list:all:1"),
@@ -684,14 +694,14 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         row = []
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
-            status_dot = "🟢" if a.get("enable") else "🛑"
+            status_dot = "📦" if filter_type == "reserved" else "🟢" if a.get("enable") else "🛑"
             from account_card_service import remember_parent
             from rep_bot import _v52_actor_context
             surface = filter_type
             remember_parent(_v52_actor_context(update, context, "rep", rep), a["id"],
                             f"rep:acc_list:{surface}:{max(1,min(page,total_pages))}")
             acc_buttons.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
-                                                     callback_data=f"v52:account:{int(a['id'])}")])
+                                                     callback_data=f"v52:account:{int(a['id'])}:summary")])
         if row:
             acc_buttons.append(row)
 
@@ -819,27 +829,37 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # 6. Reserve Packages Queue
     elif action == "reserves":
-        res_list = database.get_rep_reservations(rep["id"])
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("صف رزرو را در گفت‌وگوی خصوصی باز کنید.", show_alert=True)
+            return
+        from reservation_service import visible_pending
+        from rep_bot import _v52_actor_context
+        scope = _v52_actor_context(update, context, "rep", rep)
+        res_list = visible_pending(scope)
         lines = [f"⏳ **صف بسته‌های رزرو من ({len(res_list)} بسته در انتظار):**\n"]
         extra_btns = []
         if not res_list:
             lines.append("• در حال حاضر هیچ بسته رزرو فعالی در صف انتظار شما نیست.")
         else:
-            for r in res_list:
-                lines.append(
-                    f"• اکانت: `{r['account_code']}` | پلن: **{r['plan_name']}** ({r['gb']}G / {r['days']}D)\n"
-                    f"  هزینه: `{r['charge_amount']:,} ت` | ثبت: `{r['created_at'][:16]}`"
-                )
-                if r.get("order_id"):
-                    lines.append("  فعال‌سازی فقط در آستانهٔ حجم یا زمان · عودت از اعتبار نمایندگی مجاز نیست.")
-                    callback = f"rep:confirm_force_res:{r['id']}:{r['account_code']}"
-                    if len(callback.encode()) <= 64:
-                        extra_btns.append([InlineKeyboardButton(f"🔎 بررسی آستانه · {r['account_code']}", callback_data=callback)])
-                    continue
-                extra_btns.append([
-                    InlineKeyboardButton(f"🚀 فعال‌سازی {r['account_code']}", callback_data=f"rep:confirm_force_res:{r['id']}:{r['account_code']}"),
-                    InlineKeyboardButton(f"🗑 لغو و عودت {r['account_code']}", callback_data=f"rep:confirm_cancel_res:{r['id']}:{r['account_code']}")
-                ])
+            for index, r in enumerate(res_list):
+                label = "شخصی" if r["mine"] else "مشتری"
+                extra_btns.append([InlineKeyboardButton(
+                    f"{label} · {str(r['code'])[:18]} · {r['gb']:g} گیگ / {r['days']} روز",
+                    callback_data=f"v52:account:{r['account_id']}")])
+                if r["manage"]:
+                    actions = []
+                    for mode, title in (("force", "بررسی فعال‌سازی"), ("cancel", "لغو و عودت")):
+                        if mode == "cancel" and r["order_id"]:
+                            continue
+                        cb = f"rep:confirm_{mode}_res:{r['id']}:{r['code']}"
+                        if len(cb.encode()) <= 64 and ":" not in str(r["code"]):
+                            actions.append(InlineKeyboardButton(title, callback_data=cb))
+                    if actions:
+                        extra_btns.append(actions)
+                if index == 7:
+                    if len(res_list) > 8:
+                        extra_btns.append([InlineKeyboardButton("صفحه بعد", callback_data=f"v52:account:reserved:{r['account_id']}:2")])
+                    break
 
         keyboard = build_back_to_rep_keyboard(extra_btns)
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
@@ -997,11 +1017,17 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # 8. Representative Statistics
     elif action == "stats":
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("آمار را در گفت‌وگوی خصوصی باز کنید.", show_alert=True)
+            return
         summary = database.get_rep_financial_summary(rep["id"])
         _, total_all, _ = database.get_rep_accounts_paginated(rep["id"], "all", 1, 1)
         _, total_act, _ = database.get_rep_accounts_paginated(rep["id"], "active", 1, 1)
         _, total_crit, _ = database.get_rep_accounts_paginated(rep["id"], "critical", 1, 1)
-        res_list = database.get_rep_reservations(rep["id"])
+        from reservation_service import visible_pending
+        from rep_bot import _v52_actor_context
+        scope = _v52_actor_context(update, context, "rep", rep)
+        res_list = visible_pending(scope)
 
         text = (
             f"📊 **آمار کلی اکانت‌های نمایندگی: {rep['name']}**\n\n"
@@ -1090,6 +1116,38 @@ async def _reply_fsm_validation_error(update, context, state, message: str) -> b
             f"⚠️ {message}\nتلاش {attempts} از ۳؛ فرم همچنان فعال است.",
             reply_markup=build_fsm_validation_keyboard("rep", state),
         )
+    return True
+
+
+async def service_search(update, ctx, term):
+    """Private account picker. The shared card reauthorizes each selection."""
+    import access_service
+    from account_card_service import require_current
+    needle = term.strip().casefold()
+    if not needle or ctx["chat_type"] != "private" or ctx["chat_id"] != ctx["actor_tg_id"]:
+        return False
+    exact, partial = [], []
+    for row in access_service.list_visible_accounts(ctx):
+        if "id" not in row:
+            continue
+        owner = row["owner_tg_id"] == ctx["actor_tg_id"]
+        if not owner and (ctx["persona"] != "rep" or not ctx["rep_id"] or row["rep_id"] != ctx["rep_id"]):
+            continue
+        values = [str(row[k] or "").casefold() for k in ("account_code", "email")]
+        if not any(needle in value for value in values):
+            continue
+        try:
+            require_current(ctx, row)
+        except (PermissionError, ValueError):
+            continue
+        label = str(row["account_code"] or row["email"])[:36]
+        (exact if needle in values else partial).append(
+            [InlineKeyboardButton(label, callback_data=f"v52:account:{row['id']}:summary")])
+    choices = exact or partial
+    if not choices:
+        return False
+    prompt = "سرویس را انتخاب کنید." if len(choices) <= 12 else "۱۲ نتیجه اول؛ برای محدود کردن، نام دقیق‌تر بفرستید."
+    await update.message.reply_text(prompt, reply_markup=InlineKeyboardMarkup(choices[:12]), protect_content=True)
     return True
 
 
@@ -1215,31 +1273,13 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
         if not msg_text:
             return await _reply_fsm_validation_error(update, context, rep_state, "کد اکانت یا ایمیل برای جستجو خالی است.")
         from rep_bot import _v52_actor_context
-        import account_card_service
-        import admin_panel
         ctx = _v52_actor_context(update, context, "rep", rep)
         error = "سرویس در محدوده ثبت‌شده نمایندگی شما یافت نشد. کد یا ایمیل دقیق را در گفت‌وگوی خصوصی بفرستید."
         if ctx["chat_type"] != "private" or ctx["chat_id"] != ctx["actor_tg_id"]:
             return await _reply_fsm_validation_error(update, context, rep_state, error)
-        with database.get_db() as conn:
-            matches = conn.execute(
-                "SELECT id,owner_tg_id FROM accounts WHERE deleted_at IS NULL "
-                "AND (rep_id=? OR owner_tg_id=?) AND (account_code=? COLLATE NOCASE OR email=?) LIMIT 2",
-                (rep["id"], ctx["actor_tg_id"], msg_text, msg_text)).fetchall()
-        if len(matches) != 1:
-            return await _reply_fsm_validation_error(update, context, rep_state, error)
-        aid, owner = matches[0]
-        category = "personal" if owner == ctx["actor_tg_id"] else "all"
-        try:
-            card = await account_card_service.build_account_card(
-                ctx, aid, adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
-                parent_callback=f"rep:acc_list:{category}:1")
-        except (PermissionError, ValueError, account_card_service.AccountCardError):
+        if not await service_search(update, ctx, msg_text):
             return await _reply_fsm_validation_error(update, context, rep_state, error)
         context.user_data.pop("rep_state", None)
-        sent = await update.message.reply_text(card.text, parse_mode="HTML", reply_markup=card.reply_markup,
-                                               protect_content=not account_card_service.shareable_service(ctx, aid))
-        account_card_service.carry_parent(ctx, aid, sent)
         return True
 
     # Unknown/stale FSM states must never consume text or leave a dead-end form open.

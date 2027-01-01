@@ -88,10 +88,12 @@ def test_rep_account_card_reservation_actions_use_two_step_callbacks(monkeypatch
 
 def test_rep_reservation_queue_buttons_open_confirmation_screens(monkeypatch):
     monkeypatch.setattr(
-        rep_panel.database, "get_rep_reservations",
-        lambda rep_id: [{**pending_reservation(rep_id=rep_id), "created_at": "2026-11-03 17:00"}],
+        "reservation_service.visible_pending",
+        lambda ctx: [dict(id=7, account_id=303, mine=False, manage=True, code="ABCD",
+                          gb=10, days=30, order_id=None)],
     )
     update, query = make_callback("rep:reserves")
+    update.effective_chat = SimpleNamespace(id=88001, type="private")
     asyncio.run(rep_panel.handle_rep_callbacks(update, SimpleNamespace(user_data={}), make_rep()))
 
     keyboard = query.edits[0][1]["reply_markup"]
