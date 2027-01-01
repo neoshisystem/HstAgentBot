@@ -45,7 +45,8 @@ def test_l007_legacy_service_list_uses_exact_account_callbacks(db,monkeypatch):
     asyncio.run(user_portal.handle_user_callbacks(update,ctx))
     markup=query.edit_message_text.call_args.kwargs["reply_markup"]
     callbacks=[b.callback_data for row in markup.inline_keyboard for b in row]
-    assert "v52:account:303" in callbacks and "v52:account:304" in callbacks
+    for aid in (303, 304):
+        assert callbacks.count(f"v52:account:{aid}:summary") == 1
     import account_card_service
     seen=[]
     async def card(ctx,aid,**kw):
@@ -53,9 +54,10 @@ def test_l007_legacy_service_list_uses_exact_account_callbacks(db,monkeypatch):
         return ui_v52.render_page("Synthetic",parent_callback="user:services")
     monkeypatch.setattr(account_card_service,"build_account_card",card)
     monkeypatch.setattr(rep_bot.admin_panel,"_get_admin_panel_adapter_factory",lambda _:None)
-    query.data="v52:account:304"
-    assert asyncio.run(rep_bot._dispatch_v52_callback(update,ctx,role="user"))
-    assert seen==[304]
+    for aid in (303, 304):
+        query.data=callbacks[callbacks.index(f"v52:account:{aid}:summary")]
+        assert asyncio.run(rep_bot._dispatch_v52_callback(update,ctx,role="user"))
+    assert seen==[303,304]
 
 
 def test_r022_order_acl_matches_viewer_and_manager(db):

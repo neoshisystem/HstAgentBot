@@ -1,5 +1,6 @@
 """Registry reconciliation and pending-card recovery, no Telegram transport."""
 import asyncio
+from unittest.mock import AsyncMock
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 import pytest
@@ -19,7 +20,9 @@ class Updater:
 
 class App:
     def __init__(self,token):
-        self.bot=SimpleNamespace(id=int(token.split(':')[0]));self.bot_data={};self.user_data={};self.handlers=[]
+        self.bot=SimpleNamespace(id=int(token.split(':')[0]), set_my_commands=AsyncMock(return_value=True),
+                                 set_chat_menu_button=AsyncMock(return_value=True))
+        self.bot_data={};self.user_data={};self.handlers=[]
         self.running=False;self.updater=Updater(self);self.events=[];self.fail_start=False;self.fail_shutdown=False
     async def initialize(self):self.events.append(('initialize',asyncio.get_running_loop()))
     async def start(self):self.events.append(('start',asyncio.get_running_loop()));self.running=True
@@ -356,7 +359,12 @@ def test_r026_runner_reconciles_every_five_seconds_with_real_handlers_and_worker
     made=[]; worker_events=[]; sleeps=[]
     real_run=m.run_registered_bots
     def factory(token):
-        a=App(token); a.add_error_handler=lambda h: None; made.append(a); return a
+        a=App(token)
+        a.add_error_handler=lambda h: None
+        if not made:
+            a.bot.set_my_commands.side_effect = rep_bot.TelegramError("offline menu failure")
+        made.append(a)
+        return a
     async def run(conn,**kwargs): return await real_run(conn,application_factory=factory,**kwargs)
     async def idle(): await asyncio.Event().wait()
     def workers(a,*,central):
@@ -376,6 +384,11 @@ def test_r026_runner_reconciles_every_five_seconds_with_real_handlers_and_worker
     with pytest.raises(asyncio.CancelledError): asyncio.run(rep_bot._run_multi_bot_runtime())
     assert sleeps==[5,5,5] and len(made)==2
     assert all(a.handlers and a.bot_data['enforce_v52_readiness'] for a in made)
+    for app in made:
+        app.bot.set_my_commands.assert_awaited_once()
+        assert [event for event, _ in app.events].count("poll") == 1
+    made[0].bot.set_chat_menu_button.assert_not_awaited()
+    made[1].bot.set_chat_menu_button.assert_awaited_once()
     assert worker_events[0][:2]==worker_events[1][:2]==(BOT,True)
     assert worker_events[0][2] is worker_events[1][2]
     assert not m._ACTIVE

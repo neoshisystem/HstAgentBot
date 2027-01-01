@@ -373,7 +373,7 @@ def test_migration_004_plans(tmp_path, monkeypatch):
             "is_active",
             # ``init_db`` extends ``pricing_plans`` with the v5.2 catalogue columns
             # before any migration runs, because the migration count is frozen at 18.
-            "category_key","plan_kind","for_end_users","for_reps",
+            "category_key","start_policy","plan_kind","for_end_users","for_reps",
             "panel_scope","sale_status","first_purchase_only","revision"
         ]
         plans_after=conn.execute(
@@ -381,6 +381,7 @@ def test_migration_004_plans(tmp_path, monkeypatch):
             "panel_scope,sale_status,first_purchase_only,revision FROM pricing_plans ORDER BY plan_code"
         ).fetchall()
         assert [row[:9] for row in plans_after] == plans_before
+        assert conn.execute("SELECT DISTINCT start_policy FROM pricing_plans").fetchall() == [("immediate",)]
         assert all(row[10] == ("active" if row[8] == 1 else "hidden") for row in plans_after)
         assert [row[0:1]+row[8:13] for row in plans_after if row[0] in ("W02-PLAN-A","W02-PLAN-H")] == [
             ("W02-PLAN-A",1,"selected","active",0,1),

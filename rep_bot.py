@@ -7311,7 +7311,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if role != "super_admin" and intent in {"status", "unknown", "deliverable"}:
         if chat.type != "private":
-            await update.message.reply_text("برای مشاهده سرویس، در گفت‌وگوی خصوصی جستجو کنید.")
+            await update.message.reply_text(
+                "برای مشاهده سرویس، در گفت‌وگوی خصوصی جستجو کنید.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("گفت‌وگوی خصوصی با بات", url=context.bot.link)
+                ]]))
             return
         ctx = _v52_actor_context(update, context, role, rep)
         if not await rep_panel.service_search(update, ctx, account_code):
