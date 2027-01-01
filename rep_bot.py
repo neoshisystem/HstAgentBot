@@ -2277,6 +2277,7 @@ async def _v52_guard_legacy_user_renewal(update, context):
 
 
 async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
+    summary_reads = {}
     query = getattr(update, "callback_query", None)
     if query is None:
         return False
@@ -2964,6 +2965,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 card = await account_card_service.build_account_card(
                     ctx, int(params["account_id"]),
                     adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+                    summary_reads=summary_reads,
                     parent_callback=profile_360.profile_callback(
                         "view", user_id, origin, ref))
                 page = card
@@ -3209,6 +3211,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 aid = checkout_ui.delivered_account_for_order(ctx, params["order_id"])
                 card = await account_card_service.build_account_card(
                     ctx, aid, adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+                    summary_reads=summary_reads,
                     parent_callback=f"v52:orders:{params['page']}:{params['order_id']}",
                 )
                 page = card
@@ -3310,7 +3313,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                 else:
                     card = await account_card_service.build_account_card(
                         ctx, params["account_id"], adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
-                        access_view=params.get("access_view", False))
+                        summary_reads=summary_reads, access_view=params.get("access_view", False))
                     page = card
             elif name == "open_account_profiles":
                 import subscription_ui
@@ -4018,7 +4021,7 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
             try:
                 await config_delivery_ui.direct_subscription(
                     ctx, page.account_id, adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
-                    message=query.message, summary=page)
+                    message=query.message, summary=page, card_read=summary_reads.pop(page.account_id, None))
             except (config_delivery_ui.ConfigDeliveryError, ValueError):
                 pass  # Keep the authorized management card available without a usable QR.
             else:

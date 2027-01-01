@@ -300,6 +300,7 @@ async def build_account_card(
     now: int | None = None,
     parent_callback: str | None = None,
     access_view: bool = False,
+    summary_reads: dict | None = None,
 ) -> AccountCard:
     """Read this account's own panel only; an unavailable read remains unknown.
 
@@ -475,7 +476,7 @@ async def build_account_card(
                          button("📅 زمان", f"v52:expiry:{exact_id}")])
     if authorize(ctx, exact_id, "renew"):
         rows.insert(0, [button("🔄 تمدید", f"v52:renew:{exact_id}"),
-                     button("➕ حجم و زمان", f"v52:addon:{exact_id}")])
+                     button("➕ افزایش حجم/زمان", f"v52:addon:{exact_id}")])
     rows.append([button("🎫 درخواست پشتیبانی برای این سرویس", f"v52:support:{exact_id}")])
     packages = [button("📦 بسته‌های رزرو", f"v52:account:reserved:{exact_id}:1")]
     if controls:
@@ -518,6 +519,9 @@ async def build_account_card(
     page = render_page(title, body_html=safe_body, persona=persona, root=False,
                        parent_callback=parent_callback or f"v52:home:{persona}",
                        rows=rows)
+    # Request-local only. Never put a panel result in the card or Telegram state.
+    if summary_reads is not None and status == "fresh" and account_loader is None:
+        summary_reads[exact_id] = (account, lookup)
     return AccountCard(exact_id, page.text, page.reply_markup, snapshot, status, seen_at)
 
 

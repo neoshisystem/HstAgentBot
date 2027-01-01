@@ -245,7 +245,7 @@ def _matches_subscription(aid, observed):
         return False  # migrated secret required; config retrieval stays independent
 
 
-async def direct_subscription(ctx, aid, *, adapter_factory, message, summary=None):
+async def direct_subscription(ctx, aid, *, adapter_factory, message, summary=None, card_read=None):
     """Resolve only the linked panel host and the currently verified subscription."""
     from sub_manager import get_subscription_url
     _require_private_destination(ctx, message)
@@ -256,8 +256,16 @@ async def direct_subscription(ctx, aid, *, adapter_factory, message, summary=Non
 
     account = _load_account(aid)
     check(account)
-    adapter = await _await(adapter_factory.resolve_account_adapter(aid))
-    lookup = await _await(adapter.get_client(account["email"]))
+    if summary is None:
+        adapter = await _await(adapter_factory.resolve_account_adapter(aid))
+        lookup = await _await(adapter.get_client(account["email"]))
+    else:
+        if not card_read or summary.status != "fresh" or summary.account_id != aid:
+            raise ConfigDeliveryError("missing fresh card binding")
+        original, lookup = card_read
+        if original["id"] != aid:
+            raise ConfigDeliveryError("card account changed")
+        check(original)
     client = getattr(lookup, "client", None)
     if (getattr(lookup, "state", None) != "found"
             or getattr(client, "ref", None) != (aid,account["panel_id"],account["email"])
