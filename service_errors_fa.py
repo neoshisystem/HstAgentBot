@@ -43,6 +43,7 @@ _MESSAGES = {
         "سطح دسترسی ثبت‌شده برای این حساب معتبر نیست؛ با مدیر کل هماهنگ کنید.",
     "account and grantee IDs must be positive integers":
         "شناسه حساب یا کاربر نامعتبر است.",
+    "unsupported order notice outcome": "نتیجهٔ اعلان سفارش پشتیبانی نمی‌شود.",
     "unsupported account action":
         "این عملیات روی حساب پشتیبانی نمی‌شود.",
     "account_id must be a positive integer":

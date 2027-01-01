@@ -8,6 +8,7 @@ import pytest
 from telegram.error import Forbidden, RetryAfter
 
 import database
+from checkout_ui import display_reference
 import paid_renewal_delivery
 from crypto_store import encrypt_secret
 from panel_adapters.base import MutationResult
@@ -67,7 +68,7 @@ def test_legacy_paid_order_notice_does_not_depend_on_key_prefix_or_adapter_kind(
     _success()
     bot = _bot()
     _run(bot, now)
-    bot.send_message.assert_awaited_once_with(chat_id=OWNER, text=f"تمدید سفارش {order_id} تکمیل شد.")
+    bot.send_message.assert_awaited_once_with(chat_id=OWNER, text=f"تمدید سفارش {display_reference('S', order_id)} تکمیل شد.")
     assert _delivery() == ("sent", 1, 207, None)
 
 

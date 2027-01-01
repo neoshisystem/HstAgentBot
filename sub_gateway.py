@@ -15,6 +15,7 @@ from aiohttp import web
 
 import config
 import database
+from domain_service import DomainError, normalize_hostname
 import gateway_service
 
 _LOG = logging.getLogger("hstagentbot.subscription_gateway")
@@ -130,9 +131,44 @@ def create_app(
     app["max_body_bytes"] = int(max_body_bytes)
     app["config_cache"] = {}
     app.cleanup_ctx.append(_maintenance)
+    app.router.add_get("/healthz", handle_health)
+    app.router.add_get("/readyz", handle_ready)
     app.router.add_get("/s/{token}", handle_subscription)
     return app
 
+
+async def handle_health(request: web.Request) -> web.Response:
+    """Listener liveness only; no token, DB content or config is exposed."""
+    return web.json_response({"status": "ok", "service": "subscription-gateway",
+                              "independent_of_polling": True},
+                             headers={"Cache-Control": "no-store"})
+
+
+async def handle_ready(request: web.Request) -> web.Response:
+    """Check local configuration and the schema needed to serve a request."""
+    headers = {"Cache-Control": "no-store"}
+    reason = None
+    try:
+        normalize_hostname(request.app["canonical_host"])
+    except DomainError:
+        reason = "canonical_host_invalid"
+    if reason is None:
+        try:
+            with _connection(request.app["db_factory"]) as conn:
+                conn.execute(
+                    "SELECT p.token_hash,p.enabled,p.deleted_at,p.owner_tg_id,m.sort_order,"
+                    "m.added_at,a.panel_id,a.credential_revision,d.hostname,d.status "
+                    "FROM subscription_profiles p "
+                    "JOIN subscription_profile_accounts m ON m.profile_id=p.profile_id "
+                    "JOIN accounts a ON a.id=m.account_id CROSS JOIN sub_domains d LIMIT 0"
+                )
+        except Exception:
+            reason = "subscription_schema_unavailable"
+    if reason is not None:
+        return web.json_response({"status": "not_ready", "reason": reason}, status=503,
+                                 headers={**headers, "Retry-After": "30"})
+    return web.json_response({"status": "ready", "service": "subscription-gateway"},
+                             headers=headers)
 
 def _remote_ip(request: web.Request) -> str:
     remote = request.remote or ""
@@ -188,6 +224,9 @@ async def handle_subscription(request: web.Request) -> web.Response:
         return web.Response(status=503, body=b"", headers=no_store, content_type="text/plain", charset="utf-8")
     if result.status != 200:
         no_store["X-Subscription-Status"] = result.outcome
+        if result.status == 503:
+            # Partial/total source failure: keep the client's previous list.
+            no_store["Retry-After"] = "60"
         _LOG.info("subscription request status=%s outcome=%s failures=%d", result.status, result.outcome, result.failures)
         return web.Response(status=result.status, body=b"", headers=no_store,
                             content_type="text/plain", charset="utf-8")

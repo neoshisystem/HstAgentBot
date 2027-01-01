@@ -1,5 +1,6 @@
 """Checkout, paid stock and Telegram delivery with a real SQLite database."""
 import asyncio
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -358,6 +359,8 @@ def test_dedicated_seller_bot_is_the_only_sender(product):
         conn.execute("UPDATE bot_registry SET rep_id=202,token_cipher=? WHERE bot_id=?",
                      (encrypt_secret(rep_token, "hstagent/columns/v1"), OTHER_BOT))
         conn.execute("UPDATE bank_cards SET merchant_key='rep:202'")
+        conn.execute("INSERT INTO rep_edges(parent_key,child_rep_id,billing_mode,active,started_at) "
+                     "VALUES('root',202,'credit',1,?)", (int(time.time()),))
     preview = _preview(product, bot=OTHER_BOT)
     order = _press(_button(preview, "v52:order:"), bot=OTHER_BOT)
     _, now = _approve_card(order, bot=OTHER_BOT)
@@ -427,7 +430,10 @@ def test_user_digital_catalogue_preview_back_does_not_order(panel, monkeypatch):
                                   "financial_ledger", "delivery_outbox")}
 
     menu = {b.callback_data for row in user_portal.build_user_portal_keyboard().inline_keyboard for b in row}
-    entry = next(route for route in menu if route == "v52:shop:catalog")
+    hub = next(route for route in menu if route == "user:goods_hub")
+    _, goods = navigate(hub)
+    entry = next(route for route in goods if route == "v52:shop:catalog")
+    assert "user:digital_goods:1" in goods
     assert not any(route.startswith("v52:goods:") for route in navigate(entry)[1])
     with database.get_db() as conn:
         conn.execute("INSERT INTO digital_categories(id,title) VALUES(7,'Synthetic')")
@@ -448,17 +454,29 @@ def test_delivery_path_lifecycle():
     async def exercise():
         central = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=BOT))
         sender = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=OTHER_BOT))
-        wait = asyncio.Event().wait
-        workers.start(central, [("paid-fulfillment", wait)])
+        central_started, sender_started = asyncio.Event(), asyncio.Event()
+
+        async def cycle(stage, started):
+            workers.stage_result(stage, ok=True)
+            started.set()
+            await asyncio.Future()
+
+        central_jobs = [("paid-fulfillment", lambda: cycle("digital", central_started))]
+        sender_jobs = [("order-notices", lambda: cycle("digital-notices", sender_started))]
+        workers.start(central, central_jobs, stage_contract=True)
         try:
             assert not workers.digital_ready(OTHER_BOT)
-            state = workers.start(sender, [("order-notices", wait)])
+            state = workers.start(sender, sender_jobs, stage_contract=True)
+            assert not workers.digital_ready(OTHER_BOT)
+            await asyncio.wait_for(asyncio.gather(central_started.wait(), sender_started.wait()), timeout=3)
             assert workers.digital_ready(OTHER_BOT)
             assert not workers.digital_ready(BOT)
             state["tasks"][0].cancel()
             assert not workers.digital_ready(OTHER_BOT)
             await workers.stop(sender)
-            workers.start(sender, [("order-notices", wait)])
+            sender_started.clear()
+            workers.start(sender, sender_jobs, stage_contract=True)
+            await asyncio.wait_for(sender_started.wait(), timeout=3)
             assert workers.digital_ready(OTHER_BOT)
             await workers.stop(central)
             assert not workers.digital_ready(OTHER_BOT)
@@ -478,7 +496,8 @@ def test_card_admission_after_selection_preserves_existing_order(product, monkey
     monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature != "digital")
     with database.get_db() as conn:
         before = list(conn.iterdump())
-    assert order in _press(entry).text
+    from checkout_ui import public_reference
+    assert public_reference("S", order) in _press(entry).text
     _press(pay)
     with database.get_db() as conn:
         assert list(conn.iterdump()) == before
@@ -512,7 +531,15 @@ def test_actual_callback_requires_live_sender_in_same_loop(panel):
     async def exercise():
         central = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=OTHER_BOT))
         sender = SimpleNamespace(bot_data={}, bot=SimpleNamespace(id=BOT))
-        wait = asyncio.Event().wait
+        central_started, sender_started = asyncio.Event(), asyncio.Event()
+
+        async def cycle(stage, started):
+            workers.stage_result(stage, ok=True)
+            started.set()
+            await asyncio.Future()
+
+        central_jobs = [("paid-fulfillment", lambda: cycle("digital", central_started))]
+        sender_jobs = [("order-notices", lambda: cycle("digital-notices", sender_started))]
         pages = []
 
         async def edit(text, **kwargs):
@@ -525,11 +552,13 @@ def test_actual_callback_requires_live_sender_in_same_loop(panel):
             callback_query=SimpleNamespace(data=data, edit_message_text=edit, answer=answer, message=None),
             effective_user=SimpleNamespace(id=OWNER), effective_chat=SimpleNamespace(id=OWNER, type="private"))
         ctx = SimpleNamespace(bot=sender.bot, user_data={}, bot_data={"enforce_v52_readiness": True})
-        workers.start(central, [("paid-fulfillment", wait), ("order-notices", wait)])
+        workers.start(central, central_jobs, stage_contract=True)
+        await asyncio.wait_for(central_started.wait(), timeout=3)
         try:
             await rep_bot._dispatch_v52_callback(update, ctx, role="end_user")
             assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
-            workers.start(sender, [("order-notices", wait)])
+            workers.start(sender, sender_jobs, stage_contract=True)
+            await asyncio.wait_for(sender_started.wait(), timeout=3)
             await rep_bot._dispatch_v52_callback(update, ctx, role="end_user")
             assert "انتخاب روش پرداخت" in pages[-1]
             assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 1

@@ -1,6 +1,7 @@
 """Direct issuance must seal identity, capacity and recovery before panel I/O."""
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 import pytest
 import database
@@ -152,7 +153,9 @@ def test_pool_claim_is_durable_replayable_and_bound_to_rep_actor(s51):
     uris=['vless://synthetic@example.invalid:443']
     ManualPoolRepository(database.DB_PATH).import_client(panel_id=1,external_identifier='pool-new',
         config_cipher=encrypt_secret(json.dumps(uris),'hstagent/columns/v1'),config_uris=uris,actor_is_root=True,
-        quota_mode='finite',quota_bytes=20*1024**3,used_bytes=0,time_mode='dated',expires_at=2000000000)
+        # SVC-11: pool expiry must fall inside the purchased term + 1 day grace.
+        quota_mode='finite',quota_bytes=20*1024**3,used_bytes=0,time_mode='dated',
+        expires_at=int(time.time())+30*86400+3600)
     first=legacy_rep_issuance.claim_pool(intent,rep_id,actor)
     assert first['email']=='pool-new' and 'vless://' in first['deliverable']
     assert legacy_rep_issuance.claim_pool(intent,rep_id,actor)['account_id']==first['account_id']
@@ -225,7 +228,9 @@ def test_real_rep_callback_claims_pool_once_and_retains_recovery_on_local_failur
     uris=['vless://synthetic@example.invalid:443']
     ManualPoolRepository(database.DB_PATH).import_client(panel_id=1,external_identifier='callback-pool-client',
         config_cipher=encrypt_secret(json.dumps(uris),'hstagent/columns/v1'),config_uris=uris,actor_is_root=True,
-        quota_mode='finite',quota_bytes=20*1024**3,used_bytes=0,time_mode='dated',expires_at=2000000000)
+        # SVC-11: pool expiry must fall inside the purchased term + 1 day grace.
+        quota_mode='finite',quota_bytes=20*1024**3,used_bytes=0,time_mode='dated',
+        expires_at=int(time.time())+30*86400+3600)
     if interrupt_completion:
         def interrupted(*a,**kw): raise RuntimeError('cut after committed pool allocation')
         monkeypatch.setattr(database,'complete_rep_action_intent',interrupted)

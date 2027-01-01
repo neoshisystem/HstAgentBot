@@ -3,11 +3,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, Iterator
 
 from crypto_store import decrypt_secret
+from operation_service import backoff_seconds, sanitize_node_results, unknown_policy
 from v52_models import MutationResult
 
 class DispatchError(RuntimeError):
@@ -50,12 +52,29 @@ def _epoch(value: Any, name: str) -> int:
         raise DispatchError(f"{name} must be a non-negative epoch-seconds integer")
     return value
 
-def _public_evidence(value: Any, *, depth: int = 0) -> Any:
+def _public_evidence(value: Any, *, depth: int = 0, _key: str = "") -> Any:
     if depth > 10:
         raise DispatchError("dispatch evidence nesting is too deep")
     if value is None or isinstance(value, (str, int, bool)):
-        if isinstance(value, str) and len(value) > 2048:
-            raise DispatchError("dispatch evidence string is too long")
+        if isinstance(value, str):
+            if len(value) > 2048:
+                raise DispatchError("dispatch evidence string is too long")
+            # SVC-21: scan values, not only keys. URLs, subscription links,
+            # UUIDs and token-shaped strings never persist in evidence.
+            if _key in {"proof", "reason", "classification", "outcome", "state",
+                        "status", "kind", "scope", "panel_version"} and "://" not in value:
+                return value
+            # One-way digests are binding evidence, not credentials: recovery
+            # compares account_binding/snapshot hashes verbatim, so redacting
+            # them would strand every legitimate result in UNKNOWN. Preserve
+            # only hex digests under digest-named keys.
+            if (_key == "account_binding" or _key.endswith(("_sha256", "_hash", "_digest"))
+                    or _key in {"sha256", "digest"}) and \
+                    len(value) in {16, 32, 40, 64} and \
+                    all(char in "0123456789abcdef" for char in value):
+                return value
+            from readiness_evidence import redact_evidence
+            return redact_evidence(value, _key=_key)
         return value
     if isinstance(value, float):
         raise DispatchError("dispatch evidence must use exact integers, not floats")
@@ -66,12 +85,12 @@ def _public_evidence(value: Any, *, depth: int = 0) -> Any:
                 raise DispatchError("dispatch evidence keys must be strings")
             if any(part in key.casefold() for part in _FORBIDDEN_EVIDENCE_PARTS):
                 raise DispatchError(f"secret-like evidence field is forbidden: {key}")
-            result[key] = _public_evidence(item, depth=depth + 1)
+            result[key] = _public_evidence(item, depth=depth + 1, _key=key)
         return result
     if isinstance(value, (list, tuple)):
         if len(value) > 100:
             raise DispatchError("dispatch evidence list is too large")
-        return [_public_evidence(item, depth=depth + 1) for item in value]
+        return [_public_evidence(item, depth=depth + 1, _key=_key) for item in value]
     raise DispatchError("dispatch evidence must be JSON-compatible")
 
 def _json(value: Any) -> str:
@@ -88,8 +107,31 @@ def _time_reader(now, clock):
 
 
 def _expire_dispatch(conn, operation_id, generation, now) -> bool:
-    evidence = _json({"outcome": "unknown", "reason": "dispatch_lease_expired",
-                      "generation": generation})
+    attempt = conn.execute(
+        "SELECT evidence_json FROM operation_attempts WHERE operation_id=? "
+        "AND attempt_no=?", (operation_id, generation)).fetchone()
+    marker = {}
+    if attempt is not None:
+        try:
+            marker = json.loads(attempt[0] or "{}")
+        except (ValueError, TypeError):
+            marker = {}
+    started = marker.get("dispatch_started") is True
+    # Crash after claim but before ticket consumption is provably unsent
+    # (SVC-13); after consumption the outcome is genuinely UNKNOWN.
+    classification = "unknown" if started else "unsent"
+    policy = unknown_policy()
+    evidence = _json({
+        "outcome": "unknown", "reason": "dispatch_lease_expired",
+        "generation": generation, "classification": classification,
+        "dispatch_started": started,
+        "unknown_recovery": {
+            "first_unknown_at": now, "probes": 0,
+            "classification": classification,
+            "next_probe_at": now if not started else
+                now + backoff_seconds(0, policy, seed=operation_id),
+        },
+    })
     changed = conn.execute(
         "UPDATE panel_operations SET state='needs_reconciliation',lease_until=NULL,"
         "evidence_json=?,updated_at=? WHERE operation_id=? AND state='dispatching' "
@@ -172,6 +214,13 @@ def claim_prepared(
         reason = _json({
             "outcome": "unknown", "reason": "request_decryption_failed",
             "exception_type": type(exc).__name__, "generation": generation,
+            "classification": "unsent_operator", "dispatch_started": False,
+            "unknown_recovery": {
+                "first_unknown_at": now, "probes": 0,
+                "classification": "unsent_operator",
+                "dead_letter_at": now, "escalated_at": now,
+                "escalation_reason": "request_decryption_failed",
+            },
         })
         with _atomic(conn):
             conn.execute(
@@ -187,14 +236,35 @@ def claim_prepared(
         return {"state": "needs_reconciliation", "operation_id": operation_id, "generation": generation}
     return {
         "state": "claimed", "operation_id": operation_id, "generation": generation,
-        "lease_until": lease_until, "lock_key": lock_key, "lock_token": lock_token,
+        "lease_until": lease_until, "lease_seconds": lease_seconds,
+        "lock_key": lock_key, "lock_token": lock_token,
         "request": request_payload, "expected_effect": expected_effect,
     }
+
+def heartbeat(conn, *, claim, lease_seconds=None, clock=None) -> bool:
+    """Extend a live dispatch lease (SVC-18). Expired/stale leases never revive."""
+    if not isinstance(claim, Mapping) or claim.get("state") != "claimed":
+        raise DispatchError("a successful claim_prepared result is required")
+    lease = lease_seconds or claim.get("lease_seconds") or 120
+    if isinstance(lease, bool) or not isinstance(lease, int) or not 1 <= lease <= 300:
+        raise DispatchError("lease_seconds must be between 1 and 300")
+    current_time = _time_reader(None, clock)
+    now = current_time()
+    with _atomic(conn):
+        changed = conn.execute(
+            "UPDATE panel_operations SET lease_until=MAX(lease_until,?),updated_at=? "
+            "WHERE operation_id=? AND state='dispatching' AND generation=? "
+            "AND lease_until>?",
+            (now + lease, now, str(claim.get("operation_id") or ""),
+             claim.get("generation"), now)).rowcount
+    return changed == 1
+
 
 def dispatch_claimed(
     conn: sqlite3.Connection, *, claim: Mapping[str, Any],
     dispatch: Callable[[dict[str, Any]], MutationResult], now: int | None = None,
     clock: Callable[[], float] | None = None,
+    heartbeat_factory=None, heartbeat_interval=None,
 ) -> dict[str, Any]:
     """Run the injected panel mutation after claim commit, then record only its own generation."""
     if conn.in_transaction:
@@ -227,6 +297,23 @@ def dispatch_claimed(
         return True
     if not consume_ticket():
         raise StaleDispatchResult("dispatch ticket, generation or lease is no longer current")
+    stop_beat = threading.Event()
+    beat_thread = None
+    if heartbeat_factory is not None:
+        interval = heartbeat_interval or max(
+            1.0, (claim.get("lease_seconds") or 120) / 3)
+
+        def _beat():
+            while not stop_beat.wait(interval):
+                try:
+                    with heartbeat_factory() as beat_conn:
+                        heartbeat(beat_conn, claim=claim, clock=clock)
+                except Exception:
+                    pass  # a missed beat degrades to UNKNOWN, never to resend
+
+        beat_thread = threading.Thread(target=_beat, daemon=True,
+                                       name="cp0166-lease-heartbeat")
+        beat_thread.start()
     try:
         returned = dispatch(dict(claim["request"]))
         if not isinstance(returned, MutationResult):
@@ -245,6 +332,44 @@ def dispatch_claimed(
         evidence = _public_evidence(result.evidence)
         evidence["outcome"] = "unknown"
         evidence["dispatch_started"] = True
+    finally:
+        stop_beat.set()
+        if beat_thread is not None:
+            beat_thread.join(timeout=5)
+    # CP0166 classification: failed (proven) vs unsent vs unknown.
+    if result.state == "success":
+        evidence.setdefault("classification", "applied")
+    elif result.state == "definite_failure":
+        evidence.setdefault(
+            "classification",
+            "failed_not_applied" if evidence.get("not_applied_proven") is True
+            else "unknown")
+    else:
+        evidence.setdefault("classification", "unknown")
+        if evidence.get("node_results") is not None:
+            evidence["node_results"] = sanitize_node_results(
+                evidence["node_results"])
+        policy = unknown_policy()
+        finished_hint = current_time()
+        recovery = {
+            "first_unknown_at": finished_hint, "probes": 0,
+            "classification": evidence["classification"],
+            "next_probe_at": finished_hint + backoff_seconds(
+                0, policy, seed=operation_id),
+        }
+        prior = conn.execute(
+            "SELECT evidence_json FROM panel_operations WHERE operation_id=?",
+            (operation_id,)).fetchone()
+        try:
+            prior_recovery = json.loads(prior[0] or "{}").get(
+                "unknown_recovery") or {}
+        except (ValueError, TypeError, AttributeError):
+            prior_recovery = {}
+        # Attempt budget and UNKNOWN age survive across generations.
+        for key in ("pre_dispatch_attempts", "first_unknown_at"):
+            if prior_recovery.get(key) is not None:
+                recovery[key] = prior_recovery[key]
+        evidence.setdefault("unknown_recovery", recovery)
     evidence_json = _json(evidence)
     new_state = "needs_reconciliation" if result.state == "unknown" else "dispatching"
     with _atomic(conn):
@@ -273,5 +398,6 @@ def dispatch_claimed(
     }
 
 __all__ = [
-    "DispatchError", "StaleDispatchResult", "DispatchLeaseExpired", "claim_prepared", "dispatch_claimed",
+    "DispatchError", "StaleDispatchResult", "DispatchLeaseExpired",
+    "claim_prepared", "dispatch_claimed", "heartbeat",
 ]

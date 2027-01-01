@@ -5,7 +5,7 @@ umask 027
 
 readonly INSTALLER_VERSION="1.2.0"
 readonly REPO_URL="https://github.com/neoshisystem/HstAgentBot.git"
-REPO_REF="${HSTAGENTBOT_GIT_REF:-recovery/scope-1}"
+REPO_REF="${HSTAGENTBOT_GIT_REF:-}"
 readonly LOCK_FILE="/run/lock/hstagentbot-installer.lock"
 readonly LOG_FILE="/var/log/hstagentbot-installer.log"
 SERVICE_NAME="${HSTAGENTBOT_SERVICE_NAME:-hstagentbot}"
@@ -18,11 +18,23 @@ SYSTEM_PYTHON=""
 FRESH_INSTALL=0
 ADVANCED=0
 SKIP_TESTS=0
+GATEWAY_EXTERNAL="${HSTAGENTBOT_GATEWAY_EXTERNAL:-0}"
 CHECK_ONLY=0
 UPDATE_APPROVED=0
+RECOVER=0
 REPO_HEAD=""
 REPO_TREE=""
 BOT_TOKEN=""
+CANDIDATE_DIR=""
+RECOVERY_DIR=""
+PHASE="preflight"
+DB_SNAPSHOT_PATH=""
+OLD_HEAD=""
+GATEWAY_CHECK="not verified"
+FEATURE_CHECKS="not evaluated"
+UNIT_DIR="/etc/systemd/system"
+RUN_UNITS="/run/systemd/system"
+BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
 
 red() { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -53,11 +65,15 @@ Options:
   --help                 Show help and exit.
   --check-only           Verify host prerequisites and an existing checkout without installing.
   --skip-tests           Skip compileall, base pytest, and migration smoke test.
+  --recover              Resume a stopped pre-start rollback for the specified install dir.
   --update               Approve a safe update of an existing clean checkout without prompting.
-  --ref REF              Install a branch, tag, or commit reference (default: recovery/scope-1).
+  --ref REF              Install an explicit, full 40-character commit SHA.
   --service-name NAME    Install the systemd service under NAME.
   --service-user NAME    Run the service as NAME (default: hstagentbot).
   --advanced             Ask for optional legacy topic and subscription settings.
+  --gateway-external     Do not install the same-host subscription gateway unit;
+                         requires an explicit external HTTPS SUB_GATEWAY_BASE_URL
+                         whose /healthz the operator verifies separately.
 
 Environment:
   HSTAGENTBOT_INSTALL_DIR  Installation directory (default: /opt/hstagentbot)
@@ -67,15 +83,13 @@ Environment:
   HSTAGENTBOT_SERVICE_GROUP Service group; defaults to the service user name.
 
 Fresh installs ask only for install path, bot token, numeric admin ID and report group
-ID (default 0). v5.2 migrations and UI are enabled automatically.
+ID (default 0). Fresh installs start with the v5.2 UI disabled.
 
-Examples:
-  sudo bash scripts/hstagentbot-installer.sh
-  sudo bash scripts/hstagentbot-installer.sh --service-name hstagentbot-v52
-  sudo bash scripts/hstagentbot-installer.sh --advanced --ref recovery/scope-1
-  curl -fsSL https://raw.githubusercontent.com/neoshisystem/HstAgentBot/recovery/scope-1/scripts/hstagentbot-installer.sh | sudo bash
+Pre-release. Verify the downloaded script against a trusted SHA-256 first.
+  sudo bash scripts/hstagentbot-installer.sh --ref FULL_COMMIT_SHA
+  sudo bash scripts/hstagentbot-installer.sh --check-only
 
-Interactive input is read from /dev/tty where available, including curl | sudo bash.
+Interactive input uses /dev/tty when available.
 USAGE
 }
 
@@ -87,8 +101,10 @@ parse_args() {
             --help|-h) usage; exit 0 ;;
             --check-only) CHECK_ONLY=1; shift ;;
             --skip-tests) SKIP_TESTS=1; shift ;;
+            --recover) RECOVER=1; shift ;;
             --update) UPDATE_APPROVED=1; shift ;;
             --advanced) ADVANCED=1; shift ;;
+            --gateway-external) GATEWAY_EXTERNAL=1; shift ;;
             --service-name)
                 (($# >= 2)) || die "--service-name requires a name"
                 [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]{0,62}$ ]] ||
@@ -150,7 +166,7 @@ require_root() {
     [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "Run the installer as root (sudo bash ...)"
 }
 setup_logging_and_lock() {
-    install -d -m 0755 /run/lock
+    [[ -d /run/lock ]] || install -d -m 0755 /run/lock
     exec 9>"$LOCK_FILE"
     flock -n 9 || die "Another installer is already running (lock: $LOCK_FILE)"
     touch "$LOG_FILE"
@@ -172,7 +188,7 @@ check_supported_os() {
 }
 check_required_commands() {
     local missing=() name
-    for name in git curl flock openssl python3 systemctl useradd; do
+    for name in git curl flock openssl python3 systemctl useradd realpath sync; do
         command -v "$name" >/dev/null 2>&1 || missing+=("$name")
     done
     if ((${#missing[@]} > 0)); then
@@ -183,17 +199,19 @@ check_required_commands() {
 install_system_dependencies() {
     step 1 "Host prerequisites and operating-system packages"
     check_supported_os
-    if ! check_required_commands; then
+    if ! check_required_commands || ! python_prerequisites; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
         apt-get install -y --no-install-recommends \
             ca-certificates curl git openssl util-linux python3 python3-venv python3-pip sqlite3
     fi
-    check_required_commands || die "Required commands remain unavailable"
+    check_required_commands && python_prerequisites || die "Python 3.11+, venv and ensurepip are required"
     command -v apt-get >/dev/null 2>&1 || die "apt-get is required"
 }
 check_install_path() {
-    [[ "$INSTALL_DIR" = /* ]] || die "Installation directory must be absolute"
+    [[ "$INSTALL_DIR" =~ ^/[A-Za-z0-9._/-]+$ && ! -L "$INSTALL_DIR" ]] || die "Use an absolute, non-symlink installation path without spaces"
+    [[ "$(realpath -m -- "$INSTALL_DIR")" == "$INSTALL_DIR" ]] ||
+        die "Use the canonical install path (no parent aliases, dot segments or trailing slash)"
     [[ "$INSTALL_DIR" != "/" && "$INSTALL_DIR" != "/root" && "$INSTALL_DIR" != "/home" ]] ||
         die "Refusing unsafe installation directory: $INSTALL_DIR"
 }
@@ -207,61 +225,85 @@ prompt_install_paths() {
 }
 verify_existing_checkout_is_safe() {
     [[ -d "$INSTALL_DIR/.git" ]] || die "Target exists but is not a Git checkout: $INSTALL_DIR"
-    git config --system --add safe.directory "$INSTALL_DIR" || true
     local origin dirty
-    origin="$(git -C "$INSTALL_DIR" remote get-url origin 2>/dev/null || true)"
+    origin="$(git -c "safe.directory=$INSTALL_DIR" -C "$INSTALL_DIR" remote get-url origin 2>/dev/null || true)"
     case "$origin" in
         "$REPO_URL"|"git@github.com:neoshisystem/HstAgentBot.git") ;;
         *) die "Unexpected Git origin: $origin" ;;
     esac
-    dirty="$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no)"
+    dirty="$(git --no-optional-locks -c "safe.directory=$INSTALL_DIR" -C "$INSTALL_DIR" status --porcelain --untracked-files=no)"
     [[ -z "$dirty" ]] || die "Tracked files are modified; commit or restore them before updating"
 }
 stop_installed_service() {
     # The old workers must release the DB before the financial snapshot begins.
-    local unit_load
-    unit_load="$(systemctl show "$SERVICE_NAME.service" --property=LoadState --value)" ||
-        [[ "$unit_load" == "not-found" ]] || die "Cannot check service state before cutover"
-    case "$unit_load" in
-        not-found) ;;
-        loaded|masked) systemctl stop "$SERVICE_NAME.service" || die "Cannot stop service before cutover" ;;
-        *) die "Unknown service state before cutover: $unit_load" ;;
-    esac
+    # That includes the independent gateway unit (it reads the same DB) and
+    # the backup timer/service (a backup must not fire mid-cutover).
+    local unit unit_load
+    for unit in "$SERVICE_NAME-backup.timer" "$SERVICE_NAME-backup.service" \
+            "$SERVICE_NAME-gateway.service" "$SERVICE_NAME.service"; do
+        unit_load="$(systemctl show "$unit" --property=LoadState --value)" ||
+            [[ "$unit_load" == "not-found" ]] || die "Cannot check service state before cutover"
+        case "$unit_load" in
+            not-found) ;;
+            loaded|masked)
+                systemctl stop "$unit" || die "Cannot stop service before cutover"
+                local state
+                state="$(systemctl show "$unit" --property=ActiveState --value)" ||
+                    die "Cannot confirm stop for $unit"
+                [[ "$state" == inactive || "$state" == failed ]] || die "Unit still running: $unit"
+                ;;
+            *) die "Unknown service state before cutover: $unit_load" ;;
+        esac
+    done
 }
+python_prerequisites() {
+    local candidate=/usr/bin/python3
+    [[ -x "$candidate" ]] || candidate="$(command -v python3)" || return 1
+    "$candidate" -B -c 'import sys, venv, ensurepip; assert sys.version_info >= (3, 11); ensurepip.version()'
+}
+
 checkout_source() {
-    step 2 "Resolve source checkout and pin actual Git objects"
-    check_install_path
-    if [[ -e "$INSTALL_DIR" ]]; then
-        verify_existing_checkout_is_safe
-        log "Existing HEAD: $(git -C "$INSTALL_DIR" rev-parse HEAD)"
-        if ((UPDATE_APPROVED == 0)); then
-            confirm "Update clean checkout to '$REPO_REF'?" || die "Update was not approved"
-        fi
-        git -C "$INSTALL_DIR" fetch --prune origin "$REPO_REF"
-        stop_installed_service
-        git -C "$INSTALL_DIR" checkout --detach --force FETCH_HEAD
-        git -C "$INSTALL_DIR" reset --hard FETCH_HEAD
+    if ((FRESH_INSTALL)); then
+        git clone --no-hardlinks --no-checkout "$CANDIDATE_DIR/source" "$INSTALL_DIR"
+        git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL"
     else
-        stop_installed_service
-        FRESH_INSTALL=1
-        install -d -m 0755 "$(dirname "$INSTALL_DIR")"
-        git clone --no-checkout "$REPO_URL" "$INSTALL_DIR"
-        git -C "$INSTALL_DIR" fetch --depth 1 origin "$REPO_REF"
-        git -C "$INSTALL_DIR" checkout --detach FETCH_HEAD
+        git -c "safe.directory=$INSTALL_DIR" -C "$INSTALL_DIR" fetch --no-tags "$CANDIDATE_DIR/source" HEAD
     fi
-    git config --system --add safe.directory "$INSTALL_DIR" || true
-    REPO_HEAD="$(git -C "$INSTALL_DIR" rev-parse HEAD)"
+    git -c "safe.directory=$INSTALL_DIR" -C "$INSTALL_DIR" checkout --detach "$REPO_HEAD"
     printf '%s\n' "$REPO_HEAD" > "$INSTALL_DIR/.build_info"
     chmod 0644 "$INSTALL_DIR/.build_info"
-    REPO_TREE="$(git -C "$INSTALL_DIR" rev-parse 'HEAD^{tree}')"
-    log "Resolved HEAD=$REPO_HEAD"
-    log "Resolved tree=$REPO_TREE"
-    log "Resolved ref=$REPO_REF"
 }
+
+prepare_candidate() {
+    local target="$INSTALL_DIR" available
+    select_python
+    [[ -d "$(dirname "$target")" ]] || install -d -m 0755 "$(dirname "$target")"
+    df -h -- "$(dirname "$target")"
+    available="$(df -B1 --output=avail -- "$(dirname "$target")" | awk 'END {print $1}')"
+    [[ "$available" =~ ^[0-9]+$ && "$available" -ge 1073741824 ]] ||
+        die "At least 1 GiB of free space is required for staging"
+    CANDIDATE_DIR="$(mktemp -d "$(dirname "$target")/.hstagentbot-stage.XXXXXXXX")"
+    git init -q "$CANDIDATE_DIR/source"
+    git -C "$CANDIDATE_DIR/source" fetch --depth 1 "$REPO_URL" "$REPO_REF"
+    git -C "$CANDIDATE_DIR/source" checkout --detach FETCH_HEAD
+    REPO_HEAD="$(git -C "$CANDIDATE_DIR/source" rev-parse HEAD)"
+    [[ "$REPO_HEAD" == "$REPO_REF" ]] || die "Candidate does not match the pinned commit"
+    REPO_TREE="$(git -C "$CANDIDATE_DIR/source" rev-parse 'HEAD^{tree}')"
+    VENV_DIR="$CANDIDATE_DIR/venv"
+    INSTALL_DIR="$CANDIDATE_DIR/source"
+    [[ ! -e "$INSTALL_DIR/.env" ]] || die "Candidate contains a runtime environment file"
+    verify_source_contract
+    "$SYSTEM_PYTHON" -m venv "$VENV_DIR"
+    "$VENV_DIR/bin/python" -m pip install --require-hashes --no-deps -r "$INSTALL_DIR/requirements.lock" -r "$INSTALL_DIR/requirements-test.lock"
+    "$VENV_DIR/bin/python" -m pip check
+    run_project_tests
+    INSTALL_DIR="$target"
+}
+
 verify_source_contract() {
     step 3 "Verify required repository paths and exact migration set"
     local path file count=0
-    for path in requirements.txt database.py rep_bot.py scripts/hstagentbot-installer.sh migrations; do
+    for path in requirements.txt requirements.lock requirements-test.lock database.py rep_bot.py scripts/hstagentbot-installer.sh migrations; do
         [[ -e "$INSTALL_DIR/$path" ]] || die "Required path missing: $path"
     done
     for file in "$INSTALL_DIR"/migrations/*.sql; do
@@ -305,12 +347,7 @@ ensure_service_account() {
             groupadd --system "$SERVICE_GROUP"
         fi
     fi
-    select_python
-    VENV_DIR="$INSTALL_DIR/.venv"
-    [[ -x "$VENV_DIR/bin/python" ]] || "$SYSTEM_PYTHON" -m venv "$VENV_DIR"
-    "$VENV_DIR/bin/python" -m pip install --upgrade pip
-    "$VENV_DIR/bin/python" -m pip install -r "$INSTALL_DIR/requirements.txt" pytest
-    chmod -R a+rX "$VENV_DIR"
+
 }
 
 
@@ -473,25 +510,38 @@ configure_environment() {
         set_env_value SUB_PATH "sub" "$env_file"
     fi
 
+    # CP0166 SVC-52: same-host gateway listener defaults to loopback; a
+    # reverse proxy/TLS terminator publishes it. Preserve operator values.
+    local gateway_bind gateway_base
+    gateway_bind="$(get_env_value SUB_GATEWAY_BIND "$env_file")"
+    [[ -n "$gateway_bind" ]] || gateway_bind="127.0.0.1:8088"
+    set_env_value SUB_GATEWAY_BIND "$gateway_bind" "$env_file"
+    if ((GATEWAY_EXTERNAL == 1)); then
+        gateway_base="$(get_env_value SUB_GATEWAY_BASE_URL "$env_file")"
+        [[ "$gateway_base" == https://* ]] ||
+            die "--gateway-external requires an explicit external HTTPS SUB_GATEWAY_BASE_URL in $env_file"
+    fi
     set_env_value V52_MIGRATIONS_ENABLED "1" "$env_file"
-    set_env_value V52_UI_ENABLED "0" "$env_file"
+    if [[ -z "$(get_env_value V52_UI_ENABLED "$env_file")" ]]; then
+        set_env_value V52_UI_ENABLED "0" "$env_file"
+    fi
     set_env_value BUILD_COMMIT "$REPO_HEAD" "$env_file"
     chmod 0640 "$env_file"
     chown root:"$SERVICE_GROUP" "$env_file"
-    log ".env mode=0640 owner=root:$SERVICE_GROUP; v5.2 migrations enabled; UI pending financial cutover"
+    log ".env mode=0640 owner=root:$SERVICE_GROUP; v5.2 migrations enabled; existing UI cutover setting preserved"
 }
 
 
 
 run_migration_smoke_test() {
     local smoke_dir smoke_db smoke_backups
-    smoke_dir="$(mktemp -d /tmp/hstagentbot-migration-smoke.XXXXXX)"
+    smoke_dir="$(mktemp -d "$CANDIDATE_DIR/smoke.XXXXXX")"
     smoke_db="$smoke_dir/smoke.db"
     smoke_backups="$smoke_dir/backups"
     install -d -m 0700 "$smoke_backups"
     (
         cd "$INSTALL_DIR"
-        env V52_MIGRATIONS_ENABLED=1 DB_PATH="$smoke_db" BACKUP_DIR="$smoke_backups" \
+        env -i PATH=/usr/bin:/bin HOME="$smoke_dir" PYTHON_DOTENV_DISABLED=1 V52_MIGRATIONS_ENABLED=1 DB_PATH="$smoke_db" BACKUP_DIR="$smoke_backups" \
             "$VENV_DIR/bin/python" - <<'PY'
 import database
 
@@ -542,7 +592,10 @@ prepare_runtime_paths() {
     step 6 "Prepare isolated runtime directories and verify deploy layout"
     local dir
     for dir in data backups logs; do
-        install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$INSTALL_DIR/$dir"
+        [[ ! -L "$INSTALL_DIR/$dir" ]] || die "Runtime directory must not be a symlink: $dir"
+        if ((FRESH_INSTALL)) || [[ ! -d "$INSTALL_DIR/$dir" ]]; then
+            install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$INSTALL_DIR/$dir"
+        fi
     done
     [[ -x "$VENV_DIR/bin/python" ]] || die "Python virtual environment is unavailable"
     [[ -s "$INSTALL_DIR/.env" ]] || die "Protected .env file is missing or empty"
@@ -556,12 +609,12 @@ run_project_tests() {
         return 0
     fi
     local test_dir
-    test_dir="$(mktemp -d /tmp/hstagentbot-tests.XXXXXX)"
+    test_dir="$(mktemp -d "$CANDIDATE_DIR/tests.XXXXXX")"
     install -d -m 0700 "$test_dir/backups"
     (
         cd "$INSTALL_DIR"
         "$VENV_DIR/bin/python" -m compileall -q .
-        env V52_MIGRATIONS_ENABLED=0 V52_UI_ENABLED="" BACKUP_ENCRYPTION_KEY="" HSTAGENTBOT_INTEGRATIONS_PATH="" DB_PATH="$test_dir/test.db" BACKUP_DIR="$test_dir/backups" \
+        env -i PATH=/usr/bin:/bin HOME="$test_dir" PYTHON_DOTENV_DISABLED=1 V52_MIGRATIONS_ENABLED=0 V52_UI_ENABLED="" BACKUP_ENCRYPTION_KEY="" HSTAGENTBOT_INTEGRATIONS_PATH="" DB_PATH="$test_dir/test.db" BACKUP_DIR="$test_dir/backups" \
             "$VENV_DIR/bin/python" -m pytest -p no:cacheprovider -q .
     )
     rm -rf "$test_dir"
@@ -570,7 +623,7 @@ run_project_tests() {
     run_migration_smoke_test
 }
 resolve_database_path() {
-    (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python" -c "import database, os; print(os.path.abspath(database.DB_PATH))")
+    (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python" -B -c "import database, os; print(os.path.abspath(database.DB_PATH))")
 }
 backup_existing_database() {
     step 9 "Back up existing SQLite database, apply migrations and seed v5.2"
@@ -579,7 +632,8 @@ backup_existing_database() {
     if [[ -f "$db_path" ]]; then
         (
             cd "$INSTALL_DIR"
-            DB_PATH="$db_path" "$VENV_DIR/bin/python" - <<'PYBACKUP'
+            mkdir -p -m 0700 "$RECOVERY_DIR/backup-tmp"
+            TMPDIR="$RECOVERY_DIR/backup-tmp" DB_PATH="$db_path" "$VENV_DIR/bin/python" - <<'PYBACKUP'
 from pathlib import Path
 import backup
 from secret_migration import verify_key_for_database
@@ -629,7 +683,7 @@ PY
 
 
 write_systemd_unit() {
-    local unit="/etc/systemd/system/$SERVICE_NAME.service"
+    local unit="$UNIT_DIR/$SERVICE_NAME.service"
     cat > "$unit" <<UNIT
 [Unit]
 Description=HstAgentBot Telegram Management Service
@@ -668,8 +722,121 @@ WantedBy=multi-user.target
 UNIT
     chmod 0644 "$unit"
     systemctl daemon-reload
-    systemctl enable "$SERVICE_NAME.service"
 }
+write_gateway_and_backup_units() {
+    # CP0166 SVC-52/57: the subscription gateway is an independent service
+    # (own unit, own restart/health), and backups run on a daily timer.
+    # Same-host is the default; --gateway-external is the explicit contract
+    # for an externally hosted gateway and skips only the gateway unit.
+    local common_hardening="ProtectSystem=strict
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=$INSTALL_DIR/data $INSTALL_DIR/backups $INSTALL_DIR/logs"
+    if ((GATEWAY_EXTERNAL == 0)); then
+        cat > "$UNIT_DIR/$SERVICE_NAME-gateway.service" <<UNIT
+[Unit]
+Description=HstAgentBot Subscription Gateway (independent of bot polling)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
+WorkingDirectory=$INSTALL_DIR
+EnvironmentFile=$INSTALL_DIR/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$VENV_DIR/bin/python -u sub_gateway.py
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+UMask=0027
+$common_hardening
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        chmod 0644 "$UNIT_DIR/$SERVICE_NAME-gateway.service"
+    else
+        log "Gateway hosted externally by explicit contract; no gateway unit installed. Verify external /healthz and SUB_GATEWAY_BASE_URL separately."
+    fi
+    cat > "$UNIT_DIR/$SERVICE_NAME-backup.service" <<UNIT
+[Unit]
+Description=HstAgentBot scheduled encrypted backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
+WorkingDirectory=$INSTALL_DIR
+EnvironmentFile=$INSTALL_DIR/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$VENV_DIR/bin/python -u -m backup
+UMask=0027
+$common_hardening
+UNIT
+    cat > "$UNIT_DIR/$SERVICE_NAME-backup.timer" <<UNIT
+[Unit]
+Description=Daily HstAgentBot backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30m
+Unit=$SERVICE_NAME-backup.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+    chmod 0644 "$UNIT_DIR/$SERVICE_NAME-backup.service" \
+        "$UNIT_DIR/$SERVICE_NAME-backup.timer"
+    systemctl daemon-reload
+}
+
+gateway_health_check() {
+    # Real listener health, not just unit state (SVC-52). Loopback bind is
+    # probed directly; an external gateway is the operator's contract.
+    if ((GATEWAY_EXTERNAL == 1)); then
+        GATEWAY_CHECK="external HTTPS not verified"
+        yellow "External HTTPS subscription gateway has not been verified by this installer."
+        return 0
+    fi
+    local bind host port attempt canonical_host
+    canonical_host="$(get_env_value SUB_DOMAIN "$INSTALL_DIR/.env")"
+    bind="$(get_env_value SUB_GATEWAY_BIND "$INSTALL_DIR/.env")"
+    bind="${bind:-127.0.0.1:8088}"
+    host="${bind%:*}"; port="${bind##*:}"
+    host="${host#[}"; host="${host%]}"
+    [[ "$host" == "0.0.0.0" || "$host" == "::" ]] && host="127.0.0.1"
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if curl --silent --fail --max-time 5 "http://$host:$port/healthz" >/dev/null 2>&1; then
+            green "Subscription gateway health OK (http://$host:$port/healthz)"
+            if [[ -z "$canonical_host" ]]; then
+                GATEWAY_CHECK="listener verified; SUB_DOMAIN missing"
+                yellow "Subscription gateway readiness pending: configure SUB_DOMAIN."
+                return 0
+            fi
+            if curl --silent --fail --max-time 5 "http://$host:$port/readyz" >/dev/null 2>&1; then
+                GATEWAY_CHECK="local ready; public HTTPS not verified"
+                green "Subscription gateway local readiness OK; public HTTPS reachability not verified."
+                return 0
+            fi
+        fi
+        sleep 2
+    done
+    die "Subscription gateway did not become healthy and ready; inspect journalctl -u $SERVICE_NAME-gateway.service"
+}
+
 apply_permissions() {
     # Adjust tracked source only. Configuration, runtime files and snapshots
     # keep their private modes throughout the installer.
@@ -686,26 +853,59 @@ apply_permissions() {
             xargs -0 -r bash -ec 'chown --no-dereference root:root -- "$@"; chmod u=rwX,go=rX -- "$@"' _
     )
     chmod 0755 "$INSTALL_DIR/scripts/hstagentbot-installer.sh"
-    chown -R root:root "$VENV_DIR"
+    chown -hR root:root "$VENV_DIR"
     find "$VENV_DIR" -type d -exec chmod 0755 {} +
     find "$VENV_DIR" -type f -exec chmod go-w {} +
     chmod -R a+rX "$VENV_DIR"
 
-    # Existing database, backup, and log files must remain writable by the
-    # restricted service account, not merely their parent directories.
-    local dir
-    for dir in data backups logs; do
-        install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$INSTALL_DIR/$dir"
-        chown -R "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/$dir"
-        find "$INSTALL_DIR/$dir" -type d -exec chmod o-rwx,g-w {} +
-        find "$INSTALL_DIR/$dir" -type f -exec chmod o-rwx,g-wx {} +
-    done
+    if ((FRESH_INSTALL)); then
+        # Migration can create the fresh database as root. Grant the service
+        # ownership without rewriting permissions on an existing installation.
+        local db_path suffix
+        db_path="$(resolve_database_path)"
+        [[ -f "$db_path" && ! -L "$db_path" ]] || die "Fresh database is missing"
+        chown "$SERVICE_USER:$SERVICE_GROUP" "$db_path"
+        chmod 0640 "$db_path"
+        for suffix in -wal -shm; do
+            if [[ -f "$db_path$suffix" && ! -L "$db_path$suffix" ]]; then
+                chown "$SERVICE_USER:$SERVICE_GROUP" "$db_path$suffix"
+                chmod 0640 "$db_path$suffix"
+            fi
+        done
+    fi
     if [[ -f "$INSTALL_DIR/.env" ]]; then
         chown root:"$SERVICE_GROUP" "$INSTALL_DIR/.env"
         chmod 0640 "$INSTALL_DIR/.env"
     fi
     chmod 0755 "$INSTALL_DIR"
 }
+evaluate_readiness() {
+    if ! FEATURE_CHECKS="$(
+        cd "$INSTALL_DIR"
+        "$VENV_DIR/bin/python" - <<'PY'
+import os
+import sqlite3
+from pathlib import Path
+
+import database
+
+uri = Path(database.DB_PATH).resolve().as_uri() + "?mode=ro"
+with sqlite3.connect(uri, uri=True) as conn:
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    ui = conn.execute("SELECT value FROM system_settings WHERE key='v52_ui_enabled'").fetchone()
+    requested = str(ui[0] if ui else os.getenv("V52_UI_ENABLED", "0")).strip().lower() in {
+        "1", "true", "yes", "on", "enabled"
+    }
+    report = database._runtime_readiness(conn)
+    for name, feature in sorted(report["features"].items()):
+        print(f"V52 {name}: {'ready' if requested and feature['enabled_effective'] else 'disabled'}")
+PY
+    )"; then
+        FEATURE_CHECKS="Readiness evaluation unavailable; inspect the matching evidence manifest."
+    fi
+}
+
 write_install_report() {
     cat > "$INSTALL_DIR/INSTALL_REPORT.txt" <<REPORT
 HstAgentBot installer v$INSTALLER_VERSION
@@ -715,9 +915,16 @@ Resolved HEAD: $REPO_HEAD
 Resolved tree: $REPO_TREE
 Install dir: $INSTALL_DIR
 Service: $SERVICE_NAME.service
+Gateway: $([[ "$GATEWAY_EXTERNAL" -eq 1 ]] && printf 'external (operator contract)' || printf '%s-gateway.service (same-host, independent unit)' "$SERVICE_NAME")
+Backup timer: $SERVICE_NAME-backup.timer (daily, Persistent)
 Service user: $SERVICE_USER (/usr/sbin/nologin)
 Base tests: $([[ "$SKIP_TESTS" -eq 1 ]] && printf 'SKIPPED' || printf 'PASS')
 Main DB migrations: V52_MIGRATIONS_ENABLED=1
+UI requested: $(get_env_value V52_UI_ENABLED "$INSTALL_DIR/.env")
+Worker health: unverified by installer (systemd active only)
+$FEATURE_CHECKS
+Gateway verification: $GATEWAY_CHECK
+Cutover journal: $RECOVERY_DIR
 REPORT
     chmod 0644 "$INSTALL_DIR/INSTALL_REPORT.txt"
     chown root:root "$INSTALL_DIR/INSTALL_REPORT.txt"
@@ -739,43 +946,505 @@ print_summary() {
     printf '║ Log           : %-49.49s ║\n' "$LOG_FILE"
     printf '╚════════════════════════════════════════════════════════════════════╝\n'
 }
+service_units() {
+    printf '%s\n' "$SERVICE_NAME-backup.timer" "$SERVICE_NAME-backup.service" \
+        "$SERVICE_NAME-gateway.service" "$SERVICE_NAME.service"
+}
+
+phase() {
+    printf '%s\n' "$1" > "$RECOVERY_DIR/phase.tmp" || return 1
+    mv -f "$RECOVERY_DIR/phase.tmp" "$RECOVERY_DIR/phase" || return 1
+    sync -f "$RECOVERY_DIR" || return 1
+    PHASE="$1"
+    log "Cutover phase: $PHASE"
+}
+
+sqlite_snapshot() {
+    "$SYSTEM_PYTHON" -B - "$1" "$2" <<'PYSQLITE'
+import sqlite3
+import sys
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:])
+with sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=5) as src:
+    if src.execute("PRAGMA integrity_check").fetchone() != ("ok",) or src.execute("PRAGMA foreign_key_check").fetchone():
+        raise SystemExit("Source database failed integrity or foreign-key verification")
+    with sqlite3.connect(target, timeout=5) as dst:
+        src.backup(dst)
+        if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise SystemExit("Database integrity check failed")
+        if dst.execute("PRAGMA foreign_key_check").fetchone():
+            raise SystemExit("Database foreign-key check failed")
+PYSQLITE
+}
+
+# Plan additional peak bytes against the actual free space *after* staging.
+# Charge shared devices only once, but sum all simultaneous allocations.
+resolve_archive_path_for_plan() {
+    if [[ -n "$1" ]]; then resolve_archive_path; else printf '%s/backups\n' "$INSTALL_DIR"; fi
+}
+
+check_peak_space() {
+    local db="${1:-$INSTALL_DIR/data/agent_bot.db}" archives="$2"
+    "$SYSTEM_PYTHON" -B - "$CANDIDATE_DIR" "$INSTALL_DIR" "$db" "$archives" "$UNIT_DIR" <<'PYSPACE'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+MiB = 1024 * 1024
+
+def existing(path):
+    while not path.exists():
+        if path.parent == path:
+            raise SystemExit("Cannot identify the filesystem for installation")
+        path = path.parent
+    return path
+
+def size(path):
+    return path.stat().st_size if path.is_file() else 0
+
+def allocated(path):
+    return int(subprocess.check_output(["du", "-s", "-B1", "--", str(path)], text=True).split()[0])
+
+def plan(stage, install, db, archives, units):
+    needs = {}
+    def charge(path, purpose, amount):
+        parent = existing(path.resolve())
+        device = parent.stat().st_dev
+        row = needs.setdefault(device, [parent, [], 0])
+        row[1].append(purpose)
+        row[2] += amount
+
+    source = stage / "source"
+    staged = allocated(stage)
+    checkout = allocated(source)
+    # WAL frames can extend the logical database beyond the main file.
+    data = max(16 * MiB, size(db) + size(Path(str(db) + "-wal")))
+    payload = data + sum(size(p) for p in source.glob("*.py")) + size(install / "data/docs_registry.json")
+    print(f"Staged bytes={staged}, checkout={checkout}, DB+WAL budget={data}", flush=True)
+    charge(stage, "recovery, migration verification, private backup scratch", 3 * data + 3 * payload)
+    charge(install, "checkout and Git objects", 2 * checkout)
+    charge(db.parent, "SQLite migration, WAL and rollback", 3 * data)
+    # Compressed plaintext and base64 encrypted envelope coexist until verification.
+    charge(archives / "pre-migration", "encrypted archive and staging", 4 * payload)
+    charge(units, "systemd and cutover guards", 2 * MiB)
+    return needs
+
+def verify(needs):
+    failed = False
+    for path, purposes, estimate in needs.values():
+        required = estimate + max(64 * MiB, (estimate + 4) // 5)
+        available = int(subprocess.check_output(
+            ["df", "-B1", "--output=avail", "--", str(path)], text=True).splitlines()[-1])
+        print(f"{', '.join(purposes)}: peak additional bytes={required}, available={available}", flush=True)
+        subprocess.run(["df", "-h", "--", str(path)], check=True)
+        if available < required:
+            print(f"Free at least {required - available} more bytes on the filesystem above, then retry.", flush=True)
+            failed = True
+    if failed:
+        raise SystemExit("Insufficient space. Services were not stopped.")
+
+if __name__ == "__main__":
+    verify(plan(*map(Path, sys.argv[1:])))
+PYSPACE
+}
+
+resolve_archive_path() {
+    (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python" -B -c 'import config, os; print(os.path.abspath(config.BACKUP_DIR))')
+}
+
+set_cutover_paths() {
+    local stage
+    stage="$(dirname "$RECOVERY_DIR")"
+    CUTOVER_ID="hst-${stage##*.}"
+    PERMIT_DIR="$RUN_UNITS/$CUTOVER_ID.permits"
+}
+
+# The drop-ins survive a reboot, but their per-unit permits live only in /run.
+# RefuseManualStart also blocks a direct restart during an authorized start.
+guard_path() {
+    printf '%s/%s.d/zzzz-hst-cutover.conf\n' "$UNIT_DIR" "$1"
+}
+
+check_guard() {
+    local unit="$1" properties
+    properties="$(systemctl show "$unit" -p LoadState -p RefuseManualStart -p DropInPaths -p Restart)" ||
+        grep -Fxq 'LoadState=not-found' <<<"$properties" || return 1
+    if grep -Fxq 'LoadState=not-found' <<<"$properties"; then
+        [[ ! -e "$UNIT_DIR/$unit" ]]
+        return
+    fi
+    grep -Fxq 'LoadState=loaded' <<<"$properties" &&
+        grep -Fxq 'RefuseManualStart=yes' <<<"$properties" &&
+        [[ "$(sed -n 's/^DropInPaths=//p' <<<"$properties" | awk '{print $NF}')" == "$(guard_path "$unit")" ]] &&
+        grep -Fxq "AssertPathExists=$PERMIT_DIR/$unit" "$(guard_path "$unit")" &&
+        { [[ "$unit" == *.timer ]] || grep -Fxq 'Restart=no' <<<"$properties"; }
+}
+
+verify_guards() {
+    local unit
+    while IFS= read -r unit; do
+        check_guard "$unit" || { red "Cannot verify the cutover guard for $unit"; return 1; }
+    done < <(service_units)
+}
+
+arm_guards() {
+    local unit file
+    while IFS= read -r unit; do
+        file="$(guard_path "$unit")"
+        mkdir -p -- "$(dirname "$file")"
+        {
+            printf '[Unit]\nRefuseManualStart=yes\nAssertPathExists=%s/%s\n' "$PERMIT_DIR" "$unit"
+            if [[ "$unit" == *.service ]]; then printf '[Service]\nRestart=no\n'; fi
+        } > "$file.tmp"
+        mv -T "$file.tmp" "$file"
+    done < <(service_units)
+    sync -f "$UNIT_DIR"
+    systemctl daemon-reload
+    verify_guards
+    phase stopping
+}
+
+revoke_permits() {
+    local unit
+    while IFS= read -r unit; do
+        rm -f -- "$PERMIT_DIR/$unit" "$RUN_UNITS/${unit}-$CUTOVER_ID.target" || return 1
+    done < <(service_units)
+}
+
+guarded_start() {
+    local unit="$1" target="$1-$CUTOVER_ID.target" rc=0
+    case "$PHASE" in start_attempted|old_start_attempted) ;; *) return 1 ;; esac
+    [[ "$(cat "$RECOVERY_DIR/boot_id")" == "$(cat "$BOOT_ID_FILE")" ]] || return 1
+    check_guard "$unit" || return 1
+    if systemctl is-active --quiet "$unit"; then
+        [[ "$PHASE" == old_start_attempted ]]
+        return
+    fi
+    # Only this dependency transaction can start a manually locked unit.
+    mkdir -p -m 0755 "$RUN_UNITS" || return 1
+    mkdir -p -m 0700 "$PERMIT_DIR" || return 1
+    # Bind the temporary target to the installer's still-open lock descriptor.
+    printf '[Unit]\nDescription=HST guarded start\nAssertPathExists=/proc/%s/fd/9\nRequires=%s\nAfter=%s\nStopWhenUnneeded=yes\n' \
+        "$$" "$unit" "$unit" > "$RUN_UNITS/$target" || return 1
+    systemctl daemon-reload || return 1
+    : > "$PERMIT_DIR/$unit" || return 1
+    systemctl start "$target" || rc=$?
+    revoke_permits || return 1
+    systemctl daemon-reload || return 1
+    ((rc == 0)) && systemctl is-active --quiet "$unit"
+}
+
+finish_cutover() {
+    local unit file
+    # This durable decision is final. Cleanup can resume after interruption
+    # without restoring data or replaying a one-shot backup.
+    case "$PHASE" in committed|restored|arming) ;; *) return 1 ;; esac
+    [[ -f "$RECOVERY_DIR/old_head" && -s "$RECOVERY_DIR/external" && -f "$RECOVERY_DIR/active" ]] || return 1
+    revoke_permits || return 1
+    while IFS= read -r unit; do
+        file="$(guard_path "$unit")"
+        rm -f -- "$file" "$file.tmp" || return 1
+    done < <(service_units)
+    sync -f "$UNIT_DIR" || return 1
+    systemctl daemon-reload || return 1
+    if [[ "$PHASE" != arming ]]; then
+        if [[ "$PHASE" == committed && -z "$(cat "$RECOVERY_DIR/old_head")" ]]; then
+            systemctl enable "$SERVICE_NAME.service" "$SERVICE_NAME-backup.timer" || return 1
+            if [[ "$(cat "$RECOVERY_DIR/external")" == 0 ]]; then
+                systemctl enable "$SERVICE_NAME-gateway.service" || return 1
+            fi
+            systemctl start "$SERVICE_NAME-backup.timer" || return 1
+            systemctl is-active --quiet "$SERVICE_NAME-backup.timer" || return 1
+        elif grep -Fxq "$SERVICE_NAME-backup.timer" "$RECOVERY_DIR/active"; then
+            systemctl start "$SERVICE_NAME-backup.timer" || return 1
+            systemctl is-active --quiet "$SERVICE_NAME-backup.timer" || return 1
+        fi
+    fi
+    sync -f "$UNIT_DIR" || return 1
+    rm -f -- "$INSTALL_DIR.installer-state" || return 1
+    sync -f "$(dirname "$INSTALL_DIR")" || return 1
+    if [[ "$PHASE" == committed ]]; then
+        rm -f -- "$RECOVERY_DIR/database.sqlite3"
+        phase complete
+    else
+        phase rolled_back
+    fi
+}
+
+unit_enablement() {
+    local result load
+    load="$(systemctl show "$1" --property=LoadState --value)" || [[ "$load" == not-found ]] || return 1
+    if [[ "$load" == not-found && ! -e "$UNIT_DIR/$1" ]]; then
+        printf 'not-found\n'
+        return 0
+    fi
+    [[ "$load" == loaded ]] || return 1
+    result="$(systemctl is-enabled "$1" 2>/dev/null)" || [[ -n "$result" ]] || return 1
+    case "$result" in
+        enabled|disabled|static|indirect|not-found|enabled-runtime) printf '%s\n' "$result" ;;
+        *) return 1 ;;
+    esac
+}
+
+snapshot_configuration() {
+    local unit name guard
+    RECOVERY_DIR="$CANDIDATE_DIR/recovery"
+    install -d -m 0700 "$RECOVERY_DIR" "$RECOVERY_DIR/files" "$RECOVERY_DIR/units"
+    set_cutover_paths
+    cat "$BOOT_ID_FILE" > "$RECOVERY_DIR/boot_id"
+    printf '%s\n' "$GATEWAY_EXTERNAL" > "$RECOVERY_DIR/external"
+    printf '%s\n' "$INSTALL_DIR" > "$RECOVERY_DIR/install_path"
+    printf '%s\n' "$SERVICE_NAME" > "$RECOVERY_DIR/service_name"
+    printf '%s\n' "$OLD_HEAD" > "$RECOVERY_DIR/old_head"
+    printf '%s\n' "$REPO_HEAD" "$REPO_TREE" > "$RECOVERY_DIR/candidate"
+    : > "$RECOVERY_DIR/active"
+    for name in .env .build_info INSTALL_REPORT.txt; do
+        [[ ! -L "$INSTALL_DIR/$name" ]] || die "Symlinked configuration needs manual review"
+        [[ ! -e "$INSTALL_DIR/$name" ]] || cp -a "$INSTALL_DIR/$name" "$RECOVERY_DIR/files/"
+    done
+    while IFS= read -r unit; do
+        guard="$(guard_path "$unit")"
+        [[ ! -L "$UNIT_DIR/$unit.d" && ! -e "$guard" && ! -L "$guard" &&
+            ! -e "$guard.tmp" && ! -L "$guard.tmp" ]] || die "Existing cutover guard needs operator review: $unit"
+        unit_enablement "$unit" > "$RECOVERY_DIR/$unit.enabled" || die "Cannot verify enablement of $unit"
+        if ((FRESH_INSTALL)) || [[ "$GATEWAY_EXTERNAL" == 1 && "$unit" == "$SERVICE_NAME-gateway.service" ]]; then
+            grep -Fxq not-found "$RECOVERY_DIR/$unit.enabled" || die "Existing unit conflicts with the selected install mode: $unit"
+        fi
+        [[ ! -L "$UNIT_DIR/$unit" ]] || die "Symlinked systemd unit needs manual review"
+        [[ ! -e "$UNIT_DIR/$unit" ]] || cp -a "$UNIT_DIR/$unit" "$RECOVERY_DIR/units/"
+        if systemctl is-active --quiet "$unit"; then
+            printf '%s\n' "$unit" >> "$RECOVERY_DIR/active"
+        else
+            case "$?" in
+                3|4) ;;
+                *) die "Cannot determine current state of $unit" ;;
+            esac
+        fi
+    done < <(service_units)
+    local marker_tmp
+    marker_tmp="$(mktemp "$INSTALL_DIR.installer-state.XXXXXX")"
+    printf '%s\n' "$RECOVERY_DIR" > "$marker_tmp"
+    phase arming
+    mv -T "$marker_tmp" "$INSTALL_DIR.installer-state"
+    sync -f "$(dirname "$INSTALL_DIR")"
+    arm_guards
+}
+
+snapshot_database() {
+    local location="$1"
+    [[ -f "$location" && ! -L "$location" ]] || die "Database disappeared before snapshot"
+    sqlite_snapshot "$location" "$RECOVERY_DIR/database.sqlite3"
+    printf '%s\n' "$location" > "$RECOVERY_DIR/db_path"
+}
+
+restore_file() {
+    local saved="$1" dest="$2"
+    rm -f -- "$dest" || return
+    [[ ! -e "$saved" ]] || cp -a -- "$saved" "$dest"
+}
+
+rollback_prestart() {
+    local unit name old
+    old="$(cat "$RECOVERY_DIR/old_head")" || return 1
+    [[ "$(cat "$RECOVERY_DIR/boot_id")" == "$(cat "$BOOT_ID_FILE")" ]] || return 1
+    revoke_permits || return 1
+    # Never recover across the worker start boundary; an attempted start can
+    # already have produced effects even when systemctl returns an error.
+    case "$PHASE" in
+        stopping|cutover|migrating)
+            verify_guards || return 1
+            (stop_installed_service) || return 1
+            ;;
+        old_start_attempted) ;;
+        *) return 1 ;;
+    esac
+    if [[ -z "$old" && "$PHASE" != stopping ]]; then
+        red "First install has no prior version; keep the generated environment and database stopped."
+        return 1
+    fi
+    if [[ "$PHASE" == cutover || "$PHASE" == migrating ]]; then
+        if [[ -n "$old" ]]; then
+            git -c "safe.directory=$INSTALL_DIR" -C "$INSTALL_DIR" checkout --detach "$old" || return 1
+        fi
+        for name in .env .build_info INSTALL_REPORT.txt; do
+            restore_file "$RECOVERY_DIR/files/$name" "$INSTALL_DIR/$name" || return 1
+        done
+        while IFS= read -r unit; do
+            restore_file "$RECOVERY_DIR/units/$unit" "$UNIT_DIR/$unit" || return 1
+        done < <(service_units)
+        if [[ "$PHASE" == migrating ]]; then
+            [[ -s "$RECOVERY_DIR/db_path" && -s "$RECOVERY_DIR/database.sqlite3" ]] || return 1
+            sqlite_snapshot "$RECOVERY_DIR/database.sqlite3" "$(cat "$RECOVERY_DIR/db_path")" || return 1
+            sync -f "$(cat "$RECOVERY_DIR/db_path")" || return 1
+        fi
+        sync -f "$INSTALL_DIR" || return 1
+        sync -f "$UNIT_DIR" || return 1
+        systemctl daemon-reload || return 1
+    fi
+    # The installer never enables or disables units before commit.
+    while IFS= read -r unit; do
+        [[ "$(unit_enablement "$unit")" == "$(cat "$RECOVERY_DIR/$unit.enabled")" ]] || return 1
+    done < <(service_units)
+    verify_guards || return 1
+    # An old unit might write immediately after restart. A later recovery may
+    # retry starting those units, but must never restore the DB again.
+    if [[ "$PHASE" != old_start_attempted ]]; then
+        phase old_start_attempted || return 1
+    fi
+    for unit in "$SERVICE_NAME.service" "$SERVICE_NAME-gateway.service"; do
+        if grep -Fxq "$unit" "$RECOVERY_DIR/active"; then
+            guarded_start "$unit" || return 1
+        fi
+    done
+    phase restored || return 1
+    finish_cutover || return 1
+    log "Pre-start rollback completed. Journal: $RECOVERY_DIR"
+}
+
+install_exit() {
+    local rc="$1"
+    trap - EXIT
+    if ((rc)); then
+        if [[ "$PHASE" != preflight ]]; then
+            red "Installation interrupted at $PHASE. Keep the journal: $RECOVERY_DIR"
+            yellow "Do not restart services manually. Use --recover with the same install directory and service name."
+        fi
+        case "$PHASE" in
+            arming)
+                finish_cutover || red "Guard cleanup interrupted. Use --recover."
+                ;;
+            stopping|cutover|migrating)
+                rollback_prestart || red "Rollback incomplete. Services require review. Journal: $RECOVERY_DIR"
+                ;;
+            start_attempted)
+                revoke_permits || red "Could not revoke startup permits"
+                (stop_installed_service) || yellow "Confirm candidate services have stopped."
+                red "Start was attempted. Database retained. Inspect the journal before restarting: $RECOVERY_DIR"
+                ;;
+            preflight)
+                if [[ -n "$CANDIDATE_DIR" ]]; then rm -rf -- "$CANDIDATE_DIR"; fi
+                ;;
+        esac
+    fi
+    exit "$rc"
+}
+
+recover_installation() {
+    local marker="${INSTALL_DIR}.installer-state"
+    [[ -f "$marker" && ! -L "$marker" && "$(stat -c %u "$marker")" == 0 ]] ||
+        die "No trusted recovery marker found for this directory"
+    RECOVERY_DIR="$(cat "$marker")"
+    [[ "$RECOVERY_DIR" == "$(dirname "$INSTALL_DIR")"/.hstagentbot-stage.*/recovery &&
+        -d "$RECOVERY_DIR" && ! -L "$RECOVERY_DIR" && "$(stat -c '%u:%a' "$RECOVERY_DIR")" == 0:700 &&
+        "$(cat "$RECOVERY_DIR/install_path")" == "$INSTALL_DIR" &&
+        "$(cat "$RECOVERY_DIR/service_name")" == "$SERVICE_NAME" ]] || die "Recovery journal identity mismatch"
+    PHASE="$(cat "$RECOVERY_DIR/phase")"
+    set_cutover_paths
+    case "$PHASE" in
+        committed|restored|arming) finish_cutover; return ;;
+        start_attempted)
+            revoke_permits
+            die "A service may have written data. Keep services guarded and request review of $RECOVERY_DIR"
+            ;;
+    esac
+    [[ -s "$RECOVERY_DIR/boot_id" && "$(cat "$RECOVERY_DIR/boot_id")" == "$(cat "$BOOT_ID_FILE")" ]] ||
+        die "Host rebooted after cutover began; review the recorded services and DB before recovery"
+    select_python
+    rollback_prestart || die "Automatic recovery unavailable; inspect $RECOVERY_DIR"
+}
+
 main() {
-    # Banner is the first action in main, before asking for the installation path.
     print_banner
     require_root
-    setup_logging_and_lock
     check_supported_os
     if ((CHECK_ONLY == 1)); then
-        check_required_commands || die "Host prerequisites are incomplete"
+        check_required_commands && python_prerequisites || die "Host prerequisites are incomplete"
         check_install_path
-        if [[ -d "$INSTALL_DIR/.git" ]]; then
+        if [[ -e "$INSTALL_DIR" ]]; then
             verify_existing_checkout_is_safe
             verify_source_contract
-        else
-            log "--check-only: no checkout found at $INSTALL_DIR; no files changed"
         fi
         green "Check-only completed without installation changes"
         return 0
     fi
+    setup_logging_and_lock
+    if ((RECOVER)); then
+        check_install_path
+        recover_installation
+        return
+    fi
+    [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ ]] || die "Use --ref with a verified, full commit SHA"
     install_system_dependencies
     prompt_install_paths
-    checkout_source
-    verify_source_contract
+    [[ ! -e "${INSTALL_DIR}.installer-state" ]] ||
+        die "An earlier cutover needs review; use --recover with the same install path and service name"
+    if [[ -e "$INSTALL_DIR" ]]; then
+        verify_existing_checkout_is_safe
+        OLD_HEAD="$(git -c "safe.directory=$INSTALL_DIR" -C "$INSTALL_DIR" rev-parse HEAD)"
+        ((UPDATE_APPROVED)) || confirm "Update clean checkout to $REPO_REF?" || die "Update was not approved"
+    else
+        FRESH_INSTALL=1
+    fi
+    trap 'install_exit "$?"' EXIT
+    prepare_candidate
     ensure_service_account
+    local old_db="" planned_archive=""
+    if (( ! FRESH_INSTALL )); then
+        old_db="$(resolve_database_path)"
+        [[ -f "$old_db" && ! -L "$old_db" ]] || die "Existing checkout has no regular configured database"
+    fi
+    planned_archive="$(resolve_archive_path_for_plan "$old_db")"
+    check_peak_space "$old_db" "$planned_archive"
+    snapshot_configuration
+    stop_installed_service
+    if [[ -n "$old_db" ]]; then snapshot_database "$old_db"; fi
+    phase cutover
+    checkout_source
     configure_environment
+    if [[ -n "$old_db" && "$(resolve_database_path)" != "$old_db" ]]; then
+        die "Candidate resolves to a different DB path; original data retained"
+    fi
     prepare_runtime_paths
-    run_project_tests
+    [[ "$(resolve_archive_path)" == "$planned_archive" ]] || die "Backup location changed since preflight"
+    if ((FRESH_INSTALL)); then
+        [[ "$(resolve_database_path)" == "$INSTALL_DIR/data/agent_bot.db" && ! -e "$INSTALL_DIR/data/agent_bot.db" ]] ||
+            die "Unexpected existing or custom database on fresh installation; review before proceeding"
+    fi
+    phase migrating
     backup_existing_database
-    step 10 "Apply ownership, install hardened systemd unit, and start service"
+    sqlite_snapshot "$(resolve_database_path)" "$RECOVERY_DIR/verified-migration.sqlite3"
+    rm -f "$RECOVERY_DIR/verified-migration.sqlite3"
     apply_permissions
+    # Only the venv needs to be traversable by the service account.
+    chmod 0700 "$CANDIDATE_DIR/source"
+    chmod 0711 "$CANDIDATE_DIR"
+    evaluate_readiness
     write_systemd_unit
-    write_install_report
-    systemctl restart "$SERVICE_NAME.service"
+    write_gateway_and_backup_units
+    verify_guards
+    sync -f "$INSTALL_DIR"
+    sync -f "$UNIT_DIR"
+    sync -f "$(resolve_database_path)"
+    phase start_attempted
+    guarded_start "$SERVICE_NAME.service"
+    if ((GATEWAY_EXTERNAL == 0)); then
+        guarded_start "$SERVICE_NAME-gateway.service"
+    fi
     sleep 2
     systemctl is-active --quiet "$SERVICE_NAME.service" ||
         die "Service did not become active; inspect journalctl -u $SERVICE_NAME.service"
+    gateway_health_check
+    systemctl is-active --quiet "$SERVICE_NAME.service" || die "Bot stopped during gateway validation"
+    write_install_report
+    phase committed
+    finish_cutover
+    local volumes=("$CANDIDATE_DIR" "$INSTALL_DIR" "$(resolve_database_path)" "$(resolve_archive_path)" "$UNIT_DIR")
+    df -B1 -- "${volumes[@]}" || yellow "Final byte report unavailable"
+    df -h -- "${volumes[@]}" || yellow "Final space report unavailable"
     print_summary
-    green "HstAgentBot v$INSTALLER_VERSION installation completed successfully"
+    green "Installation completed; verify actual worker readiness before relying on new capabilities."
 }
 parse_args "$@"
 main

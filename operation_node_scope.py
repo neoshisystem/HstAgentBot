@@ -265,3 +265,71 @@ def node_receipts_complete(row):
             item["state"] == "acknowledged" for item in journal["progress"])
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
         return False
+
+def node_results_verdict(expected_nodes, results):
+    """Authoritative per-node verdict for UNKNOWN reconciliation (SVC-12).
+
+    ``applied`` requires every expected node to report applied and no
+    foreign node to appear. ``not_applied`` requires every expected node to
+    explicitly report not_applied/verified_absent. Anything else (pending,
+    failed, missing, foreign, unknown expected set) stays UNKNOWN: a
+    master-only read can never substitute for node application proof.
+    """
+    expected = sorted({n for n in (expected_nodes or [])
+                       if type(n) is int and n > 0})
+    per_node, foreign = {}, []
+    for item in results or []:
+        if type(item) is not dict:
+            continue
+        node_id = item.get("node_id", item.get("nodeId"))
+        status = item.get("status")
+        if type(node_id) is not int or node_id <= 0:
+            continue
+        if status not in ("applied", "pending", "failed", "not_applied",
+                          "verified_absent", "unknown"):
+            status = "unknown"
+        if node_id in per_node and per_node[node_id] != status:
+            per_node[node_id] = "unknown"  # contradictory reports
+        else:
+            per_node[node_id] = status
+        if expected and node_id not in expected and node_id not in foreign:
+            foreign.append(node_id)
+    missing = [n for n in expected if n not in per_node]
+    if not expected:
+        state = "unknown_expected_nodes"
+    elif foreign or missing:
+        state = "partial"
+    elif all(per_node[n] == "applied" for n in expected):
+        state = "applied"
+    elif all(per_node[n] in ("not_applied", "verified_absent") for n in expected):
+        state = "not_applied"
+    elif any(per_node[n] == "applied" for n in expected):
+        state = "partial"
+    else:
+        state = "pending"
+    return {"state": state, "expected_nodes": expected,
+            "per_node": {str(k): per_node[k] for k in sorted(per_node)},
+            "missing_nodes": missing, "foreign_nodes": sorted(foreign)}
+
+
+def expected_nodes_from_row(row):
+    """Expected node ids from the sealed scope journal, else prior evidence."""
+    try:
+        journal = _load(row["expected_effect_json"])["node_scope"]
+        scope = _validate_journal(journal, row)
+        if scope["nodes"]:
+            return list(scope["nodes"])
+    except Exception:
+        pass
+    try:
+        evidence = _load(row["evidence_json"] or "{}")
+    except Exception:
+        return []
+    nodes = evidence.get("expected_nodes")
+    if isinstance(nodes, list):
+        return sorted({n for n in nodes if type(n) is int and n > 0})
+    results = evidence.get("node_results")
+    if isinstance(results, list):
+        return sorted({r.get("node_id") for r in results
+                       if isinstance(r, dict) and type(r.get("node_id")) is int})
+    return []

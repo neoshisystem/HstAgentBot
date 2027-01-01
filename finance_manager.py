@@ -33,6 +33,69 @@ def ledger_entry_label(entry):
         return "افزایش بدهی یال" if kind == "debit" else "کاهش بدهی یال"
     return "ثبت قدیمی بدهکار" if kind == "debit" else "ثبت قدیمی بستانکار"
 
+_REFUND_STATES_FA = {
+    "processing": "در حال بررسی", "unknown": "نتیجه نامعلوم", "settled": "پرداخت ثبت‌شده",
+    "rejected": "ردشده", "operator_review": "در انتظار بررسی مدیر", "complete": "بسته",
+    "pending": "در انتظار", "running": "در حال پردازش", "active": "محفوظ",
+    "captured": "برداشت‌شده", "released": "آزادشده", "missing": "ثبت نشده",
+    "collected": "وصول‌شده", "waived": "بسته بدون وصول",
+}
+
+
+def refund_state_label(state):
+    return _REFUND_STATES_FA.get(str(state or ""), "نامشخص")
+
+
+def financial_order_state(state):
+    from checkout_ui import _label_fa, _ORDER_STATES_FA
+
+    return _label_fa(state, _ORDER_STATES_FA)
+
+
+def financial_order_code(conn, order_id):
+    """Use the stored reference of a structurally bound purchase."""
+    from purchase_references import find, valid
+
+    if not order_id or conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='payment_orders'"
+    ).fetchone() is None:
+        return None
+    bound = conn.execute(
+        "SELECT 1 FROM payment_orders o JOIN quotes q ON o.quote_id=q.quote_id "
+        "WHERE o.order_id=? AND o.bot_id=q.bot_id AND o.merchant_key=q.merchant_key",
+        (order_id,),
+    ).fetchone()
+    code = find(conn, "S", order_id) if bound else None
+    return code if valid(code) else None
+
+
+def financial_order_label(code):
+    from purchase_references import display
+
+    return display(code) if code else "مرجع خرید ثبت نشده"
+
+
+def ledger_summary(entry):
+    """Translate known ledger operations. Preserve free-form notes separately."""
+    key = str(entry.get("business_key") or "")
+    order = entry.get("order_id")
+    if order and key.startswith(f"order:{order}:capture:"):
+        return "برداشت برای خرید" if entry.get("ledger_scope") == "wallet" else "ثبت هزینهٔ خرید روی یال", ""
+    if entry.get("reversal_of") is not None:
+        return "برگشت ثبت مالی", ""
+    if order and key.startswith("receipt:") and key.endswith(":wallet-credit"):
+        return "شارژ کیف پول از رسید سفارش", ""
+    if order and key.startswith("payment:") and key.endswith(":additional-wallet-credit"):
+        return "واریز تکمیلی سفارش", ""
+    if order and key == f"order:{order}:card-compensation":
+        return "برگشت وجه سفارش به کیف پول", ""
+    if key.startswith("refund:") and key.endswith(":wallet-debit"):
+        return "برداشت بابت عودت بانکی", ""
+    if entry.get("transaction_type") == "opening_anchor" or entry.get("is_opening_anchor"):
+        return "مبنای افتتاحیهٔ " + ("یال" if entry.get("ledger_scope") == "edge" else "کیف پول"), ""
+    return ledger_entry_label(entry), str(entry.get("description") or "")
+
+
 # State constants for FSM
 STATE_AWAITING_RECEIPT_AMOUNT = "AWAITING_RECEIPT_AMOUNT"
 STATE_AWAITING_RECEIPT_PHOTO = "AWAITING_RECEIPT_PHOTO"
@@ -197,6 +260,8 @@ def format_admin_receipt_card(receipt: dict, user_full_name: str = "", username:
     caption after a decision: approving a receipt must actually change the text
     from «⏳ در انتظار بررسی» to «✅ تایید شده», not only its keyboard.
     """
+    from checkout_ui import receipt_reference
+
     role_fa = "نماینده فروش" if receipt.get("role") == "rep" else "کاربر نهایی"
     username_display = f"@{username}" if username else "ندارد"
     note = receipt.get("receipt_note") or "بدون توضیحات"
@@ -211,7 +276,7 @@ def format_admin_receipt_card(receipt: dict, user_full_name: str = "", username:
 
     return (
         f"{header}\n\n"
-        f"• کد پیگیری: `{receipt.get('tracking_code')}`\n"
+        f"• کد پیگیری: `{receipt_reference(receipt)}`\n"
         f"• نقش واریزکننده: **{role_fa}**\n"
         f"• شناسه عددی تلگرام: `{receipt.get('user_id')}`\n"
         f"• نام فرستنده: **{user_full_name}** ({username_display})\n"

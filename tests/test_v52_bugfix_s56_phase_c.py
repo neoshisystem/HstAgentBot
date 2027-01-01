@@ -111,7 +111,7 @@ def test_the_two_plan_buttons_are_unambiguous(monkeypatch):
     monkeypatch.setattr(admin_panel.database, "v52_feature_available", lambda feature=None: True)
     rows = admin_panel.build_admin_main_keyboard().inline_keyboard
     by_callback = {button.callback_data: button.text for row in rows for button in row}
-    assert by_callback["v52:plans"] == "🏷 مدیریت تعرفه‌ها، دسته‌بندی‌ها و پنل‌ها"
+    assert by_callback["v52:plans"] == "🏷 تعرفه‌ها"
     # The duplicate entry point is gone from the v5.2 menu, so the operator can no
     # longer reach two differently-rendered tariff pages.
     assert "admin:plans" not in by_callback

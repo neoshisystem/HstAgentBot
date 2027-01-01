@@ -7,8 +7,10 @@ import database
 from access_service import _actor, _authorize_row
 from eligibility_service import can_renew_existing
 from operation_service import _atomic
-from order_payment import wallet_edge
-from quote_service import _bot_context, create_quote
+from identity_service import active_rep_membership
+from pricing_service import PricingError, amount_chain
+from quote_service import create_quote
+from checkout_identity import account_checkout_identity, bind_customer_price
 from renewal_calculator import calculate_addon
 
 
@@ -25,22 +27,30 @@ def _scope(conn, ctx, account_id):
         "FROM accounts a JOIN panels p ON p.id=a.panel_id WHERE a.id=? AND a.deleted_at IS NULL",
         (account_id,),
     ).fetchone()
-    bot = _bot_context(conn, ctx["bot_id"])
     user = conn.execute(
         "SELECT role,rep_id,tier,is_blocked FROM bot_users WHERE telegram_id=?", (ctx["actor_tg_id"],),
     ).fetchone()
     if (account is None or user is None or user["is_blocked"] or not account["enable"]
-            or account["seller_key"] != bot["merchant_key"] or not account["allow_addons"]
+            or not account["allow_addons"]
             or account["panel_type"].lower().replace("_", "-") not in {"3x-ui", "3xui", "xui"}):
         raise PermissionError("افزونه برای این حساب و بات در دسترس نیست.")
-    actor = _actor({"actor_tg_id": ctx["actor_tg_id"], "rep_id": user["rep_id"]})
-    rep = user["role"] in {"rep", "representative", "reseller"}
+    # CP0166 SVC-06: rep authority/tier from the active membership row only.
+    membership = active_rep_membership(conn, ctx["actor_tg_id"])
+    from checkout_identity import representative_funding
+    rep = representative_funding(conn, account, ctx["actor_tg_id"])
+    if rep and not membership:
+        raise PermissionError("عضویت نمایندگی قابل تأیید نیست.")
+    actor = _actor({"actor_tg_id": ctx["actor_tg_id"],
+                    "rep_id": membership["rep_id"] if membership else None})
     if not _authorize_row(conn, actor, account, "renew") or not can_renew_existing(
         conn, panel_id=account["panel_id"], actor_type="rep" if rep else "end_user",
-        rep_id=user["rep_id"], actor_tier=user["tier"], is_root=actor["root"],
+        rep_id=membership["rep_id"] if rep else user["rep_id"],
+        actor_tier=membership["tier"] if rep else user["tier"], is_root=actor["root"],
     ):
         raise PermissionError("اختیار خرید افزونهٔ این حساب وجود ندارد.")
-    return account, "rep" if rep else "user"
+    scope = account_checkout_identity(conn, actor_id=ctx["actor_tg_id"], bot_id=ctx["bot_id"],
+                                      account=account, as_rep=rep)
+    return account, scope
 
 
 async def read_account(ctx, account_id):
@@ -60,10 +70,27 @@ async def read_account(ctx, account_id):
 
 
 def available_kinds(client, now):
+    """One-dimensional addons only when the other dimension is usable.
+
+    CP0166 SVC-58 fail-closed: GiB on an expired account and days on a
+    quota-exhausted account are not sold alone; both dimensions exhausted
+    needs a combined renewal, so no kind is offered.
+    """
+    time_usable = (
+        client.time_mode in {"unlimited", "on_hold"}
+        or (client.time_mode == "dated" and client.expires_at is not None
+            and client.expires_at > now)
+    )
+    quota_usable = (
+        client.quota_mode == "unlimited"
+        or (client.quota_mode == "finite" and client.quota_bytes is not None
+            and (client.used_bytes or 0) < client.quota_bytes)
+    )
     kinds = []
-    if client.quota_mode == "finite" and client.time_mode != "unknown":
+    if client.quota_mode == "finite" and time_usable:
         kinds.append("gib")
-    if client.time_mode == "dated" and client.expires_at > now and client.quota_mode != "unknown":
+    if (client.time_mode == "dated" and client.expires_at is not None
+            and client.expires_at > now and quota_usable):
         kinds.append("day")
     return kinds
 
@@ -88,19 +115,35 @@ async def quote(ctx, account_id, kind, quantity):
     if (after["quota_bytes"] or 0) > _MAX_SQLITE_INT or (after["expires_at"] or 0) > _MAX_EPOCH:
         raise ValueError("مقدار افزونه از محدودهٔ قابل ثبت بیشتر است.")
     with database.get_db() as conn, _atomic(conn):
-        account, audience = _scope(conn, ctx, account_id)
+        account, scope = _scope(conn, ctx, account_id)
         binding = ("panel_id", "panel_revision", "revision", "acl_revision", "email", "seller_key")
         if any(account[key] != previous[key] for key in binding):
             raise ValueError("حساب یا تنظیمات پنل تغییر کرده است. دوباره بررسی کنید.")
-        unit_price = account[f"extra_{kind}_{audience}_price"]
-        amount = unit_price * quantity
+        rep_base = int(account[f"extra_{kind}_rep_price"] or 0) * quantity
+        user_base = int(account[f"extra_{kind}_user_price"] or 0) * quantity
+        try:
+            if scope["buyer_rep"] is not None:
+                chain = amount_chain(
+                    conn, seller_key=scope["funding_seller"],
+                    buyer_rep_id=scope["buyer_rep"],
+                    rep_base_toman=rep_base, user_base_toman=user_base)
+            else:
+                chain = amount_chain(
+                    conn, seller_key=account["seller_key"],
+                    buyer_tg_id=scope["owner"] or scope["payer"],
+                    rep_base_toman=rep_base, user_base_toman=user_base)
+                chain = bind_customer_price(chain, scope)
+        except PricingError as exc:
+            raise ValueError(f"قیمت افزونه معتبر نیست: {exc}") from exc
+        amount = chain["amount_toman"]
         if not 0 < amount <= _MAX_SQLITE_INT:
             raise ValueError("قیمت افزونه معتبر نیست.")
         return create_quote(
-            conn, actor_tg_id=ctx["actor_tg_id"], bot_id=ctx["bot_id"], merchant_key=account["seller_key"],
+            conn, actor_tg_id=ctx["actor_tg_id"], bot_id=ctx["bot_id"], merchant_key=scope["tenant"],
             purpose="vpn_addon", amount_toman=amount, account_id=account_id, panel_id=account["panel_id"],
             spec={"purpose": "vpn_addon", "before": before, "after": after, "add_bytes": add_bytes,
                   "add_days": add_days, "account_revision": account["revision"], "acl_revision": account["acl_revision"],
-                  "panel_revision": account["panel_revision"]},
-            price_edges=[wallet_edge(account["seller_key"], ctx["actor_tg_id"], amount)], now=now,
+                  "panel_revision": account["panel_revision"], "seller_key": chain["seller_key"],
+                  "owner_tg_id": account["owner_tg_id"], "account_checkout": scope},
+            price_edges=chain["price_edges"], now=now,
         )

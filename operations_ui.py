@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import html
 import re
+from purchase_references import display, valid
 from typing import Any
 
 import config
@@ -70,15 +71,40 @@ def show_operations(
             pending_node = (safe.get("node_apply_unverified") is True
                             and state in {"prepared", "dispatching", "unknown", "needs_reconciliation"})
             label = " | تأیید نودها ناقص" if pending_node else ""
+            reference = safe.get("order_reference")
+            order_label = f" | سفارش: {display(reference)}" if valid(reference) else ""
             identity = operation_id if valid_id else "شناسهٔ عملیات خارج از قالب پشتیبانی‌شده؛ جزئیات خودکار در دسترس نیست؛ بررسی دستی لازم است."
-            lines.append(html.escape(f"عملیات: {identity} | وضعیت: {state} | پنل: {safe.get('panel_id', '—')} | بات: {safe.get('bot_id', '—')}{label}"))
+            lines.append(html.escape(f"عملیات: {identity} | وضعیت: {state} | پنل: {safe.get('panel_id', '—')} | بات: {safe.get('bot_id', '—')}{label}{order_label}"))
             if state in {"unknown", "needs_reconciliation"}:
                 uncertain = True
             if pending_node:
                 node_unverified = True
+            if detail and valid_id:
+                for key, label in (("kind","نوع"),("classification","طبقه‌بندی"),
+                                   ("probes","probe"),("unknown_age_seconds","سن UNKNOWN (ثانیه)"),
+                                   ("escalated_at","escalated_at"),("dead_letter_at","dead_letter_at"),
+                                   ("escalation_reason","دلیل escalation"),("reason","دلیل")):
+                    if safe.get(key) is not None:
+                        lines.append(html.escape(f"{label}: {safe.get(key)}"))
+                incident = safe.get("radar_tracking_id")
+                if isinstance(incident, str) and re.fullmatch(r"[a-f0-9]{32}", incident):
+                    lines.append(f"رخداد رادار: /radarreview {incident}")
+                if not valid(reference) and safe.get("order_id") is not None:
+                    lines.append(html.escape(f"سفارش: {safe['order_id']}"))
+                if state == "needs_reconciliation":
+                    if safe.get("bot_id") != ctx.get("bot_id"):
+                        lines.append("گزارش فقط‌خواندنی است. تصمیم در بات صادرکننده ثبت می‌شود.")
+                    else:
+                        lines.append("گواهی اپراتور باید به شاهد مستقل ارجاع دهد. ارجاع مالی به‌تنهایی وجهی جابه‌جا نمی‌کند.")
+                        if safe.get("readback_job"):
+                            rows.append([button("بازخوانی همان عملیات", f"v52:opsdecide:{operation_id}:requeue")])
+                        if not safe.get("order_id"):
+                            rows.append([button("گواهی اعمال", f"v52:opsdecide:{operation_id}:applied")])
+                        rows.append([button("گواهی عدم اعمال", f"v52:opsdecide:{operation_id}:not_applied"),
+                                     button("ارجاع مالی", f"v52:opsdecide:{operation_id}:compensate")])
             if not detail and valid_id:
                 callback = f"v52:ops:{page}:{operation_id}" if page > 1 else f"v52:reconcile:{operation_id}"
-                rows.append([button(f"جزئیات {operation_id[:18]}", callback)])
+                rows.append([button(f"جزئیات {reference if valid(reference) else operation_id[:18]}", callback)])
         if not lines:
             lines.append("عملیات معلقی برای تطبیق وجود ندارد.")
         if uncertain:
@@ -86,6 +112,8 @@ def show_operations(
         if node_unverified:
             lines.append("تأیید مستر به‌تنهایی کافی نیست؛ شاهد معتبر نتیجهٔ عملیات در نودهای مربوط لازم است. "
                          "تا تعیین تکلیف، قفل و وجه رزروشده (در صورت وجود) حفظ می‌شوند؛ تکرار، تحویل یا بازپرداخت خودکار انجام نمی‌شود.")
+        if detail:
+            rows.append([button("بازگشت به صف تطبیق", parent_callback or "v52:ops")])
         if total_pages > 1:
             nav = []
             if page > 1:

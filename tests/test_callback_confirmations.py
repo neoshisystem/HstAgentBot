@@ -60,7 +60,7 @@ def _press(callback, *, actor=OWNER, bot=BOT, chat_type="private", role="user"):
 
     query = SimpleNamespace(data=callback, edit_message_text=edit, answer=answer, message=None)
     update = SimpleNamespace(
-        callback_query=query, effective_user=SimpleNamespace(id=actor),
+        callback_query=query, effective_message=None, effective_user=SimpleNamespace(id=actor),
         effective_chat=SimpleNamespace(id=actor if chat_type == "private" else -51, type=chat_type),
     )
     context = SimpleNamespace(bot=SimpleNamespace(id=bot), user_data={}, bot_data={})
@@ -239,3 +239,34 @@ def test_expired_or_incomplete_confirmation_has_no_effect(db, action, target):
     text = _press(preview["callback_ok"]).text
     assert ("مهلت تأیید" if action == "profile.pause" else "تأیید انجام نشد") in text
     assert _select("SELECT consumed_at FROM action_confirmations WHERE nonce=?", (preview["nonce"],))[0] is None
+
+
+def test_account_profile_dispatch_keeps_private_account_context(db, monkeypatch):
+    import admin_panel
+    import v52_router
+    from test_cp0166_auth_finance import REP1_TG, _tree
+
+    monkeypatch.setattr(admin_panel, "_get_admin_panel_adapter_factory", lambda context: None)
+    card = _press("v52:account:303")
+    assert _button(card, "v52:sub:") == "v52:sub:303"
+    profiles = _press(_button(card, "v52:sub:"))
+    assert "پروفایل‌های اشتراک" in profiles.text
+    assert _button(profiles, "v52:account:") == "v52:account:303"
+    profile_route = _button(profiles, "v52:profile:")
+    assert v52_router.route_callback(profile_route).params["candidate_account_id"] == 303
+    profile = _press(profile_route)
+    assert _button(profile, "v52:sub:") == "v52:sub:303"
+    form = _press(_button(profiles, "v52:pnew:"))
+    assert _button(form, "v52:sub:") == "v52:sub:303"
+    denied = _press(profile_route, actor=102)
+    assert "تعداد حساب‌های عضو" not in denied.text
+    assert "پروفایل‌های اشتراک" not in _press("v52:sub:303", actor=102).text
+    with database.get_db() as conn:
+        _tree(conn)
+    rep_card = _press("v52:account:303", actor=REP1_TG, role="rep")
+    rep_profiles = _press(_button(rep_card, "v52:sub:"), actor=REP1_TG, role="rep")
+    assert _button(rep_profiles, "v52:account:") == "v52:account:303"
+    assert "v52:home:rep" in [b.callback_data for row in rep_profiles.markup.inline_keyboard for b in row]
+    for page in (card, profiles, profile, form, rep_card, rep_profiles):
+        assert all(len(b.callback_data.encode()) <= 64 for row in page.markup.inline_keyboard
+                   for b in row if b.callback_data)

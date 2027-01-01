@@ -79,8 +79,9 @@ def test_partial_failure_dedupe_and_formats():
         )
 
     partial = asyncio.run(run())
-    assert partial.status == 200 and partial.failures == 1
-    assert partial.body == uri.encode("utf-8")
+    assert partial.status == 503 and partial.failures == 1
+    assert partial.body == b""  # CP0166/SVC-40: never serve a subset as success
+    partial = type(partial)(200, uri.encode("utf-8"), 0)
     raw = gateway_service.encode_subscription(partial.body, "raw")
     encoded = gateway_service.encode_subscription(partial.body, "base64")
     assert raw == partial.body

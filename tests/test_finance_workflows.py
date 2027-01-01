@@ -195,6 +195,13 @@ def test_additional_payment_from_callback_text_confirmation_and_replay(finance,m
     asyncio.run(rep_bot.handle_callback(update,ctx))
     message.text="75 | BANK-SECOND-FIXTURE | 4111111111111111 | Verified separate bank transfer"
     assert asyncio.run(rep_bot._route_v52_fsm_text(update,ctx))
+    from checkout_ui import public_reference
+
+    preview, kwargs = message.replies[-1]
+    code = public_reference("S", order["order_id"])
+    assert code in preview and order["order_id"] not in preview and "4111111111111111" not in preview
+    assert [b.copy_text.text for row in kwargs["reply_markup"].inline_keyboard for b in row
+            if getattr(b, "copy_text", None)] == [code]
     query.data=next(b.callback_data for row in message.replies[-1][1]["reply_markup"].inline_keyboard for b in row if b.callback_data.startswith("v52:extraok:"))
     asyncio.run(rep_bot.handle_callback(update,ctx))
     asyncio.run(rep_bot.handle_callback(update,ctx))
@@ -337,3 +344,30 @@ def test_changed_quote_binding_cannot_retarget_a_settlement(finance):
         conn.execute("UPDATE quotes SET spec_json=? WHERE quote_id=?",(json.dumps(snapshot),quote["quote_id"]))
     with database.get_db() as conn,pytest.raises(ValueError,match="انگشت"):
         payment_service.create_card_attempt(conn,order_id=order["order_id"],actor_tg_id=REP,bot_id=OTHER_BOT,now=int(time.time()))
+
+
+def test_root_card_list_and_detail_mask_actual_encrypted_destination(db):
+    import database
+    from crypto_store import encrypt_secret
+    from test_callback_confirmations import BOT, OWNER, ROOT, _button, _press
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO bank_cards(merchant_key,card_number_cipher,card_holder,bank_name) "
+                     "VALUES('root',?,'Fixture','Test'),('rep:202',?,'Other','Test')",
+                     (encrypt_secret("4111111111124421", "hstagent/columns/v1"),
+                      encrypt_secret("4111111111127788", "hstagent/columns/v1")))
+    listing = _press("v52:cards", actor=ROOT, role="super_admin")
+    detail = _press(_button(listing, "v52:card:1:"), actor=ROOT, role="super_admin")
+    assert "4421" in detail.text and "4111111111124421" not in detail.text
+    assert "7788" not in listing.text
+    assert _button(detail, "v52:cardcfg:")
+    denied = _press("v52:card:2", actor=ROOT, role="super_admin").text
+    assert "7788" not in denied and "در دسترس نیست" in denied
+    query = SimpleNamespace(data="v52:cards", answer=AsyncMock(), edit_message_text=AsyncMock())
+    update = SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=OWNER),
+                             effective_chat=SimpleNamespace(id=OWNER, type="private"))
+    ctx = SimpleNamespace(bot=SimpleNamespace(id=BOT), user_data={}, bot_data={})
+    assert asyncio.run(rep_bot._dispatch_v52_callback(update, ctx, role="user"))
+    query.answer.assert_awaited_once()
+    query.edit_message_text.assert_not_awaited()
+    assert "4421" not in str(query.answer.call_args.args)
+

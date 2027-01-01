@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import hashlib
 import inspect
 import json
+import re
 import time
 from typing import Any, Callable, Mapping
 from urllib.parse import quote, unquote, urlsplit
@@ -18,8 +19,9 @@ from .base import (
 )
 from .credentials import BEARER, PASSWORD, classify_panel_credential
 from .models import (
-    CanonicalClient, ClientCreateSpec, NodeConfig, expiry_seconds_to_panel_ms,
-    normalize_expiry, normalize_volume,
+    LEGACY_LIMITED_PANEL_VERSIONS, LEGACY_UPDATE, SUPPORTED_PANEL_VERSION, CanonicalClient, ClientCreateSpec, NodeConfig,
+    expiry_seconds_to_panel_ms, normalize_expiry, normalize_volume,
+    panel_version_support,
 )
 from .url_parser import parse_panel_url
 
@@ -62,7 +64,9 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
     """
 
     ADAPTER_REVISION = "xui-openapi-v1"
-    # Client update is replacement, not PATCH. Keep every documented mutable
+    #: Bound upstream contract (SVC-41); see models.panel_version_support.
+    SUPPORTED_PANEL_VERSION = SUPPORTED_PANEL_VERSION
+    # Legacy replacement and invariant checks need every documented mutable
     # Client field from the read snapshot, including security and newer fields.
     # Read-only telemetry (traffic, created_at, updated_at, inboundIds) is not
     # part of the Client request schema and is intentionally excluded.
@@ -138,6 +142,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         self._username = credential.username
         self._password = credential.password
         self._session_cookie: str | None = None
+        self._login_lock = asyncio.Lock()
 
         self.panel_id = int(panel.get("id") or panel.get("panel_id") or 0)
         if self.panel_id <= 0:
@@ -152,7 +157,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         verified = {
             "verify_connection", "get_client", "list_clients", "get_client_configs",
             "rotate_subscription_url", "rotate_connection_credentials",
-            "set_traffic", "set_expiry", "extend_client", "get_inbound_traffic",
+            "set_client_enabled", "set_traffic", "set_expiry", "extend_client", "get_inbound_traffic",
             "add_traffic_and_days",
         }
         if operation_preflight is not None:
@@ -177,28 +182,43 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return {"Cookie": self._session_cookie}
         return {"Authorization": f"Bearer {self._bearer}"}
 
-    async def _login(self) -> None:
+    async def _login(self, *, force: bool = False, stale_cookie: str | None = None) -> None:
         """Exchange ``username:password`` for a panel session cookie.
 
-        The panel's interactive login lives at ``<base_path>/login``, outside the
-        ``/panel/api`` namespace, so it is addressed from the endpoint origin. A
-        rejected login or a response without a session cookie fails closed: the
-        adapter never falls back to an unauthenticated call.
+        Login is serialized so concurrent requests share one handshake
+        (SVC-54).  ``force`` re-logs-in after an auth failure even when a
+        (stale) cookie is cached.  A panel demanding a two-factor code is
+        an explicit, actionable failure, never a silent retry loop.
         """
-        if self._auth_type != PASSWORD or self._session_cookie:
+        if self._auth_type != PASSWORD:
             return
-        result = await self._send(
-            "POST", f"{self.endpoint.normalized_url}/login",
-            headers={"Accept": "application/json", "Content-Type": "application/json"},
-            json_body={"username": self._username, "password": self._password},
-        )
-        payload = result.payload if isinstance(result.payload, Mapping) else {}
-        if not 200 <= result.status_code < 300 or payload.get("success") is not True:
-            raise AdapterUnavailable("panel login was rejected")
-        cookie = _session_cookie_from(result.headers)
-        if not cookie:
-            raise AdapterUnavailable("panel login returned no session cookie")
-        self._session_cookie = cookie
+        if self._session_cookie and not force:
+            return
+        async with self._login_lock:
+            if self._session_cookie and not force:
+                return
+            if force and stale_cookie is not None and self._session_cookie not in (None, stale_cookie):
+                return  # a concurrent refresh already installed a fresh cookie
+            if force:
+                self._session_cookie = None
+            result = await self._send(
+                "POST", f"{self.endpoint.normalized_url}/login",
+                headers={"Accept": "application/json", "Content-Type": "application/json"},
+                json_body={"username": self._username, "password": self._password},
+            )
+            payload = result.payload if isinstance(result.payload, Mapping) else {}
+            if not 200 <= result.status_code < 300 or payload.get("success") is not True:
+                message = str(payload.get("msg") or "").lower()
+                if any(marker in message for marker in
+                       ("two", "2fa", "totp", "otp", "verification code")):
+                    raise AdapterUnavailable(
+                        "panel login requires a two-factor code (2FA), which password "
+                        "auth does not support; use a Bearer API token for this panel")
+                raise AdapterUnavailable("panel login was rejected")
+            cookie = _session_cookie_from(result.headers)
+            if not cookie:
+                raise AdapterUnavailable("panel login returned no session cookie")
+            self._session_cookie = cookie
 
     async def _send(
         self,
@@ -251,6 +271,18 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             # headers or other credentials depending on the HTTP implementation.
             raise AdapterUnavailable("panel transport failed or timed out") from None
 
+    @staticmethod
+    def _is_auth_failure(result: _HttpResult) -> bool:
+        if result.status_code in (401, 403):
+            return True
+        payload = result.payload
+        if isinstance(payload, Mapping) and payload.get("success") is False:
+            message = str(payload.get("msg") or "").lower()
+            return any(marker in message for marker in (
+                "unauthorized", "unauthenticated", "not logged in",
+                "session expired", "login required", "invalid session"))
+        return False
+
     async def _request(
         self,
         method: str,
@@ -259,13 +291,33 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         params: Mapping[str, Any] | None = None,
         json_body: Any = None,
     ) -> _HttpResult:
-        """Send exactly one authenticated API request against the panel API base."""
+        """Send one authenticated API request; refresh a stale session safely.
+
+        On an auth failure with password auth the cached cookie is dropped
+        and one re-login happens.  The request itself is retried exactly
+        once only for safe methods (GET/HEAD): a mutation whose outcome is
+        uncertain is never blindly resent (SVC-54) — its auth-failure
+        response is returned for the caller to classify as UNKNOWN, and the
+        next call starts from the refreshed session.
+        """
         if not isinstance(api_path, str) or not api_path or api_path.startswith("/"):
             raise ValueError("API path must be relative to panel API base")
         if "?" in api_path or "#" in api_path or ".." in api_path.split("/"):
             raise ValueError("API path is invalid")
         if self._auth_type == PASSWORD:
             await self._login()
+        cookie_used = self._session_cookie
+        headers = {"Accept": "application/json", **self._auth_headers()}
+        result = await self._send(method, self.endpoint.url_for(api_path), headers=headers,
+                                  params=params, json_body=json_body)
+        if self._auth_type != PASSWORD or not self._is_auth_failure(result):
+            return result
+        # Only clear the cookie this request actually used; a concurrent
+        # refresh may already have installed a fresh one.
+        if self._session_cookie == cookie_used:
+            await self._login(force=True, stale_cookie=cookie_used)
+        if method.upper() not in {"GET", "HEAD"}:
+            return result
         headers = {"Accept": "application/json", **self._auth_headers()}
         return await self._send(method, self.endpoint.url_for(api_path), headers=headers,
                                 params=params, json_body=json_body)
@@ -279,16 +331,22 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         )
 
     @staticmethod
-    def _node_apply_unverified(result: _HttpResult) -> bool:
+    def _node_apply_unverified(result: _HttpResult, expected_node_ids=None) -> bool:
         """A successful master HTTP response is not proof of node application.
 
         3X-UI v3.13.0 reports applied/pending/failed with optional node and
-        deletion outcomes. Older responses without these fields retain the
-        existing read-back contract. Never expose raw node reasons.
+        deletion outcomes; when no node is involved the fields are omitted,
+        so absence alone never proves multi-node coverage.  When
+        ``expected_node_ids`` is known (from the target inbounds' nodeId
+        metadata), every expected node must report ``applied`` exactly.
+        Older responses without these fields retain the read-back contract
+        for independent panels.  Never expose raw node reasons.
         """
         obj = result.payload.get("obj") if isinstance(result.payload, Mapping) else None
+        expected = {int(n) for n in (expected_node_ids or ())
+                    if type(n) is int and n > 0}
         if not isinstance(obj, Mapping):
-            return False
+            return bool(expected)
         if "nodePending" in obj and obj["nodePending"] is not False:
             return True
         if "nodeResults" in obj:
@@ -304,6 +362,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                         or node.get("status") != "applied"):
                     return True
                 seen_node_ids.add(node_id)
+            if expected and seen_node_ids != expected:
+                return True
+        elif expected:
+            return True
         if "deleteOutcome" in obj and obj["deleteOutcome"] not in ("applied", "verified_absent"):
             return True
         if obj.get("deletePendingReason"):
@@ -330,11 +392,35 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         return value // 1000
 
     @staticmethod
+    def _connection_id(wire: Mapping[str, Any], *, record: bool) -> str | None:
+        """The normalized API has a numeric row ID; inbound settings do not."""
+        if "id" in wire and record and type(wire["id"]) is int:
+            if wire["id"] <= 0:
+                return None
+            value = wire.get("uuid")
+            try:
+                UUID(value)
+            except (TypeError, ValueError, AttributeError):
+                return None
+            return value
+        aliases = [wire[key] for key in ("id", "uuid") if key in wire]
+        if (not aliases or any(not isinstance(value, str) or not value.strip() for value in aliases)
+                or any(value != aliases[0] for value in aliases)):
+            return None
+        return aliases[0]
+
+    @staticmethod
     def _credential_revision(wire: Mapping[str, Any]) -> str | None:
         fields = {
             key: wire[key] for key in sorted(XUIOpenAPIAdapter._CREDENTIAL_FIELDS)
             if key in wire
         }
+        if "id" in fields or "uuid" in fields:
+            connection_id = XUIOpenAPIAdapter._connection_id(wire, record=True)
+            if connection_id is None:
+                return None
+            fields["id"] = connection_id
+            fields.pop("uuid", None)
         if not fields:
             return None
         try:
@@ -419,29 +505,19 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
     # live panel: ``inbounds/get/999999`` and ``clients/get/<unknown>`` both return
     # ``{"success": false, "msg": "Obtain (record not found)"}`` with status 200,
     # whereas ``totally/bogus/route`` returns 404.
-    _MISSING_RECORD_MARKERS = ("record not found", "not found", "no such")
-
-    @classmethod
-    def _is_missing_record(cls, result: "_HttpResult") -> bool:
-        """True when the panel authoritatively reported that the record is absent.
-
-        Classifying this as ``unavailable`` made every create abort at the
-        collision pre-read with ``unknown``, so the purchase locked the customer's
-        money without ever attempting the write.
-        """
-        payload = getattr(result, "payload", None)
-        if not isinstance(payload, Mapping) or payload.get("success") is not False:
-            return False
-        message = str(payload.get("msg") or "").strip().lower()
-        return any(marker in message for marker in cls._MISSING_RECORD_MARKERS)
+    @staticmethod
+    def _is_missing_record(result: "_HttpResult") -> bool:
+        payload = result.payload
+        return (result.status_code == 200 and isinstance(payload, Mapping)
+                and payload.get("success") is False
+                and payload.get("msg") == "Obtain (record not found)"
+                and payload.get("obj") is None)
 
     async def _get_wire_client(self, email: str) -> tuple[str, Mapping[str, Any] | None, _HttpResult | None]:
         try:
             result = await self._request("GET", f"clients/get/{quote(email, safe='')}")
         except AdapterUnavailable:
             return "unavailable", None, None
-        if result.status_code == 404:
-            return "not_found", None, result
         if result.status_code >= 500 or result.status_code < 200 or result.status_code >= 300:
             return "unavailable", None, result
         if not self._api_ok(result):
@@ -457,7 +533,9 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if isinstance(obj, Mapping) and isinstance(obj.get("client"), Mapping):
             envelope = obj
             obj = dict(envelope["client"])
-            if "inboundIds" not in obj and "inboundIds" in envelope:
+            if "inboundIds" in envelope:
+                if "inboundIds" in obj and obj["inboundIds"] != envelope["inboundIds"]:
+                    return "unavailable", None, result
                 obj["inboundIds"] = envelope["inboundIds"]
         if not isinstance(obj, Mapping) or obj.get("email") != email:
             return "unavailable", None, result
@@ -478,9 +556,29 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             ram_total = mem.get("total") if isinstance(mem.get("total"), int) and not isinstance(mem.get("total"), bool) and mem.get("total") >= 0 else None
             xray = obj.get("xray") if isinstance(obj.get("xray"), Mapping) else {}
             state = xray.get("state")
+            version = obj.get("panelVersion") if isinstance(obj.get("panelVersion"), str) else None
+            policy = panel_version_support(version, multi_node=None)
+            local_ids = None
+            if policy["version"] in LEGACY_LIMITED_PANEL_VERSIONS:
+                # v3.11.0 InboundOption omits nodeId for local inbounds.
+                # server/status itself does not establish topology.
+                options = self._obj(await self._request("GET", "inbounds/options"))
+                if (isinstance(options, list) and options
+                        and all(isinstance(r, Mapping) and type(r.get("id")) is int and r["id"] > 0
+                                and (r.get("nodeId") is None or
+                                     (type(r["nodeId"]) is int and r["nodeId"] > 0)) for r in options)
+                        and len({r["id"] for r in options}) == len(options)):
+                    remote = any(r.get("nodeId") or r.get("nodeAddress") for r in options)
+                    policy = panel_version_support(version, multi_node=remote)
+                    if not remote:
+                        local_ids = frozenset(r["id"] for r in options)
             return CanonicalServerStatus(
                 reachable=True,
-                panel_version=(obj.get("panelVersion") if isinstance(obj.get("panelVersion"), str) else None),
+                panel_version=version,
+                version_support=policy["support"],
+                update_contract=policy["contract"],
+                independent_inbounds=local_ids,
+                transport_security=self.endpoint.transport_security,
                 core_running=(state == "running") if isinstance(state, str) else None,
                 cpu_percent=cpu_value,
                 ram_used_bytes=ram_used,
@@ -492,35 +590,68 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         except Exception:
             raise AdapterUnavailable("server status could not be normalized") from None
 
-    async def _merge_live_traffic(self, wire: Mapping[str, Any], identifier: str) -> Mapping[str, Any]:
-        """Attach live traffic to a ``clients/get`` record.
+    @staticmethod
+    def _usage(traffic: Any) -> int | None:
+        if not isinstance(traffic, Mapping):
+            return None
+        up, down = traffic.get("up"), traffic.get("down")
+        if type(up) is not int or type(down) is not int or min(up, down) < 0:
+            return None
+        return up + down
 
-        On this fork ``clients/get/{email}`` returns the client record *without*
-        a ``traffic`` mapping, so ``used_bytes`` was always ``None`` and every
-        card reported an unknown remaining volume. The per-client counters live
-        on ``clients/traffic/{email}``; merge them, and never fabricate a value
-        when the counters cannot be read.
-        """
-        existing = wire.get("traffic")
-        if isinstance(existing, Mapping) and (existing.get("up") or existing.get("down")):
-            return wire
+    async def _read_live_traffic(self, identifier: str) -> Mapping[str, Any] | None:
         try:
             result = await self._request("GET", f"clients/traffic/{quote(identifier, safe='')}")
         except AdapterUnavailable:
-            return wire
+            return None
         if not self._api_ok(result):
-            return wire
+            return None
         traffic = result.payload.get("obj")
-        if not isinstance(traffic, Mapping):
+        if (self._usage(traffic) is not None
+                and ("email" not in traffic or traffic["email"] == identifier)):
+            return traffic
+        return None
+
+    async def _merge_live_traffic(self, wire: Mapping[str, Any], identifier: str, *,
+                                  force: bool = False) -> Mapping[str, Any]:
+        if not force and self._usage(wire.get("traffic")) is not None:
             return wire
-        merged = dict(wire)
-        merged["traffic"] = {
-            "up": traffic.get("up", 0),
-            "down": traffic.get("down", 0),
-            "total": traffic.get("total"),
-            "lastOnline": traffic.get("lastOnline"),
-        }
-        return merged
+        traffic = await self._read_live_traffic(identifier)
+        return {**wire, "traffic": traffic}
+
+    async def _get_live_wire_client(self, identifier: str, *, force_traffic: bool = False,
+                                    traffic_first: bool = False):
+        traffic = await self._read_live_traffic(identifier) if traffic_first else None
+        state, wire, result = await self._get_wire_client(identifier)
+        if state != "found":
+            return state, wire, result
+        if traffic_first:
+            wire = {**wire, "traffic": traffic}
+        else:
+            wire = await self._merge_live_traffic(wire, identifier, force=force_traffic)
+        if self._usage(wire.get("traffic")) is None or type(wire.get("enable")) is not bool:
+            return "unavailable", None, result
+        return state, wire, result
+
+    @staticmethod
+    def _matches_before(actual, expected):
+        if expected is None:
+            return True
+        return all(
+            (type(actual.used_bytes) is int and type(value) is int
+             and actual.used_bytes >= value >= 0)
+            if key == "used_bytes" else getattr(actual, key, None) == value
+            for key, value in expected.items()
+        )
+
+    @staticmethod
+    def _snapshot_inbounds(wire):
+        ids = wire.get("inboundIds")
+        if (not isinstance(ids, list) or not ids or len(ids) > 128
+                or any(type(item) is not int or not 0 < item < 2**63 for item in ids)
+                or len(set(ids)) != len(ids)):
+            return None
+        return sorted(ids)
 
     async def get_client(self, identifier: str) -> LookupResult:
         if not isinstance(identifier, str) or not identifier:
@@ -533,7 +664,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             client = self._canonical(wire)
         except AdapterUnavailable:
             return LookupResult("unavailable", evidence={"reason": "malformed_client"})
-        return LookupResult("found", client, {"http_status": 200, "panel_id": self.panel_id})
+        return LookupResult("found", client, {"http_status": 200, "panel_id": self.panel_id,
+                                              "inbound_ids": self._snapshot_inbounds(wire)})
 
     async def list_clients(self, scope_filter: str | None = None) -> list[CanonicalClient]:
         try:
@@ -551,6 +683,54 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             raise
         except Exception:
             raise AdapterUnavailable("client list could not be normalized") from None
+
+    async def probe_node_application(self, identifier: str) -> dict:
+        """Read-only per-node application probe for UNKNOWN reconciliation.
+
+        3x-ui v3.13.0 exposes ``nodeResults`` only on mutation responses;
+        there is no per-client node-application GET. A master client/inbound
+        read therefore can never prove ``applied``. This probe derives the
+        expected node set from the client's current inboundIds and reports
+        ``pending`` while the node is enabled/online with no config-dirty or
+        last-error marker, otherwise ``unknown``. Callers keep the operation
+        UNKNOWN/escalated; only a mutation ACK or operator decision with
+        directional master read-back can close it. No mutation is sent.
+        """
+        if not isinstance(identifier, str) or not identifier:
+            return {"node_results": [], "reason": "invalid_identifier"}
+        state, wire, _result = await self._get_wire_client(identifier)
+        if state != "found" or wire is None:
+            return {"node_results": [], "reason": "client_" + state}
+        inbound_ids = wire.get("inboundIds")
+        if not isinstance(inbound_ids, list) or not inbound_ids or any(
+                type(v) is not int or v <= 0 for v in inbound_ids):
+            return {"node_results": [], "reason": "inbound_ids_unavailable"}
+        inbounds = await self.list_inbounds()
+        by_id = {row["id"]: row for row in inbounds}
+        if any(v not in by_id for v in inbound_ids):
+            return {"node_results": [], "reason": "inbound_mapping_incomplete"}
+        node_ids = sorted({by_id[v]["node_id"] for v in inbound_ids
+                           if type(by_id[v].get("node_id")) is int and by_id[v]["node_id"] > 0})
+        if not node_ids:
+            return {"node_results": [], "reason": "no_remote_nodes"}
+        try:
+            result = await self._request("GET", "nodes/list")
+            rows = self._obj(result)
+        except Exception:
+            rows = None
+        health = {}
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, Mapping) and type(row.get("id")) is int:
+                    health[row["id"]] = row
+        results = []
+        for node_id in node_ids:
+            row = health.get(node_id)
+            clean = bool(row) and row.get("enable") is not False and str(row.get("status") or "").lower() == "online" and not row.get("configDirty") and not str(row.get("lastError") or "").strip()
+            results.append({"node_id": node_id,
+                            "status": "pending" if clean else "unknown",
+                            "reason": "node_application_unverified_by_master_read" if clean else "node_health_unverified"})
+        return {"node_results": results, "reason": "master_read_cannot_prove_node_application"}
 
     async def get_client_configs(self, identifier: str) -> list[NodeConfig]:
         try:
@@ -578,8 +758,11 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
     def _editable_payload(self, wire: Mapping[str, Any]) -> dict[str, Any]:
         payload = {key: deepcopy(wire[key]) for key in self._EDITABLE_FIELDS if key in wire}
         # The central API response may expose uuid; its update input is id.
-        if "id" not in payload and isinstance(payload.get("uuid"), str):
-            payload["id"] = payload["uuid"]
+        if "id" in wire or "uuid" in wire:
+            connection_id = self._connection_id(wire, record=True)
+            if connection_id is None:
+                raise AdapterUnavailable("client snapshot has ambiguous connection identity")
+            payload["id"] = connection_id
         payload.pop("uuid", None)
         missing = sorted(self._REQUIRED_UPDATE_FIELDS - payload.keys())
         if missing:
@@ -598,7 +781,74 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
     async def _post_full_client(self, email: str, payload: dict[str, Any]) -> _HttpResult:
         return await self._request("POST", f"clients/update/{quote(email, safe='')}", json_body=payload)
 
-    async def rotate_subscription_url(self, identifier: str, candidate: str, operation_id: str) -> MutationResult:
+    @classmethod
+    def _write_receipt(cls, sent, stage):
+        # Never copy provider text, exception strings or credential material.
+        info = {"stage": stage, "ack": cls._update_ack_kind(sent)}
+        if 100 <= sent.status_code <= 599:
+            info["http_status"] = sent.status_code
+        if info["ack"] == "rejected_unspecified":
+            msg = sent.payload["msg"][:2048].casefold()
+            for marker, category in (("duplicate subid:", "duplicate_sub"),
+                                     ("client subid contains an invalid character:", "invalid_sub"),
+                                     ("cannot unmarshal", "invalid_json_type")):
+                if marker in msg:
+                    info["ack"] = category
+                    break
+        obj = sent.payload.get("obj") if isinstance(sent.payload, Mapping) else None
+        if isinstance(obj, Mapping) and "nodeResults" in obj:
+            from operation_service import sanitize_node_results
+            nodes = sanitize_node_results(obj["nodeResults"])
+            if nodes:
+                # Keep the bounded journal independent of the provider's free text.
+                info["node_results"] = nodes[:100]
+                if len(nodes) > 100:
+                    info["nodes_truncated"] = True
+        if cls._node_apply_unverified(sent):
+            info.update(reason="node_apply_unverified", node_apply_unverified=True)
+        return info
+
+    async def _rotation_write(self, email, wire, changes, preflight):
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
+        contract = status.update_contract
+        # v3.13 client_partial_update.go preserves per-inbound flow only on omission.
+        payload = dict(changes)
+        if contract == LEGACY_UPDATE:
+            payload = {**self._editable_payload(wire), **changes}
+        if not preflight():
+            return MutationResult("definite_failure", {"network_call_made": False})
+        try:
+            sent = await self._post_full_client(email, payload)
+        except AdapterUnavailable:
+            return MutationResult("unknown", {"stage": "update", "ack": "transport_error",
+                                              "contract": contract})
+        info = self._write_receipt(sent, "update")
+        info["contract"] = contract
+        if not self._api_ok(sent) or info.get("node_apply_unverified"):
+            return MutationResult("unknown", info)
+        return info
+
+    def _rotation_invariants(self, wire, fields):
+        stable = self._editable_payload(wire)
+        for field in fields:
+            stable.pop(field, None)
+        return hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def _rotation_bound(self, wire, changes, expected):
+        if expected is None:
+            return True
+        current = wire.get("subId") if "subId" in changes else self._connection_id(wire, record=True)
+        return (
+            current == expected["prior"] and current not in changes.values()
+            and self._snapshot_inbounds(wire) == expected.get("inbounds")
+            and self._rotation_invariants(wire, changes) == expected.get("invariants")
+        )
+
+    async def rotate_subscription_url(self, identifier: str, candidate: str, operation_id: str, *, expected_scope=None) -> MutationResult:
         if not isinstance(candidate, str) or not candidate or not isinstance(operation_id, str) or not operation_id:
             return MutationResult("definite_failure", {"reason": "invalid_candidate_or_operation"})
         if self._operation_preflight is None:
@@ -609,43 +859,45 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             prepared = False
         if not prepared:
             return MutationResult("definite_failure", {"reason": "encrypted_candidate_not_confirmed", "network_call_made": False})
-        state, wire, _ = await self._get_wire_client(identifier)
+        state, wire, _ = await self._get_live_wire_client(identifier)
         if state != "found":
             return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
         try:
             old = self._canonical(wire)
-            payload = self._editable_payload(wire)
-            payload["subId"] = candidate
-            if not self._operation_preflight(operation_id, candidate, "subscription_id"):
-                return MutationResult("definite_failure", {"network_call_made": False})
-            sent = await self._post_full_client(identifier, payload)
+            changes = {"subId": candidate}
+            if not self._rotation_bound(wire, changes, expected_scope):
+                return MutationResult("definite_failure", {"network_call_made": False, "stage": "scope"})
+            info = await self._rotation_write(
+                identifier, wire, changes,
+                lambda: self._operation_preflight(operation_id, candidate, "subscription_id"))
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "write_or_preflight"})
-        if self._node_apply_unverified(sent):
-            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
-        if not self._api_ok(sent):
-            state = self._update_failure_state(sent)
-            return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
-        new_state, new_wire, read = await self._get_wire_client(identifier)
+        if isinstance(info, MutationResult):
+            return info
+        new_state, new_wire, read = await self._get_live_wire_client(identifier)
+        if read:
+            info["read_status"] = read.status_code
         if new_state != "found" or new_wire is None:
-            return MutationResult("unknown", {"stage": "readback", "lookup": new_state})
+            return MutationResult("unknown", {**info, "stage": "readback", "lookup": new_state})
         try:
             current = self._canonical(new_wire)
+            unchanged = self._rotation_invariants(wire, changes) == self._rotation_invariants(new_wire, changes)
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "readback_malformed"})
+            return MutationResult("unknown", {**info, "stage": "readback_malformed"})
         matches = (
-            current.subscription_id == candidate
+            current.subscription_id == candidate and unchanged and current.ref == old.ref
+            and self._snapshot_inbounds(wire) is not None
+            and self._snapshot_inbounds(wire) == self._snapshot_inbounds(new_wire)
             and current.enabled == old.enabled
             and current.quota_mode == old.quota_mode
             and current.quota_bytes == old.quota_bytes
             and current.time_mode == old.time_mode
             and current.expires_at == old.expires_at
-            and current.used_bytes == old.used_bytes
+            and type(current.used_bytes) is int and type(old.used_bytes) is int and current.used_bytes >= old.used_bytes
         )
         return MutationResult(
             "success" if matches else "unknown",
-            {"stage": "readback", "matches": matches, "http_status": read.status_code if read else None,
-             "candidate_sha256": hashlib.sha256(candidate.encode()).hexdigest()[:16]},
+            {**info, "stage": "readback", "matches": matches},
             {"subscription_id": "rotated", "enable_and_quota_preserved": matches},
         )
 
@@ -688,8 +940,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return False
         if not isinstance(rows, list):
             return False
-        by_id = {row.get("id"): row for row in rows if isinstance(row, Mapping) and isinstance(row.get("id"), int)}
-        if any(inbound_id not in by_id for inbound_id in inbound_ids):
+        by_id = {row.get("id"): row for row in rows if isinstance(row, Mapping) and type(row.get("id")) is int}
+        if any(sum(1 for row in rows if isinstance(row, Mapping)
+                   and type(row.get("id")) is int and row["id"] == inbound_id) != 1
+               for inbound_id in inbound_ids):
             return False
         for inbound_id in inbound_ids:
             inbound = by_id[inbound_id]
@@ -704,14 +958,15 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 return False
             client = matched[0]
             for field_name, expected in candidate.items():
-                aliases = (field_name, "uuid") if field_name == "id" else (field_name,)
-                if not any(alias in client and client.get(alias) == expected for alias in aliases):
+                observed = (self._connection_id(client, record=False) if field_name == "id"
+                            else client.get(field_name))
+                if observed != expected:
                     return False
         return True
 
     async def read_rotation_snapshot(self, identifier: str, kind: str):
         """Read the current effect and an invariant digest for independent recovery."""
-        state, wire, _ = await self._get_wire_client(identifier)
+        state, wire, _ = await self._get_live_wire_client(identifier)
         if state != "found" or wire is None:
             return None
         client = self._canonical(wire)
@@ -722,13 +977,12 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 or any(type(item) is not int or item <= 0 for item in inbounds)
                 or len(set(inbounds)) != len(inbounds)):
             return None
-        unchanged = self._editable_payload(wire)
         if kind == "sub":
-            current = unchanged.pop("subId")
+            current = wire.get("subId")
             if not isinstance(current, str) or not current:
                 return None
         elif kind == "cred":
-            current = wire.get("id") or wire.get("uuid")
+            current = self._connection_id(wire, record=True)
             try:
                 UUID(current)
             except (TypeError, ValueError, AttributeError):
@@ -737,18 +991,19 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 identifier, inbounds, {"id": current}, uuid_protocols_only=True,
             ):
                 return None
-            unchanged.pop("id", None)
-            unchanged.pop("uuid", None)
         else:
             return None
-        digest = hashlib.sha256(json.dumps(
-            unchanged, sort_keys=True, separators=(",", ":"),
-        ).encode()).hexdigest()
-        return {"ref": list(client.ref), "inbounds": sorted(inbounds), "invariants": digest}, current
+        field = "subId" if kind == "sub" else "id"
+        digest = self._rotation_invariants(wire, (field,))
+        # Distinguish concurrent administrative edits from changed access.
+        # Keep the old full digest for operations prepared before this version.
+        access = self._rotation_invariants(wire, (field, "comment", "group", "groupName", "tgId"))
+        return {"ref": list(client.ref), "inbounds": sorted(inbounds),
+                "invariants": digest, "access_digest": access}, current
 
     async def rotate_connection_credentials(
         self, identifier: str, candidate: dict, operation_id: str,
-        *, require_uuid_inbounds: bool = False,
+        *, require_uuid_inbounds: bool = False, expected_scope=None,
     ) -> MutationResult:
         if not isinstance(operation_id, str) or not operation_id:
             return MutationResult("definite_failure", {"reason": "invalid_operation_id"})
@@ -765,7 +1020,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             prepared = False
         if not prepared:
             return MutationResult("definite_failure", {"reason": "encrypted_candidate_not_confirmed", "network_call_made": False})
-        state, wire, _ = await self._get_wire_client(identifier)
+        state, wire, _ = await self._get_live_wire_client(identifier)
         if state != "found" or wire is None:
             return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
         inbound_ids = wire.get("inboundIds")
@@ -773,55 +1028,57 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 or any(isinstance(i, bool) or not isinstance(i, int) or i <= 0 for i in inbound_ids)):
             return MutationResult("unknown", {"stage": "pre_read", "reason": "inbound_scope_unavailable"})
         if require_uuid_inbounds:
-            current = wire.get("id") or wire.get("uuid")
+            current = self._connection_id(wire, record=True)
             if (set(stable_candidate) != {"id"} or not isinstance(current, str)
                     or not await self._verify_inbound_credentials(
                         identifier, inbound_ids, {"id": current}, uuid_protocols_only=True,
                     )):
                 return MutationResult("definite_failure", {"network_call_made": False})
         try:
-            payload = self._editable_payload(wire)
-            payload.update(stable_candidate)
-            if not self._operation_preflight(operation_id, stable_candidate, "connection_credentials"):
-                return MutationResult("definite_failure", {"network_call_made": False})
-            sent = await self._post_full_client(identifier, payload)
+            changes = stable_candidate
+            if not self._rotation_bound(wire, changes, expected_scope):
+                return MutationResult("definite_failure", {"network_call_made": False, "stage": "scope"})
+            info = await self._rotation_write(
+                identifier, wire, changes,
+                lambda: self._operation_preflight(operation_id, stable_candidate, "connection_credentials"))
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "write_or_preflight"})
-        if self._node_apply_unverified(sent):
-            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
-        if not self._api_ok(sent):
-            state = "definite_failure" if self._explicit_failure(sent) else "unknown"
-            return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
-        read_state, read_wire, _ = await self._get_wire_client(identifier)
+        if isinstance(info, MutationResult):
+            return info
+        read_state, read_wire, read = await self._get_live_wire_client(identifier)
+        if read:
+            info["read_status"] = read.status_code
         if read_state != "found" or read_wire is None:
-            return MutationResult("unknown", {"stage": "client_readback", "lookup": read_state})
+            return MutationResult("unknown", {**info, "stage": "client_readback", "lookup": read_state})
         central_match = all(
-            read_wire.get(field_name) == expected
-            or (field_name == "id" and read_wire.get("uuid") == expected)
+            (self._connection_id(read_wire, record=True) if field_name == "id"
+             else read_wire.get(field_name)) == expected
             for field_name, expected in stable_candidate.items()
         )
         try:
             before_canonical = self._canonical(wire)
             after_canonical = self._canonical(read_wire)
+            stable = self._rotation_invariants(wire, changes) == self._rotation_invariants(read_wire, changes)
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "client_readback_malformed"})
+            return MutationResult("unknown", {**info, "stage": "client_readback_malformed"})
         same_inbounds = read_wire.get("inboundIds") == inbound_ids
         unrelated_preserved = (
-            after_canonical.enabled == before_canonical.enabled
+            stable and after_canonical.ref == before_canonical.ref
+            and after_canonical.enabled == before_canonical.enabled
             and after_canonical.subscription_id == before_canonical.subscription_id
             and after_canonical.quota_mode == before_canonical.quota_mode
             and after_canonical.quota_bytes == before_canonical.quota_bytes
             and after_canonical.time_mode == before_canonical.time_mode
             and after_canonical.expires_at == before_canonical.expires_at
-            and after_canonical.used_bytes == before_canonical.used_bytes
+            and type(after_canonical.used_bytes) is int and type(before_canonical.used_bytes) is int and after_canonical.used_bytes >= before_canonical.used_bytes
             and same_inbounds
         )
         if not central_match or not unrelated_preserved:
-            return MutationResult("unknown", {"stage": "client_readback", "credentials_match": central_match, "unrelated_fields_preserved": unrelated_preserved})
+            return MutationResult("unknown", {**info, "stage": "client_readback", "credentials_match": central_match, "unrelated_fields_preserved": unrelated_preserved})
         inbound_match = await self._verify_inbound_credentials(identifier, inbound_ids, stable_candidate)
         return MutationResult(
             "success" if inbound_match else "unknown",
-            {"stage": "inbound_readback", "client_and_all_inbounds_match": inbound_match,
+            {**info, "stage": "inbound_readback", "client_and_all_inbounds_match": inbound_match,
              "unrelated_fields_preserved": unrelated_preserved, "inbound_count": len(inbound_ids), "fully_disconnected": False,
              "ev03_verified": False},
             {"credentials_rotated": True, "existing_sessions_disconnected": False},
@@ -844,15 +1101,20 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             mode = "set_quota_bytes"
         if mode not in {"set_quota_bytes", "reset_usage"}:
             return MutationResult("definite_failure", {"reason": "unsupported_traffic_mode"})
-        state, wire, _ = await self._get_wire_client(identifier)
+        state, wire, _ = await self._get_live_wire_client(identifier)
         if state != "found" or wire is None:
             return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
         try:
             before = self._canonical(wire)
             if mode == "set_quota_bytes":
                 if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
                     return MutationResult("definite_failure", {"reason": "invalid_quota_bytes"})
-                payload = self._editable_payload(wire)
+                payload = self._editable_payload(wire) if status.update_contract == LEGACY_UPDATE else {}
                 # This API's totalGB field is byte-counted despite its legacy name.
                 payload["totalGB"] = 0 if value is None else value
                 if before_write is not None and not before_write():
@@ -863,21 +1125,21 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 if not self._api_ok(sent):
                     state = self._update_failure_state(sent)
                     return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
-                new_state, new_wire, read = await self._get_wire_client(identifier)
+                new_state, new_wire, read = await self._get_live_wire_client(identifier)
                 if new_state != "found" or new_wire is None:
                     return MutationResult("unknown", {"stage": "readback", "lookup": new_state})
                 after = self._canonical(new_wire)
                 expected_mode, expected_bytes = normalize_volume(0 if value is None else value, zero_is_unlimited=True)
                 matches = (
                     after.quota_mode == expected_mode and after.quota_bytes == expected_bytes
-                    and after.used_bytes == before.used_bytes
+                    and type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes
                     and after.time_mode == before.time_mode and after.expires_at == before.expires_at
                     and after.enabled == before.enabled
                     and after.subscription_id == before.subscription_id
                 )
                 return MutationResult("success" if matches else "unknown",
                                       {"stage": "readback", "quota_matches": after.quota_mode == expected_mode and after.quota_bytes == expected_bytes,
-                                       "usage_preserved": after.used_bytes == before.used_bytes,
+                                       "usage_preserved": type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes,
                                        "expiry_preserved": after.time_mode == before.time_mode and after.expires_at == before.expires_at},
                                       {"quota_bytes": value, "usage_reset": False})
 
@@ -887,17 +1149,13 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if self._node_apply_unverified(sent):
                 return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
-                state = "definite_failure" if self._explicit_failure(sent) else "unknown"
+                state = self._update_failure_state(sent)
                 return MutationResult(state, {"stage": "reset_write", "http_status": sent.status_code})
-            traffic_result = await self._request("GET", f"clients/traffic/{quote(identifier, safe='')}")
-            traffic = self._obj(traffic_result)
-            if not isinstance(traffic, Mapping):
-                return MutationResult("unknown", {"stage": "reset_readback_malformed"})
-            read_state, read_wire, _ = await self._get_wire_client(identifier)
+            read_state, read_wire, _ = await self._get_live_wire_client(identifier, traffic_first=True)
             if read_state != "found" or read_wire is None:
                 return MutationResult("unknown", {"stage": "reset_client_readback", "lookup": read_state})
             after = self._canonical(read_wire)
-            zeroed = traffic.get("up") == 0 and traffic.get("down") == 0
+            zeroed = after.used_bytes == 0
             quota_preserved = after.quota_mode == before.quota_mode and after.quota_bytes == before.quota_bytes
             expiry_preserved = after.time_mode == before.time_mode and after.expires_at == before.expires_at
             depleted = before.quota_mode == "finite" and before.quota_bytes is not None and before.used_bytes is not None and before.used_bytes >= before.quota_bytes
@@ -922,12 +1180,17 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             panel_ms = expiry_seconds_to_panel_ms(expires_at)
         except (TypeError, ValueError):
             return MutationResult("definite_failure", {"reason": "invalid_expiry_seconds"})
-        state, wire, _ = await self._get_wire_client(identifier)
+        state, wire, _ = await self._get_live_wire_client(identifier)
         if state != "found" or wire is None:
             return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
         try:
             before = self._canonical(wire)
-            payload = self._editable_payload(wire)
+            payload = self._editable_payload(wire) if status.update_contract == LEGACY_UPDATE else {}
             payload["expiryTime"] = panel_ms
             if before_write is not None and not before_write():
                 return MutationResult("definite_failure", {"network_call_made": False})
@@ -935,9 +1198,9 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if self._node_apply_unverified(sent):
                 return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
-                state = "definite_failure" if self._explicit_failure(sent) else "unknown"
+                state = self._update_failure_state(sent)
                 return MutationResult(state, {"stage": "write", "http_status": sent.status_code})
-            new_state, new_wire, read = await self._get_wire_client(identifier)
+            new_state, new_wire, read = await self._get_live_wire_client(identifier)
             if new_state != "found" or new_wire is None:
                 return MutationResult("unknown", {"stage": "readback", "lookup": new_state})
             after = self._canonical(new_wire)
@@ -945,7 +1208,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             matches = (
                 after.time_mode == expected_mode and after.expires_at == expected_seconds
                 and after.quota_mode == before.quota_mode and after.quota_bytes == before.quota_bytes
-                and after.used_bytes == before.used_bytes
+                and type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes
                 and after.enabled == before.enabled
                 and after.subscription_id == before.subscription_id
             )
@@ -953,7 +1216,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 "success" if matches else "unknown",
                 {"stage": "readback", "expiry_matches": after.time_mode == expected_mode and after.expires_at == expected_seconds,
                  "quota_preserved": after.quota_mode == before.quota_mode and after.quota_bytes == before.quota_bytes,
-                 "usage_preserved": after.used_bytes == before.used_bytes},
+                 "usage_preserved": type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes},
                 {"expires_at_utc_seconds": expires_at, "quota_preserved": True},
             )
         except AdapterUnavailable:
@@ -962,10 +1225,50 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("unknown", {"stage": "normalization"})
 
 
+    async def _update_status(self) -> CanonicalServerStatus | MutationResult:
+        """Only a failed observation can be retried. Never infer compatibility."""
+        try:
+            status = await self.verify_connection()
+        except AdapterUnavailable:
+            status = None
+        if status and status.update_contract:
+            return status
+        transient = status is None or status.version_support == "unknown_needs_review"
+        return MutationResult("definite_failure", {
+            "stage": "version", "network_call_made": False, "retryable": transient,
+            "reason": "panel_version_unavailable" if transient else "unsupported_panel_version"})
+
+    def _legacy_scope_failure(self, status, wire):
+        if status.update_contract == LEGACY_UPDATE:
+            ids = self._snapshot_inbounds(wire)
+            if not ids or not status.independent_inbounds or not status.independent_inbounds.issuperset(ids):
+                return MutationResult("definite_failure", {
+                    "stage": "scope", "network_call_made": False, "reason": "legacy_scope_unverified"})
+        return None
+
+    @staticmethod
+    def _update_ack_kind(result):
+        if not isinstance(result.payload, Mapping):
+            return "bad_envelope"
+        accepted = result.payload.get("success")
+        if type(accepted) is not bool:
+            return "bad_success_flag"
+        if not 200 <= result.status_code < 300:
+            return "http_rejected"
+        if accepted:
+            return "accepted"
+        message = result.payload.get("msg")
+        if not isinstance(message, str) or not message.strip():
+            return "rejected_without_reason"
+        if re.search(r"(?m)^inbound [0-9]{1,18}:", message[:2048], re.IGNORECASE):
+            return "inbound_rejected"
+        return "rejected_unspecified"
+
     async def extend_client(
         self, email: str, renewal_result: Mapping[str, Any], operation_id: str, *,
         expected_before: Mapping[str, Any] | None = None,
         before_write: Callable[[], bool] | None = None,
+        observe: Callable | None = None,
     ) -> MutationResult:
         """Apply an approved renewal target, resetting counters only when required.
 
@@ -979,14 +1282,21 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         if not isinstance(renewal_result, Mapping):
             return MutationResult("definite_failure", {"reason": "invalid_renewal_result"})
 
-        state, wire, _ = await self._get_wire_client(email)
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        contract = status.update_contract
+        state, wire, _ = await self._get_live_wire_client(email)
         if state != "found" or wire is None:
-            return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
+            return MutationResult("definite_failure", {"stage": "pre_read", "lookup": state, "network_call_made": False, "retryable": True})
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
+        wire_started = False
         try:
             before = self._canonical(wire)
-            if expected_before is not None and any(
-                getattr(before, key, None) != value for key, value in expected_before.items()
-            ):
+            if observe is not None:
+                observe("before", client=before, inbounds=self._snapshot_inbounds(wire))
+            if not self._matches_before(before, expected_before):
                 return MutationResult("definite_failure", {"network_call_made": False})
             if before.used_bytes is None:
                 return MutationResult("unknown", {"stage": "pre_read", "reason": "usage_unavailable"})
@@ -1002,24 +1312,52 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 return MutationResult("definite_failure", {"reason": "invalid_renewal_quota"})
             target_expiry = renewal_result.get("expires_at")
             try:
-                panel_expiry = expiry_seconds_to_panel_ms(target_expiry)
+                if renewal_result.get("time_mode") == "on_hold":
+                    from .models import supports_first_usage
+                    panel_expiry = renewal_result.get("on_hold_expiry_ms")
+                    if (not supports_first_usage(status) or target_expiry is not None
+                            or type(panel_expiry) is not int or not -3650 * 86400000 <= panel_expiry < 0
+                            or panel_expiry % 86400000 or renewal_result.get("usage_intent") != "reset"
+                            or renewal_result.get("renewal_method") != "reset_volume_time"):
+                        return MutationResult("definite_failure", {"reason": "unsupported_delayed_reset",
+                                                                   "network_call_made": False})
+                else:
+                    panel_expiry = expiry_seconds_to_panel_ms(target_expiry)
             except (TypeError, ValueError):
                 return MutationResult("definite_failure", {"reason": "invalid_renewal_expiry"})
 
             target_used = renewal_result.get("used_bytes", before.used_bytes)
             if (isinstance(target_used, bool) or not isinstance(target_used, int)
-                    or target_used < 0 or target_used not in {before.used_bytes, 0}):
+                    or target_used < 0 or target_used > before.used_bytes):
                 return MutationResult("definite_failure", {"reason": "unsupported_usage_target"})
-            reset_needed = target_used != before.used_bytes
-            payload = self._editable_payload(wire)
+            intent = renewal_result.get("usage_intent")
+            if intent is None:
+                # Compatibility for existing adapter callers, not paid jobs.
+                intent = "reset" if target_used == 0 and before.used_bytes > 0 else "preserve"
+            if intent not in {"preserve", "reset"} or (intent == "reset" and target_used != 0):
+                return MutationResult("definite_failure", {"reason": "unsupported_usage_intent", "network_call_made": False})
+            method = renewal_result.get("renewal_method")
+            if expected_before and method in {"reset_time_add_volume", "add_both"}:
+                quoted_usage = expected_before["used_bytes"]
+                basis = min if method == "reset_time_add_volume" else max
+                if basis(before.quota_bytes, before.used_bytes) != basis(before.quota_bytes, quoted_usage):
+                    return MutationResult("definite_failure", {"reason": "approved_volume_changed", "network_call_made": False})
+            reset_needed = intent == "reset" and (observe is None or before.used_bytes > 0)
+            payload = self._editable_payload(wire) if contract == LEGACY_UPDATE else {}
 
             expected_enabled = before.enabled
             if reset_needed:
                 if before_write is not None and not before_write():
                     return MutationResult("definite_failure", {"network_call_made": False})
+                if observe is not None:
+                    observe("reset_dispatch")
+                wire_started = True
                 reset = await self._request(
                     "POST", f"clients/resetTraffic/{quote(email, safe='')}"
                 )
+                if observe is not None:
+                    observe("reset_ack", status=reset.status_code, accepted=self._api_ok(reset),
+                            node_pending=self._node_apply_unverified(reset))
                 if self._node_apply_unverified(reset):
                     return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
                 if not self._api_ok(reset):
@@ -1028,29 +1366,19 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                         "partial_application_possible": True,
                     })
 
-                traffic_result = await self._request(
-                    "GET", f"clients/traffic/{quote(email, safe='')}"
-                )
-                traffic = self._obj(traffic_result)
-                if not isinstance(traffic, Mapping):
-                    return MutationResult("unknown", {"stage": "reset_readback_malformed"})
-                up, down = traffic.get("up"), traffic.get("down")
-                if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (up, down)):
-                    return MutationResult("unknown", {"stage": "reset_readback_invalid"})
-                if up + down != 0:
-                    return MutationResult("unknown", {
-                        "stage": "reset_readback", "counters_zero": False,
-                    })
-
-                reset_state, reset_wire, _ = await self._get_wire_client(email)
+                reset_state, reset_wire, _ = await self._get_live_wire_client(email, traffic_first=True)
                 if reset_state != "found" or reset_wire is None:
                     return MutationResult("unknown", {"stage": "post_reset_client_readback", "lookup": reset_state})
                 reset_client = self._canonical(reset_wire)
+                if reset_client.used_bytes != 0:
+                    return MutationResult("unknown", {"stage": "reset_readback", "counters_zero": False})
                 if (reset_client.quota_mode != before.quota_mode
                         or reset_client.quota_bytes != before.quota_bytes
                         or reset_client.time_mode != before.time_mode
                         or reset_client.expires_at != before.expires_at
-                        or reset_client.subscription_id != before.subscription_id):
+                        or reset_client.subscription_id != before.subscription_id
+                        or reset_client.credential_revision != before.credential_revision
+                        or self._snapshot_inbounds(reset_wire) != self._snapshot_inbounds(wire)):
                     return MutationResult("unknown", {
                         "stage": "post_reset_client_readback",
                         "unrelated_fields_preserved": False,
@@ -1061,8 +1389,16 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                     })
                 # resetTraffic may re-enable a client depleted by quota. Preserve
                 # the state returned by the panel instead of writing the stale flag.
+                if observe is not None:
+                    observe("after_reset", client=reset_client, inbounds=self._snapshot_inbounds(reset_wire))
+                if reset_client.enabled != before.enabled:
+                    depleted = (before.quota_mode == "finite" and before.quota_bytes is not None
+                                and before.used_bytes >= before.quota_bytes)
+                    if not (before.enabled is False and reset_client.enabled is True and depleted):
+                        return MutationResult("unknown", {"stage": "post_reset_enable_changed"})
                 expected_enabled = reset_client.enabled
-                payload = self._editable_payload(reset_wire)
+                if contract == LEGACY_UPDATE:
+                    payload = self._editable_payload(reset_wire)
 
             payload["totalGB"] = panel_quota
             payload["expiryTime"] = panel_expiry
@@ -1070,7 +1406,14 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 if reset_needed:
                     return MutationResult("unknown", {"reason": "scope_changed_after_reset"})
                 return MutationResult("definite_failure", {"network_call_made": False})
+            if observe is not None:
+                observe("update_dispatch", update_contract=contract)
+            wire_started = True
             sent = await self._post_full_client(email, payload)
+            if observe is not None:
+                observe("update_ack", status=sent.status_code, accepted=self._api_ok(sent),
+                        node_pending=self._node_apply_unverified(sent),
+                        update_contract=contract, ack_kind=self._update_ack_kind(sent))
             if self._node_apply_unverified(sent):
                 return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
@@ -1079,41 +1422,39 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                     "reset_already_applied": reset_needed,
                 })
 
-            read_state, read_wire, read = await self._get_wire_client(email)
+            read_state, read_wire, read = await self._get_live_wire_client(email, force_traffic=True)
             if read_state != "found" or read_wire is None:
                 return MutationResult("unknown", {"stage": "client_readback", "lookup": read_state})
             after = self._canonical(read_wire)
-            traffic_result = await self._request(
-                "GET", f"clients/traffic/{quote(email, safe='')}"
-            )
-            traffic = self._obj(traffic_result)
-            if not isinstance(traffic, Mapping):
-                return MutationResult("unknown", {"stage": "usage_readback_malformed"})
-            up, down = traffic.get("up"), traffic.get("down")
-            if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (up, down)):
-                return MutationResult("unknown", {"stage": "usage_readback_invalid"})
-            actual_used = up + down
+            if observe is not None:
+                observe("adapter_readback", client=after, inbounds=self._snapshot_inbounds(read_wire))
+            actual_used = after.used_bytes
 
             expected_quota_mode, expected_quota = normalize_volume(panel_quota, zero_is_unlimited=True)
             expected_time_mode, expected_expiry = normalize_expiry(panel_expiry, zero_is_unlimited=True)
+            expiry_matches = (after.time_mode == expected_time_mode and after.expires_at == expected_expiry
+                              and (panel_expiry >= 0 or after.on_hold_expiry_ms == panel_expiry))
             matches = (
                 after.quota_mode == expected_quota_mode
                 and after.quota_bytes == expected_quota
-                and after.time_mode == expected_time_mode
-                and after.expires_at == expected_expiry
+                and expiry_matches
                 and after.enabled == expected_enabled
                 and after.subscription_id == before.subscription_id
-                and actual_used == target_used
+                and after.credential_revision == before.credential_revision
+                and self._snapshot_inbounds(read_wire) == self._snapshot_inbounds(wire)
+                and (reset_needed or actual_used >= before.used_bytes)
             )
             return MutationResult(
                 "success" if matches else "unknown",
                 {"stage": "readback", "renewal_matches": matches,
                  "quota_matches": after.quota_mode == expected_quota_mode and after.quota_bytes == expected_quota,
-                 "expiry_matches": after.time_mode == expected_time_mode and after.expires_at == expected_expiry,
-                 "usage_matches": actual_used == target_used,
+                 "expiry_matches": expiry_matches,
+                 "usage_matches": reset_needed or actual_used >= before.used_bytes,
+                 "reset_zero_observed": reset_needed,
                  "enable_preserved_or_panel_reset_effect": after.enabled == expected_enabled,
                  "http_status": read.status_code if read else None},
                 {"quota_bytes": expected_quota, "expires_at": expected_expiry,
+                 **({"on_hold_expiry_ms": panel_expiry} if panel_expiry < 0 else {}),
                  "used_bytes": target_used,
                  "may_reenable_if_depleted": bool(reset_needed and before.quota_mode == "finite"
                                                    and before.quota_bytes is not None
@@ -1122,7 +1463,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "pre_read_reset_write_or_readback"})
         except (TypeError, ValueError):
-            return MutationResult("definite_failure", {"reason": "invalid_renewal_target"})
+            return MutationResult("unknown" if wire_started else "definite_failure",
+                                  {"reason": "invalid_renewal_target", "network_call_made": wire_started})
         except Exception:
             return MutationResult("unknown", {"stage": "renewal_normalization"})
         
@@ -1149,11 +1491,12 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         }
 
     async def list_inbounds(self) -> list[dict[str, Any]]:
-        """Return the panel's inbounds with the fields the account wizard needs.
+        """Return inbounds with the metadata selection and node scope need.
 
-        Read-only. The caller uses it to discover which inbound a new client
-        should be created on when the panel has no configured default, and the
-        admin panel uses it to let an operator pick one explicitly.
+        Read-only.  Each row carries remark, port, protocol, transport,
+        node identity and whether a fresh client can be sold on it, so
+        same-named inbounds on different nodes are distinguishable and the
+        expected node-ack set can be derived (SVC-32/SVC-41).
         """
         result = await self._request("GET", "inbounds/list")
         rows = self._obj(result)
@@ -1167,12 +1510,33 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             if isinstance(inbound_id, bool) or not isinstance(inbound_id, int) or inbound_id <= 0:
                 continue
             port = row.get("port")
+            protocol = str(row.get("protocol") or "").strip().lower()
+            node_id = row.get("nodeId", row.get("node_id"))
+            node_id = node_id if type(node_id) is int and node_id > 0 else None
+            stream = row.get("streamSettings")
+            if isinstance(stream, str):
+                try:
+                    stream = json.loads(stream)
+                except (TypeError, ValueError):
+                    stream = None
+            transport = security = None
+            if isinstance(stream, Mapping):
+                transport = str(stream.get("network") or "").strip().lower() or None
+                security = str(stream.get("security") or "").strip().lower() or None
+            enabled = row.get("enable") is True
             inbounds.append({
                 "id": inbound_id,
                 "remark": str(row.get("remark") or ""),
-                "protocol": str(row.get("protocol") or ""),
-                "port": port if isinstance(port, int) and not isinstance(port, bool) else None,
-                "enable": bool(row.get("enable", True)),
+                "protocol": protocol,
+                "port": port if type(port) is int and 1 <= port <= 65535 else None,
+                "enable": enabled,
+                "node_id": node_id,
+                "nodeId": node_id,
+                "node_name": str(row.get("nodeName") or row.get("node_name") or "") or None,
+                "transport": transport,
+                "security": security,
+                "listen": str(row.get("listen") or "") or None,
+                "sellable": enabled and protocol in {"vless", "vmess"},
             })
         return sorted(inbounds, key=lambda item: item["id"])
 
@@ -1181,6 +1545,7 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         expected_before: Mapping[str, Any] | None = None,
         expected_target: Mapping[str, Any] | None = None,
         before_write: Callable[[], bool] | None = None,
+        observe: Callable | None = None,
     ) -> MutationResult:
         """Add paid quota and days while preserving use; reconcile exact RFP targets."""
         if not isinstance(email, str) or not email:
@@ -1191,14 +1556,14 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             return MutationResult("definite_failure", {"reason": "invalid_add_days"})
         if add_bytes == 0 and add_days == 0:
             return MutationResult("definite_failure", {"reason": "empty_adjustment"})
-        state, wire, _ = await self._get_wire_client(email)
+        state, wire, _ = await self._get_live_wire_client(email)
         if state != "found" or wire is None:
-            return MutationResult("unknown", {"stage": "pre_read", "lookup": state})
+            return MutationResult("definite_failure", {"stage": "pre_read", "lookup": state, "network_call_made": False, "retryable": True})
         try:
             before = self._canonical(wire)
-            if expected_before is not None and any(
-                getattr(before, key, None) != value for key, value in expected_before.items()
-            ):
+            if observe is not None:
+                observe("before", client=before, inbounds=self._snapshot_inbounds(wire))
+            if not self._matches_before(before, expected_before):
                 return MutationResult("definite_failure", {"network_call_made": False})
             if before.time_mode == "on_hold" and add_days:
                 return MutationResult("definite_failure", {"reason": "on_hold_days_forbidden"})
@@ -1211,22 +1576,30 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 # deliver V bytes beyond U. Otherwise this reduces to Q + V.
                 target_quota = max(before.quota_bytes, before.used_bytes) + add_bytes
                 quota_delta = target_quota - before.quota_bytes
+            # bulkAdjust *shifts* the current expiry by addDays; it does not
+            # restart from now (SVC-55).  An already-expired client therefore
+            # gains days from its old expiry, which callers must price/show.
             expected_expiry = before.expires_at
             if before.time_mode == "dated" and add_days:
-                expected_expiry = max(int(self._clock()), before.expires_at or 0) + add_days * 86400
+                expected_expiry = (before.expires_at or 0) + add_days * 86400
 
             if expected_target is not None and (
                 (target_quota, expected_expiry) != (expected_target["quota_bytes"], expected_target["expires_at"])
                 or any(getattr(before, key, None) != value for key, value in expected_target.items()
-                       if key not in {"quota_bytes", "expires_at"})
+                       if key not in {"quota_bytes", "expires_at", "used_bytes"})
             ):
                 return MutationResult("definite_failure", {"network_call_made": False})
             if before_write is not None and not before_write():
                 return MutationResult("definite_failure", {"network_call_made": False})
+            if observe is not None:
+                observe("update_dispatch")
             sent = await self._request(
                 "POST", "clients/bulkAdjust",
                 json_body={"emails": [email], "addBytes": quota_delta, "addDays": add_days},
             )
+            if observe is not None:
+                observe("update_ack", status=sent.status_code, accepted=self._api_ok(sent),
+                        node_pending=self._node_apply_unverified(sent))
             if self._node_apply_unverified(sent):
                 return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
             if not self._api_ok(sent):
@@ -1234,11 +1607,13 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                     "stage": "bulk_adjust", "http_status": sent.status_code,
                     "partial_application_possible": True,
                 })
-            read_state, read_wire, read = await self._get_wire_client(email)
+            read_state, read_wire, read = await self._get_live_wire_client(email)
             if read_state != "found" or read_wire is None:
                 return MutationResult("unknown", {"stage": "readback", "lookup": read_state})
             after = self._canonical(read_wire)
-            usage_ok = before.used_bytes is not None and after.used_bytes == before.used_bytes
+            if observe is not None:
+                observe("adapter_readback", client=after, inbounds=self._snapshot_inbounds(read_wire))
+            usage_ok = before.used_bytes is not None and type(after.used_bytes) is int and type(before.used_bytes) is int and after.used_bytes >= before.used_bytes
             quota_ok = (
                 (before.quota_mode == "unlimited" and after.quota_mode == "unlimited")
                 or (before.quota_mode == "finite" and after.quota_mode == "finite"
@@ -1247,15 +1622,35 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
             expiry_ok = (
                 after.time_mode == before.time_mode and after.expires_at == expected_expiry
             )
-            reconciled = (usage_ok and quota_ok and expiry_ok
-                          and after.enabled == before.enabled
+            # Upstream auto re-enables a client that was auto-disabled by
+            # depletion once the adjustment lifts the depletion; a manually
+            # disabled (not depleted) client must stay disabled (SVC-55).
+            now_s = int(self._clock())
+            depleted_before = bool(
+                (before.quota_mode == "finite" and before.quota_bytes is not None
+                 and before.used_bytes is not None and before.used_bytes >= before.quota_bytes)
+                or (before.time_mode == "dated" and (before.expires_at or 0) <= now_s))
+            depleted_after = bool(
+                (after.quota_mode == "finite" and after.quota_bytes is not None
+                 and after.used_bytes is not None and after.used_bytes >= after.quota_bytes)
+                or (after.time_mode == "dated" and (after.expires_at or 0) <= now_s))
+            expected_enabled = before.enabled
+            if before.enabled is False and depleted_before and not depleted_after:
+                expected_enabled = True
+            enable_ok = after.enabled == expected_enabled
+            reconciled = (usage_ok and quota_ok and expiry_ok and enable_ok
                           and after.subscription_id == before.subscription_id
                           and after.credential_revision == before.credential_revision
+                          and self._snapshot_inbounds(read_wire) == self._snapshot_inbounds(wire)
                           and after.on_hold_expiry_ms == before.on_hold_expiry_ms)
             return MutationResult(
                 "success" if reconciled else "unknown",
                 {"stage": "readback", "quota_adjusted": quota_ok, "expiry_adjusted": expiry_ok,
-                 "usage_preserved": usage_ok, "http_status": read.status_code if read else None},
+                 "usage_preserved": usage_ok, "enable_matches": enable_ok,
+                 "auto_reenabled_after_depletion": bool(
+                     before.enabled is False and expected_enabled is True),
+                 "expiry_shift_basis": "current_expiry",
+                 "http_status": read.status_code if read else None},
                 {"add_bytes": add_bytes, "add_days": add_days,
                  "quota_bytes": target_quota, "expires_at": expected_expiry},
             )
@@ -1283,8 +1678,10 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
         on_first_connect = spec.get("on_first_connect")
         if not isinstance(on_first_connect, bool):
             return MutationResult("definite_failure", {"reason": "on_first_connect_must_be_explicit"})
-        if on_first_connect:
-            # The published create schema has no documented first-connect timer.
+        if on_first_connect and (type(spec.get("duration_seconds")) is not int
+                                 or not 86400 <= spec["duration_seconds"] <= 3650 * 86400
+                                 or spec["duration_seconds"] % 86400
+                                 or spec.get("expires_at") != -spec["duration_seconds"]):
             return MutationResult("definite_failure", {
                 "reason": "first_connect_expiry_requires_evidence",
                 "network_call_made": False,
@@ -1321,18 +1718,24 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
 
         # Never let 3X-UI's documented re-add behavior reuse another client's
         # stored ID/passwords on the requested external identifier.
-        lookup, existing, _ = await self._get_wire_client(email)
+        lookup, _, lookup_response = await self._get_wire_client(email)
         if lookup == "found":
             return MutationResult("definite_failure", {
                 "reason": "external_identifier_conflict",
                 "network_call_made": False,
             })
         if lookup != "not_found":
-            return MutationResult("unknown", {"stage": "collision_pre_read", "lookup": lookup})
+            return MutationResult("unknown", {"stage": "collision_pre_read", "reason": "create_collision_lookup_unavailable",
+                                              "http_status": lookup_response.status_code if lookup_response else None,
+                                              "network_call_made": False, "retryable": True})
 
         now_s = int(self._clock())
         expires_at = spec.get("expires_at", now_s + duration)
-        if now_s <= 0 or type(expires_at) is not int or not now_s < expires_at <= 253402300799:
+        if on_first_connect:
+            from .models import supports_first_usage
+            if not supports_first_usage(await self._update_status()):
+                return MutationResult("definite_failure", {"stage": "version", "network_call_made": False})
+        if now_s <= 0 or type(expires_at) is not int or (not on_first_connect and not now_s < expires_at <= 253402300799):
             return MutationResult("definite_failure", {"reason": "invalid_expiry", "network_call_made": False})
 
         stable_request = {
@@ -1381,8 +1784,8 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 json_body={"client": client, "inboundIds": list(inbound_ids)},
             )
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "create_write", "external_identifier": email})
-        if self._node_apply_unverified(sent):
+            return MutationResult("unknown", {"stage": "create_write", "reason": "create_transport_unknown"})
+        if self._node_apply_unverified(sent, spec.get("expected_node_ids")):
             return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
         if not self._api_ok(sent):
             return MutationResult("unknown", {
@@ -1390,88 +1793,128 @@ class XUIOpenAPIAdapter(BasePanelAdapter):
                 "partial_application_possible": True,
             })
 
+        diagnostics = {}
         actual = await self._read_created_client(
-            email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled,
+            email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled, diagnostics,
         )
         return MutationResult(
             "success" if actual is not None else "unknown",
-            {"stage": "create_readback", "client_matches": actual is not None},
+            diagnostics,
             {"client_created": actual is not None, "inbound_ids": list(inbound_ids)},
         )
 
     async def read_created_client(self, spec: ClientCreateSpec) -> CanonicalClient | None:
-        """Read only the exact client and credentials from a frozen create target."""
-        candidate = self._normalize_credential_candidate(spec["candidate_credentials"])
-        return await self._read_created_client(
-            spec["email"], spec["inbound_ids"], candidate, spec["quota_bytes"] or 0,
-            spec["expires_at"], spec["comment"], True,
-        )
+        client, _ = await self.read_created_client_with_evidence(spec)
+        return client
 
-    async def _read_created_client(self, email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled):
-        state, wire, _ = await self._get_wire_client(email)
+    async def read_created_client_with_evidence(self, spec: ClientCreateSpec):
+        """Read only the exact frozen target and return value-free diagnostics."""
+        candidate = self._normalize_credential_candidate(spec["candidate_credentials"])
+        diagnostics = {}
+        client = await self._read_created_client(
+            spec["email"], spec["inbound_ids"], candidate, spec["quota_bytes"] or 0,
+            spec["expires_at"], spec["comment"], True, diagnostics,
+        )
+        return client, diagnostics
+
+    async def _read_created_client(self, email, inbound_ids, candidate, total_bytes, expires_at, comment, enabled,
+                                   diagnostics):
+        state, wire, read = await self._get_wire_client(email)
+        diagnostics.update(stage="create_readback", http_status=read.status_code if read else None)
         if state != "found" or wire is None:
+            diagnostics["reason"] = "create_record_absent" if state == "not_found" else "create_lookup_unavailable"
             return None
         try:
             actual = self._canonical(wire)
         except AdapterUnavailable:
+            diagnostics["reason"] = "create_record_malformed"
             return None
         quota_mode, quota_bytes = normalize_volume(total_bytes, zero_is_unlimited=True)
         inbound_readback = wire.get("inboundIds")
-        if (actual.ref[2] != email or actual.enabled is not enabled
-                or (actual.quota_mode, actual.quota_bytes) != (quota_mode, quota_bytes)
-                or (actual.time_mode, actual.expires_at) != ("dated", expires_at)
-                or wire.get("expiryTime") != expires_at * 1000 or wire.get("comment") != comment
-                or not isinstance(inbound_readback, list)
-                or any(type(item) is not int for item in inbound_readback)
-                or sorted(inbound_readback) != sorted(inbound_ids)):
+        flags = {
+            "identity_mismatch": actual.ref[2] != email,
+            "enable_mismatch": actual.enabled is not enabled,
+            "volume_mismatch": (actual.quota_mode, actual.quota_bytes) != (quota_mode, quota_bytes),
+            "expiry_mismatch": ((actual.time_mode, actual.expires_at, actual.on_hold_expiry_ms) != (
+                                    ("on_hold", None, expires_at * 1000) if expires_at < 0 else ("dated", expires_at, None))
+                                or wire.get("expiryTime") != expires_at * 1000),
+            "comment_mismatch": wire.get("comment") != comment,
+            "inbounds_mismatch": (not isinstance(inbound_readback, list)
+                                  or any(type(item) is not int for item in inbound_readback)
+                                  or sorted(inbound_readback) != sorted(inbound_ids)),
+            "connection_mismatch": any(
+                (self._connection_id(wire, record=True) if name == "id" else wire.get(name)) != value
+                for name, value in candidate.items()
+            ),
+            "subscription_invalid": re.fullmatch(r"[A-Za-z0-9_-]{1,128}", actual.subscription_id or "") is None,
+        }
+        if any(flags.values()):
+            diagnostics.update(reason="create_record_mismatch", **flags)
             return None
-        for name, value in candidate.items():
-            aliases = (name, "uuid") if name == "id" else (name,)
-            observed = [wire[key] for key in aliases if key in wire]
-            if not observed or any(item != value for item in observed):
-                return None
         if not await self._verify_inbound_credentials(
             email, list(inbound_ids), candidate, uuid_protocols_only=False,
         ):
+            diagnostics["reason"] = "create_inbound_proof_unavailable"
             return None
+        diagnostics["client_matches"] = True
         return actual
 
-    async def set_client_enabled(self, identifier: str, enabled: bool, operation_id: str) -> MutationResult:
+    async def set_client_enabled(self, identifier: str, enabled: bool, operation_id: str, *, before_write=None) -> MutationResult:
         if not isinstance(identifier, str) or not identifier or not isinstance(enabled, bool):
             return MutationResult("definite_failure", {"reason": "invalid_enable_request"})
         if not isinstance(operation_id, str) or not operation_id:
             return MutationResult("definite_failure", {"reason": "invalid_operation_id"})
-        lookup, wire, _ = await self._get_wire_client(identifier)
+        read_client = self._get_live_wire_client if before_write else self._get_wire_client
+        lookup, wire, _ = await read_client(identifier)
         if lookup == "not_found":
             return MutationResult("definite_failure", {"reason": "exact_client_not_found", "network_call_made": False})
         if lookup != "found" or wire is None:
             return MutationResult("unknown", {"stage": "enable_pre_read", "lookup": lookup})
+        status = await self._update_status()
+        if isinstance(status, MutationResult):
+            return status
+        if failure := self._legacy_scope_failure(status, wire):
+            return failure
         try:
             before = self._canonical(wire)
         except AdapterUnavailable:
             return MutationResult("unknown", {"stage": "enable_pre_read_mapping"})
+        if before_write:
+            bindings = self._snapshot_inbounds(wire)
+            immutable = {key: wire.get(key) for key in ("email", "uuid", "id", "subId", "password", "flow",
+                                                        "totalGB", "expiryTime", "limitIp")}
+            if not bindings or not before_write(before, bindings):
+                return MutationResult("definite_failure", {"reason": "binding_changed", "network_call_made": False})
         endpoint = "clients/bulkEnable" if enabled else "clients/bulkDisable"
         try:
             sent = await self._request("POST", endpoint, json_body={"emails": [identifier]})
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "enable_write"})
-        if self._node_apply_unverified(sent):
-            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
-        if not self._api_ok(sent):
-            return MutationResult("unknown", {"stage": "enable_write", "http_status": sent.status_code,
-                                              "partial_application_possible": True})
-        state, wire, read = await self._get_wire_client(identifier)
+            return MutationResult("unknown", {"stage": "enable_write", "ack": "transport_error"})
+        info = self._write_receipt(sent, "enable_write")
+        info["contract"] = status.update_contract
+        if not self._api_ok(sent) or info.get("node_apply_unverified"):
+            return MutationResult("unknown", {**info, "partial_application_possible": True})
+        report = sent.payload.get("obj")
+        if isinstance(report, Mapping) and ("changed" in report or "skipped" in report):
+            if (type(report.get("changed")) is not int or report["changed"] != 1
+                    or report.get("skipped") not in (None, [])):
+                return MutationResult("unknown", {**info, "ack": "bulk_incomplete"})
+        state, wire, read = await read_client(identifier)
         if state != "found" or wire is None:
-            return MutationResult("unknown", {"stage": "enable_readback", "lookup": state})
+            return MutationResult("unknown", {**info, "stage": "enable_readback", "lookup": state})
         try:
             after = self._canonical(wire)
         except AdapterUnavailable:
-            return MutationResult("unknown", {"stage": "enable_readback_mapping"})
+            return MutationResult("unknown", {**info, "stage": "enable_readback_mapping"})
         matches = after.ref == before.ref and after.enabled is enabled
+        if before_write:
+            matches = (matches and self._snapshot_inbounds(wire) == bindings
+                       and all(wire.get(k) == v for k, v in immutable.items())
+                       and after.used_bytes >= before.used_bytes)
         return MutationResult(
             "success" if matches else "unknown",
-            {"stage": "enable_readback", "enable_matches": matches,
-             "http_status": read.status_code if read else None},
+            {**info, "stage": "enable_readback", "enable_matches": matches,
+             "read_status": read.status_code if read else None},
             {"enabled": enabled, "exact_client_ref": before.ref},
         )
 

@@ -94,7 +94,9 @@ class PanelAdapterFactory:
         elif kind=="marzban":
             # Family names never alias here; each panel type requires its own contract.
             return self._build_marzban(panel)
-        else: raise UnsupportedCapability("unsupported panel type")
+        else: raise UnsupportedCapability(
+            f"unsupported panel type {kind or 'unknown'!r}: no verified driver in this "
+            "release; use a 3X-UI 3.13.0 panel or a manual/pool panel")
         self._cache[panel_id]=(key,adapter)
         return adapter
 

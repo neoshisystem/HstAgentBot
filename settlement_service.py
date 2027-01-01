@@ -53,8 +53,14 @@ def order_edge(conn, order_id):
         from quote_service import _fingerprint
         fingerprint = _fingerprint(row["quote_id"],row["actor_tg_id"],row["bot_id"],row["merchant_key"],row["purpose"],
                                    row["amount_toman"],row["spec_json"],row["price_edges_json"],row["policy_version"],
-                                   row["created_at"],row["expires_at"])
-        if not secrets.compare_digest(fingerprint,row["fingerprint"]):
+                                   row["created_at"],row["expires_at"],
+                                   account_id=row["account_id"],plan_code=row["plan_code"],
+                                   product_id=row["product_id"],panel_id=row["panel_id"])
+        legacy = _fingerprint(row["quote_id"],row["actor_tg_id"],row["bot_id"],row["merchant_key"],row["purpose"],
+                              row["amount_toman"],row["spec_json"],row["price_edges_json"],row["policy_version"],
+                              row["created_at"],row["expires_at"],legacy=True)
+        if not (secrets.compare_digest(fingerprint,row["fingerprint"])
+                or secrets.compare_digest(legacy,row["fingerprint"])):
             raise ValueError("اثر انگشت سفارش تسویه معتبر نیست.")
     frozen = json.loads(row["spec_json"])["spec"].get("settlement") if row else None
     if not isinstance(frozen, dict):

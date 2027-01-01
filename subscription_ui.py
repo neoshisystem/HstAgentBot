@@ -182,6 +182,17 @@ def _authorize_account(ctx: Any, account_id: int) -> None:
         raise ProfileUIAccessDenied("actor cannot view this account")
 
 
+def _profile_account_context(ctx, account_id, chat_type):
+    if account_id is None:
+        return ""
+    if not _private(ctx, chat_type):
+        raise ProfileUIAccessDenied("پروفایل حساب فقط در گفت‌وگوی خصوصی نمایش داده می‌شود.")
+    if isinstance(ctx, Mapping) and ctx.get("chat_id", _actor_id(ctx)) != _actor_id(ctx):
+        raise ProfileUIAccessDenied("گفت‌وگوی خصوصی این هویت معتبر نیست.")
+    _authorize_account(ctx, int(account_id))
+    return f":{int(account_id)}"
+
+
 def list_profiles(
     ctx: Any,
     *,
@@ -201,8 +212,7 @@ def list_profiles(
         owner = actor
     if owner <= 0:
         raise ValueError("target owner must be positive")
-    if account_id is not None:
-        _authorize_account(ctx, int(account_id))
+    suffix = _profile_account_context(ctx, account_id, chat_type)
     with database.get_db() as conn:
         subscription_service.ensure_default_profile(conn, owner)
         rows = conn.execute(
@@ -231,8 +241,9 @@ def list_profiles(
             ).fetchall())
         rows_markup = [
             [button(
-                ("پیش‌فرض · " + item["name"].removeprefix("⭐ ")) if item["is_default"] else item["name"],
-                f"v52:profile:{item['profile_id']}",
+                (("پیش‌فرض · " + item["name"].removeprefix("⭐ ")) if item["is_default"] else item["name"])
+                + (" · عضو" if suffix and item["contains_account"] else ""),
+                f"v52:profile:{item['profile_id']}{suffix}",
             )]
             for item in profiles
         ]
@@ -241,11 +252,14 @@ def list_profiles(
             f"v52:pnew:{int(account_id or 0)}",
         )])
         if account_id is not None:
-            rows_markup.append([button("پروفایل‌های این حساب", f"v52:sub:{int(account_id)}")])
+            rows_markup.append([button("کانفیگ‌های حساب", f"v52:cfg:{int(account_id)}")])
         persona = _persona(ctx, actor)
         legacy_parent = {"admin": "admin:main", "rep": "rep:main", "user": "user:main"}[persona]
+        body = f"تعداد پروفایل‌ها: {len(profiles)}"
+        if suffix:
+            body += f"\nحساب: {int(account_id)} · پروفایل‌های دارای این حساب: {len(names)}"
         page = render_page(
-            "پروفایل‌های اشتراک", f"تعداد پروفایل‌ها: {len(profiles)}",
+            "پروفایل‌های اشتراک", body,
             persona=persona, parent_callback=parent_callback or legacy_parent,
             rows=rows_markup,
         )
@@ -262,6 +276,8 @@ def show_profile(
     candidate_account_id: int | None = None,
 ) -> ProfileView:
     """Show a profile card without leaking its token outside its owner's DM."""
+    suffix = _profile_account_context(ctx, candidate_account_id, chat_type)
+    parent = f"v52:sub:{candidate_account_id}" if suffix else "v52:profiles"
     actor = _actor_id(ctx)
     with database.get_db() as conn:
         row = _require_profile_owner(conn, actor, int(profile_id), target_owner_tg_id)
@@ -301,8 +317,8 @@ def show_profile(
                 f"v52:premove:{int(profile_id)}:{member_id}",
             )])
         if _private(ctx, chat_type) and link:
-            markup_rows.append([button("نمایش لینک", f"v52:plink:{int(profile_id)}"),
-                                button("QR لینک", f"v52:pqr:{int(profile_id)}")])
+            markup_rows.append([button("نمایش لینک", f"v52:plink:{int(profile_id)}{suffix}"),
+                                button("QR لینک", f"v52:pqr:{int(profile_id)}{suffix}")])
         markup_rows.append([button("چرخش توکن", f"v52:prot:{int(profile_id)}"),
                             button("تغییر نام", f"v52:prename:{int(profile_id)}")])
         markup_rows.append([button(
@@ -319,7 +335,7 @@ def show_profile(
         body_html = body + (("\n" + render_uri(link)) if link else "")
         page = render_page(
             str(row["name"]), body, body_html=body_html, persona=_persona(ctx, actor),
-            parent_callback="v52:profiles", rows=markup_rows,
+            parent_callback=parent, rows=markup_rows,
         )
         public_profile = {
             key: row[key] for key in row.keys()
@@ -355,10 +371,12 @@ def begin_create(
     if isinstance(account_id, bool) or int(account_id) < 0:
         raise ValueError("account_id must be zero or positive")
     selected_account = int(account_id)
+    parent = f"v52:sub:{selected_account}" if selected_account else "v52:profiles"
     if name is None:
+        _profile_account_context(ctx, selected_account or None, None)
         page = render_page(
             "پروفایل جدید", "نام پروفایل را به‌صورت متن ارسال کنید.",
-            persona=_persona(ctx, actor), parent_callback="v52:profiles",
+            persona=_persona(ctx, actor), parent_callback=parent,
         )
         return {"status": "awaiting_name", "account_id": selected_account,
                 "callback_data": f"v52:pnew:{selected_account}",
@@ -376,13 +394,13 @@ def begin_create(
     except subscription_service.ProfileQuotaError:
         page = render_error(
             "سقف ساخت پروفایل تکمیل شده است؛ هیچ پروفایل خالی ایجاد نشد.",
-            persona=_persona(ctx, actor), parent_callback="v52:profiles",
+            persona=_persona(ctx, actor), parent_callback=parent,
         )
         return {"status": "quota_exceeded", "account_id": selected_account,
                 "text": page.text, "reply_markup": page.reply_markup}
     except ValueError as exc:
         page = render_error(
-            str(exc), persona=_persona(ctx, actor), parent_callback="v52:profiles",
+            str(exc), persona=_persona(ctx, actor), parent_callback=parent,
         )
         return {"status": "invalid_name", "account_id": selected_account,
                 "text": page.text, "reply_markup": page.reply_markup}
@@ -585,8 +603,10 @@ def show_link(
     target_owner_tg_id: int | None = None,
     chat_type: str | None = None,
     canonical_host: str | None = None,
+    candidate_account_id: int | None = None,
 ) -> dict[str, Any]:
     """Return a canonical or verified-brand link only to the owner/root in DM."""
+    suffix = _profile_account_context(ctx, candidate_account_id, chat_type)
     actor = _actor_id(ctx)
     if not _private(ctx, chat_type):
         raise ProfileUIAccessDenied("profile links are available only in a private chat")
@@ -596,11 +616,14 @@ def show_link(
         if not link:
             raise ProfileUIError("a verified canonical subscription host is unavailable")
         page = render_page(
-            "لینک پروفایل", body_html=render_uri(link),
-            persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}",
+            "لینک پروفایل", body_html=render_uri(link) + "\n\nدسترسی عمومی HTTPS از این صفحه بررسی نشده است.",
+            persona=_persona(ctx, actor), parent_callback=f"v52:profile:{int(profile_id)}{suffix}",
         )
         return {"status": "ok", "profile_id": int(profile_id), "link": link,
-                "text": page.text, "reply_markup": page.reply_markup}
+                "text": page.text, "reply_markup": page.reply_markup,
+                # SVC-52: this link is only "ready" when the independent
+                # gateway is locally ready and externally reachable.
+                "gateway_contract": "independent_listener_health_required"}
 
 
 def show_qr(
@@ -610,11 +633,12 @@ def show_qr(
     target_owner_tg_id: int | None = None,
     chat_type: str | None = None,
     canonical_host: str | None = None,
+    candidate_account_id: int | None = None,
 ) -> dict[str, Any]:
     """Generate a QR from byte-for-byte the same URL returned by show_link."""
     result = show_link(
         ctx, profile_id, target_owner_tg_id=target_owner_tg_id,
-        chat_type=chat_type, canonical_host=canonical_host,
+        chat_type=chat_type, canonical_host=canonical_host, candidate_account_id=candidate_account_id,
     )
     output = BytesIO()
     qrcode.make(result["link"]).save(output, format="PNG")

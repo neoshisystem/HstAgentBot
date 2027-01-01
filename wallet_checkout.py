@@ -7,6 +7,7 @@ import time
 import database
 from confirmation_service import consume_confirmation, create_confirmation
 from financial_service import available_balance
+from identity_service import active_rep_membership
 from order_payment import WALLET_PURPOSES, valid_payment
 from order_service import _atomic, _quote_holds, create_order
 from quote_service import load_quote_for_actor
@@ -28,12 +29,19 @@ def _quote(conn, quote_id, actor_id, bot_id, now):
     edge = quote["price_edges"][-1]
     source = edge.get("source_key")
     if source != f"wallet:{merchant}:{actor_id}":
-        rep_id, edge_id = user["rep_id"], edge.get("edge_id")
-        if (user["role"] not in _REP_ROLES or rep_id is None or type(edge_id) is not int
+        # CP0166 SVC-03/06: a rep buyer pays on their own active edge to
+        # their direct parent.  Membership comes from representatives, not
+        # bot_users, and the parent need not be the bot merchant (a level-2
+        # rep buying in the primary or their own bot pays rep:<parent>).
+        membership = active_rep_membership(conn, actor_id)
+        rep_id = membership["rep_id"] if membership else None
+        edge_id = edge.get("edge_id")
+        if (rep_id is None or type(edge_id) is not int
                 or source != f"edge:{edge_id}" or edge.get("buyer_key") != f"rep:{rep_id}"
+                or edge.get("seller_key") != membership["seller_key"]
                 or not conn.execute(
                     "SELECT 1 FROM rep_edges WHERE id=? AND child_rep_id=? AND parent_key=? AND active=1",
-                    (edge_id, rep_id, merchant),
+                    (edge_id, rep_id, membership["seller_key"]),
                 ).fetchone()):
             raise PermissionError("منبع مالی پیش‌فاکتور به درخواست‌کننده تعلق ندارد.")
     if edge.get("price_toman") != quote["amount_toman"]:
@@ -51,6 +59,11 @@ def preview(conn, *, quote_id, actor_id, bot_id, now):
         balances = {key: available_balance(conn, key) for key in holds}
         fundable = all(balances[key] is None or balances[key] >= amount for key, amount in holds.items())
         result = {"amount_toman": quote["amount_toman"], "available": balances[source]}
+        from purchase_checkout import assigned_customer, customer_issuance
+        if customer_issuance(quote):
+            spec = quote["spec"]
+            _, result["recipient"] = assigned_customer(conn, actor_id, bot_id, spec["owner_tg_id"])
+            result["parent_callback"] = f"v52:riss:{spec['owner_tg_id']}:{spec.get('issuance_page', 1)}:{spec.get('issuance_after', 0)}"
         if fundable or prior is not None:
             result["confirmation"] = create_confirmation(
                 conn, actor_tg_id=actor_id, bot_id=bot_id, action=ACTION,
@@ -92,6 +105,9 @@ def _accept(conn, quote, order, nonce, now):
     accepted = _existing(conn, quote["quote_id"], actor_id, bot_id)
     if changed.rowcount != 1 or not valid_payment(conn, accepted, "wallet", None, fundable=True):
         raise ValueError("رزرو کامل و معتبر کیف پول برای این سفارش برقرار نشد.")
+    from reservation_service import accept
+    if accept(conn, accepted, now):
+        return dict(accepted)
     job_key = f"fulfill:order:{order_id}"
     payload = json.dumps({"order_id": order_id, "source": "wallet"}, sort_keys=True, separators=(",", ":"))
     conn.execute(
@@ -106,6 +122,8 @@ async def confirm(ctx, row):
     quote_id, nonce = row["target_id"], row["nonce"]
     if (row["action"], row["target_type"], row["actor_tg_id"], row["bot_id"]) != (ACTION, "quote", actor, bot):
         raise PermissionError("تأیید کیف‌پولی به این کاربر و بات تعلق ندارد.")
+    from quote_service import verify_renewal_start
+    await verify_renewal_start(quote_id, actor, bot)
     with database.get_db() as conn, _atomic(conn):
         existing = _existing(conn, quote_id, actor, bot)
         latest = conn.execute("SELECT consumed_at,operation_id,expires_at FROM action_confirmations WHERE nonce=?",
@@ -120,6 +138,12 @@ async def confirm(ctx, row):
         if latest["expires_at"] <= now:
             raise ValueError("مهلت تأیید پرداخت کیف‌پولی تمام شده است.")
         frozen, _ = _quote(conn, quote_id, actor, bot, now)
+        from runtime_workers import require_service_admission
+
+        require_service_admission(ctx, frozen["purpose"])
+        if frozen["purpose"] == "vpn_renew" and frozen["spec"].get("mode") == "reserve":
+            from runtime_workers import require_watchdog
+            require_watchdog(ctx)
         if existing is not None:
             if frozen["purpose"] == "digital_product_buy":
                 from runtime_workers import require_digital_admission

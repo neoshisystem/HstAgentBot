@@ -5,35 +5,42 @@ import time
 
 import database
 from runtime_workers import run_in_thread
+from notification_service import notification_bot
 from outbox_service import _atomic, enqueue_delivery
-from outbox_worker import DeliveryRejected, StaleDeliveryLease, deliver_one
+from outbox_worker import DeliveryEvidencePending, DeliveryRejected, StaleDeliveryLease, deliver_one
 
 
 PURPOSE = "scheduled_expiry_warning"
 
 
-def stage_warning(conn, warning, *, now):
+def stage_warning_result(conn, warning, *, now):
+    """Stage via seller bot, falling back to the primary bot (SVC-60).
+
+    Returns (staged, reason); reason is operator-visible and secret-free.
+    Quota-exhausted / on-hold (enable=0) accounts still warn: expiry is the
+    renewal trigger regardless of the panel-side enable flag.
+    """
     with _atomic(conn):
         job = conn.execute(
             "SELECT 1 FROM scheduled_jobs WHERE job_key=? AND state='running' AND lease_token=? AND lease_until>?",
             (warning["job_key"], warning["lease_token"], now),
         ).fetchone()
         if job is None:
-            return False
+            return False, "job_lease_lost"
         account = conn.execute(
-            "SELECT a.id,a.owner_tg_id,a.expiry_time,b.bot_id FROM accounts a JOIN bot_registry b "
-            "ON ((a.seller_key='root' AND b.is_primary=1 AND b.rep_id IS NULL) "
-            "OR (a.seller_key='rep:'||b.rep_id AND b.is_primary=0)) "
-            "WHERE a.id=? AND a.deleted_at IS NULL AND a.enable=1 AND b.status='active'",
-            (warning["account_id"],),
+            "SELECT id,owner_tg_id,expiry_time,seller_key FROM accounts "
+            "WHERE id=? AND deleted_at IS NULL", (warning["account_id"],),
         ).fetchone()
-        if account is None or account["owner_tg_id"] is None:
-            return False
+        bot = notification_bot(conn, account["seller_key"]) if account is not None else None
+        if bot is None:
+            return False, "no_active_seller_or_primary_bot"
+        if account["owner_tg_id"] is None:
+            return False, "owner_unknown"
         if account["expiry_time"] != warning["expiry_time"]:
-            return False
+            return False, "expiry_changed"
         reference = f'{account["id"]}:{account["expiry_time"]}:{warning["tehran_date"]}'
         enqueue_delivery(
-            conn, event_key="expiry-warning:" + reference, bot_id=account["bot_id"],
+            conn, event_key="expiry-warning:" + reference, bot_id=bot["bot_id"],
             chat_id=account["owner_tg_id"], thread_id=None, purpose=PURPOSE,
             resource_type="expiry_warning", resource_id=reference,
         )
@@ -42,10 +49,14 @@ def stage_warning(conn, warning, *, now):
             "WHERE job_key=? AND state='running' AND lease_token=?",
             (warning["job_key"], warning["lease_token"]),
         )
-        return True
+        return True, "staged_primary_fallback" if bot["is_primary"] else "staged_seller_bot"
 
 
-def _account(conn, claim):
+def stage_warning(conn, warning, *, now):
+    return stage_warning_result(conn, warning, now=now)[0]
+
+
+def _account(conn, claim, *, clock=time.time):
     if claim["purpose"] == "operational_report":
         from operational_reporting import notice
         return notice(conn, claim)
@@ -60,25 +71,57 @@ def _account(conn, claim):
     if (claim["purpose"] != PURPOSE or claim["resource_type"] != "expiry_warning"
             or claim["thread_id"] is not None or claim["event_key"] != "expiry-warning:" + claim["resource_id"]):
         return None
-    return conn.execute(
-        "SELECT a.id FROM accounts a JOIN bot_registry b ON b.bot_id=? AND b.status='active' "
+    from usage_monitor import unsettled, telemetry_binding, exhaustion
+    bound = conn.execute("SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL", (account_id,)).fetchone()
+    if not bound or unsettled(conn, bound):
+        return None
+    bot = notification_bot(conn, bound["seller_key"])
+    if bot is None or bot["bot_id"] != claim["bot_id"]:
+        return None
+    account = conn.execute(
+        "SELECT a.id,a.account_code FROM accounts a "
         "JOIN bot_users u ON u.telegram_id=a.owner_tg_id AND u.is_blocked=0 "
-        "WHERE a.id=? AND a.owner_tg_id=? AND a.expiry_time=? AND a.deleted_at IS NULL AND a.enable=1 "
-        "AND ((a.seller_key='root' AND b.is_primary=1 AND b.rep_id IS NULL) "
-        "OR (a.seller_key='rep:'||b.rep_id AND b.is_primary=0))",
-        (claim["bot_id"], account_id, claim["chat_id"], expiry),
+        "WHERE a.id=? AND a.owner_tg_id=? AND a.expiry_time=? AND a.deleted_at IS NULL",
+        (account_id, claim["chat_id"], expiry),
     ).fetchone()
+    if not account:
+        return None
+    hint = conn.execute("SELECT * FROM service_telemetry WHERE account_id=?", (account_id,)).fetchone()
+    if hint:
+        import json
+        from scheduler_service import tehran_period
+        state = json.loads(hint["state_json"])
+        now = int(clock())
+        if hint["binding"] != telemetry_binding(bound):
+            return None
+        expected_expiry = expiry//1000 if expiry > 100000000000 else expiry
+        if (hint["observed_at"] < now-300 and expected_expiry > now
+                and day == tehran_period(now)[0]):
+            # Wait for the existing monitor to refresh; never send using a
+            # stale hint or reopen a terminal/ambiguous Telegram delivery.
+            raise DeliveryEvidencePending("stale expiry evidence")
+        if (not now-300 <= hint["observed_at"] <= now
+                or state.get("time_mode") != "dated" or state.get("enabled") is not True
+                or state.get("expires_at") != expected_expiry
+                or exhaustion(state, now) or state["expires_at"] <= now):
+            return None
+    return account
 
 
-def _resource(conn, claim):
-    account = _account(conn, claim)
+def _resource(conn, claim, *, clock=time.time):
+    account = _account(conn, claim, clock=clock)
     if account is None:
         raise DeliveryRejected("expiry warning access changed")
     if claim["purpose"] == "operational_report":
         return account
+    label = " ".join(str(account["account_code"] or "").split())[:64]
+    service = f"سرویس {label}" if label else "سرویس شما"
     if claim["purpose"] == "usage_notice":
-        return {"text": "⏳ حجم باقیماندهٔ سرویس شما کم است. برای بررسی و افزایش حجم، سرویس‌های من را باز کنید."}
-    return {"text": "⏳ اعتبار سرویس شما رو به پایان است. برای تمدید، سرویس‌های من را باز کنید."}
+        if claim["event_key"].startswith("ended:"):
+            reason = {"both":"حجم و اعتبار زمانی", "volume":"حجم", "time":"اعتبار زمانی"}[claim["event_key"].split(":")[1]]
+            return {"text": f"🔴 {reason} {service} به پایان رسید. برای بررسی، سرویس‌های من را باز کنید."}
+        return {"text": f"⏳ حجم باقیماندهٔ {service} کم است. برای بررسی و افزایش حجم، سرویس‌های من را باز کنید."}
+    return {"text": f"⏳ اعتبار {service} رو به پایان است. برای تمدید، سرویس‌های من را باز کنید."}
 
 
 def _deliver(bot_id, send, clock, limit):
@@ -92,8 +135,8 @@ def _deliver(bot_id, send, clock, limit):
             try:
                 deliver_one(
                     conn, delivery_id=row[0], now=int(clock()), clock=clock, lease_seconds=60,
-                    authorize_delivery=lambda db, claim: _account(db, claim) is not None,
-                    resolve_resource=_resource, send=send,
+                    authorize_delivery=lambda db, claim: _account(db, claim, clock=clock) is not None,
+                    resolve_resource=lambda db, claim: _resource(db, claim, clock=clock), send=send,
                 )
             except StaleDeliveryLease:
                 continue

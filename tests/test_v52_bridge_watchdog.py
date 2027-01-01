@@ -72,6 +72,7 @@ def test_each_panel_and_activation_lock(monkeypatch):
         yield object()
 
     monkeypatch.setattr(rep_bot.database, "get_db", no_transaction_connection)
+    monkeypatch.setattr(reservation_service, "thresholds", lambda conn: (int(.15*1024**3), 600, 300))
     monkeypatch.setattr(rep_bot.database, "get_all_pending_reservations", lambda: reservations)
     monkeypatch.setattr(
         rep_bot.database, "get_account_panel_binding",

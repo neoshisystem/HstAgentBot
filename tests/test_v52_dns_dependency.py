@@ -23,7 +23,8 @@ def test_dns_dependency_declared():
         "tabulate", "qrcode", "cryptography",
     }
     assert retained <= declared.keys()
-    assert re.fullmatch(r">=\s*2\.6\.0", declared.get("dnspython", ""))
+    # CP0166 SVC-24: compatible-release cap below the next untested major.
+    assert re.fullmatch(r">=\s*2\.6\.0\s*,\s*<\s*3", declared.get("dnspython", ""))
 
     # Import only; constructing a resolver performs no external DNS query.
     resolver = importlib.import_module("dns.resolver")

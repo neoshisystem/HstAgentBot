@@ -34,7 +34,8 @@ def purchase(conn, oid, *, user=JOINER_TG_ID, amount=101, status="completed",
 
 def referred(*, mode="open", signup=0, first=0, percent=0):
     for key, value in (("registration_mode",mode),("referral_signup_bonus",signup),
-                       ("referral_first_purchase_bonus",first),("referral_purchase_reward_percent",percent)):
+                       ("referral_first_purchase_bonus",first),("referral_purchase_reward_percent",percent),
+                       ("referral_budget_toman",1000000),("referral_reward_cap_toman",100000)):
         _set_setting(key,str(value))
     code = _code_of(REFERRER_TG_ID)
     with database.get_db() as conn:
@@ -248,7 +249,7 @@ def test_nonpurchase_or_test_does_not_consume_first_reward(s51,purpose,test):
     assert database.get_user_wallet_balance(REFERRER_TG_ID)==151
 
 
-def test_completed_reward_survives_later_refund_without_a_second_reward(s51):
+def test_completed_reward_reversed_after_refund_without_a_second_reward(s51):
     import referral_reward_pipeline as rewards
     referred(first=100)
     with database.get_db() as conn:
@@ -257,7 +258,9 @@ def test_completed_reward_survives_later_refund_without_a_second_reward(s51):
         conn.execute("UPDATE payment_orders SET status='closed_refunded' WHERE order_id='earned'")
     _set_setting("referral_first_purchase_bonus","900")
     rewards.process_pending()
-    assert database.get_user_wallet_balance(REFERRER_TG_ID)==100
+    # SVC-51: refund of the earning purchase reverses the reward once;
+    # the first-purchase marker prevents earning it again.
+    assert database.get_user_wallet_balance(REFERRER_TG_ID)==0
 
 
 @pytest.mark.parametrize("attack",["actor","bot","expiry","scope"])
@@ -298,6 +301,8 @@ def test_actual_paid_renewal_stages_reward_without_ui_continuation(panel):
     with database.get_db() as conn:
         conn.execute("UPDATE bot_users SET referred_by_user_id=? WHERE telegram_id=?",(ROOT,OWNER))
     _set_setting("referral_first_purchase_bonus","900")
+    _set_setting("referral_budget_toman","1000000")
+    _set_setting("referral_reward_cap_toman","100000")
     _,now=_approve()
     paid_renewal.process_pending(clock=lambda:now)
     with database.get_db() as conn:
@@ -674,7 +679,9 @@ def test_private_admission_entry_and_origin_scope(s51):
         reg.approve(conn, user_id=uid, actor_id=ROOT_TG_ID)
     foreign, q, _ = make_update(data="user:receipts", user_id=uid)
     asyncio.run(rep_bot.handle_callback(foreign, make_context()))
-    assert not q.edits
+    # CP0166 SVC-48: a decided, approved customer is not locked to the
+    # origin bot; the primary bot serves the same private receipts page.
+    assert "سوابق پرداخت" in q.edits[-1][0]
     asyncio.run(rep_bot.handle_callback(update, ctx))
     assert "سوابق پرداخت" in query.edits[-1][0]
 

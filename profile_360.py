@@ -41,6 +41,7 @@ from typing import Any, Mapping
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 
+import sqlite3
 import database
 import message_edit
 
@@ -341,7 +342,7 @@ def management_callback(section: str, user_id: int, origin: str = "", ref: str =
 def account_card_callback(account_id: int, user_id: int, origin: str = "", ref: str = "") -> str:
     """Open the account card and remember the 360-degree profile it came from.
 
-    ``v52:sub:<id>`` renders the card with the persona home as its only way back, so
+    ``v52:account:<id>`` renders the card with the persona home as its only way back, so
     an operator who drilled in from a profile lost the card they were working from.
     The contextual form carries the target and the originating surface, and the
     card's own Back button is rebuilt from it. A reference long enough to overflow
@@ -351,7 +352,7 @@ def account_card_callback(account_id: int, user_id: int, origin: str = "", ref: 
     contextual = f"v52:p360acc:{int(account_id)}:{int(user_id)}{suffix}"
     if suffix and _fits_callback(contextual):
         return contextual
-    return f"v52:sub:{int(account_id)}"
+    return f"v52:account:{int(account_id)}"
 
 
 def ticket_callback(ticket_id: Any, user_id: int, origin: str = "", ref: str = "") -> str:
@@ -388,13 +389,16 @@ def build_profile_page(
     if not u_info and not rep_row:
         return "", []
 
-    wallet = int(u_info.get("wallet_balance") or 0)
-    if rep_row and rep_row.get("balance_toman") is not None:
-        wallet = int(rep_row.get("balance_toman") or 0)
-    try:
-        locked = int(database.get_user_locked_amount(user_id) or 0)
-    except Exception:
-        locked = 0
+    wallet = None
+    if viewer_rep_id is None or scoped_rep_scope_holds(user_id, viewer_rep_id):
+        from financial_service import wallet_display
+        try:
+            with database.get_db() as conn:
+                conn.execute("BEGIN")
+                merchant = "root" if viewer_rep_id is None else f"rep:{int(viewer_rep_id)}"
+                wallet = wallet_display(conn, merchant, user_id)
+        except (ValueError, OSError, sqlite3.Error):
+            pass
     is_blocked = int(u_info.get("is_blocked") or 0) == 1
     lifetime = database.get_profile_lifetime_totals(
         user_id, rep_row.get("id") if rep_row else None)
@@ -432,12 +436,16 @@ def build_profile_page(
 
     lines.append("")
     lines.append("💰 **کیف پول:**")
-    lines.append(f"   • موجودی قابل برداشت: **{wallet:,} تومان**")
+    lines.append(f"   • کل دارایی: **{wallet['total']:,} تومان**" if wallet is not None else "   • ماندهٔ کیف پول قابل بررسی نیست.")
+    if rep_row and rep_row.get("balance_toman") is not None:
+        lines.append(f"   • ماندهٔ بدهی نماینده: **{int(rep_row['balance_toman']):,} تومان**")
+    lines.append(f"   • موجودی قابل برداشت: **{wallet['available']:,} تومان**" if wallet is not None else "   • موجودی قابل برداشت: نامشخص")
     # The wording is pinned by the S52 contract test, which asserts both
     # «موجودی قابل برداشت» and «مبلغ محفوظ» on this card. It is the surviving card
     # now that the admin panel's duplicate renderer is gone, so it carries the
     # contract wording rather than its own paraphrase.
-    lines.append(f"   • مبلغ محفوظ در تراکنش معلق: **{locked:,} تومان**")
+    lines.append(f"   • مبلغ محفوظ در تراکنش معلق: **{wallet['held']:,} تومان**"
+                 if wallet is not None else "   • مبلغ محفوظ در تراکنش معلق: نامشخص")
     lines.append("")
     lines.append("📈 **آمار تجمیعی کل دوره (Lifetime):**")
     lines.append(f"   • مجموع کل واریزی‌ها: **{lifetime['deposits_toman']:,} تومان**")
@@ -521,6 +529,11 @@ def build_profile_page(
                                      f"admin:confirm_del_user:{user_id}", origin, ref)),
         ])
         if rep_row:
+            if rep_row.get("rep_code") != "root_admin_rep":
+                if "can_create_sub_reps" in rep_row:
+                    from rep_admin_ui import sub_rep_status
+                    lines.append(sub_rep_status(int(rep_row["id"]))[0])
+                rows.append([InlineKeyboardButton("مجوز زیرنماینده", callback_data=f"v52:repquota:{int(rep_row['id'])}")])
             rows.append([InlineKeyboardButton(
                 "👥 مدیریت زیرنماینده‌های این نماینده",
                 callback_data=f"v52:subreps:{int(rep_row['id'])}")])
@@ -542,9 +555,10 @@ def build_profile_page(
         # Only an ACTIVE representative looking at their own downstream customer or
         # sub-representative reaches these three. A root viewer keeps the full set
         # above instead, and a peer or an upstream viewer gets nothing at all.
-        rows.append([InlineKeyboardButton(
-            SCOPED_PROMOTE_LABEL,
-            callback_data=profile_callback("sc_promote", user_id, origin, ref))])
+        if not rep_row and _eligible_parent(viewer_rep_id):
+            rows.append([InlineKeyboardButton(
+                SCOPED_PROMOTE_LABEL,
+                callback_data=profile_callback("sc_promote", user_id, origin, ref))])
         rows.append([InlineKeyboardButton(
             SCOPED_TIER_LABEL,
             callback_data=profile_callback("sc_tier", user_id, origin, ref))])
@@ -573,30 +587,16 @@ def _services_page(user_id: int, origin: str, ref: str):
         state = "🟢 فعال" if account.get("enable") else "🔴 غیرفعال"
         code = str(account.get("account_code") or "—")
         lines.append(f"   • `{escape_markdown_code(code)}` | {state}")
-        # Open the canonical v5.2 service card by account id. The legacy
-        # ``user:view_acc:<code>`` callback renders the *customer's own* portal
-        # view and issues a live panel query with ``scope="all"``, so an operator
-        # opening it from someone else's profile saw the wrong surface and paid a
-        # panel round trip for it.
+        # Only the exact contextual card retains this viewer and origin.
+        # A user-portal compatibility callback resolves the viewer's own accounts.
         account_id = account.get("id")
         if account_id:
             rows.append([InlineKeyboardButton(
                 f"📦 {code[:28]}",
                 callback_data=account_card_callback(
                     int(account_id), user_id, origin, ref))])
-            # The two direct routes the operator reaches for most often, so a service
-            # does not have to be opened twice to reach its status card or its config.
-            rows.append([
-                InlineKeyboardButton(
-                    "📊 کارت وضعیت سرویس",
-                    callback_data=f"v52:account:{int(account_id)}"),
-                InlineKeyboardButton(
-                    "🔗 کانفیگ و اشتراک",
-                    callback_data=f"v52:sub:{int(account_id)}"),
-            ])
         else:
-            rows.append([InlineKeyboardButton(
-                f"📦 {code[:28]}", callback_data=f"user:view_acc:{code}")])
+            lines.append("شناسهٔ معتبر برای باز کردن کارت موجود نیست.")
     rows.append([InlineKeyboardButton("🔙 بازگشت به پروفایل ۳۶۰ درجه",
                                       callback_data=profile_callback("view", user_id, origin, ref))])
     return "\n".join(lines), rows
@@ -631,7 +631,11 @@ def _tickets_page(user_id: int, origin: str, ref: str, *, abuse: bool = False):
     return "\n".join(lines), rows
 
 
-def _transactions_page(user_id: int, origin: str, ref: str, rep_row=None):
+def _transactions_page(user_id: int, origin: str, ref: str, rep_row=None, *, show_order_refs=False):
+    import finance_manager
+    from checkout_ui import reference_copy_row
+
+    references = []
     rows_raw = []
     try:
         from telegram_identity import family, placeholders
@@ -639,46 +643,56 @@ def _transactions_page(user_id: int, origin: str, ref: str, rep_row=None):
         with database.get_db() as conn:
             users = family(conn, user_id)
             rows_raw = conn.execute(
-                "SELECT transaction_type, amount, description, created_at "
+                "SELECT * "
                 f"FROM financial_ledger WHERE (user_id IN ({placeholders(users)}) OR (? > 0 AND rep_id=?)) "
                 "ORDER BY id DESC LIMIT 10",
                 (*users, int(rep_row["id"]) if rep_row else 0,
                  int(rep_row["id"]) if rep_row else 0),
             ).fetchall()
+            references = [finance_manager.financial_order_code(conn, dict(row).get("order_id"))
+                          if show_order_refs else None for row in rows_raw]
     except Exception:
         logger.debug("Ledger list failed for %s", user_id, exc_info=True)
     receipts = []
+    receipt_refs = []
     try:
         with database.get_db() as conn:
             receipts = conn.execute(
-                "SELECT tracking_code, amount_toman, status, created_at "
+                "SELECT * "
                 "FROM payment_receipts WHERE user_id=? ORDER BY id DESC LIMIT 5",
                 (int(user_id),),
             ).fetchall()
+            receipt_refs = [finance_manager.financial_order_code(conn, dict(row).get("order_id"))
+                            if show_order_refs else None for row in receipts]
     except Exception:
         logger.debug("Receipt list failed for %s", user_id, exc_info=True)
 
     lines = [f"🧾 **سوابق واریزی‌ها و تراکنش‌های کاربر** (`{user_id}`):", ""]
     lines.append("🔟 **۱۰ تراکنش آخر:**")
     if rows_raw:
-        for row in rows_raw:
-            sign = "➕" if row["transaction_type"] == "credit" else "➖"
-            lines.append(f"   • {sign} **{int(row['amount'] or 0):,} ت** | "
-                         f"{escape_markdown(str(row['description'] or '—')[:40])} | "
+        for row, code in zip(rows_raw, references):
+            label, note = finance_manager.ledger_summary(dict(row))
+            reference = finance_manager.financial_order_label(code) if show_order_refs else ""
+            description = f" | شرح: {escape_markdown(note[:140 if show_order_refs else 40])}" if note else ""
+            lines.append(f"   • {label} **{int(row['amount'] or 0):,} ت** | "
+                         f"{reference}{description} | "
                          f"`{escape_markdown_code(str(row['created_at'] or '')[:16])}`")
     else:
         lines.append("   • تراکنشی ثبت نشده است.")
     lines.append("")
     lines.append("🧾 **۵ فیش آخر:**")
     if receipts:
-        for row in receipts:
-            lines.append(f"   • `{escape_markdown_code(str(row['tracking_code']))}` | "
+        for row, code in zip(receipts, receipt_refs):
+            reference = (finance_manager.financial_order_label(code) if show_order_refs and dict(row).get("order_id")
+                         else escape_markdown_code(str(row["tracking_code"])))
+            lines.append(f"   • `{reference}` | "
                          f"**{int(row['amount_toman'] or 0):,} ت** | "
-                         f"{escape_markdown(str(row['status']))}")
+                         f"{finance_manager.receipt_status_label(row['status'])}")
     else:
         lines.append("   • فیشی ثبت نشده است.")
-    rows = [[InlineKeyboardButton("🔙 بازگشت به پروفایل ۳۶۰ درجه",
-                                  callback_data=profile_callback("view", user_id, origin, ref))]]
+    rows = [row for code in dict.fromkeys([*references, *receipt_refs]) if (row := reference_copy_row(f"کپی {code}", code))]
+    rows.append([InlineKeyboardButton("🔙 بازگشت به پروفایل ۳۶۰ درجه",
+                                  callback_data=profile_callback("view", user_id, origin, ref))])
     return "\n".join(lines), rows
 
 
@@ -718,8 +732,11 @@ def _subs_page(user_id: int, origin: str, ref: str, rep_row=None, *,
     else:
         lines.append("   • کاربری دعوت نشده است.")
     if rep_row:
+        if allow_management and "can_create_sub_reps" in rep_row:
+            from rep_admin_ui import sub_rep_status
+            lines.append(sub_rep_status(int(rep_row["id"]))[0])
         lines.append("")
-        lines.append(f"🧑‍💼 **زیرنماینده‌های مستقیم ({len(children)}):**")
+        lines.append(f"🧑‍💼 **زیرنماینده‌های مستقیم در این صفحه ({len(children)}):**")
         # A sub-representative is opened through their own 360-degree profile, which
         # applies the same bottom-up rule as any other person. The previous
         # ``admin:rep_detail:`` button was root-only, so a representative looking at
@@ -824,6 +841,25 @@ def _promote_page(user_id: int, origin: str, ref: str, rep_row=None):
     return "\n".join(lines), rows
 
 
+def _eligible_parent(rep_id):
+    import rep_tree_service as tree
+    try:
+        with database.get_db() as conn:
+            return tree.validate_parent_change(conn, rep_id)["parent_rep_id"] is not None
+    except (ValueError, TypeError):
+        return False
+
+
+def _promotion_context(conn, update, context, viewer=None):
+    from rep_lifecycle_ui import _private, _bot_active
+    actor = {"actor_tg_id":update.effective_user.id, "rep_id":viewer,
+             "chat_id":update.effective_chat.id, "chat_type":update.effective_chat.type,
+             "bot_id":context.bot.id}
+    _private(actor)
+    _bot_active(conn, actor)
+    return actor
+
+
 def _promote_parent_picker(user_id: int, origin: str, ref: str):
     """Pick the parent representative a new sub-reseller will hang under."""
     try:
@@ -836,12 +872,14 @@ def _promote_parent_picker(user_id: int, origin: str, ref: str):
              "«کاربر ⬅️ زیرنماینده ⬅️ نمایندهٔ مادر ⬅️ سوپرادمین» شکل می‌گیرد."]
     rows = []
     for rep in reps:
+        if not _eligible_parent(rep["id"]):
+            continue
         rows.append([InlineKeyboardButton(
             f"🧑‍💼 {str(rep.get('name') or rep.get('rep_code') or rep['id'])[:28]}",
             callback_data=profile_callback(
                 f"promote_confirm_sub_{int(rep['id'])}", user_id, origin, ref))])
-    if not reps:
-        lines.append("   • نمایندهٔ فعالی ثبت نشده است.")
+    if not rows:
+        lines.append("والد واجد شرایط نیست. در مدیریت نماینده، مجوز و سقف زیرنماینده و عمق درخت را بررسی کنید.")
     rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=profile_callback(
         "promote", user_id, origin, ref))])
     return "\n".join(lines), rows
@@ -960,18 +998,27 @@ async def _apply_scoped_promotion(update, context, user_id: int, viewer_rep_id: 
     name = str(u_info.get("full_name") or u_info.get("username") or f"rep-{int(user_id)}")
     try:
         import rep_tree_service
-        rep_tree_service.promote_actor(
-            {"actor_tg_id": int(getattr(update.effective_user, "id", 0) or 0),
-             "rep_id": int(viewer_rep_id)},
-            int(user_id),
-            rep_code=f"rep-{int(user_id)}",
-            name=name,
-            parent_rep_id=int(viewer_rep_id),
-            scope_filter=str(u_info.get("username") or ""),
-        )
-    except Exception:
-        logger.exception("Scoped promotion failed for %s", user_id)
-        await query.answer("❌ ارتقاء ناموفق بود؛ لاگ سرور را بررسی کنید.", show_alert=True)
+        # Explicit conn: promotion must write the same database this page
+        # read, never whatever module-global the service bound at import.
+        with database.get_db() as conn, rep_tree_service._atomic(conn):
+            rep_tree_service.promote_actor(
+                _promotion_context(conn, update, context, int(viewer_rep_id)),
+                int(user_id),
+                rep_code=f"rep-{int(user_id)}",
+                name=name,
+                parent_rep_id=int(viewer_rep_id),
+                scope_filter=str(u_info.get("username") or ""),
+                conn=conn, create_only=True,
+            )
+    except rep_tree_service.ReparentBlocked:
+        await query.answer("تعهد مالی یا عملیات بلاتکلیف وجود دارد. ابتدا مانده‌ها و صف تطبیق را بررسی کنید.", show_alert=True)
+        return True
+    except (ValueError, PermissionError):
+        await query.answer("ارتقا مجاز نیست؛ وضعیت کاربر، والد، مجوز و سقف را بررسی کنید.", show_alert=True)
+        return True
+    except Exception as exc:
+        logger.warning("Promotion failed: %s", type(exc).__name__)
+        await query.answer("ارتقا انجام نشد؛ از پروفایل به پشتیبانی اطلاع دهید.", show_alert=True)
         return True
     await query.answer("✅ این شخص زیرنمایندهٔ شما شد.", show_alert=True)
     text, rows = build_profile_page(user_id, origin=origin, ref=ref,
@@ -1044,11 +1091,12 @@ def build_issue_service_page(user_id: int, *, viewer_rep_id: int | None = None,
                 f"admin:prompt_link_user_id:{user_id}", origin, ref))])
     elif scoped:
         lines.append("")
-        lines.append("به‌عنوان نمایندهٔ بالاسری این کاربر، صدور اکانت جدید از استخر آزاد "
-                     "پنل نمایندگی انجام می‌شود؛ در فرم صدور، نام همین کاربر را وارد کنید.")
+        lines.append("به‌عنوان نمایندهٔ بالاسری این کاربر، صدور برای همین مشتری انجام "
+                     "می‌شود و مالک اکانت خود مشتری خواهد بود؛ کانفیگ برای مشتری ارسال "
+                     "می‌شود و نماینده فقط رسید می‌گیرد.")
         rows.append([InlineKeyboardButton(
-            "🆕 صدور اکانت جدید از استخر آزاد (پنل نمایندگی)",
-            callback_data="rep:new_acc_plans")])
+            "🆕 صدور اکانت جدید برای این مشتری",
+            callback_data=f"rep:new_acc_plans:{user_id}")])
     rows.append([InlineKeyboardButton(
         f"📱 سرویس‌های فعلی این کاربر ({_service_count(user_id)})",
         callback_data=profile_callback("services", user_id, origin, ref))])
@@ -1177,7 +1225,7 @@ async def handle_profile_callback(update, context, *, role: str, rep) -> bool:
     elif section == "abuse":
         text, rows = _tickets_page(user_id, origin, ref, abuse=True)
     elif section == "tx":
-        text, rows = _transactions_page(user_id, origin, ref, _rep_row_for(user_id))
+        text, rows = _transactions_page(user_id, origin, ref, _rep_row_for(user_id), show_order_refs=is_root)
     elif section == "subs":
         text, rows = _subs_page(user_id, origin, ref, _rep_row_for(user_id),
                                 allow_management=allow_management)
@@ -1229,6 +1277,9 @@ async def handle_profile_callback(update, context, *, role: str, rep) -> bool:
             parent_id = int(section[len("promote_confirm_sub_"):])
         except ValueError:
             await query.answer("⚠️ نمایندهٔ والد نامعتبر است.", show_alert=True)
+            return True
+        if not _eligible_parent(parent_id):
+            await query.answer("والد مجاز نیست؛ مجوز، عمق و سقف را بررسی کنید.", show_alert=True)
             return True
         text, rows = _promote_confirm_page(
             user_id, origin, ref, "sub", getattr(user, "full_name", "") or "", parent_id)
@@ -1376,17 +1427,25 @@ async def _apply_promotion(update, context, user_id: int, kind: str,
     name = str(u_info.get("full_name") or u_info.get("username") or f"rep-{user_id}")
     try:
         import rep_tree_service
-        rep_tree_service.promote_actor(
-            {"actor_tg_id": int(getattr(update.effective_user, "id", 0) or 0), "rep_id": None},
-            int(user_id),
-            rep_code=f"rep-{int(user_id)}",
-            name=name,
-            parent_rep_id=parent_rep_id,
-            scope_filter=str(u_info.get("username") or ""),
-        )
-    except Exception:
-        logger.exception("Promotion failed for %s", user_id)
-        await query.answer("❌ ارتقاء ناموفق بود؛ لاگ سرور را بررسی کنید.", show_alert=True)
+        with database.get_db() as conn, rep_tree_service._atomic(conn):
+            rep_tree_service.promote_actor(
+                _promotion_context(conn, update, context),
+                int(user_id),
+                rep_code=f"rep-{int(user_id)}",
+                name=name,
+                parent_rep_id=parent_rep_id,
+                scope_filter=str(u_info.get("username") or ""),
+                conn=conn, create_only=True,
+            )
+    except rep_tree_service.ReparentBlocked:
+        await query.answer("تعهد مالی یا عملیات بلاتکلیف وجود دارد. ابتدا مانده‌ها و صف تطبیق را بررسی کنید.", show_alert=True)
+        return True
+    except (ValueError, PermissionError):
+        await query.answer("ارتقا مجاز نیست؛ وضعیت کاربر، والد، مجوز و سقف را بررسی کنید.", show_alert=True)
+        return True
+    except Exception as exc:
+        logger.warning("Promotion failed: %s", type(exc).__name__)
+        await query.answer("ارتقا انجام نشد؛ از پروفایل به پشتیبانی اطلاع دهید.", show_alert=True)
         return True
     label = "نماینده مستقل" if kind == "independent" else "زیرنماینده"
     await query.answer(f"✅ ارتقاء به «{label}» انجام شد.", show_alert=True)

@@ -7,6 +7,7 @@ TITLES = {
     "polling_transport": "اختلال ارتباط در دریافت پیام‌های تلگرام",
     "telegram_request": "خطای درخواست تلگرام",
     "application": "خطای اجرای برنامه",
+    "purchase_readback": "بازخوانی خرید سرویس هنوز تأیید نشده است",
     "name_error": "خطای نام تعریف‌نشده در برنامه",
 }
 OPERATIONS = {
@@ -14,6 +15,7 @@ OPERATIONS = {
     "callback_query": "پردازش دکمه",
     "message": "پردازش پیام",
     "other_update": "پردازش رویداد",
+    "purchase_verify": "تطبیق خرید سرویس",
     "background": "کار پس‌زمینه",
 }
 
@@ -194,3 +196,52 @@ def linked_profile_access(conn, actor, tracking_id, customer_id, *, now):
         (tracking_id, bot_id, actor["actor_tg_id"], "profile", now),
     )
     return True
+
+
+def record_purchase_readback(conn, operation, diagnostic, now):
+    """Bind a probe to one operation generation, with no panel response values."""
+    import hashlib
+    import json
+    from paid_purchase import _safe_create_evidence
+    from purchase_references import find
+
+    safe = _safe_create_evidence(diagnostic)
+    if not safe:
+        return None
+    key = f"{operation['operation_id']}:{operation['generation']}"
+    bot = operation["bot_id"]
+    code = find(conn, "S", operation["order_id"])
+    episode, _ = observe(conn, bot, "purchase_readback", "purchase_verify", now,
+                         fingerprint=hashlib.sha256(key.encode()).hexdigest())
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS radar_purchase_details("
+        "tracking_id TEXT PRIMARY KEY REFERENCES radar_episodes(tracking_id), "
+        "operation_id TEXT NOT NULL, generation INTEGER NOT NULL, "
+        "code TEXT, diagnostic_json TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO radar_purchase_details VALUES(?,?,?,?,?) "
+        "ON CONFLICT(tracking_id) DO UPDATE SET code=excluded.code, diagnostic_json=excluded.diagnostic_json",
+        (episode[0], operation["operation_id"], operation["generation"], code, json.dumps(safe)),
+    )
+    return episode[0]
+
+
+def purchase_readback_detail(conn, bot_id, *, tracking_id=None, operation_id=None):
+    import json
+    from paid_purchase import _safe_create_evidence
+
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='radar_purchase_details'").fetchone() is None:
+        return None
+    row = conn.execute(
+        "SELECT d.tracking_id,d.code,d.diagnostic_json FROM radar_purchase_details d "
+        "JOIN radar_episodes e USING(tracking_id) WHERE e.bot_id=? AND "
+        "((? IS NOT NULL AND d.tracking_id=?) OR (? IS NOT NULL AND d.operation_id=?)) "
+        "ORDER BY d.generation DESC LIMIT 1",
+        (bot_id, tracking_id, tracking_id, operation_id, operation_id),
+    ).fetchone()
+    if not row:
+        return None
+    from purchase_references import valid
+
+    return row[0], row[1] if valid(row[1]) else None, _safe_create_evidence(json.loads(row[2]))

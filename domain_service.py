@@ -291,14 +291,22 @@ def verify_domain(conn, domain_id, *, resolver=None, tls_probe=None, gateway_hos
 
 
 def require_panel_permission(conn, rep_id, panel_id):
+    _check_panel_permission(conn, rep_id, panel_id, account_scope=False)
+
+
+def _check_panel_permission(conn, rep_id, panel_id, *, account_scope):
+    """Return True only for an account restricted to the public panel's own base."""
+
     from eligibility_service import _rep_assignment
     owner=conn.execute("SELECT 1 FROM representatives WHERE id=? AND is_active=1 AND deleted_at IS NULL",(rep_id,)).fetchone()
     if owner is None:raise DomainPermissionError("representative is unavailable")
     if panel_id is None:return
-    panel=conn.execute("SELECT 1 FROM panels WHERE id=? AND lifecycle='active'",(panel_id,)).fetchone()
+    panel=conn.execute("SELECT access_type FROM panels WHERE id=? AND lifecycle='active'",(panel_id,)).fetchone()
     grant=conn.execute("SELECT effect FROM panel_rep_assignments WHERE panel_id=? AND rep_id=?",(panel_id,rep_id)).fetchone()
     denied,_=_rep_assignment(conn,panel_id,rep_id)
-    if owner is None or panel is None or grant is None or grant[0]!='allow' or denied:
+    if account_scope and panel is not None and panel[0] == "public" and grant is None and not denied:
+        return True
+    if panel is None or grant is None or grant[0]!='allow' or denied:
         raise DomainPermissionError("direct permission for this representative and panel is required")
 
 
@@ -486,8 +494,13 @@ def panel_subscription_base(
         raise DomainError("panel_id must be a positive integer") from exc
     if selected <= 0:
         raise DomainError("panel_id must be a positive integer")
-    if rep_id is not None:
-        require_panel_permission(conn, rep_id, selected)
+    public_only = rep_id is not None and _check_panel_permission(
+        conn, rep_id, selected, account_scope=account_scope)
+    if public_only:
+        # A public sale grants neither a branded domain nor an installation-wide fallback.
+        panel_row = None
+        if not _table_exists(conn, "sub_domains"):
+            return ""
     if _table_exists(conn, "sub_domains"):
         ensure_domain_columns(conn)
         row = conn.execute(
@@ -499,7 +512,7 @@ def panel_subscription_base(
         if row is not None:
             host = str(row[0] or "").strip()
             if host:
-                return f"https://{host}"
+                return "" if public_only else f"https://{host}"
     panel = panel_row
     if panel is None:
         panel = conn.execute(
@@ -511,10 +524,17 @@ def panel_subscription_base(
         if stored:
             from urllib.parse import urlsplit
             if _table_exists(conn,"sub_domains"):
-                owned=conn.execute("SELECT rep_id,panel_id,status,role FROM sub_domains WHERE hostname=?",(urlsplit(stored).hostname,)).fetchone()
+                hostname = urlsplit(stored).hostname
+                if public_only:
+                    hostname = normalize_hostname(hostname)
+                owned=conn.execute("SELECT rep_id,panel_id,status,role FROM sub_domains WHERE hostname=?",(hostname,)).fetchone()
+                if public_only and owned is not None:
+                    return ""
                 if owned is not None and (owned['role']!='subscription' or owned['status']!='active' or owned['panel_id']!=selected or ((account_scope or rep_id is not None) and owned['rep_id']!=rep_id)):
                     return ""
             return stored
+    if public_only:
+        return ""
     import config
     fallback = str(getattr(config, "SUB_DOMAIN", "") or "").strip()
     if not fallback:

@@ -169,6 +169,11 @@ def test_two_transfers_preserve_snapshots_and_financial_replay(identities, monke
         ensure_schema(conn)
         assert stage_purchase(conn, OWNER, "r102-purchase")["status"] == "staged"
         # A non-zero, already posted referral reward receipt must retain its original ledger link.
+        # CP0166 SVC-51: rewards pay only under a finite budget and cap.
+        conn.executemany(
+            "INSERT INTO system_settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [("referral_budget_toman", "1000"), ("referral_reward_cap_toman", "100")])
         conn.execute("UPDATE referral_reward_intents SET amount_toman=9,state='pending' WHERE referred_user_id=?", (OWNER,))
         assert pay(OWNER, "first_purchase", order_id="r102-purchase", conn=conn)["status"] == "credited"
         conn.execute("INSERT INTO merchant_wallets(merchant_key,user_tg_id,balance_toman) VALUES('rep:202',?,0)", (OWNER,))

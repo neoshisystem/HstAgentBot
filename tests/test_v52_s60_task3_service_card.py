@@ -10,7 +10,7 @@ One test per behaviour that was wrong or missing:
    every QR press;
 4. ``config_delivery_ui`` can build a config item from the subscription URL when the
    panel returns an empty list;
-5. ``profile_360._services_page`` offers the status card and the config directly.
+5. The contextual 360 card exposes configs and profiles without losing Back.
 
 Offline only: no Telegram, no network, no live database.
 """
@@ -24,6 +24,9 @@ import account_card_service
 import config
 import config_delivery_ui
 import profile_360
+import database
+from test_callback_confirmations import db, BOT
+from test_account_rotation_worker import panel
 
 NOW = 1_800_000_200
 ACCOUNT_ID = 303
@@ -94,7 +97,8 @@ def _card(factory, *, loader=_MISSING, account=None, authorizer=None):
     if loader is _MISSING:
         loader = (lambda _id: account)
     return asyncio.run(account_card_service.build_account_card(
-        {"actor_tg_id": ROOT_ID, "persona": "admin"}, ACCOUNT_ID,
+        {"actor_tg_id": ROOT_ID, "persona": "admin", "bot_id": BOT,
+         "chat_type": "private", "chat_id": ROOT_ID}, ACCOUNT_ID,
         adapter_factory=factory, account_loader=loader,
         authorizer=authorizer or (lambda *a: True), now=NOW))
 
@@ -122,6 +126,21 @@ def test_the_days_remaining_are_reported():
     assert account_card_service._remaining_days(1_700_000_000, NOW) == "1158 روز گذشته"
 
 
+def test_connection_status_uses_panel_evidence():
+    def show(enabled, mode, last=None):
+        return _card(_Factory(_Lookup(_Client(enabled=enabled, time_mode=mode,
+                     last_connected_at=last, used_bytes=0))), account=_account_row()).text
+    assert "🟡 در انتظار اولین مصرف" in show(True, "on_hold")
+    waiting = _Client(enabled=True, time_mode="on_hold", on_hold_expiry_ms=-30*86400000)
+    assert "30 روز از اولین مصرف" in _card(_Factory(_Lookup(waiting)), account=_account_row()).text
+    assert "🔴 غیرفعال" in show(False, "on_hold")
+    assert "⚪ نامعلوم" in show(None, "unknown")
+    assert "آخرین اتصال" not in show(True, "unlimited")
+    assert "آخرین اتصال" not in show(True, "unlimited", NOW)
+    live = show(True, "unlimited", NOW - 100)
+    assert "🟢 فعال" in live and "آخرین اتصال" in live
+
+
 def test_a_fresh_card_shows_a_date_and_the_days_left():
     card = _card(_Factory(_Lookup(_Client(
         enabled=True, quota_mode="limited", quota_bytes=1024 ** 3, used_bytes=1024 ** 2,
@@ -134,11 +153,12 @@ def test_a_fresh_card_shows_a_date_and_the_days_left():
 # 2. The cached fallback
 # --------------------------------------------------------------------------- #
 
-def test_the_cached_row_is_shown_when_the_panel_is_silent(monkeypatch):
-    monkeypatch.setattr(account_card_service, "_load_account", lambda _id: _account_row())
+def test_the_cached_row_is_shown_when_the_panel_is_silent(db):
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET total_gb=30,expiry_time=1900000000 WHERE id=?", (ACCOUNT_ID,))
     card = _card(_Factory(RuntimeError("panel offline")), loader=None)
     assert card.status == "unavailable"
-    assert "آخرین مقادیر ثبت‌شده" in card.text
+    assert "آخرین ثبت محلی" in card.text and "ماندهٔ جاری نامعلوم" in card.text
     assert "فعال" in card.text
     assert "30 گیگابایت" in card.text
 
@@ -147,7 +167,7 @@ def test_a_caller_that_injects_its_loader_keeps_the_plain_notice():
     """The s54/s58 contract: an injected loader is testing the unavailable path."""
     card = _card(_Factory(RuntimeError("panel offline")), loader=lambda _id: _account_row())
     assert card.status == "unavailable"
-    assert "آخرین مقادیر ثبت‌شده" not in card.text
+    assert "آخرین ثبت محلی" not in card.text
     assert "مقادیر مصرف و انقضا نامعلوم‌اند." in card.text
 
 
@@ -190,19 +210,22 @@ def test_no_subscription_id_means_no_fallback():
     assert config_delivery_ui._subscription_fallback({"id": 1, "sub_id": ""}) is None
 
 
-def test_the_first_page_falls_back_but_a_later_page_does_not(monkeypatch):
+def test_the_first_page_falls_back_but_a_later_page_does_not(monkeypatch, panel):
+    calls = []
+    async def lookup(self, email):
+        calls.append(email)
+        return _Lookup(_Client(ref=(ACCOUNT_ID, 9, email), subscription_id=panel.client["subId"]))
+    monkeypatch.setattr(_Adapter, "get_client", lookup)
     monkeypatch.setattr(config_delivery_ui, "_subscription_fallback",
                         lambda account: {"uri": "https://sub.invalid/x", "label": "ل"})
-    account = _account_row()
-    first = asyncio.run(config_delivery_ui._fetch(
-        ACCOUNT_ID, adapter_factory=_Factory([]),
-        account_loader=lambda _id: account, authorizer=lambda *a: True, ctx={"actor_tg_id":101,"chat_id":101,"chat_type":"private"}))
-    assert len(first[1]) == 1
-    later = asyncio.run(config_delivery_ui._fetch(
-        ACCOUNT_ID, adapter_factory=_Factory([]),
-        account_loader=lambda _id: account, authorizer=lambda *a: True, ctx={"actor_tg_id":101,"chat_id":101,"chat_type":"private"},
-        cursor="next"))
-    assert later[1] == []
+    def fetch(cursor=None):
+        return asyncio.run(config_delivery_ui._fetch(
+            ACCOUNT_ID, adapter_factory=_Factory([]), account_loader=None, authorizer=None,
+            ctx={"actor_tg_id":101, "chat_id":101, "chat_type":"private", "bot_id":BOT}, cursor=cursor))
+    assert len(fetch()[1]) == 1
+    assert fetch("next")[1] == [] and len(calls) == 1
+    panel.client["subId"] = "different"
+    assert fetch()[1] == [] and len(calls) == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -214,8 +237,8 @@ def test_the_service_list_offers_the_card_and_the_config(monkeypatch):
                         lambda user_id: [_account_row()])
     _text, rows = profile_360._services_page(4242, "repnet", "41")
     callbacks = [b.callback_data for row in rows for b in row]
-    assert f"v52:account:{ACCOUNT_ID}" in callbacks
-    assert f"v52:sub:{ACCOUNT_ID}" in callbacks
-    # The contextual card is still there, so the profile remains the way back.
-    assert any(cb.startswith(f"v52:p360acc:{ACCOUNT_ID}:4242") for cb in callbacks)
+    assert [cb for cb in callbacks if cb.startswith("v52:")] == [f"v52:p360acc:{ACCOUNT_ID}:4242:repnet:41"]
+    card = _card(_Factory(RuntimeError("panel offline")), account=_account_row())
+    actions = {b.callback_data for row in card.reply_markup.inline_keyboard for b in row}
+    assert {f"v52:{key}:{ACCOUNT_ID}" for key in ("account", "cfg", "sub", "direct")} <= actions
     assert "p360:view:4242:repnet:41" in callbacks

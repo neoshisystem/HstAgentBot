@@ -175,4 +175,53 @@ def claim_delivery(
         return result
 
 
-__all__ = ["OutboxError", "enqueue_delivery", "claim_delivery"]
+def dead_letter_summary(conn, *, limit: int = 50) -> list[dict[str, Any]]:
+    """Operator view of terminal deliveries: reason/age/owner, no payload."""
+    size = max(1, min(int(limit), 500))
+    rows = conn.execute(
+        "SELECT id,bot_id,chat_id,purpose,resource_type,state,attempts,"
+        "last_error_code,next_attempt_at FROM delivery_outbox "
+        "WHERE state IN ('delivery_unknown','delivery_blocked') ORDER BY id LIMIT ?",
+        (size,)).fetchall()
+    return [dict(row) if not isinstance(row, dict) else row for row in rows] \
+        if rows and hasattr(rows[0], "keys") else [
+            {"id": r[0], "bot_id": r[1], "chat_id": r[2], "purpose": r[3],
+             "resource_type": r[4], "state": r[5], "attempts": r[6],
+             "last_error_code": r[7], "next_attempt_at": r[8]} for r in rows]
+
+
+def requeue_delivery(conn, *, delivery_id: int, now: int,
+                     proof_not_delivered: bool = False) -> dict[str, Any]:
+    """Idempotent operator resend for terminal rows (SVC-61).
+
+    delivery_blocked (definitive rejection) may be requeued after the cause
+    is fixed. delivery_unknown may only be requeued with explicit proof the
+    original send did not land, otherwise a duplicate could be delivered.
+    Requeueing an already-pending/sent row is a no-op replay.
+    """
+    delivery_id = _positive(delivery_id, "delivery_id")
+    if isinstance(now, bool) or not isinstance(now, int) or now < 0:
+        raise OutboxError("now must be a non-negative UTC epoch integer")
+    with _atomic(conn):
+        row = conn.execute("SELECT state FROM delivery_outbox WHERE id=?",
+                           (delivery_id,)).fetchone()
+        if row is None:
+            raise OutboxError("delivery row does not exist")
+        state = str(row[0])
+        if state in {"pending", "sending", "sent"}:
+            return {"delivery_id": delivery_id, "state": state, "replayed": True}
+        if state == "delivery_unknown" and not proof_not_delivered:
+            raise OutboxError("delivery_unknown requires proof of non-delivery before resend")
+        if state not in {"delivery_blocked", "delivery_unknown"}:
+            raise OutboxError(f"delivery in state {state} cannot be requeued")
+        changed = conn.execute(
+            "UPDATE delivery_outbox SET state='pending',next_attempt_at=?,"
+            "lease_token=NULL,lease_until=NULL,last_error_code=NULL "
+            "WHERE id=? AND state=?", (now, delivery_id, state))
+        if changed.rowcount != 1:
+            raise OutboxError("delivery state changed during requeue")
+    return {"delivery_id": delivery_id, "state": "pending", "replayed": False}
+
+
+__all__ = ["OutboxError", "enqueue_delivery", "claim_delivery",
+           "dead_letter_summary", "requeue_delivery"]

@@ -139,6 +139,7 @@ DEFAULT_SETTINGS = [
     ("rollover_max_gb", "2.0", "سقف رول‌اوور حجم (GB)", "سقف حجم مجاز باقیمانده برای تمدید مستقیم تجمیعی به گیگابایت"),
     ("rollover_max_days", "2.0", "سقف رول‌اوور زمان (روز)", "سقف زمان مجاز باقیمانده برای تمدید مستقیم تجمیعی به روز (معادل ۴۸ ساعت)"),
     ("reserve_trigger_gb", "0.15", "آستانه فعال‌سازی رزرو (GB)", "آستانه اتمام حجم جهت فعال‌سازی خودکار بسته رزرو به گیگابایت"),
+    ("reserve_lead_sec", "600", "آستانه زمانی رزرو (ثانیه)", "فعال‌سازی پیش از انقضا؛ حداقل برابر فاصله بررسی دیده‌بان"),
     ("watchdog_interval_sec", "300", "فاصله بررسی دیده‌بان (ثانیه)", "فاصله زمانی اجرای دیده‌بان بسته رزرو به ثانیه (پیش‌فرض ۳۰۰ ثانیه)"),
     ("renewal_lock_ttl_sec", "20", "قفل ضد دابل‌کلیک (ثانیه)", "زمان قفل ضد کلیک تکراری به ثانیه"),
     ("pool_warning_threshold", "10", "آستانه هشدار استخر آزاد", "حداقل تعداد اکانت‌های آماده استخر آزاد قبل از هشدار"),
@@ -154,6 +155,9 @@ DEFAULT_SETTINGS = [
     ("referral_signup_bonus", "0", "هدیه ثبت‌نام معرف (تومان)", "مبلغ ثابت واریز به کیف پول معرف پس از تایید عضویت زیرمجموعه"),
     ("referral_first_purchase_bonus", "0", "هدیه اولین خرید معرف (تومان)", "مبلغ ثابت واریز به کیف پول معرف پس از اولین خرید موفق زیرمجموعه"),
     ("referral_purchase_reward_percent", "0", "درصد پاداش خرید معرف", "درصدی از مبلغ اولین خرید زیرمجموعه که به کیف پول معرف واریز می‌شود"),
+    ("referral_budget_toman", "0", "بودجهٔ کل پاداش معرف (تومان)", "سقف متناهی کل برنامهٔ معرف؛ صفر یعنی پاداش معرف غیرفعال است"),
+    ("referral_reward_cap_toman", "0", "سقف هر پاداش معرف (تومان)", "حداکثر مبلغ هر پاداش معرف؛ صفر یعنی پاداش معرف غیرفعال است"),
+    ("referral_referrer_cap_toman", "0", "سقف پاداش هر معرف (تومان)", "حداکثر مجموع پاداش یک معرف؛ صفر یعنی سقف جداگانه ندارد"),
     # The v5.2 feature flags and the profile cap are written by the bootstrap and
     # the policy registry with a value only, so they used to reach the settings
     # centre with no Persian title and no explanation. Listing them here gives the
@@ -220,14 +224,16 @@ def _record_rep_ledger_entry(cur, rep_id, account_code, email, plan_code, tx_typ
     if tx_type not in ("debit", "credit"):
         raise ValueError("Unsupported representative transaction type")
     rep = cur.execute(
-        "SELECT balance_toman, credit_limit_toman, is_active FROM representatives WHERE id = ?",
+        "SELECT balance_toman, credit_limit_toman, is_active, "
+        f"{_representative_deleted_at_expr(cur.connection)} AS deleted_at "
+        "FROM representatives WHERE id = ?",
         (rep_id,)
     ).fetchone()
     if not rep:
         raise ValueError("Representative not found")
     current = int(rep["balance_toman"] or 0)
     if tx_type == "debit":
-        if not bool(rep["is_active"]):
+        if not bool(rep["is_active"]) or rep["deleted_at"] is not None:
             raise ValueError("Representative is inactive; new debits are not allowed")
         limit = int(rep["credit_limit_toman"] if rep["credit_limit_toman"] is not None else 5_000_000)
         if limit > 0 and current + amount > limit:
@@ -247,10 +253,55 @@ def _record_rep_ledger_entry(cur, rep_id, account_code, email, plan_code, tx_typ
     return new_balance
 
 
-def _credit_user_wallet(cur, user_id, amount, description, actor_id, actor_name):
+def _financial_cutover_recorded(conn):
+    return _table_present(conn, "system_settings") and conn.execute(
+        "SELECT 1 FROM system_settings WHERE key IN "
+        "('v52.bootstrap.financial_cutoff','v52.bootstrap.financial_admission') LIMIT 1",
+    ).fetchone() is not None
+
+
+def _post_root_wallet_adjustment(conn, user_id, delta, description, actor_id, business_key,
+                                 *, expected_balance=None):
+    from financial_service import post_entry, _wallet_balance, _sync_projection_cache, wallet_available_for_refund
+    from telegram_identity import current
+
+    user_id = current(conn, user_id)
+    direction = "credit" if delta > 0 else "debit"
+    prior = conn.execute(
+        "SELECT balance_after, user_id, actor_id, transaction_type, amount, description, "
+        "merchant_key, ledger_scope, rep_id, edge_id, order_id, operation_id, reversal_of "
+        "FROM financial_ledger WHERE business_key=?", (business_key,),
+    ).fetchone()
+    if prior is not None:
+        if tuple(prior)[1:] != (
+            user_id, actor_id, direction, abs(delta), description,
+            "root", "wallet", None, None, None, None, None,
+        ):
+            raise ValueError("این تأیید قبلاً برای ثبت دیگری مصرف شده است.")
+        return int(prior[0])
+
+    balance = _wallet_balance(conn, "root", user_id)
+    cached = conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=?", (user_id,)).fetchone()
+    if (int(cached[0]) if cached is not None else 0) != balance:
+        raise ValueError("ماندهٔ کیف پول به تطبیق مالی نیاز دارد.")
+    if expected_balance is not None and balance != expected_balance:
+        raise ValueError("مانده تغییر کرده است. پیش‌نمایش را دوباره باز کنید.")
+    if delta < 0 and -delta > wallet_available_for_refund(conn, "root", user_id):
+        raise ValueError("ماندهٔ قابل برداشت برای این کسر کافی نیست.")
+    post_entry(conn, rep_id=None, user_id=user_id, transaction_type=direction,
+               amount=abs(delta), balance_after=balance + delta, description=description,
+               actor_id=actor_id, business_key=business_key, merchant_key="root", ledger_scope="wallet")
+    return _sync_projection_cache(conn, ledger_scope="wallet", merchant_key="root", user_id=user_id)
+
+
+def _credit_user_wallet(cur, user_id, amount, description, actor_id, actor_name, *, business_key=None):
     amount = int(amount)
     if amount <= 0:
         raise ValueError("Wallet credit amount must be a positive integer")
+    if _financial_cutover_recorded(cur.connection):
+        if not business_key:
+            raise ValueError("پس از گذار مالی، ثبت اعتبار به مرجع پایدار نیاز دارد.")
+        return _post_root_wallet_adjustment(cur.connection, user_id, amount, description, actor_id, business_key)
     cur.execute("""
         INSERT INTO user_wallets (user_id, balance_toman, updated_at)
         VALUES (?, ?, CURRENT_TIMESTAMP)
@@ -268,6 +319,62 @@ def _credit_user_wallet(cur, user_id, amount, description, actor_id, actor_name)
     return new_balance
 
 
+def _table_columns(conn, table):
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def representative_not_deleted_clause(conn, alias=""):
+    """``deleted_at`` fence that also works on a pre-migration database.
+
+    ``representatives.deleted_at`` arrives with migration 005, but the
+    legacy issuance/sync paths must keep draining before that migration is
+    applied (and ``init_db`` must not pre-create the column, or migration
+    005 would fail on a duplicate column).  Before the migration no rep can
+    be tombstoned, so the fence is vacuous; afterwards it is exact.
+    """
+    if "deleted_at" not in _table_columns(conn, "representatives"):
+        return ""
+    prefix = f"{alias}." if alias else ""
+    return f" AND {prefix}deleted_at IS NULL"
+
+
+def _representative_deleted_at_expr(conn):
+    return "deleted_at" if "deleted_at" in _table_columns(conn, "representatives") else "NULL"
+
+
+def _enforce_private_db_parents(db_path):
+    """Clear inherited special bits from already-private DB directories.
+
+    ``ensure_db_parent`` creates missing directories with mode 0o700, but a
+    setgid parent (common for shared tmp/workspace trees) makes the new
+    directory 0o2700: the group still has no access, yet the directory is
+    not the private 0o700 the database contract promises and new files
+    inherit the parent group.  Only directories that are already exactly
+    owner-only (0o700 permission bits) are touched, walking up while that
+    holds; a deliberately group-accessible directory is left alone.
+    """
+    parent = os.path.dirname(os.path.abspath(db_path))
+    while True:
+        try:
+            info = os.stat(parent)
+        except OSError:
+            return
+        mode = info.st_mode & 0o7777
+        if mode & 0o777 != 0o700:
+            return
+        if mode != 0o700:
+            if info.st_uid != os.geteuid():
+                return
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                return
+        upper = os.path.dirname(parent)
+        if upper == parent:
+            return
+        parent = upper
+
+
 @contextmanager
 def get_db():
     """Yield a configured SQLite connection and always close it.
@@ -279,6 +386,7 @@ def get_db():
     db_path = DB_PATH
     if db_path and db_path != ":memory:":
         ensure_db_parent(db_path)
+        _enforce_private_db_parents(db_path)
         try:
             fd = os.open(db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -343,6 +451,22 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_rep_code ON accounts(rep_id, account_code)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_tg_id)")
+        # UI telemetry never establishes presence in a full sync (tombstone eligibility).
+        cur.execute("""CREATE TABLE IF NOT EXISTS service_telemetry (
+            account_id INTEGER PRIMARY KEY, observed_at INTEGER NOT NULL,
+            binding TEXT NOT NULL, state_json TEXT NOT NULL)""")
+        # Panel-sync observations are schema, not sync-time DDL: creating the
+        # table here means a sync never has to take a write lock for DDL
+        # before its BEGIN IMMEDIATE persistence transaction (SVC-39).
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS account_sync_observations (
+            account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+            observed_at INTEGER NOT NULL,
+            state_json TEXT
+        )
+        """)
+        if "state_json" not in _table_columns(conn, "account_sync_observations"):
+            cur.execute("ALTER TABLE account_sync_observations ADD COLUMN state_json TEXT")
         
         # 3. Audit Logs table (compliance and history)
         cur.execute("""
@@ -954,8 +1078,12 @@ def init_db():
         # service restart leaves the live database fully provisioned instead of
         # waiting for the first ticket page, product edit or import preview to do it.
         # No nineteenth migration file exists, so the frozen count is untouched.
+        from purchase_references import provision as provision_purchase_references
+        provision_purchase_references(conn)
         from radar_incidents import ensure_schema as ensure_radar_schema
         ensure_radar_schema(conn)
+        from reservation_service import ensure_schema
+        ensure_schema(conn)
         ensure_ticket_statuses_table(conn)
         import inventory_import_service
         inventory_import_service.ensure_staging_table(conn)
@@ -1017,6 +1145,8 @@ def ensure_plan_catalog_schema(conn) -> None:
         if "category_key" not in columns:
             conn.execute(
                 "ALTER TABLE pricing_plans ADD COLUMN category_key TEXT NOT NULL DEFAULT ''")
+        if "start_policy" not in columns:
+            conn.execute("ALTER TABLE pricing_plans ADD COLUMN start_policy TEXT NOT NULL DEFAULT 'immediate' CHECK(start_policy IN ('immediate','first_usage'))")
         if "plan_kind" not in columns:
             conn.execute(
                 "ALTER TABLE pricing_plans ADD COLUMN plan_kind TEXT NOT NULL DEFAULT 'fixed'")
@@ -1361,7 +1491,7 @@ def bootstrap_v52_installation(*, bot_id: int, username: str, token: str, offlin
     }
 
 
-def update_panel_connection(panel_id: int, raw_url: str, api_token: str) -> dict:
+def update_panel_connection(panel_id: int, raw_url: str, api_token: str, *, http_confirmed: bool = False) -> dict:
     """Store a normalized panel URL and its encrypted credential.
 
     The credential is classified first (API token, ``username:password`` or a
@@ -1378,6 +1508,7 @@ def update_panel_connection(panel_id: int, raw_url: str, api_token: str) -> dict
         raise ValueError("panel API token is required")
     credential = classify_panel_credential(api_token)
     endpoint = parse_panel_url(raw_url)
+    endpoint.require_http_confirmation(http_confirmed)
     cipher = encrypt_secret(credential.secret, "hstagent/columns/v1")
     with get_db() as conn:
         row = conn.execute("SELECT id FROM panels WHERE id=?", (panel_id,)).fetchone()
@@ -1410,7 +1541,8 @@ def update_panel_connection(panel_id: int, raw_url: str, api_token: str) -> dict
         lifecycle = conn.execute("SELECT lifecycle FROM panels WHERE id=?", (panel_id,)).fetchone()
     return {"panel_id": panel_id, "url": endpoint.normalized_url,
             "lifecycle": str(lifecycle["lifecycle"]), "credential_saved": True,
-            "auth_type": credential.kind}
+            "auth_type": credential.kind, "transport_security": endpoint.transport_security,
+            "http_warning_fa": endpoint.http_warning_fa()}
 
 
 def set_panel_lifecycle(panel_id: int, lifecycle: str, *, expected_revision: int | None = None) -> dict:
@@ -1515,6 +1647,15 @@ def v52_feature_available(feature=None) -> bool:
 
 def set_setting(key: str, value, actor_id=0, actor_name="admin"):
     str_val = str(value).strip()
+    if key in {"critical_audit_days","critical_audit_gb"}:
+        from decimal import Decimal, InvalidOperation
+        try:
+            number = Decimal(str_val)
+            scale = 86400 if key.endswith("days") else 1024**3
+            if not number.is_finite() or not 0 <= number < (2**63-1)//scale or (number and number*scale < 1):
+                raise InvalidOperation
+        except InvalidOperation:
+            raise ValueError("آستانه باید عدد نامنفی با دقت حداقل یک ثانیه یا یک بایت باشد.") from None
     if key == INVENTORY_STAGING_RETENTION_KEY and str_val != "inherit":
         str_val = str(parse_inventory_staging_retention(str_val))
     if key in GROUP_ID_SETTING_KEYS:
@@ -1522,6 +1663,10 @@ def set_setting(key: str, value, actor_id=0, actor_name="admin"):
         # makes every send target a chat that does not exist.
         str_val = str(normalize_group_chat_id(str_val))
     with get_db() as conn:
+        if key in {"reserve_lead_sec", "reserve_trigger_gb", "watchdog_interval_sec"}:
+            from reservation_service import thresholds
+            conn.execute("BEGIN IMMEDIATE")
+            thresholds(conn, {key: str_val})
         if key in {"v52_ui_enabled", "v52_multi_bot_enabled"} and str_val.lower() in {
             "1", "true", "yes", "on", "enabled"
         }:
@@ -1832,6 +1977,8 @@ def activate_reservation(res_id: int, actor_id=0, actor_name="system"):
         ).fetchone()
         if not row:
             return None
+        if dict(row).get("order_id"):
+            raise ValueError("رزرو سفارش فقط با بازخوانی تأییدشده فعال می‌شود.")
         cur.execute("""
             UPDATE reserved_packages
             SET status = 'activated', activated_at = CURRENT_TIMESTAMP
@@ -1871,6 +2018,8 @@ def resolve_reservation_activation(
         if not row:
             raise ValueError("Reservation not found")
         reservation = dict(row)
+        if reservation.get("order_id"):
+            raise ValueError("تطبیق این سفارش به بازخوانی همان عملیات نیاز دارد.")
         if reservation["status"] not in ("pending", "activated"):
             raise ValueError(f"Reservation is already {reservation['status']} and cannot be activation-resolved")
 
@@ -1969,6 +2118,9 @@ def cancel_reservation(res_id: int, actor_id=0, actor_name="admin"):
             return None
 
         res_data = dict(row)
+        if res_data.get("order_id"):
+            # Never convert a captured order into a legacy representative credit.
+            return None
         cur.execute(
             "UPDATE reserved_packages SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
             (res_id,)
@@ -2043,12 +2195,14 @@ def update_plan_price(plan_code, rep_price=None, user_price=None):
         if cur.rowcount != 1:
             return None
     return get_plan(plan_code)
-def add_or_update_plan(plan_code, name, gb, days, rep_price, user_price, is_quick=0):
+def add_or_update_plan(plan_code, name, gb, days, rep_price, user_price, is_quick=0, *, start_policy=None):
     plan_code = str(plan_code or "").strip()
     name = str(name or "").strip()
-    gb, days = float(gb), int(days)
+    gb = float(gb)
+    if type(days) is not int or not 1 <= days <= 3650:
+        raise ValueError("Plan duration must be an integer between 1 and 3650 days")
     rep_price, user_price = int(rep_price), int(user_price)
-    if not plan_code or not name or gb <= 0 or days <= 0 or rep_price <= 0 or user_price <= 0:
+    if not plan_code or not name or gb <= 0 or rep_price <= 0 or user_price <= 0:
         raise ValueError("Plan code/name, volume, duration and both prices must be valid positive values")
     with get_db() as conn:
         cur = conn.cursor()
@@ -2063,6 +2217,8 @@ def add_or_update_plan(plan_code, name, gb, days, rep_price, user_price, is_quic
             user_price = excluded.user_price,
             is_quick = excluded.is_quick
         """, (plan_code, name, gb, days, rep_price, user_price, int(bool(is_quick))))
+        if start_policy is not None:
+            conn.execute("UPDATE pricing_plans SET start_policy=? WHERE plan_code=?", (start_policy, plan_code))
         conn.commit()
         log_audit(
             rep_id=None, account_code=plan_code, email=None, action="add_or_update_plan",
@@ -2111,7 +2267,10 @@ def get_rep_by_code(rep_code):
 def get_all_active_reps():
     with get_db() as conn:
         cur = conn.cursor()
-        rows = cur.execute("SELECT * FROM representatives WHERE is_active = 1").fetchall()
+        rows = cur.execute(
+            "SELECT * FROM representatives WHERE is_active = 1"
+            + representative_not_deleted_clause(conn)  # CP0166 SVC-07
+        ).fetchall()
         return [dict(r) for r in rows]
 
 def add_or_update_rep(rep_code, name, telegram_id, group_id, topic_id, scope_filter):
@@ -3113,12 +3272,27 @@ def link_user_to_account(account_code: str, user_tg_id: int, username: str = "",
                 full_name = CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE bot_users.full_name END
         """, (int(user_tg_id), acc["rep_id"], username or "", full_name or ""))
         return {"status": "ok", "account": dict(acc)}
-def get_user_accounts(user_tg_id: int) -> list:
+
+
+def account_in_tenant(account, tenant):
+    return tenant is None or account.get("seller_key") == f"rep:{tenant}" or account.get("rep_id") == tenant
+
+
+def get_user_accounts(user_tg_id: int, bot_id=None) -> list:
+    """Current ownership only. The private portal also supplies its issuing bot."""
     with get_db() as conn:
+        tenant = None
+        if bot_id is not None:
+            conn.execute("BEGIN")
+            if _table_present(conn, "bot_registry"):
+                from authorization_policy import current
+                from registration_service import registration_tenant
+                current(conn, user_tg_id, bot_id=bot_id)
+                tenant = registration_tenant(conn, bot_id)
         cur = conn.cursor()
         active = " AND deleted_at IS NULL" if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")) else ""
         rows = cur.execute("SELECT * FROM accounts WHERE owner_tg_id = ?" + active + " ORDER BY id", (user_tg_id,)).fetchall()
-        return [dict(r) for r in rows]
+        return [account for account in map(dict, rows) if account_in_tenant(account, tenant)]
 
 get_user_linked_accounts = get_user_accounts
 
@@ -3296,13 +3470,23 @@ def _sync_panel_rows(target_reps):
         tokens = [token.strip() for token in scope.split(",") if token.strip()]
         rep_scopes.append((rep, scope, tokens))
 
-    count = ambiguous = unmatched = 0
+    count = ambiguous = unmatched = tombstoned = needs_review = 0
+    # Observation schema normally comes from init_db.  Only a database that
+    # was never initialised needs the fallback DDL, in its own short
+    # transaction; the sync transaction below must not carry DDL (SVC-39),
+    # and a sync waiting on a writer must wait at BEGIN IMMEDIATE, not on
+    # an unconditional CREATE TABLE that blocks first.
+    with get_db() as schema_conn:
+        observation_columns = _table_columns(schema_conn, "account_sync_observations")
+    if not {"account_id", "observed_at", "state_json"} <= observation_columns:
+        with get_db() as schema_conn:
+            schema_conn.execute('CREATE TABLE IF NOT EXISTS account_sync_observations (account_id INTEGER PRIMARY KEY REFERENCES accounts(id), observed_at INTEGER NOT NULL, state_json TEXT)')
+            if 'state_json' not in _table_columns(schema_conn, "account_sync_observations"):
+                schema_conn.execute('ALTER TABLE account_sync_observations ADD COLUMN state_json TEXT')
+            schema_conn.commit()
     with get_db() as conn:
         # Network reads have completed. No panel request is allowed below BEGIN IMMEDIATE.
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute('CREATE TABLE IF NOT EXISTS account_sync_observations (account_id INTEGER PRIMARY KEY REFERENCES accounts(id), observed_at INTEGER NOT NULL, state_json TEXT)')
-        if 'state_json' not in {r[1] for r in conn.execute('PRAGMA table_info(account_sync_observations)')}:
-            conn.execute('ALTER TABLE account_sync_observations ADD COLUMN state_json TEXT')
         pending_sales = set()
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone():
             pending_sales = {(row["panel_id"], row["email"].casefold()) for row in conn.execute(
@@ -3343,7 +3527,13 @@ def _sync_panel_rows(target_reps):
 
                 candidates = []
                 for rep_item, scope, tokens in rep_scopes:
-                    if scope == "all" or any(token in email_l for token in tokens):
+                    # A scope token owns a client only as a delimited prefix
+                    # (token, token-..., token_..., token@...), never as an
+                    # arbitrary substring of someone else's identifier.
+                    if scope == "all" or any(
+                            email_l == token or email_l.startswith(
+                                tuple(token + sep for sep in ("-", "_", ".", "@")))
+                            for token in tokens):
                         candidates.append(rep_item)
 
                 previous_rep_id = prior.get("rep_id") if prior else None
@@ -3369,8 +3559,15 @@ def _sync_panel_rows(target_reps):
 
                 quota_mode = _sync_client_value(client, "quota_mode", "unknown")
                 quota_bytes = _sync_client_value(client, "quota_bytes")
+                time_mode_pre = _sync_client_value(client, "time_mode", "unknown")
+                if prior is None and (quota_mode == "unknown" or time_mode_pre == "unknown"):
+                    # Unknown quota/time must never become a fake unlimited
+                    # account (0 elsewhere means unlimited); leave the client
+                    # for explicit operator review instead of importing it.
+                    needs_review += 1
+                    continue
                 if quota_mode == "finite" and isinstance(quota_bytes, int) and not isinstance(quota_bytes, bool):
-                    total_gb = round(max(0, quota_bytes) / (1024 ** 3), 2)
+                    total_gb = max(0, quota_bytes) / (1024 ** 3)
                 elif quota_mode == "unlimited":
                     total_gb = 0.0
                 else:
@@ -3395,8 +3592,13 @@ def _sync_panel_rows(target_reps):
                     from crypto_store import encrypt_secret
                     sub_id_cipher = encrypt_secret(sub_id, "hstagent/columns/v1")
                 account_code = str(prior.get("account_code") or email) if prior else email
-                customer_name = str(prior.get("customer_name") or "") if prior else ""
-                owner_tg_id = prior.get("owner_tg_id") if prior else None
+                observed_name = _sync_client_value(client, "customer_name") or _sync_client_value(client, "comment") or ""
+                customer_name = str(prior.get("customer_name") or observed_name or "")[:100] if prior else str(observed_name or "")[:100]
+                observed_owner = _sync_client_value(client, "owner_tg_id") or _sync_client_value(client, "tg_id")
+                owner_tg_id = prior.get("owner_tg_id") if prior and prior.get("owner_tg_id") else (
+                    int(observed_owner) if type(observed_owner) is int and observed_owner > 0 else None)
+                seller_key = (prior.get("seller_key") if prior and prior.get("rep_id") is not None else
+                              (f"rep:{selected_rep_id}" if selected_rep_id is not None else "root"))
 
                 # A discovered client (account_id 0) has no local row yet: pass
                 # NULL so the INTEGER PRIMARY KEY AUTOINCREMENT column assigns
@@ -3405,28 +3607,60 @@ def _sync_panel_rows(target_reps):
                 insert_id = account_id if account_id > 0 else None
                 conn.execute(
                     "INSERT INTO accounts(id,rep_id,account_code,email,customer_name,sub_id_cipher,enable,"
-                    "total_gb,expiry_time,owner_tg_id,panel_id,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
+                    "total_gb,expiry_time,owner_tg_id,panel_id,seller_key,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
                     "ON CONFLICT(panel_id,email COLLATE NOCASE) DO UPDATE SET "
                     "account_code=CASE WHEN accounts.account_code='' THEN excluded.account_code ELSE accounts.account_code END, "
                     "customer_name=CASE WHEN excluded.customer_name<>'' THEN excluded.customer_name ELSE accounts.customer_name END, "
                     "sub_id=CASE WHEN excluded.sub_id_cipher IS NOT NULL THEN NULL ELSE accounts.sub_id END, "
                     "sub_id_cipher=COALESCE(excluded.sub_id_cipher,accounts.sub_id_cipher), "
+                    "rep_id=CASE WHEN accounts.rep_id IS NULL THEN excluded.rep_id ELSE accounts.rep_id END, "
+                    "owner_tg_id=CASE WHEN accounts.owner_tg_id IS NULL THEN excluded.owner_tg_id ELSE accounts.owner_tg_id END, "
+                    "seller_key=CASE WHEN accounts.rep_id IS NULL AND excluded.rep_id IS NOT NULL THEN excluded.seller_key ELSE accounts.seller_key END, "
                     "enable=excluded.enable,total_gb=excluded.total_gb,expiry_time=excluded.expiry_time, "
                     "revision=accounts.revision+1,updated_at=CURRENT_TIMESTAMP",
                     (insert_id, selected_rep_id, account_code, email, customer_name, sub_id_cipher,
-                     enabled, total_gb, expiry_time, owner_tg_id, panel_id),
+                     enabled, total_gb, expiry_time, owner_tg_id, panel_id, seller_key),
                 )
                 synced = conn.execute('SELECT id,revision FROM accounts WHERE panel_id=? AND email=? COLLATE NOCASE AND deleted_at IS NULL', (panel_id,email)).fetchone()
                 if synced is None:
                     continue
-                metadata = {k: _sync_client_value(client,k) for k in ('quota_mode','quota_bytes','used_bytes','time_mode','expires_at','enabled')}
+                metadata = {k: _sync_client_value(client,k) for k in ('quota_mode','quota_bytes','used_bytes','time_mode','expires_at','enabled','on_hold_expiry_ms','disable_reason','inbound_ids','protocol')}
                 metadata['account_revision'] = synced['revision']
                 conn.execute('INSERT INTO account_sync_observations(account_id,observed_at,state_json) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET observed_at=excluded.observed_at,state_json=excluded.state_json', (synced['id'],observed_at,json.dumps(metadata,sort_keys=True)))
                 count += 1
+            # Tombstone clients that vanished from a successfully read panel:
+            # only rows previously observed by sync, with no in-flight
+            # operation, and unchanged since the pre-read snapshot.
+            present = set()
+            for client in clients:
+                try:
+                    present.add(_sync_client_identity(client, panel_id)[2].casefold())
+                except (TypeError, ValueError):
+                    continue
+            for row in conn.execute(
+                    "SELECT a.id,a.email FROM accounts a "
+                    "JOIN account_sync_observations o ON o.account_id=a.id "
+                    "WHERE a.panel_id=? AND a.deleted_at IS NULL", (panel_id,)).fetchall():
+                email_l = str(row["email"]).casefold()
+                if email_l in present or (panel_id, email_l) in pending_sales:
+                    continue
+                current = conn.execute('SELECT * FROM accounts WHERE id=?', (row["id"],)).fetchone()
+                if current is None or tuple(current) != versions[panel_id].get(email_l):
+                    continue
+                conn.execute(
+                    "UPDATE accounts SET deleted_at=CURRENT_TIMESTAMP,enable=0,"
+                    "revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND deleted_at IS NULL",
+                    (row["id"],))
+                conn.execute(
+                    "UPDATE account_sync_observations SET state_json=? WHERE account_id=?",
+                    (json.dumps({"state": "absent_from_panel", "panel_id": panel_id}, sort_keys=True),
+                     row["id"]))
+                tombstoned += 1
 
     return {"status": "success", "count": count, "ambiguous": ambiguous,
-            "unmatched": unmatched, "skipped": skipped_panels,
+            "unmatched": unmatched, "tombstoned": tombstoned,
+            "needs_review": needs_review, "skipped": skipped_panels,
             "message": "Reconciliation completed through panel-scoped adapters without network in a DB transaction"}
 
 
@@ -3572,14 +3806,16 @@ def sync_rep_accounts(rep_code=None):
     """Refresh one representative through registered adapters or the legacy read adapter."""
     _require_sync_worker()
     with get_db() as conn:
+        not_deleted = representative_not_deleted_clause(conn)
         if rep_code:
             rows = conn.execute(
-                "SELECT id,scope_filter FROM representatives WHERE rep_code=? AND is_active=1",
+                "SELECT id,scope_filter FROM representatives "
+                f"WHERE rep_code=? AND is_active=1{not_deleted}",
                 (str(rep_code),),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT id,scope_filter FROM representatives WHERE is_active=1"
+                f"SELECT id,scope_filter FROM representatives WHERE is_active=1{not_deleted}"
             ).fetchall()
         target_reps = [dict(row) for row in rows]
     result = _sync_legacy_schema(target_reps) if not _has_panel_registry() else _sync_panel_rows(target_reps)
@@ -3879,7 +4115,7 @@ def get_card_info() -> dict:
 def add_bank_card(card_number, card_holder, bank_name, *, actor_id):
     """Create a new root card without editing an existing destination."""
     import config
-    from crypto_store import encrypt_secret
+    from crypto_store import CryptoStoreError, decrypt_secret, encrypt_secret
     if actor_id != config.ADMIN_TELEGRAM_ID:
         raise PermissionError("افزودن کارت فقط برای مدیر کل مجاز است.")
     number = str(card_number).strip()
@@ -3888,6 +4124,13 @@ def add_bank_card(card_number, card_holder, bank_name, *, actor_id):
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
+        for row in cur.execute("SELECT id,card_number_cipher FROM bank_cards WHERE merchant_key='root'").fetchall():
+            try:
+                existing = decrypt_secret(row["card_number_cipher"], "hstagent/columns/v1")
+            except CryptoStoreError:
+                raise ValueError("بررسی تکراری نبودن کارت در دسترس نیست.") from None
+            if existing == number:
+                return int(row["id"])
         cur.execute("INSERT INTO bank_cards(merchant_key,card_number_cipher,card_holder,bank_name,target_scope,priority,daily_limit_toman,is_active) "
                     "VALUES('root',?,?,?,'all',1,0,1)",
                     (encrypt_secret(number, "hstagent/columns/v1"), str(card_holder).strip(), str(bank_name).strip()))
@@ -4957,10 +5200,14 @@ def create_rep_action_intent(
     with get_db() as conn:
         cur = conn.cursor()
         rep = cur.execute(
-            "SELECT is_active FROM representatives WHERE id = ?", (int(rep_id),)
+            "SELECT is_active,"
+            f"{_representative_deleted_at_expr(conn)} AS deleted_at,telegram_id "
+            "FROM representatives WHERE id = ?",
+            (int(rep_id),),
         ).fetchone()
-        if not rep or not bool(rep["is_active"]):
-            raise ValueError("Representative is inactive or does not exist")
+        if (not rep or not bool(rep["is_active"]) or rep["deleted_at"] is not None
+                or int(rep["telegram_id"] or 0) != int(actor_tg_id)):
+            raise ValueError("Representative is inactive, deleted or not owned by the actor")
         cur.execute("""
             INSERT INTO rep_action_intents
             (intent_id, rep_id, actor_tg_id, action_type, plan_code, plan_name,
@@ -5056,6 +5303,21 @@ def begin_rep_action_intent(intent_id: str, rep_id: int, actor_tg_id: int) -> di
             )
             return {"status": "plan_changed"}
 
+        rep_row = cur.execute(
+            "SELECT is_active,"
+            f"{_representative_deleted_at_expr(conn)} AS deleted_at,telegram_id "
+            "FROM representatives WHERE id = ?",
+            (int(rep_id),),
+        ).fetchone()
+        if (not rep_row or not bool(rep_row["is_active"])
+                or rep_row["deleted_at"] is not None
+                or int(rep_row["telegram_id"] or 0) != int(actor_tg_id)):
+            cur.execute(
+                "UPDATE rep_action_intents SET status='cancelled', result_note=?, "
+                "updated_at=CURRENT_TIMESTAMP WHERE intent_id=? AND status='pending'",
+                ("Representative became inactive/deleted before issuance", key)
+            )
+            return {"status": "rep_inactive"}
         lock_key = f"rep-issue-intent:{key}"
         cur.execute("DELETE FROM operation_locks WHERE expires_at <= ?", (now,))
         if cur.execute(
@@ -5379,6 +5641,7 @@ def resolve_user_action_intent(
                 "استرداد پس از تطبیق مدیریتی؛ عملیات خارجی انجام نشده است",
                 int(actor_id),
                 str(actor_name or "Super Admin"),
+                business_key=f"legacy-user-refund:{key}",
             )
             new_status = "refunded"
             audit_action = "resolve_user_action_intent_refund"
@@ -5477,7 +5740,8 @@ def refund_user_wallet_and_release_operation_lock(
                 raise ValueError("Operation lock ownership mismatch; refund was not applied")
 
         new_balance = _credit_user_wallet(
-            cur, user_id, amount, description, actor_id, actor_name
+            cur, user_id, amount, description, actor_id, actor_name,
+            business_key=f"legacy-user-refund:{intent_id}" if intent_id is not None else None,
         )
         cur.execute(
             "DELETE FROM operation_locks WHERE lock_key = ? AND token = ?",
@@ -5960,6 +6224,8 @@ def _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, *, action, re
         return dict(_receipt_row(cur, receipt["id"]))
     if action != "approve":
         raise ValueError("Unsupported legacy receipt decision")
+    if receipt["role"] == "rep" and _financial_cutover_recorded(conn):
+        raise ValueError("تسویهٔ نماینده پس از گذار مالی به مسیر تأیید مالی نیاز دارد.")
     amount = int(receipt["amount_toman"])
     if amount <= 0:
         raise ValueError("Receipt has an invalid amount")
@@ -5988,7 +6254,7 @@ def _review_legacy_receipt(conn, receipt, admin_tg_id, admin_name, *, action, re
         _credit_user_wallet(
             cur, receipt["user_id"], amount,
             f"شارژ کیف پول با فیش {receipt['tracking_code']}",
-            int(admin_tg_id), admin_name,
+            int(admin_tg_id), admin_name, business_key=f"legacy-receipt:{receipt['id']}:wallet-credit",
         )
     else:
         raise ValueError("Receipt role is invalid")
@@ -6276,7 +6542,8 @@ def search_bot_users(query: str) -> list:
         return [dict(r) for r in rows]
 
 def update_user_wallet_manual(user_id: int, delta_amount: int, description: str, actor_id: int,
-                              actor_name: str = "Admin", *, bot_id=None) -> int:
+                              actor_name: str = "Admin", *, bot_id=None,
+                              confirmation_version=None, expected_balance=None) -> int:
     """Apply a manual wallet adjustment without permitting an accidental negative balance."""
     delta_amount = int(delta_amount)
     if delta_amount == 0:
@@ -6284,10 +6551,30 @@ def update_user_wallet_manual(user_id: int, delta_amount: int, description: str,
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        row = cur.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
-        current = int(row["balance_toman"] or 0) if row else 0
         from authorization_policy import current as authorize
         authorize(conn, actor_id, root=True, bot_id=bot_id)
+        if _financial_cutover_recorded(conn):
+            import re
+            from telegram_identity import retired
+
+            if type(bot_id) is not int or not conn.execute(
+                "SELECT 1 FROM bot_registry WHERE bot_id=? AND status='active' AND is_primary=1 AND rep_id IS NULL",
+                (bot_id,),
+            ).fetchone():
+                raise PermissionError("تأیید کیف پول فقط از بات اصلی مجاز است.")
+            if type(user_id) is not int or user_id <= 0 or retired(conn, user_id) or not conn.execute(
+                "SELECT 1 FROM bot_users WHERE telegram_id=?", (user_id,),
+            ).fetchone():
+                raise ValueError("کاربر کیف پول معتبر نیست.")
+            if not isinstance(confirmation_version, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16}", confirmation_version):
+                raise ValueError("تأیید معتبر نیست. فرم کیف پول را دوباره از پنل باز کنید.")
+            return _post_root_wallet_adjustment(
+                conn, user_id, delta_amount, description, actor_id,
+                f"admin-wallet:{bot_id}:{actor_id}:{confirmation_version}",
+                expected_balance=expected_balance,
+            )
+        row = cur.execute("SELECT balance_toman FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
+        current = int(row["balance_toman"] or 0) if row else 0
         new_balance = current + delta_amount
         if new_balance < 0:
             raise ValueError("Insufficient wallet balance for this deduction")
@@ -6321,18 +6608,74 @@ def unlink_account_owner(account_code_or_email: str, user_tg_id: int | None = No
             params.append(int(user_tg_id))
         cur.execute(sql, tuple(params))
         return cur.rowcount > 0
-def delete_bot_user(tg_id: int) -> bool:
-    """Remove portal profile and links while retaining financial history and wallet records."""
+def user_deletion_obligations(conn, tg_id: int) -> dict:
+    """CP0166 SVC-59: open obligations shown before a deletion is confirmed.
+
+    Counts only; financial/support records themselves are preserved.
+    """
+    def count(sql, params=(tg_id,)):
+        try:
+            return int(conn.execute(sql, params).fetchone()[0])
+        except Exception:
+            return 0
+    return {
+        "owned_accounts": count("SELECT COUNT(*) FROM accounts WHERE owner_tg_id=?"),
+        "open_orders": count(
+            "SELECT COUNT(*) FROM payment_orders WHERE actor_tg_id=? AND status IN "
+            "('awaiting_payment','pending_review','accepted','exception')"),
+        "open_support_tickets": count(
+            "SELECT COUNT(*) FROM support_tickets WHERE sender_tg_id=? AND status NOT IN "
+            "('closed','resolved')"),
+        "active_grants": count(
+            "SELECT COUNT(*) FROM account_access_grants WHERE grantee_tg_id=? AND revoked_at IS NULL"),
+        "active_profiles": count(
+            "SELECT COUNT(*) FROM subscription_profiles WHERE owner_tg_id=? AND enabled=1 "
+            "AND deleted_at IS NULL"),
+    }
+
+
+def delete_bot_user_report(tg_id: int) -> dict:
+    """Tombstone/quarantine deletion (SVC-59); see delete_bot_user."""
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
         exists = cur.execute("SELECT 1 FROM bot_users WHERE telegram_id = ?", (tg_id,)).fetchone()
         if not exists:
-            return False
+            return {"deleted": False, "obligations": {}, "quarantined_accounts": 0}
+        obligations = user_deletion_obligations(conn, tg_id)
+        # Quarantine, do not orphan-claim: owned accounts lose their owner AND
+        # are disabled/tombstoned so nobody can claim or use them until root
+        # explicitly reassigns them. Financial/support/wallet rows are kept.
+        account_cols = {row[1] for row in cur.execute("PRAGMA table_info(accounts)")}
+        assignments = ["owner_tg_id = NULL", "updated_at = CURRENT_TIMESTAMP"]
+        if "enable" in account_cols:
+            assignments.append("enable = 0")
+        if "deleted_at" in account_cols:
+            assignments.append("deleted_at = COALESCE(deleted_at, strftime('%s','now'))")
+        if "sub_id_cipher" in account_cols:
+            assignments.append("sub_id_cipher = NULL")
+        if "sub_id" in account_cols:
+            assignments.append("sub_id = NULL")
         cur.execute(
-            "UPDATE accounts SET owner_tg_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE owner_tg_id = ?",
+            "UPDATE accounts SET " + ", ".join(assignments) + " WHERE owner_tg_id = ?",
             (tg_id,)
         )
+        quarantined = cur.rowcount
+        # Revoke grants and disable subscription profiles of the deleted user;
+        # rows stay for audit, links stop resolving.
+        try:
+            cur.execute(
+                "UPDATE account_access_grants SET revoked_at = strftime('%s','now') "
+                "WHERE grantee_tg_id = ? AND revoked_at IS NULL", (tg_id,))
+        except Exception:
+            pass
+        try:
+            cur.execute(
+                "UPDATE subscription_profiles SET enabled = 0, "
+                "deleted_at = COALESCE(deleted_at, strftime('%s','now')) WHERE owner_tg_id = ?",
+                (tg_id,))
+        except Exception:
+            pass
         cur.execute(
             "INSERT INTO removed_memberships(telegram_id,is_blocked,registration_status,origin_bot_id,"
             "assigned_rep_id,referred_by_user_id,referred_by_code) "
@@ -6343,7 +6686,15 @@ def delete_bot_user(tg_id: int) -> bool:
             (tg_id,),
         )
         cur.execute("DELETE FROM bot_users WHERE telegram_id = ?", (tg_id,))
-        return cur.rowcount == 1
+        return {"deleted": cur.rowcount == 1, "obligations": obligations,
+                "quarantined_accounts": quarantined,
+                "preserved": ["financial_ledger", "payment_orders", "user_wallets",
+                              "support_tickets", "payment_receipts", "audit_logs"]}
+
+
+def delete_bot_user(tg_id: int) -> bool:
+    """Remove portal profile; quarantine accounts, preserve financial history."""
+    return bool(delete_bot_user_report(tg_id)["deleted"])
 def toggle_rep_active(rep_id: int) -> int:
     with get_db() as conn:
         cur = conn.cursor()
@@ -6498,10 +6849,12 @@ def set_plan_active_status(
         return value
 
 
-def update_plan_specs(plan_code: str, name: str, gb: float, days: int, rep_price: int = None, user_price: int = None):
+def update_plan_specs(plan_code: str, name: str, gb: float, days: int, rep_price: int = None, user_price: int = None, *, start_policy=None):
     name = str(name or "").strip()
-    gb, days = float(gb), int(days)
-    if not name or gb <= 0 or days <= 0:
+    gb = float(gb)
+    if type(days) is not int or not 1 <= days <= 3650:
+        raise ValueError("Plan duration must be an integer between 1 and 3650 days")
+    if not name or gb <= 0:
         raise ValueError("Plan name, volume and duration must be positive")
     if rep_price is not None and int(rep_price) <= 0:
         raise ValueError("Representative price must be positive")
@@ -6523,7 +6876,9 @@ def update_plan_specs(plan_code: str, name: str, gb: float, days: int, rep_price
             """, (name, gb, days, plan_code))
         if cur.rowcount != 1:
             raise ValueError("Plan not found")
-def get_rep_accounts_paginated(rep_id: int, filter_type: str = 'all', page: int = 1, page_size: int = 10) -> tuple[list, int, int]:
+        if start_policy is not None:
+            conn.execute("UPDATE pricing_plans SET start_policy=? WHERE plan_code=?", (start_policy, plan_code))
+def get_rep_accounts_paginated(rep_id: int, filter_type: str = 'all', page: int = 1, page_size: int = 10, *, exclude_owner=None) -> tuple[list, int, int]:
     import time
     page_size = max(1, min(int(page_size), 100))
     page = max(1, int(page))
@@ -6531,10 +6886,15 @@ def get_rep_accounts_paginated(rep_id: int, filter_type: str = 'all', page: int 
     with get_db() as conn:
         cur = conn.cursor()
         base_where = "rep_id = ?"
+        if any(r[1] == "deleted_at" for r in conn.execute("PRAGMA table_info(accounts)")):
+            base_where += " AND deleted_at IS NULL"
         params = [rep_id]
+        if exclude_owner is not None:
+            base_where += " AND owner_tg_id IS NOT ?"
+            params.append(exclude_owner)
 
         if filter_type == "active":
-            base_where += " AND enable = 1 AND total_gb > 0 AND (expiry_time = 0 OR expiry_time > ?)"
+            base_where += " AND enable = 1 AND total_gb >= 0 AND (expiry_time = 0 OR expiry_time > ?)"
             params.append(now_ms)
         elif filter_type == "critical":
             base_where += " AND (enable = 0 OR (expiry_time > 0 AND expiry_time <= ?))"

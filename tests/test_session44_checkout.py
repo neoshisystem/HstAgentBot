@@ -17,7 +17,9 @@ def test_r016_menu_wallet_replay(purchase_panel):
     ok=_confirm_button(pricing)
     one,two=_press(ok),_press(ok)
     order=_select('SELECT * FROM payment_orders')
-    assert order['order_id'] in one.text and order['order_id'] in two.text
+    from checkout_ui import public_reference
+    reference = public_reference('S', order['order_id'])
+    assert reference in one.text and reference in two.text
     assert _select('SELECT count(*) FROM payment_orders')[0]==1
     paid_renewal.process_pending();paid_renewal.process_pending()
     assert purchase_panel.writes==1
@@ -39,6 +41,7 @@ def test_r028_seller_menu_quote_order(purchase_panel):
     with database.get_db() as c:
         c.execute('UPDATE bot_registry SET rep_id=202 WHERE bot_id=?',(OTHER_BOT,))
         c.execute("INSERT INTO rep_edges(id,parent_key,child_rep_id,billing_mode,started_at) VALUES(81,'root',202,'credit',0)")
+        c.execute("UPDATE bank_cards SET merchant_key='rep:202' WHERE id=1")
         expected=price_chain(c,plan_code='20gb_30d',seller_key='rep:202',buyer_tg_id=OWNER,now=int(time.time()))['amount_toman']
     menu=_press('v52:shop',bot=OTHER_BOT)
     assert f'{expected:,}' in menu.text
@@ -126,8 +129,8 @@ def test_r016_real_user_buy_button(purchase_panel,monkeypatch):
     import user_portal
     monkeypatch.setattr(user_portal,'_v52_ui_enabled',lambda:True)
     keyboard=user_portal.build_user_portal_keyboard()
-    buy=next(b for row in keyboard.inline_keyboard for b in row if b.text=='🛒 خرید سرویس جدید')
-    assert buy.callback_data=='v52:shop'
+    buy=next(b for row in keyboard.inline_keyboard for b in row if b.callback_data=='v52:service')
+    assert buy.text=='🛒 خرید سرویس'
     menu=_press(buy.callback_data)
     page=_press(_button(menu,'v52:buy:20gb_30d:9'))
     assert _button(page,'v52:order:')

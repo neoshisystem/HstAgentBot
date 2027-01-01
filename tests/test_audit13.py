@@ -45,7 +45,8 @@ def test_l007_legacy_service_list_uses_exact_account_callbacks(db,monkeypatch):
     asyncio.run(user_portal.handle_user_callbacks(update,ctx))
     markup=query.edit_message_text.call_args.kwargs["reply_markup"]
     callbacks=[b.callback_data for row in markup.inline_keyboard for b in row]
-    assert "v52:account:303" in callbacks and "v52:account:304" in callbacks
+    for aid in (303, 304):
+        assert callbacks.count(f"v52:account:{aid}:summary") == 1
     import account_card_service
     seen=[]
     async def card(ctx,aid,**kw):
@@ -53,9 +54,10 @@ def test_l007_legacy_service_list_uses_exact_account_callbacks(db,monkeypatch):
         return ui_v52.render_page("Synthetic",parent_callback="user:services")
     monkeypatch.setattr(account_card_service,"build_account_card",card)
     monkeypatch.setattr(rep_bot.admin_panel,"_get_admin_panel_adapter_factory",lambda _:None)
-    query.data="v52:account:304"
-    assert asyncio.run(rep_bot._dispatch_v52_callback(update,ctx,role="user"))
-    assert seen==[304]
+    for aid in (303, 304):
+        query.data=callbacks[callbacks.index(f"v52:account:{aid}:summary")]
+        assert asyncio.run(rep_bot._dispatch_v52_callback(update,ctx,role="user"))
+    assert seen==[303,304]
 
 
 def test_r022_order_acl_matches_viewer_and_manager(db):
@@ -255,7 +257,7 @@ def test_r031_no_configuration_to_group_or_other_private_chat(method):
     factory.resolve_account_adapter.assert_not_called()
 
 
-@pytest.mark.parametrize("mode,status,expected",[("empty",200,"healthy_empty"),("partial",200,"partial_failure"),("partial_empty",200,"partial_failure"),("failed",503,"all_sources_failed")])
+@pytest.mark.parametrize("mode,status,expected",[("empty",200,"healthy_empty"),("partial",503,"partial_failure_retryable"),("partial_empty",503,"partial_failure_retryable"),("failed",503,"all_sources_failed")])
 def test_r042_http_outcome_distinguishes_empty_partial_and_total(mode,status,expected,caplog):
     from test_v52_gateway_http import _database,_connection,TOKEN_OK
     from aiohttp.test_utils import TestClient,TestServer
@@ -296,10 +298,15 @@ def test_r022_order_and_current_acl_matrix(db,principal,permitted,purpose):
             conn.execute("INSERT INTO account_access_grants(account_id,grantee_tg_id,access_level,granted_by_tg_id,created_at) VALUES(303,102,?,?,1)",(principal,OWNER))
         if principal=="inactive_seller":conn.execute("UPDATE representatives SET is_active=0 WHERE id=202")
         if principal=="blocked":conn.execute("UPDATE bot_users SET is_blocked=1 WHERE telegram_id=102")
+        conn.execute("INSERT OR IGNORE INTO panels(id,panel_code,name,panel_type,revision) VALUES(9,'r022','R022','3x-ui',1)")
+        conn.execute("UPDATE accounts SET panel_id=9 WHERE id=303")
         account=conn.execute("SELECT * FROM accounts WHERE id=303").fetchone()
         ctx={"actor_tg_id":actor,"is_blocked":principal=="blocked"}
         assert access_service._authorize_row(conn,access_service._actor(ctx),account,"renew")==permitted
-        quote={"account_id":303,"purpose":purpose}
+        # SVC-19: a renew/addon quote must carry its bound revisions.
+        quote={"account_id":303,"purpose":purpose,"spec":{
+            "account_revision":account["revision"],"acl_revision":account["acl_revision"],
+            "panel_revision":1}}
         if permitted:order_service._validate_account(conn,quote,actor,"root")
         else:
             with pytest.raises(order_service.OrderError):order_service._validate_account(conn,quote,actor,"root")
@@ -382,7 +389,7 @@ def test_r031_real_acl_private_delivery_and_revocation(db,actor,allowed):
     message=SimpleNamespace(chat=SimpleNamespace(id=actor,type="private"),reply_photo=AsyncMock(),reply_text=AsyncMock())
     async def read(_):return [SimpleNamespace(uri="vless://synthetic@example.invalid")]
     factory=SimpleNamespace(resolve_account_adapter=lambda _:SimpleNamespace(get_client_configs=read))
-    ctx={"actor_tg_id":actor,"chat_id":actor,"chat_type":"private"}
+    ctx={"actor_tg_id":actor,"chat_id":actor,"chat_type":"private","bot_id":BOT}
     if allowed:
         result=asyncio.run(delivery.deliver_config_qr(ctx,303,0,adapter_factory=factory,message=message))
         assert result.image.startswith(b"\x89PNG")
@@ -400,7 +407,7 @@ def test_r031_real_acl_private_delivery_and_revocation(db,actor,allowed):
         message.reply_text.assert_not_called()
 
 
-@pytest.mark.parametrize("callback",["v52:cfg:303","v52:qr:303:0","v52:allcfg:303"])
+@pytest.mark.parametrize("callback",["v52:cfg:303","v52:qr:303:0","v52:allcfg:303","v52:direct:303"])
 def test_r031_callback_group_denied_before_panel_factory(db,monkeypatch,callback):
     factory=AsyncMock(side_effect=AssertionError("panel factory must not be used"))
     monkeypatch.setattr(rep_bot.admin_panel,"_get_admin_panel_adapter_factory",factory)

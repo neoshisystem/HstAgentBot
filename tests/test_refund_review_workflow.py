@@ -171,7 +171,8 @@ def test_rejected_request_replays_the_actual_amount_and_reopens_with_new_destina
     ui.begin_reopen(_ctx(),token)
     payload=v52_router.DEFAULT_FSM.peek(_ctx(),now=int(time.time())).payload
     page=ui.reopen(_ctx(),payload,"100 | BANK-CORRECTED-DEST")
-    assert "processing" in page.text
+    assert "در حال بررسی" in page.text
+    assert _select("SELECT state FROM refund_requests")[0] == "processing"
     assert _select("SELECT state FROM wallet_refund_holds")[0]=="active"
     _decide("fixture-refund","settled",reference="BANK-CORRECTED-PAYMENT",destination="BANK-CORRECTED-DEST",amount=100)
 
@@ -198,11 +199,13 @@ def test_old_long_refund_ids_are_reachable_beyond_the_first_page(panel):
     first=finance_admin_ui.refunds_page(_ctx())
     assert any(b.callback_data=="v52:refundpage:1" for row in first.reply_markup.inline_keyboard for b in row)
     second=finance_admin_ui.refunds_page(_ctx(),page=1)
-    assert old in second.text
+    assert old not in second.text and "مرجع خرید ثبت نشده" in second.text
     assert isinstance(v52_router.route_callback("v52:refund:"+old),v52_router.Route)
     token=_token(old)
-    assert old in ui.detail(_ctx(),token=token).text
-    assert all(len(b.callback_data.encode())<=64 for row in second.reply_markup.inline_keyboard for b in row)
+    detail = ui.detail(_ctx(), token=token)
+    assert old not in detail.text and "مرجع خرید ثبت نشده" in detail.text
+    assert any(b.callback_data == "v52:rf:" + token for row in second.reply_markup.inline_keyboard for b in row)
+    assert all(len(b.callback_data.encode()) <= 64 for row in second.reply_markup.inline_keyboard for b in row if b.callback_data)
 
 
 def test_real_callback_text_and_second_confirmation_finalize_a_refund(panel,monkeypatch):
@@ -398,3 +401,83 @@ def test_claim_is_actionable_through_callback_and_operator_text(panel,monkeypatc
     query.data=next(b.callback_data for row in message.replies[-1][1]["reply_markup"].inline_keyboard for b in row if b.callback_data.startswith("v52:rfok:"))
     asyncio.run(rep_bot.handle_callback(update,context))
     assert _select("SELECT state FROM scheduled_jobs WHERE job_key=?",(job,))[0]=="complete"
+
+
+def test_finance_pages_show_scoped_purchase_code_and_current_refundable_amount(panel, monkeypatch):
+    from uuid import UUID
+    from finance_manager import financial_order_code
+    from profile_360 import profile_callback
+    from test_order_history_workflow import seed
+
+    patch_role(monkeypatch, "super_admin")
+    order = _paid()
+    order_id = order["order_id"]
+    historical_id = str(UUID(int=196))
+    _request(order, key="fixture-prior-1", amount=40)
+    _request(order, key="fixture-prior-2", amount=110)
+    with database.get_db() as conn:
+        code = financial_order_code(conn, order_id)
+        seed(conn, historical_id, OWNER)
+        conn.execute("UPDATE payment_orders SET status='completed' WHERE order_id=?", (historical_id,))
+        conn.execute(
+            "INSERT INTO financial_ledger(user_id,transaction_type,amount,balance_after,description,actor_id,"
+            "ledger_scope,merchant_key,order_id,business_key) VALUES(?,'debit',10,190,?,?,'wallet','root',?,?)",
+            (OWNER, f"Order {order_id} captured from wallet:root:fixture", ROOT, order_id,
+             f"order:{order_id}:capture:fixture"),
+        )
+        conn.execute(
+            "INSERT INTO financial_ledger(user_id,transaction_type,amount,balance_after,description,actor_id) "
+            "VALUES(?,'credit',1,191,'یادداشت آزاد مدیر',?)", (OWNER, ROOT),
+        )
+        conn.execute("INSERT INTO scheduled_jobs(job_key,kind,due_at,state,result_json) "
+                     "VALUES('claim-fixture','financial_debt_claim',100,'operator_review',?)",
+                     (json.dumps({"order_id": order_id, "amount_toman": 11}),))
+    context = SimpleNamespace(bot=SimpleNamespace(id=BOT), bot_data={}, user_data={})
+
+    def financial_snapshot():
+        with database.get_db() as conn:
+            return {name: [tuple(row) for row in conn.execute(f"SELECT * FROM {name} ORDER BY rowid")]
+                    for name in ("financial_ledger", "payment_orders", "refund_requests",
+                                 "wallet_refund_holds", "delivery_outbox")}
+
+    def press(data):
+        update, query, _ = make_update(data, user_id=ROOT)
+        update.effective_chat.id = ROOT
+        asyncio.run(rep_bot.handle_callback(update, context))
+        text, options = query.edits[-1]
+        buttons = [b for row in options["reply_markup"].inline_keyboard for b in row]
+        assert all(len(b.callback_data.encode()) <= 64 for b in buttons if b.callback_data)
+        assert order_id not in text and historical_id not in text
+        return text, buttons
+
+    before = financial_snapshot()
+    for callback in ("admin:recent_tx:all", profile_callback("tx", OWNER)):
+        text, buttons = press(callback)
+        assert code in text and "برداشت برای خرید" in text and "یادداشت آزاد مدیر" in text
+        assert "مرجع خرید ثبت نشده" in text and "captured from" not in text
+        assert [b.copy_text.text for b in buttons if getattr(b, "copy_text", None)] == [code]
+
+    text, buttons = press("v52:refunds")
+    assert code in text and "مرجع خرید ثبت نشده" in text
+    case_routes = [b.callback_data for b in buttons if (b.callback_data or "").startswith("v52:rf:")]
+    assert len(case_routes) == len(set(case_routes)) == 2
+    assert all("در حال بررسی" in press(callback)[0] for callback in case_routes)
+    assert code in press(next(b.callback_data for b in buttons if (b.callback_data or "").startswith("v52:claim:")))[0]
+
+    preview, buttons = press(f"v52:refundorder:{order_id}")
+    assert code in preview and "50 تومان" in preview and "مبلغ کامل سفارش" not in preview
+    destination, buttons = press(next(b.callback_data for b in buttons if (b.callback_data or "").startswith("v52:refundstart:")))
+    assert code in destination and "50 تومان" in destination and "هنوز مبلغی محفوظ نشده" in destination
+    assert any(b.callback_data == f"v52:refundorder:{order_id}" for b in buttons)
+
+    historical, buttons = press(f"v52:refundorder:{historical_id}")
+    assert "مرجع خرید ثبت نشده" in historical and "اعتبار تازه" in historical
+    assert not any((b.callback_data or "").startswith("v52:refundstart:") for b in buttons)
+    for actor, chat_type in ((OWNER, "private"), (ROOT, "supergroup")):
+        denied, query, _ = make_update(f"v52:refundorder:{order_id}", user_id=actor, chat_type=chat_type)
+        if chat_type == "private":
+            denied.effective_chat.id = actor
+        asyncio.run(rep_bot.handle_callback(denied, context))
+        assert code not in str(query.edits + query.answers)
+        assert query.answers[-1][1]
+    assert financial_snapshot() == before

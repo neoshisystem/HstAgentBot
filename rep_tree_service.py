@@ -195,6 +195,19 @@ def _financial_state(conn: sqlite3.Connection, rep_id: int) -> dict:
     return financial_state(conn, rep_id)
 
 
+def active_children(conn, parent_id, child_id=None):
+    """The exact quota counter shared by validation and presentation."""
+    count_sql = (
+        "SELECT COUNT(*) FROM representatives WHERE parent_rep_id=? "
+        "AND is_active=1 AND deleted_at IS NULL AND rep_code<>'root_admin_rep'"
+    )
+    params: tuple[int, ...] = (parent_id,)
+    if child_id is not None:
+        count_sql += " AND id<>?"
+        params += (child_id,)
+    return int(conn.execute(count_sql, params).fetchone()[0])
+
+
 def validate_parent_change(
     conn: sqlite3.Connection,
     parent_rep_id: int | None,
@@ -241,15 +254,7 @@ def validate_parent_change(
         quota = int(parent["max_sub_reps"] or 0)
         if quota <= 0:
             raise RepQuotaExceeded("max_sub_reps=0 forbids creating children")
-        count_sql = (
-            "SELECT COUNT(*) FROM representatives WHERE parent_rep_id=? "
-            "AND is_active=1 AND deleted_at IS NULL AND rep_code<>'root_admin_rep'"
-        )
-        params: tuple[int, ...] = (parent_id,)
-        if child_id is not None:
-            count_sql += " AND id<>?"
-            params += (child_id,)
-        current = int(conn.execute(count_sql, params).fetchone()[0])
+        current = active_children(conn, parent_id, child_id)
         if current >= quota:
             raise RepQuotaExceeded("parent has reached max_sub_reps")
 
@@ -312,12 +317,22 @@ def create_sub_rep(
         raise ValueError("credit_limit_toman must be a non-negative integer")
     if not isinstance(can_create_sub_reps, bool):
         raise TypeError("can_create_sub_reps must be boolean")
+    if not actor["root"] and (can_create_sub_reps or max_sub_reps):
+        raise RootApprovalRequired("فقط مدیر کل می‌تواند مجوز ساخت زیرنماینده بدهد.")
+    if can_create_sub_reps and not max_sub_reps:
+        raise RepQuotaExceeded("برای اعطای مجوز، سقف مثبت وارد کنید.")
     timestamp = _timestamp(now)
 
     with _connection(conn) as conn:
         with _atomic(conn):
             _require_parent(conn, actor, parent_id)
             checked = validate_parent_change(conn, parent_id)
+            if parent_id and checked["parent_rep_id"] is None:
+                raise TreeValidationError("برای زیرنماینده یک والد واقعی انتخاب کنید.")
+            if not actor["root"] and not conn.execute(
+                    "SELECT 1 FROM bot_users WHERE telegram_id=? AND assigned_rep_id=? AND is_blocked=0 "
+                    "AND registration_status='approved'", (telegram, parent_id)).fetchone():
+                raise PermissionError("فقط مشتری تأییدشده و مستقیم خودتان را انتخاب کنید.")
             if conn.execute("SELECT 1 FROM representatives WHERE telegram_id=?",(telegram,)).fetchone():
                 raise TreeValidationError("Telegram identity already belongs to a representative")
             normalized_parent = checked["parent_rep_id"]
@@ -335,6 +350,9 @@ def create_sub_rep(
                 ),
             )
             child_id = int(cursor.lastrowid)
+            from rep_obligations import financial_state
+            if financial_state(conn, child_id, first_identity=True)["requires_reconciliation"]:
+                raise ReparentBlocked("تعهد باز است. ابتدا مانده و صف تطبیق را بررسی کنید.")
             parent_key = "root" if normalized_parent is None else f"rep:{normalized_parent}"
             edge_cursor = conn.execute(
                 """
@@ -346,7 +364,7 @@ def create_sub_rep(
                 (parent_key, child_id, mode, credit_limit_toman, timestamp),
             )
             conn.execute("UPDATE bot_users SET role='rep',registration_status='approved' WHERE telegram_id=?",(telegram,))
-            _audit(conn,child_id,actor["id"],"representative_created",{"parent_rep_id":normalized_parent,"edge_id":edge_cursor.lastrowid})
+            _audit(conn,child_id,actor["id"],"representative_created",{"parent_rep_id":normalized_parent,"edge_id":edge_cursor.lastrowid,"max_sub_reps":max_sub_reps,"can_create_sub_reps":can_create_sub_reps})
             return {
                 "rep_id": child_id,
                 "rep_code": code,
@@ -373,6 +391,7 @@ def _link_rep_edge(
     billing_mode: str = "credit",
     credit_limit_toman: int = 0,
     now: int | None = None,
+    first_identity: bool = False,
 ) -> dict:
     """Point a representative's single active financial edge at its real parent.
 
@@ -448,7 +467,8 @@ def _link_rep_edge(
         return {"edge_id": edge_id, "parent_key": parent_key,
                 "created": False, "changed": changed}
 
-    if _financial_state(conn, exact_id)["requires_reconciliation"]:
+    from rep_obligations import financial_state
+    if financial_state(conn, exact_id, first_identity=first_identity)["requires_reconciliation"]:
         raise ReparentBlocked("a missing edge cannot be recreated over unresolved financial history")
     conn.execute("UPDATE representatives SET parent_rep_id=?,billing_mode=?,credit_limit_toman=? WHERE id=?",
                  (parent_id,mode,credit_limit_toman,exact_id))
@@ -501,7 +521,7 @@ def promote_actor(
     parent_rep_id: int | None = None, scope_filter: str = "",
     tier: str | None = None, billing_mode: str | None = None,
     credit_limit_toman: int | None = None, now: int | None = None,
-    group_id: int | None = None, topic_id: int | None = None,
+    group_id: int | None = None, topic_id: int | None = None, create_only=False,
     conn=None,
 ) -> dict:
     """Create or change a representative with its edge and audit in one write lock."""
@@ -520,6 +540,16 @@ def promote_actor(
         if len(matches) > 1:
             raise TreeValidationError("representative Telegram identity is ambiguous")
         existing = matches[0] if matches else None
+        if create_only and existing:
+            raise TreeValidationError("این کاربر قبلاً نماینده شده است.")
+        if create_only and not conn.execute(
+                "SELECT 1 FROM bot_users WHERE telegram_id=? AND is_blocked=0 AND registration_status='approved'",
+                (telegram,)).fetchone():
+            raise TreeValidationError("مشتری فعال و تأییدشده لازم است.")
+        if create_only and not actor["root"] and not conn.execute(
+                "SELECT 1 FROM bot_users WHERE telegram_id=? AND assigned_rep_id=? AND is_blocked=0",
+                (telegram, parent_id)).fetchone():
+            raise PermissionError("انتساب مشتری تغییر کرده است.")
         if existing and (existing["deleted_at"] is not None or not existing["is_active"]
                          or existing["rep_code"] == "root_admin_rep"):
             raise TreeValidationError("representative is archived or reserved")
@@ -532,6 +562,8 @@ def promote_actor(
             raise TreeValidationError("invalid billing mode or credit limit")
         rep_id = int(existing["id"]) if existing else None
         checked = validate_parent_change(conn, parent_id, rep_id)
+        if parent_id and checked["parent_rep_id"] is None:
+            raise TreeValidationError("والد مجاز را انتخاب کنید.")
         parent_id = checked["parent_rep_id"]
         if existing:
             conn.execute("UPDATE representatives SET name=?,scope_filter=?,tier=? WHERE id=?",
@@ -542,7 +574,8 @@ def promote_actor(
                 "is_active,parent_rep_id,tier,billing_mode,can_create_sub_reps,max_sub_reps) VALUES(?,?,?,?,0,?,1,?,?,?,0,0)",
                 (code,title,telegram,str(scope_filter or ""),limit,parent_id,selected_tier,mode))
             rep_id = int(cursor.lastrowid)
-        edge = link_rep_edge(conn,rep_id,parent_id,billing_mode=mode,credit_limit_toman=limit,now=timestamp)
+        edge = _link_rep_edge(conn,rep_id,parent_id,billing_mode=mode,credit_limit_toman=limit,
+                              now=timestamp,first_identity=existing is None)
         conn.execute("UPDATE representatives SET billing_mode=?,credit_limit_toman=? WHERE id=?",(mode,limit,rep_id))
         for field,value in (("group_id",group_id),("topic_id",topic_id)):
             if value is not None:

@@ -598,10 +598,15 @@ def referral_stats(conn: sqlite3.Connection, user_id: int) -> dict[str, Any]:
         "FROM referral_rewards WHERE referrer_user_id=?",
         (actor,),
     ).fetchone()
+    reversed_total = 0
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='referral_reward_intents'").fetchone():
+        cols={r[1] for r in conn.execute("PRAGMA table_info(referral_reward_intents)")}
+        if "reversed_amount_toman" in cols:
+            reversed_total=int(conn.execute("SELECT COALESCE(SUM(reversed_amount_toman),0) FROM referral_reward_intents WHERE referrer_user_id=? AND state='paid'",(actor,)).fetchone()[0])
     return {
         "invited": int((invited["total"] if invited is not None else 0) or 0),
         "approved": int((invited["approved"] if invited is not None else 0) or 0),
-        "reward_total": int((rewards["total"] if rewards is not None else 0) or 0),
+        "reward_total": max(0, int((rewards["total"] if rewards is not None else 0) or 0) - reversed_total),
         "reward_count": int((rewards["count"] if rewards is not None else 0) or 0),
     }
 

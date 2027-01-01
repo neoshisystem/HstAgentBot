@@ -64,9 +64,24 @@ def _listing(raw, panel):
         if (type(ident) is not int or not 1 <= ident <= 999999999999999999 or
                 ident in result or type(item.get("enable")) is not bool):
             raise ValueError("شناسه یا وضعیت inbound نامعتبر است.")
-        # Keep only safe, bounded display metadata and the verified enable bit.
-        result[ident] = (item["enable"], " ".join(str(item.get("protocol") or "—").split())[:30],
-                         " ".join(str(item.get("remark") or "—").split())[:55])
+        # Keep only safe, bounded display metadata and the verified enable
+        # bit: name, port, node, protocol and transport, so same-named
+        # inbounds on different nodes are distinguishable (SVC-32).
+        def clean(key, limit):
+            return " ".join(str(item.get(key) or "").split())[:limit] or "—"
+        port = item.get("port")
+        node_id = item.get("node_id", item.get("nodeId"))
+        protocol = clean("protocol", 30)
+        result[ident] = {
+            "enable": item["enable"],
+            "protocol": protocol,
+            "remark": clean("remark", 55),
+            "port": port if type(port) is int and 1 <= port <= 65535 else None,
+            "node_id": node_id if type(node_id) is int and node_id > 0 else None,
+            "node_name": clean("node_name", 40) if item.get("node_name") else None,
+            "transport": clean("transport", 30) if item.get("transport") else None,
+            "sellable": bool(item["enable"]) and protocol.lower() in {"vless", "vmess"},
+        }
     return result
 
 
@@ -92,13 +107,24 @@ def _render(draft):
     lines = [f"پنل {panel} | صفحه {current + 1} از {page_count}",
              f"تعداد انتخاب‌شده: {len(selected)}",
              "تا زمان تأیید، هیچ تنظیمی ذخیره نمی‌شود.",
-             "در صورت انتخاب خالی، ساخت اکانت از اولین inbound فعالِ پیدا‌شده استفاده می‌کند.", ""]
+             "در صورت انتخاب خالی، ساخت اکانت از اولین inbound فعالِ قابل‌فروش "
+             "(VLESS/VMess) بر اساس شمارهٔ شناسه استفاده می‌کند.", ""]
     rows = []
     for ident in keys[current * PAGE_SIZE:(current + 1) * PAGE_SIZE]:
-        enabled, protocol, remark = items.get(ident, (False, "—", "دیگر در فهرست نیست"))
+        item = items.get(ident) or {"enable": False, "protocol": "—",
+                                    "remark": "دیگر در فهرست نیست", "port": None,
+                                    "node_id": None, "node_name": None,
+                                    "transport": None, "sellable": False}
+        enabled = item["enable"]
         chosen = ident in selected
-        lines.append(f"{'✓' if chosen else '○'} {ident} | {protocol} | {remark} | "
-                     f"{'فعال' if enabled else 'غیرفعال/ناموجود'}")
+        node = item["node_name"] or (f"node {item['node_id']}" if item["node_id"] else "مستقل/بدون نود")
+        lines.append(
+            f"{'✓' if chosen else '○'} {ident} | {item['remark']} | پورت "
+            f"{item['port'] if item['port'] else '—'} | {node} | {item['protocol']}"
+            + (f"/{item['transport']}" if item["transport"] else "")
+            + f" | {'فعال' if enabled else 'غیرفعال/ناموجود'}"
+            + ("" if item["sellable"] or not enabled
+               else " | ⚠️ برای فروش تازه قابل استفاده نیست (فقط VLESS/VMess)"))
         if chosen or enabled:
             op = "del" if chosen else "add"
             rows.append([button(f"{'حذف انتخاب' if chosen else 'انتخاب'} {ident}",
@@ -110,7 +136,7 @@ def _render(draft):
         nav.append(button("صفحه بعد", f"v52:panelpick:{nonce}:page:{current+1}"))
     if nav:
         rows.append(nav)
-    if all(items.get(ident, (False,))[0] for ident in selected):
+    if all((items.get(ident) or {}).get("enable") for ident in selected):
         rows.append([button("تأیید و ذخیره" if selected else "تأیید انتخاب خودکار",
                             f"v52:panelpick:{nonce}:save")])
     else:
@@ -161,7 +187,7 @@ async def action(ctx, nonce, op, value, lister):
                            parent_callback=f"v52:panel:{panel}")
     if op in ("add", "del", "page"):
         if op == "add":
-            if value not in items or not items[value][0] or value in selected:
+            if value not in items or not items[value]["enable"] or value in selected:
                 return _error(panel, "این inbound برای انتخاب معتبر نیست.")
             selected.append(value)
         elif op == "del":
@@ -179,7 +205,7 @@ async def action(ctx, nonce, op, value, lister):
         return _error(panel, "عملیات نامعتبر است.")
     # Consume this screen before the await, so duplicate taps cannot write.
     # A new picker, navigation or cancellation during discovery invalidates it.
-    if any(not items.get(ident, (False,))[0] for ident in selected):
+    if any(not (items.get(ident) or {}).get("enable") for ident in selected):
         return _error(panel, "انتخاب غیرفعال یا ناموجود است.")
     draft["nonce"] = secrets.token_hex(8)
     try:
@@ -191,7 +217,7 @@ async def action(ctx, nonce, op, value, lister):
     if data.get(KEY) is not draft or time.monotonic() >= draft["expires"]:
         return _error(panel, "نشست تغییر کرده است؛ هیچ تغییری ذخیره نشد.")
     data.pop(KEY, None)
-    if any(not fresh.get(ident, (False,))[0] for ident in selected):
+    if any(not (fresh.get(ident) or {}).get("enable") for ident in selected):
         return _error(panel, "فهرست پنل تغییر کرده است؛ هیچ تغییری ذخیره نشد.")
     with database.get_db() as conn:
         changed = conn.execute(
@@ -200,7 +226,12 @@ async def action(ctx, nonce, op, value, lister):
             (json.dumps(selected), panel, draft["revision"], draft["old_json"])).rowcount
     if changed != 1:
         return _error(panel, "تنظیم پنل تغییر کرده است؛ دوباره شروع کنید.")
+    unsellable = [ident for ident in selected if not fresh[ident]["sellable"]]
     summary = ", ".join(map(str, selected[:30])) if selected else "انتخاب خودکار"
+    if unsellable:
+        summary += ("\n⚠️ این inboundها برای فروش تازه قابل استفاده نیستند "
+                    f"(فقط VLESS/VMess): {', '.join(map(str, unsellable))}؛ "
+                    "پنل تا اصلاح انتخاب در فروش تازه شرکت نمی‌کند.")
     if len(selected) > 30:
         summary += f" و {len(selected)-30} مورد دیگر"
     return render_page("Inboundهای پیش‌فرض ثبت شدند",

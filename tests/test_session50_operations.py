@@ -422,3 +422,118 @@ def test_explicit_node_pending_root_adjustment_keeps_lock(panel,monkeypatch):
     assert _select("SELECT state FROM panel_operations")[0]=="needs_reconciliation"
     assert json.loads(_select("SELECT evidence_json FROM panel_operations")[0])["node_apply_unverified"] is True
     assert _select("SELECT COUNT(*) FROM operation_locks")[0]==1
+
+
+def test_service_connection_private_preview_and_cancel(panel):
+    panel.client["inboundIds"] = [7]
+    card = _press("v52:account:303")
+    card = _press(_button(card, "v52:account:access:"))
+    pause = _button(card, "v52:traffic:303:pause")
+    assert not any(b.callback_data == "v52:traffic:303:suspend"
+                   for row in card.markup.inline_keyboard for b in row)
+    preview = _press(pause)
+    assert "قطع موقت" in preview.text
+    cancelled = _press(_button(preview, "v52:no:"))
+    assert _button(cancelled, "v52:account:303")
+    assert not _select("SELECT COUNT(*) FROM panel_operations")[0]
+    admin = root_press("v52:account:303")
+    admin = root_press(_button(admin, "v52:account:access:"))
+    prompt = root_press(_button(admin, "v52:traffic:303:suspend"))
+    assert "دلیل" in prompt.text
+    proposed = enter_text("بررسی درخواست مالک")
+    assert "تعلیق مدیریتی" in proposed.text
+    assert _button(root_press(_button(proposed, "v52:no:")), "v52:account:303")
+    assert panel.writes == 0
+
+
+def test_connection_modes_recheck_direct_rep_and_bot(panel):
+    from root_account_adjustment import connection_modes
+    with database.get_db() as conn:
+        conn.execute("INSERT OR IGNORE INTO bot_users(telegram_id,role) VALUES(303,'rep')")
+        conn.execute("UPDATE accounts SET rep_id=202 WHERE id=303")
+        ctx = dict(actor_tg_id=303, chat_id=303, chat_type="private", bot_id=BOT, persona="rep")
+        assert connection_modes(conn, ctx, 303) == ("pause", "suspend")
+        assert not connection_modes(conn, dict(ctx, chat_type="group"), 303)
+        assert not connection_modes(conn, dict(ctx, actor_tg_id=102, chat_id=102), 303)
+        assert not connection_modes(conn, dict(ctx, persona="user"), 303)
+        conn.execute("UPDATE representatives SET is_active=0 WHERE id=202")
+        assert not connection_modes(conn, ctx, 303)
+    assert panel.writes == 0
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+@pytest.mark.parametrize("version", ["3.13.0", "3.13.5"])
+def test_pause_layer_and_ambiguous_write(panel, monkeypatch, unknown, version):
+    panel.version = version
+    panel.client["inboundIds"] = [7, 9]
+    immutable = {k: v for k, v in panel.client.items() if k != "enable"}
+    writes = []
+    original = panel.request
+
+    async def send(method, url, **kwargs):
+        if method == "POST" and url.endswith(("/bulkDisable", "/bulkEnable")):
+            assert kwargs["json"] == {"emails": [panel.client["email"]]}
+            writes.append(url.split("/")[-1])
+            panel.client["enable"] = url.endswith("/bulkEnable")
+            if unknown:
+                raise TimeoutError("synthetic")
+            return panel._response({"changed": 1, "nodeResults": [
+                {"nodeId": 9, "status": "applied", "reason": "private-node-message"}]})
+        return await original(method, url, **kwargs)
+    monkeypatch.setattr(panel, "request", send)
+
+    def preview(mode, press=_press):
+        card = press("v52:account:303")
+        controls = press(_button(card, "v52:account:access:"))
+        form = press(_button(controls, "v52:traffic:303:" + mode))
+        if mode in ("suspend", "lift"):
+            form = enter_text("بررسی وضعیت اتصال")
+        return _button(form, "v52:ok:")
+
+    pause = preview("pause")
+    decision = _press(pause)
+    _press(pause)
+    assert writes == ["bulkDisable"], decision.text
+    journal = _select("SELECT evidence_json FROM operation_attempts")[0]
+    receipt = json.loads(journal)
+    assert "private-node-message" not in journal
+    assert receipt["ack"] == ("transport_error" if unknown else "accepted")
+    if not unknown:
+        assert receipt["contract"] == "partial_" + version.replace(".", "_")
+        assert receipt["node_results"] == [{"node_id": 9, "status": "applied"}]
+    if unknown:
+        assert _select("SELECT state FROM panel_operations")[0] == "needs_reconciliation"
+        assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+    else:
+        stale = preview("resume")
+        root_press(preview("suspend", root_press))
+        _press(stale)
+        card = _press("v52:account:303")
+        assert "تعلیق مدیریتی" in card.text
+        assert _button(card, "v52:support:") and not any((b.callback_data or "").startswith(
+            ("v52:account:access:", "v52:renew:", "v52:addon:")) for row in card.markup.inline_keyboard for b in row)
+        card = _press("v52:account:access:303")
+        assert not any((b.callback_data or "").startswith(("v52:renew:", "v52:addon:", "v52:rotate:", "v52:traffic:"))
+                       for row in card.markup.inline_keyboard for b in row)
+        root_press(preview("lift", root_press))
+        _press(stale)
+        assert writes == ["bulkDisable"] and not panel.client["enable"]
+        _press(preview("resume"))
+        assert writes == ["bulkDisable", "bulkEnable"] and panel.client["enable"]
+        root_press(preview("suspend", root_press))
+        assert not panel.client["enable"]
+        root_press(preview("lift", root_press))
+        assert panel.client["enable"] and len(writes) == 4
+    assert {k: v for k, v in panel.client.items() if k != "enable"} == immutable
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+
+
+def test_unreviewed_panel_cannot_toggle_even_after_preview(panel):
+    form = _press("v52:traffic:303:pause")
+    yes = _button(form, "v52:ok:")
+    panel.version = "3.13.6"
+    assert "نسخه" in _press(yes).text
+    assert panel.client["enable"] and not panel.writes
+    evidence = json.loads(_select("SELECT evidence_json FROM operation_attempts")[0])
+    assert evidence["reason"] == "unsupported_panel_version" and evidence["not_applied_proven"]
+    assert _select("SELECT state FROM panel_operations")[0] == "definite_failure"

@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 
 TEHRAN = ZoneInfo("Asia/Tehran")
 WATCHDOG_INTERVAL_SECONDS = 300
+MAX_JOB_ATTEMPTS = 3
+JOB_RETRY_BACKOFF_SECONDS = 900
 _NON_MUTATING_KINDS = frozenset({
     "report", "reportcron", "reportnight", "reporttest", "pendingreceipts",
     "paymentreport", "supportreport", "errorreport", "backupfile",
@@ -111,6 +113,25 @@ def claim_period_job(
                 "WHERE job_key=? AND kind=? AND state='running' AND lease_until<=?",
                 (token, current + lease, key, selected_kind, current),
             ) if recoverable else None
+            if recoverable and (changed is None or changed.rowcount != 1):
+                # SVC-57: a failed non-mutating period job is retried with
+                # bounded backoff recorded in result_json, then dead-letters
+                # as 'failed' for the operator instead of vanishing.
+                row = conn.execute(
+                    "SELECT state,result_json FROM scheduled_jobs WHERE job_key=? AND kind=?",
+                    (key, selected_kind)).fetchone()
+                if row is not None and row[0] == "failed":
+                    try:
+                        prior = json.loads(row[1] or "{}")
+                    except (TypeError, ValueError):
+                        prior = {}
+                    attempts = int(prior.get("attempts") or 1)
+                    next_retry = int(prior.get("next_retry_at") or 0)
+                    if attempts < MAX_JOB_ATTEMPTS and next_retry <= current:
+                        changed = conn.execute(
+                            "UPDATE scheduled_jobs SET state='running',lease_token=?,"
+                            "lease_until=? WHERE job_key=? AND kind=? AND state='failed'",
+                            (token, current + lease, key, selected_kind))
             if changed is None or changed.rowcount != 1:
                 conn.rollback()
                 return None
@@ -133,7 +154,9 @@ _EXPIRY_WARNING_SQL = (
     "SELECT a.id, a.account_code, a.email, a.expiry_time, a.owner_tg_id, a.rep_id, "
     "COALESCE(r.telegram_id, 0) AS rep_tg_id "
     "FROM accounts a LEFT JOIN representatives r ON r.id = a.rep_id "
-    "WHERE a.deleted_at IS NULL AND a.enable = 1 "
+    # SVC-60: quota-exhausted/on-hold accounts (enable=0) still need the
+    # renewal warning; only deleted accounts are excluded.
+    "WHERE a.deleted_at IS NULL "
     "AND a.expiry_time IS NOT NULL "
     "AND (CASE WHEN a.expiry_time>100000000000 THEN a.expiry_time/1000 ELSE a.expiry_time END) > ? "
     "AND (CASE WHEN a.expiry_time>100000000000 THEN a.expiry_time/1000 ELSE a.expiry_time END) <= ? "
@@ -222,15 +245,27 @@ def run_due_jobs(
         try:
             result = handler(dict(spec))
         except Exception as exc:
+            prior_row = conn.execute(
+                "SELECT result_json FROM scheduled_jobs WHERE job_key=?",
+                (claim["job_key"],)).fetchone()
+            try:
+                prior = json.loads((prior_row[0] if prior_row else None) or "{}")
+            except (TypeError, ValueError):
+                prior = {}
+            attempts = int(prior.get("attempts") or 0) + 1
+            dead = attempts >= MAX_JOB_ATTEMPTS
             conn.execute(
                 "UPDATE scheduled_jobs SET state='failed',result_json=? "
                 "WHERE job_key=? AND state='running' AND lease_token=?",
-                (json.dumps({"error_type": type(exc).__name__}, sort_keys=True),
+                (json.dumps({"error_type": type(exc).__name__, "attempts": attempts,
+                             "next_retry_at": current + JOB_RETRY_BACKOFF_SECONDS * attempts,
+                             "dead_letter": dead}, sort_keys=True),
                  claim["job_key"], claim["lease_token"]),
             )
             conn.commit()
             outcomes.append({"job_key": claim["job_key"], "state": "failed",
-                             "error_type": type(exc).__name__})
+                             "error_type": type(exc).__name__, "attempts": attempts,
+                             "dead_letter": dead})
             continue
         changed = conn.execute(
             "UPDATE scheduled_jobs SET state='complete',result_json=? "
@@ -247,5 +282,67 @@ def run_due_jobs(
 __all__ = [
     "EXPIRY_WARNING_DAYS", "EXPIRY_WARNING_KIND", "SchedulerError",
     "WATCHDOG_INTERVAL_SECONDS", "claim_period_job", "due_expiry_warnings",
-    "run_due_jobs", "tehran_day_range", "tehran_period",
+    "run_due_jobs", "tehran_day_range", "tehran_period", "backup_period_spec",
+    "retention_plan", "apply_retention", "MAX_JOB_ATTEMPTS",
 ]
+
+
+def backup_period_spec(now: int) -> dict[str, Any]:
+    """Daily scheduled-backup job spec (SVC-57); installer timer is primary."""
+    period, start, _end = tehran_period(now)
+    return {"kind": "backupfile", "target": "daily", "period": period,
+            "due_at": start}
+
+
+def retention_plan(conn, *, now: int, sent_outbox_days: int = 180,
+                   complete_job_days: int = 180) -> dict[str, Any]:
+    """SVC-66 dry-run retention counts. Never touches user/financial records.
+
+    Only already-sent outbox rows and completed scheduled jobs past the
+    horizon are candidates; support/receipt/audit/financial data is reported
+    as preserved, not deleted, until an owner-approved policy exists.
+    """
+    timestamp = _epoch(now, "now")
+    def count(sql, params):
+        try:
+            return int(conn.execute(sql, params).fetchone()[0])
+        except sqlite3.Error:
+            return 0
+    return {
+        "dry_run": True,
+        "sent_outbox_candidates": count(
+            "SELECT COUNT(*) FROM delivery_outbox WHERE state='sent' "
+            "AND COALESCE(next_attempt_at,0) < ?", (timestamp - sent_outbox_days * 86400,)),
+        "complete_job_candidates": count(
+            "SELECT COUNT(*) FROM scheduled_jobs WHERE state='complete' AND due_at < ?",
+            (timestamp - complete_job_days * 86400,)),
+        "preserved": ["bot_users", "financial_ledger", "payment_orders",
+                      "support_tickets", "payment_receipts", "audit_logs"],
+    }
+
+
+def apply_retention(conn, *, now: int, confirm: bool = False, **kwargs) -> dict[str, Any]:
+    """Apply retention_plan only with explicit confirmation; default dry-run."""
+    plan = retention_plan(conn, now=now, **kwargs)
+    if not confirm:
+        return {**plan, "applied": False}
+    timestamp = _epoch(now, "now")
+    sent_days = int(kwargs.get("sent_outbox_days", 180))
+    job_days = int(kwargs.get("complete_job_days", 180))
+    deleted_outbox = deleted_jobs = 0
+    try:
+        deleted_outbox = conn.execute(
+            "DELETE FROM delivery_outbox WHERE state='sent' AND COALESCE(next_attempt_at,0) < ?",
+            (timestamp - sent_days * 86400,)).rowcount
+    except sqlite3.Error:
+        pass
+    try:
+        deleted_jobs = conn.execute(
+            "DELETE FROM scheduled_jobs WHERE state='complete' AND due_at < ?",
+            (timestamp - job_days * 86400,)).rowcount
+    except sqlite3.Error:
+        pass
+    conn.commit()
+    return {**plan, "dry_run": False, "applied": True,
+            "deleted_sent_outbox": max(0, deleted_outbox),
+            "deleted_complete_jobs": max(0, deleted_jobs)}

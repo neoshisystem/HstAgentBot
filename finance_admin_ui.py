@@ -59,6 +59,93 @@ def _can_manage_merchant(ctx, merchant_key):
         return False
 
 
+def _root_card(ctx, card_id=None, page=1):
+    from authorization_policy import require_root
+    from crypto_store import CryptoStoreError, decrypt_secret
+
+    with _db() as conn:
+        require_root(conn, ctx)
+        if card_id is not None:
+            rows = conn.execute("SELECT * FROM bank_cards WHERE id=? AND merchant_key='root'",
+                                (int(card_id),)).fetchall()
+            if not rows:
+                raise PermissionError("کارت در محدودهٔ این بات در دسترس نیست.")
+            pages = 1
+        else:
+            count = conn.execute("SELECT COUNT(*) FROM bank_cards WHERE merchant_key='root'").fetchone()[0]
+            pages = max(1, (count + 7) // 8)
+            page = max(1, min(int(page), pages))
+            rows = conn.execute(
+                "SELECT * FROM bank_cards WHERE merchant_key='root' ORDER BY priority,id LIMIT 8 OFFSET ?",
+                ((page - 1) * 8,),
+            ).fetchall()
+        cards = []
+        for row in rows:
+            card = {key: row[key] for key in row.keys() if not key.endswith("_cipher")}
+            try:
+                card["masked"] = _mask_card(decrypt_secret(row["card_number_cipher"], "hstagent/columns/v1"))
+            except (CryptoStoreError, TypeError):
+                card["masked"] = "••••"
+            cards.append(card)
+    return cards, page, pages
+
+
+def bank_cards_page(ctx, page=1):
+    cards, page, pages = _root_card(ctx, page=page)
+    rows = [[button("افزودن کارت", "v52:card:new")]]
+    for card in cards:
+        status = "فعال" if card["is_active"] else "غیرفعال"
+        rows.append([button(f"{card['masked'][-4:]} · {status}", f"v52:card:{card['id']}:{page}")])
+    if page > 1:
+        rows.append([button("صفحهٔ قبل", f"v52:cards:{page - 1}")])
+    if page < pages:
+        rows.append([button("صفحهٔ بعد", f"v52:cards:{page + 1}")])
+    return render_page("کارت‌های بانکی", f"صفحهٔ {page} از {pages}" if cards else "کارتی ثبت نشده است.",
+                       persona="admin", rows=rows, parent_callback="v52:finance")
+
+
+def bank_card_detail(ctx, card_id, page=1):
+    try:
+        (card,), _, _ = _root_card(ctx, card_id)
+    except PermissionError:
+        return render_error("کارت در محدودهٔ این بات در دسترس نیست.",
+                            persona="admin", parent_callback=f"v52:cards:{page}")
+    return edit_bank_card(ctx, card, parent_callback=f"v52:cards:{page}",
+                          fields={"edit_callback": f"v52:cardcfg:{card_id}:{page}"})
+
+
+_CARD_SETTINGS = ("target_scope", "priority", "daily_limit_toman", "is_active")
+BANK_CARD_SETTINGS_WIZARD = "finance_bank_card_settings"
+
+
+def bank_card_settings(ctx, card_id):
+    (card,), _, _ = _root_card(ctx, card_id)
+    return {"card_id": card["id"], "prior": [card[key] for key in _CARD_SETTINGS]}
+
+
+def _commit_bank_card_settings(values, actor):
+    import database
+    from authorization_policy import require_root
+    with _db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_root(conn, actor)
+        changes = tuple(values[key] for key in _CARD_SETTINGS)
+        if values["target_scope"] not in {"all", "root", "rep_settlement"}:
+            raise ValueError("دامنهٔ کارت معتبر نیست.")
+        if not (1 <= values["priority"] <= 2**31 - 1 and 0 <= values["daily_limit_toman"] <= 2**63 - 1):
+            raise ValueError("اولویت یا سقف روزانه خارج از محدوده است.")
+        cur = conn.execute(
+            "UPDATE bank_cards SET target_scope=?,priority=?,daily_limit_toman=?,is_active=? "
+            "WHERE id=? AND merchant_key='root' AND target_scope=? AND priority=? AND daily_limit_toman=? AND is_active=?",
+            (*changes, values["card_id"], *values["prior"]),
+        )
+        if cur.rowcount != 1:
+            raise ValueError("تنظیمات کارت تغییر کرده است. کارت را دوباره باز کنید.")
+        database._insert_audit(cur, None, "", "", "bank_card_settings_changed", _actor(actor),
+                               "Admin", {"card_id": values["card_id"]}, "recorded")
+    return "تنظیمات کارت ثبت شد."
+
+
 def edit_bank_card(
     ctx,
     card: Mapping | None = None,
@@ -90,16 +177,18 @@ def edit_bank_card(
         scope = str(card.get("target_scope") or card.get("scope") or "merchant")
         if scope not in {"merchant", "root", "rep", "all", "rep_settlement", "children"}:
             raise ValueError("bank-card target scope is invalid")
+        masked = card.get("masked") or _mask_card(number)
+        status = "فعال" if card.get("is_active") else "غیرفعال"
         text = (
-            f"کارت: {card.get('id', 'جدید')}\nMerchant: {merchant_key}\n"
-            f"شماره: {_mask_card(number)}\nدارنده: {holder}\nبانک: {bank}\nScope: {scope}\n"
+            f"شماره: {masked}\nدارنده: {holder}\nبانک: {bank}\nدامنه: {scope}\n"
+            f"وضعیت: {status}\nاولویت: {card.get('priority', 1)}\nسقف روزانه: {int(card.get('daily_limit_toman') or 0):,} تومان\n"
             "نمایش کامل شماره کارت فقط در دستور پرداختِ payer مجاز است."
         )
         return render_page(
             "پیش‌نمایش ویرایش کارت", text,
             persona="admin" if _root(ctx) else "rep", page_kind="preview",
             parent_callback=parent_callback,
-            rows=[[button("بازگشت به کارت‌ها", "v52:cards")]],
+            rows=[[button("ویرایش تنظیمات", fields["edit_callback"])]] if fields and fields.get("edit_callback") else [],
         )
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(str(exc), persona="admin" if _root(ctx) else "rep", parent_callback=parent_callback)
@@ -255,17 +344,19 @@ PLAN_CATEGORY_EDIT_FORMAT = (
 
 COUPON_NEW_FORMAT = (
     "قالب ثبت کوپن جدید:\n"
-    "کد | مبلغ تخفیف (تومان) | سقف بودجه (تومان) | حداکثر استفاده | اعتبار (روز)\n"
-    "مثال:\n"
-    "WELCOME10 | 10000 | 1000000 | 100 | 90"
+    "مبلغ ثابت: کد | مبلغ تخفیف (تومان) | سقف بودجه (تومان) | حداکثر استفاده | اعتبار (روز)\n"
+    "درصدی: کد | درصد٪ | سقف تخفیف هر سفارش (تومان) | سقف بودجه (تومان) | حداکثر استفاده | اعتبار (روز)\n"
+    "مثال درصدی:\n"
+    "WELCOME20 | 20٪ | 50000 | 1000000 | 100 | 90"
 )
 
 COUPON_EDIT_FORMAT = (
     "قالب ویرایش کوپن:\n"
-    "مبلغ تخفیف | سقف بودجه | حداکثر استفاده | اعتبار (روز)\n"
-    "مثال:\n"
-    "15000 | 2000000 | 200 | 60\n\n"
-    "هر بخش را می‌توانید خالی بگذارید تا تغییر نکند."
+    "کوپن مبلغ ثابت: مبلغ تخفیف | سقف بودجه | حداکثر استفاده | اعتبار (روز)\n"
+    "کوپن درصدی: درصد٪ | سقف تخفیف هر سفارش | سقف بودجه | حداکثر استفاده | اعتبار (روز)\n"
+    "مثال درصدی:\n"
+    "20٪ | 50000 | 2000000 | 200 | 60\n\n"
+    "هر بخش را می‌توانید خالی بگذارید تا تغییر نکند. در کوپن درصدی، عدد بدون ٪ در بخش اول سقف تخفیف است، نه مبلغ تخفیف."
 )
 
 REFUND_DESTINATION_FORMAT = (
@@ -372,7 +463,222 @@ def _optional_int(chunk: str, label: str):
         raise ValueError(f"{label} باید یک عدد صحیح باشد.") from exc
 
 
-def tariff_hub(ctx, *, parent_callback: str | None = None):
+PLAN_SALE_STATUSES = ("active", "paused", "hidden", "sold_out")
+PLAN_SALE_STATUS_FA = {
+    "active": "🟢 در فروش", "paused": "⏸ متوقف", "hidden": "🙈 پنهان",
+    "sold_out": "🚫 ظرفیت تکمیل",
+}
+TARIFF_PAGE_SIZE = 12
+
+
+def _plan_checkout_channels(conn, code, bindings, audience):
+    """Count each panel once, using the same eligibility as service checkout."""
+    from eligibility_service import sale_decision
+
+    direct = allocation = 0
+    for binding in bindings:
+        decisions = [
+            sale_decision(conn, panel_id=binding["panel_id"], plan_code=code, actor_type=role, is_root=True)
+            for role, flag in (("end_user", "for_end_users"), ("rep", "for_reps")) if audience.get(flag)
+        ]
+        eligible = [decision for decision in decisions if decision["sellable"]]
+        if any(decision.get("mintable") for decision in eligible):
+            direct += 1
+        elif eligible:
+            allocation += 1
+    return direct, allocation
+
+
+def _plan_blockers(plan, bindings, audience) -> list[str]:
+    """Why this plan cannot sell right now, in operator language (SVC-33)."""
+    blockers = []
+    if not int(plan.get("is_active", 1) or 0):
+        blockers.append("تعرفه غیرفعال است")
+    status = str(plan.get("sale_status") or "active").strip().lower()
+    if status != "active":
+        blockers.append(f"وضعیت فروش «{PLAN_SALE_STATUS_FA.get(status, status)}» است")
+    if not audience.get("for_end_users") and not audience.get("for_reps"):
+        blockers.append("هیچ مخاطبی (کاربر/نماینده) مجاز نیست")
+    scope = str(plan.get("panel_scope") or "selected").strip().lower()
+    if scope not in {"all", "all_explicit"} and not any(int(b["allowed"]) for b in bindings):
+        blockers.append("هیچ پنلی برای این تعرفه مجاز نشده است")
+    return blockers
+
+
+_SALE_REASON_FA = {
+    "panel_lifecycle_sold_out": "ظرفیت طبق تنظیمات بسته است",
+    "panel_lifecycle_drain": "پنل در حال خروج از سرویس است",
+    "panel_lifecycle_maintenance": "پنل در تعمیر است",
+    "panel_lifecycle_hidden": "پنل پنهان است",
+    "panel_type_unsupported": "نوع پنل پشتیبانی نمی‌شود",
+    "actor_not_eligible_for_panel": "محدودیت مخاطب یا سطح پنل",
+    "plan_custom_amount_required": "مبلغ باید تعیین شود",
+}
+
+
+def _sale_configuration(conn, plan, bindings, audience):
+    """Describe configured sales channels without acting as a buyer."""
+    from eligibility_service import sale_decision
+
+    blockers = _plan_blockers(plan, bindings, audience)
+    result = []
+    all_panels = str(plan.get("panel_scope") or "selected") in {"all", "all_explicit"}
+    for binding in bindings:
+        if not (binding["allowed"] or (all_panels and not binding["explicit"])):
+            continue
+        panel = conn.execute("SELECT access_type FROM panels WHERE id=?", (binding["panel_id"],)).fetchone()
+        for role, flag, label in (("end_user", "for_end_users", "کاربر"),
+                                  ("rep", "for_reps", "نماینده")):
+            if not audience.get(flag):
+                continue
+            decision = sale_decision(conn, panel_id=binding["panel_id"],
+                                     plan_code=plan["plan_code"], actor_type=role, is_root=True)
+            support = decision.get("panel_support") or {}
+            restricted = panel and panel["access_type"] in {"private", "tier_restricted"}
+            if decision["sellable"]:
+                state = ("restricted" if restricted else "direct") if decision["mintable"] else "pool"
+                reason = {
+                    "direct": "مسیر صدور تازه در تنظیمات مجاز است",
+                    "restricted": "صدور مشروط به سطح یا تخصیص مخاطب",
+                    "pool": support.get("reason_fa") or "نیازمند استخر یا تخصیص دستی",
+                }[state]
+            else:
+                state = "blocked"
+                reason = "؛ ".join(dict.fromkeys(
+                    _SALE_REASON_FA.get(reason, "شرایط تعرفه یا پنل برقرار نیست")
+                    for reason in decision["reasons"]
+                ))
+            result.append((binding["name"], label, state, reason))
+    if not any(binding["allowed"] or (all_panels and not binding["explicit"]) for binding in bindings):
+        if "هیچ پنلی برای این تعرفه مجاز نشده است" not in blockers:
+            blockers.append("هیچ پنلی برای این تعرفه مجاز نشده است")
+        label = "بی‌پنل"
+    elif blockers:
+        label = "بسته"
+    else:
+        states = {entry[2] for entry in result}
+        label = next((label for state, label in (
+            ("direct", "صدور تنظیم‌شده"), ("restricted", "مشروط"), ("pool", "استخر/دستی"),
+        ) if state in states), "بسته")
+    return label, blockers, result
+
+
+def _configured_plan(conn, plan):
+    from database import _table_present
+
+    if not _table_present(conn, "plan_panels") or not _table_present(conn, "panels"):
+        return "نامعلوم", ["تنظیمات پنل در دسترس نیست"], []
+    catalog = _catalog()
+    code = plan["plan_code"]
+    return _sale_configuration(conn, plan, catalog.plan_panel_bindings(conn, code),
+                               catalog.plan_audience(conn, code))
+
+
+def service_sale_status(ctx, *, page=1, plan_code=None, query=""):
+    """Private operator preview; only persisted configuration enters the report."""
+    import sqlite3
+    from authorization_policy import require_root
+
+    home = "v52:home:admin"
+    parent = f"v52:salestatus:p:{page}" if plan_code is not None else home
+    try:
+        with _db() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            require_root(conn, ctx)
+            plans = _catalog().plan_catalog(conn, active_only=False)
+            plans.sort(key=lambda p: (int(p.get("sort_order") or 0), str(p["plan_code"])))
+            if plan_code is not None:
+                plan = next((p for p in plans if p["plan_code"] == plan_code), None)
+                if plan is None:
+                    raise ValueError("تعرفه یافت نشد.")
+                state, blockers, paths = _configured_plan(conn, plan)
+                lines = [
+                    f"وضعیت رکورد: {'فعال' if plan['is_active'] else 'غیرفعال'}",
+                    f"وضعیت تنظیماتی: {state}",
+                    f"کد تعرفه: \u2066{plan['plan_code']}\u2069",
+                    f"مخاطب: کاربر {'مجاز' if plan.get('for_end_users', 1) else 'غیرمجاز'}، "
+                    f"نماینده {'مجاز' if plan.get('for_reps', 1) else 'غیرمجاز'}",
+                    f"حجم: {float(plan['gb']):g} گیگابایت | مدت: {int(plan['days'])} روز",
+                    f"قیمت کاربر: {_money(plan['user_price'])} تومان | نماینده: {_money(plan['rep_price'])} تومان",
+                    *blockers,
+                ]
+                lines.extend(f"• {name} / {role}: {reason}" for name, role, _, reason in paths)
+                title, rows = f"وضعیت تعرفهٔ {plan['name']}", []
+            else:
+                needle = str(query or "").strip()[:80].casefold()
+                if needle:
+                    plans = [p for p in plans if any(
+                        needle in str(p.get(key) or "").casefold()
+                        for key in ("name", "plan_code", "category_title")
+                    )]
+                page_size = 8
+                pages = max(1, (len(plans) + page_size - 1) // page_size)
+                page = min(max(1, int(page)), pages)
+                lines = [f"تعرفه‌ها: {len(plans)} | صفحهٔ {page} از {pages}"]
+                if needle:
+                    lines.append(f"جستجو: {needle}")
+                if not plans:
+                    lines.append("تعرفه‌ای پیدا نشد.")
+                rows = []
+                for plan in plans[(page-1)*page_size:page*page_size]:
+                    state, _, _ = _configured_plan(conn, plan)
+                    lines.append(f"• {plan['name']} — {state}")
+                    code = str(plan["plan_code"])
+                    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}", code):
+                        rows.append([button(f"{str(plan['name'])[:22]} · {state}", f"v52:sd:{code}:{page}")])
+                nav = []
+                if page > 1:
+                    nav.append(button("صفحهٔ قبل", f"v52:salestatus:p:{page-1}"))
+                if page < pages:
+                    nav.append(button("صفحهٔ بعد", f"v52:salestatus:p:{page+1}"))
+                if nav:
+                    rows.append(nav)
+                rows.append([button("جستجوی تعرفه", "v52:salestatus:q")])
+                if needle:
+                    rows.append([button("پاک کردن جستجو", "v52:salestatus")])
+                title = "وضعیت فروش سرویس"
+        lines.append("این نما فقط تنظیمات را بررسی می‌کند؛ آمادگی اتصال، ظرفیت زنده و موجودی استخر تأیید نشده‌اند.")
+        return render_page(title, "\n".join(lines), persona="admin", rows=rows, parent_callback=parent)
+    except (TypeError, ValueError, PermissionError, sqlite3.Error):
+        return render_error("وضعیت تعرفه در این گفت‌وگو در دسترس نیست.", persona="admin", parent_callback=parent)
+
+
+def apply_plan_sale_status(ctx, plan_code, sale_status, *, parent_callback=None):
+    """Versioned writer for sale_status (SVC-33); CAS on plan revision."""
+    try:
+        _require_root(ctx)
+        status = str(sale_status or "").strip().lower()
+        if status not in PLAN_SALE_STATUSES:
+            raise ValueError("وضعیت فروش نامعتبر است.")
+        with _db() as conn:
+            columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(pricing_plans)")}
+            if "sale_status" not in columns:
+                raise ValueError("ستون وضعیت فروش در این نسخه وجود ندارد.")
+            row = conn.execute(
+                "SELECT revision FROM pricing_plans WHERE plan_code=?", (str(plan_code),)
+            ).fetchone()
+            if row is None:
+                raise ValueError("تعرفه یافت نشد.")
+            revision = int(row["revision"]) if "revision" in columns else None
+            if revision is not None:
+                changed = conn.execute(
+                    "UPDATE pricing_plans SET sale_status=?,revision=revision+1 "
+                    "WHERE plan_code=? AND revision=?",
+                    (status, str(plan_code), revision)).rowcount
+            else:
+                changed = conn.execute(
+                    "UPDATE pricing_plans SET sale_status=? WHERE plan_code=?",
+                    (status, str(plan_code))).rowcount
+            if changed != 1:
+                raise ValueError("تعرفه هم‌زمان تغییر کرده است؛ صفحه را دوباره باز کنید.")
+            conn.commit()
+        return plan_detail(ctx, plan_code, parent_callback=parent_callback)
+    except (TypeError, ValueError, PermissionError) as exc:
+        return render_error(str(exc), persona="admin", parent_callback=parent_callback)
+
+
+def tariff_hub(ctx, *, parent_callback: str | None = None, page: int = 0):
     """The single tariff, category and panel centre both entry points render."""
     try:
         _require_root(ctx)
@@ -405,18 +711,38 @@ def tariff_hub(ctx, *, parent_callback: str | None = None):
         if read_only:
             lines = lines[:4] + ["", "ویرایش تعرفه‌ها تا آماده‌شدن خرید و امور مالی در دسترس نیست.", ""]
             rows = []
-        for plan in plans:
-            dot = "🟢" if int(plan.get("is_active", 1) or 0) else "🔴"
-            emoji = str(plan.get("category_emoji") or "")
-            label = (
-                f"{dot} {emoji} {plan['name']} · "
-                f"{float(plan['gb']):g} گیگ/{int(plan['days'])} روز · "
-                f"کاربر {_money(plan['user_price'])} ت"
-            )
-            if read_only:
-                lines.append(label)
-            else:
-                rows.append([button(label[:60], f"v52:plan:{plan['plan_code']}")])
+        # Deterministic commercial order (category, sort_order, code) and
+        # pagination instead of one button per plan without bound (SVC-33).
+        plans = sorted(plans, key=lambda plan: (
+            int(plan.get("category_sort_order") or 0),
+            int(plan.get("sort_order") or 0), str(plan.get("plan_code") or "")))
+        page_count = max(1, (len(plans) + TARIFF_PAGE_SIZE - 1) // TARIFF_PAGE_SIZE)
+        current = min(max(int(page or 0), 0), page_count - 1)
+        if page_count > 1:
+            lines.append(f"صفحهٔ {current + 1} از {page_count}")
+        selected = plans[current * TARIFF_PAGE_SIZE:(current + 1) * TARIFF_PAGE_SIZE]
+        with _db() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            for plan in selected:
+                state, _, _ = _configured_plan(conn, plan)
+                active_label = "رکورد فعال" if int(plan.get("is_active", 1) or 0) else "رکورد غیرفعال"
+                gb = float(plan["gb"])
+                volume = "نامحدود" if gb == 0 else f"{gb:g} گیگ"
+                lines.append(
+                    f"• {plan['name']} · {volume}/{int(plan['days'])} روز · "
+                    f"کاربر {_money(plan['user_price'])} ت · {active_label} · {state}"
+                )
+                if not read_only:
+                    rows.append([button(f"{str(plan['name'])[:22]} · {state}", f"v52:plan:{plan['plan_code']}")])
+        if page_count > 1 and not read_only:
+            nav = []
+            if current:
+                nav.append(button("صفحه قبل", f"v52:plans:page:{current - 1}"))
+            if current + 1 < page_count:
+                nav.append(button("صفحه بعد", f"v52:plans:page:{current + 1}"))
+            if nav:
+                rows.append(nav)
         if not read_only:
             rows.append([button("➕ تعریف تعرفهٔ جدید", "admin:prompt_add_plan")])
         return render_page(
@@ -469,6 +795,12 @@ def plan_control_rows(ctx, plan_code) -> list[list]:
             _checkbox_callback("v52:pp:", code, str(int(binding["panel_id"]))),
         )])
     rows.append([button("🖥 مدیریت پنل‌ها", "v52:panels")])
+    current_status = str(plan.get("sale_status") or "active").strip().lower()
+    rows.append([
+        button(_checkbox_label(PLAN_SALE_STATUS_FA[status], status == current_status),
+               _checkbox_callback("v52:ps:", code, status))
+        for status in PLAN_SALE_STATUSES
+    ])
     return rows
 
 
@@ -488,6 +820,7 @@ def plan_detail(ctx, plan_code, *, parent_callback: str | None = None):
             links = catalog.plan_category_links(conn, code)
             bindings = catalog.plan_panel_bindings(conn, code)
             audience = catalog.plan_audience(conn, code)
+            direct, allocation = _plan_checkout_channels(conn, code, bindings, audience)
         kind = str(plan.get("plan_kind") or "fixed")
         kind_fa = catalog.PLAN_KIND_FA.get(kind, kind)
         allowed_panels = [b for b in bindings if int(b["allowed"])]
@@ -495,12 +828,19 @@ def plan_detail(ctx, plan_code, *, parent_callback: str | None = None):
         tier_fa = _get_tier_fa(current_tier) if current_tier else "🌐 عمومی (همه)"
         lines = [
             f"• کد تعرفه: {code}",
-            f"• حجم و مدت: {float(plan['gb']):g} گیگابایت / {int(plan['days'])} روز",
+            '• حجم و مدت: ' + ('نامحدود' if float(plan['gb']) == 0 else str(float(plan['gb'])) + ' گیگابایت') + f" / {int(plan['days'])} روز",
             f"• قیمت خرید نمایندگی: {_money(plan['rep_price'])} تومان",
             f"• قیمت فروش به کاربر: {_money(plan['user_price'])} تومان",
             f"• نوع تعرفه: {kind_fa}",
             f"• سطح کاربری: {tier_fa}",
-            f"• وضعیت فروش: {'🟢 فعال' if int(plan.get('is_active', 1) or 0) else '🔴 غیرفعال'}",
+            f"• وضعیت فعال بودن: {'🟢 فعال' if int(plan.get('is_active', 1) or 0) else '🔴 غیرفعال'}",
+            f"• وضعیت فروش: {PLAN_SALE_STATUS_FA.get(str(plan.get('sale_status') or 'active').strip().lower(), plan.get('sale_status'))}",
+            f"• دامنهٔ پنل: {plan.get('panel_scope') or 'selected'}"
+            + (f" · نسخهٔ رکورد: {plan.get('revision')}" if plan.get('revision') is not None else ""),
+            "• موانع فروش: " + ("؛ ".join(_plan_blockers(plan, bindings, audience))
+                                   or "در تنظیمات تعرفه مانعی ثبت نشده است"),
+            f"• مسیر کاتالوگ صدور تازه: {direct} پنل واجد شرایط تنظیماتی",
+            f"• مسیر استخر/تخصیص دستی: {allocation} پنل؛ موجودی باید جداگانه بررسی شود",
             f"• نمایش سریع در منو: {'⚡️ بله' if int(plan.get('is_quick') or 0) else '📦 خیر'}",
             f"• مخاطب مجاز: 👤 کاربران نهایی "
             f"{CHECKBOX_ON if audience['for_end_users'] else CHECKBOX_OFF} | 🧑‍💼 نمایندگان "
@@ -707,6 +1047,125 @@ def delete_plan_category(ctx, category_key, *, parent_callback: str | None = Non
         return render_error(str(exc), persona="admin", parent_callback=parent_callback)
 
 
+
+def _plan_change_description(conn, change, plan_code, value):
+    catalog = _catalog()
+    plan = catalog.require_plan(conn, plan_code)
+    if change == "category":
+        linked = {str(x["category_key"]) for x in catalog.plan_category_links(conn, plan_code)}
+        return f"دسته‌بندی {value}: {'حذف از تعرفه' if value in linked else 'افزودن به تعرفه'}"
+    if change == "panel":
+        bindings = catalog.plan_panel_bindings(conn, plan_code)
+        item = next((b for b in bindings if int(b["panel_id"]) == int(value)), None)
+        if item is None:
+            raise ValueError("پنل موردنظر یافت نشد.")
+        return f"پنل {item['name']}: {'مجاز شود' if not int(item['allowed']) else 'غیرمجاز شود'}"
+    if change == "audience":
+        field = {"end_user": "for_end_users", "rep": "for_reps"}.get(str(value))
+        if field is None:
+            raise ValueError("مخاطب درخواستی معتبر نیست.")
+        current = catalog.plan_audience(conn, plan_code)
+        label = "کاربران نهایی" if value == "end_user" else "نمایندگان"
+        return f"مخاطب {label}: {'غیرفعال شود' if current[field] else 'فعال شود'}"
+    if change == "kind":
+        return f"نوع تعرفه: {plan.get('plan_kind') or 'fixed'} ← {value}"
+    if change == "sale_status":
+        if value not in PLAN_SALE_STATUSES:
+            raise ValueError("وضعیت فروش نامعتبر است.")
+        return f"وضعیت فروش: {PLAN_SALE_STATUS_FA.get(str(plan.get('sale_status') or 'active'), plan.get('sale_status'))} ← {PLAN_SALE_STATUS_FA[value]}"
+    raise ValueError("تغییر تعرفه معتبر نیست.")
+
+
+def preview_plan_change(ctx, change, plan_code, value, *, parent_callback=None):
+    """SVC-33: sensitive plan toggles preview first; nothing applies yet."""
+    try:
+        _require_root(ctx)
+        if not _private(ctx):
+            raise PermissionError("تغییر حساس تعرفه فقط در پیوی مدیریت انجام می‌شود.")
+        import time
+        import confirmation_service
+        with _db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            catalog = _catalog()
+            plan = catalog.require_plan(conn, plan_code)
+            description = _plan_change_description(conn, change, plan_code, value)
+            revision = max(1, int(plan.get("revision") or 1))
+            confirmation = confirmation_service.create_confirmation(
+                conn, actor_tg_id=_actor(ctx), bot_id=int(_get(ctx, "bot_id")),
+                action="plan.change", target_type="pricing_plan", target_id=str(plan_code),
+                expected_revision=revision,
+                payload={"change": str(change), "value": str(value), "revision": revision},
+                now=int(time.time()))
+            conn.commit()
+        nonce = confirmation["nonce"]
+        return render_page(
+            "پیش‌نمایش تغییر تعرفه",
+            f"تعرفه: {plan_code}\nتغییر: {description}\nنسخهٔ رکورد: {revision}\n\n"
+            "تا زدن «تأیید تغییر» هیچ تغییری اعمال نمی‌شود. این تأیید یک‌بارمصرف و زمان‌دار است.",
+            persona="admin", page_kind="preview",
+            parent_callback=parent_callback or f"v52:plan:{plan_code}",
+            rows=[[button("✅ تأیید تغییر", f"v52:planconfirm:{nonce}"),
+                   button("لغو", f"v52:no:{nonce}")]])
+    except (TypeError, ValueError, PermissionError) as exc:
+        return render_error(str(exc), persona="admin", parent_callback=parent_callback)
+
+
+def confirm_plan_change(ctx, nonce, *, parent_callback=None):
+    """Consume the preview nonce once and apply exactly the previewed change."""
+    try:
+        _require_root(ctx)
+        if not _private(ctx):
+            raise PermissionError("تغییر حساس تعرفه فقط در پیوی مدیریت انجام می‌شود.")
+        import json
+        import time
+        import confirmation_service
+        with _db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT actor_tg_id,bot_id,action,target_type,target_id,expected_revision,payload_json "
+                "FROM action_confirmations WHERE nonce=?", (str(nonce),)).fetchone()
+            if row is None or str(row["action"]) != "plan.change":
+                raise ValueError("درخواست تأیید تغییر تعرفه یافت نشد.")
+            if int(row["actor_tg_id"]) != _actor(ctx) or int(row["bot_id"]) != int(_get(ctx, "bot_id")):
+                raise PermissionError("این تأیید برای این مدیر و بات نیست.")
+            payload = json.loads(row["payload_json"])
+            plan_code = str(row["target_id"]); change = str(payload["change"]); value = str(payload["value"])
+            catalog = _catalog()
+            plan = catalog.require_plan(conn, plan_code)
+            revision = max(1, int(plan.get("revision") or 1))
+            if revision != int(payload["revision"]):
+                raise ValueError("تعرفه از زمان پیش‌نمایش تغییر کرده است؛ دوباره پیش‌نمایش بگیرید.")
+            confirmation_service.consume_confirmation(
+                conn, nonce=str(nonce), actor_tg_id=_actor(ctx), bot_id=int(_get(ctx, "bot_id")),
+                action="plan.change", target_type="pricing_plan", target_id=plan_code,
+                expected_revision=int(row["expected_revision"]), now=int(time.time()))
+            if change == "category":
+                catalog.toggle_plan_category(conn, plan_code, value)
+            elif change == "panel":
+                bindings = catalog.plan_panel_bindings(conn, plan_code)
+                allowed = next((bool(int(b["allowed"])) for b in bindings if int(b["panel_id"]) == int(value)), False)
+                catalog.set_plan_panel_allowed(conn, plan_code, int(value), not allowed)
+            elif change == "audience":
+                field = {"end_user": "for_end_users", "rep": "for_reps"}[value]
+                current = catalog.plan_audience(conn, plan_code)
+                catalog.set_plan_audience(conn, plan_code, **{field: not current[field]})
+            elif change == "kind":
+                catalog.set_plan_kind(conn, plan_code, value)
+            elif change == "sale_status":
+                if value not in PLAN_SALE_STATUSES:
+                    raise ValueError("وضعیت فروش نامعتبر است.")
+                conn.execute("UPDATE pricing_plans SET sale_status=? WHERE plan_code=?", (value, plan_code))
+            else:
+                raise ValueError("تغییر تعرفه معتبر نیست.")
+            columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(pricing_plans)")}
+            if "revision" in columns:
+                conn.execute("UPDATE pricing_plans SET revision=revision+1 WHERE plan_code=?", (plan_code,))
+            conn.commit()
+        return plan_detail(ctx, plan_code, parent_callback=parent_callback)
+    except (TypeError, ValueError, PermissionError) as exc:
+        return render_error(str(exc), persona="admin", parent_callback=parent_callback)
+
+
 def toggle_plan_category(ctx, plan_code, category_key, *, parent_callback: str | None = None):
     """Flip one plan/category checkbox and re-render the plan card."""
     try:
@@ -795,7 +1254,7 @@ def coupons_page(ctx, *, parent_callback: str | None = None):
         for coupon in coupons:
             state = "🟢" if coupon["is_active"] else "🔴"
             expired = "⌛️ منقضی" if int(coupon["expires_at"]) <= now else ""
-            amount = (f"{coupon['discount_percent']}٪"
+            amount = (f"{coupon['discount_percent']}٪ (سقف {_money(coupon['discount_toman'])} تومان)"
                       if coupon.get("discount_percent")
                       else f"{_money(coupon['discount_toman'])} تومان")
             lines.append(
@@ -844,22 +1303,30 @@ def apply_coupon_new(ctx, value, *, parent_callback: str | None = None):
         parts = _split(value)
         if len(parts) < 5:
             raise ValueError(COUPON_NEW_FORMAT)
-        code, discount, budget, uses, days = parts[:5]
+        code, discount = parts[0], parts[1]
         raw_discount = str(discount).strip()
         percent = raw_discount.endswith("%") or raw_discount.endswith("٪")
+        if percent and len(parts) >= 6:
+            _code, discount, cap, budget, uses, days = parts[:6]
+        elif percent:
+            cap = ""
+            _code, discount, budget, uses, days = parts[:5]
+        else:
+            cap = ""
+            _code, discount, budget, uses, days = parts[:5]
         discount_value = _optional_int(raw_discount.rstrip("%٪").strip(), "مقدار تخفیف")
         promotions = _promotions()
         with _db() as conn:
             created = promotions.create_coupon(
                 conn, actor={"id": _actor(ctx), "bot_id": _get(ctx, "bot_id")}, code=code,
-                discount_toman=None if percent else discount_value,
+                discount_toman=(_optional_int(cap, "سقف تخفیف") if cap else None) if percent else discount_value,
                 budget_toman=_optional_int(budget, "سقف بودجه"),
                 max_uses=_optional_int(uses, "حداکثر تعداد استفاده"),
                 expires_at=int(time.time()) + max(_optional_int(days, "اعتبار") or 0, 1) * 86400,
                 discount_percent=discount_value if percent else 0,
             )
             conn.commit()
-        amount_line = (f"درصد تخفیف: {created['discount_percent']}٪\n"
+        amount_line = (f"درصد تخفیف: {created['discount_percent']}٪\nسقف تخفیف هر سفارش: {_money(created['discount_toman'])} تومان\n"
                        if created["discount_percent"]
                        else f"مبلغ تخفیف: {_money(created['discount_toman'])} تومان\n")
         return render_page(
@@ -895,7 +1362,7 @@ def begin_coupon_edit(ctx, code, *, parent_callback: str | None = None):
         body = (
             f"کد کوپن: {current['code']}\n"
             f"تخفیف فعلی: "
-            + (f"{current['discount_percent']}٪\n"
+            + (f"{current['discount_percent']}٪ — سقف تخفیف هر سفارش: {_money(current['discount_toman'])} تومان\n"
                if current.get("discount_percent")
                else f"{_money(current['discount_toman'])} تومان\n")
             + f"سقف بودجه فعلی: {_money(current['budget_toman'])} تومان\n"
@@ -921,10 +1388,26 @@ def apply_coupon_edit(ctx, payload, value, *, parent_callback: str | None = None
         parts = _split(value)
         while len(parts) < 4:
             parts.append("")
-        discount, budget, uses, days = parts[:4]
+        cap = ""
+        if len(parts) >= 5:
+            discount, cap, budget, uses, days = parts[:5]
+        else:
+            discount, budget, uses, days = parts[:4]
+        promotions = _promotions()
+        with _db() as conn:
+            current = promotions.coupon_row(conn, code)
+        if current is None:
+            raise ValueError("کوپن موردنظر یافت نشد.")
         fields: dict = {}
-        if discount:
-            fields["discount_toman"] = _optional_int(discount, "مبلغ تخفیف")
+        raw_discount = str(discount).strip()
+        if raw_discount.endswith("%") or raw_discount.endswith("٪"):
+            fields["discount_percent"] = _optional_int(raw_discount.rstrip("%٪").strip(), "درصد تخفیف")
+        elif discount:
+            # On a percent coupon a bare number is the per-order cap; on a
+            # fixed coupon it is the discount amount. Never label cap as amount.
+            fields["discount_toman"] = _optional_int(discount, "سقف تخفیف" if current.get("discount_percent") else "مبلغ تخفیف")
+        if cap:
+            fields["discount_toman"] = _optional_int(cap, "سقف تخفیف")
         if budget:
             fields["budget_toman"] = _optional_int(budget, "سقف بودجه")
         if uses:
@@ -934,15 +1417,14 @@ def apply_coupon_edit(ctx, payload, value, *, parent_callback: str | None = None
                 _optional_int(days, "اعتبار") or 0, 1) * 86400
         if not fields:
             raise ValueError("هیچ تغییری ارسال نشد.\n\n" + COUPON_EDIT_FORMAT)
-        promotions = _promotions()
         with _db() as conn:
             updated = promotions.update_coupon(conn, code, **fields)
             conn.commit()
         return render_page(
             "✅ کوپن به‌روز شد",
             f"کد کوپن: {updated['code']}\n"
-            f"مبلغ تخفیف: {_money(updated['discount_toman'])} تومان\n"
-            f"سقف بودجه: {_money(updated['budget_toman'])} تومان\n"
+            + (f"درصد تخفیف: {updated['discount_percent']}٪\nسقف تخفیف هر سفارش: {_money(updated['discount_toman'])} تومان\n" if updated.get("discount_percent") else f"مبلغ تخفیف: {_money(updated['discount_toman'])} تومان\n")
+            + f"سقف بودجه: {_money(updated['budget_toman'])} تومان\n"
             f"حداکثر استفاده: {updated['max_uses']}\n"
             f"وضعیت: {'🟢 فعال' if updated['is_active'] else '🔴 غیرفعال'}",
             persona="admin", page_kind="result",
@@ -992,6 +1474,8 @@ def refunds_page(ctx, *, parent_callback: str | None = None, page=0):
         if not _private(ctx) or type(page) is not int or not 0<=page<=99999:
             raise PermissionError("کارتابل عودت فقط در گفت‌وگوی خصوصی و صفحهٔ معتبر مجاز است.")
         import refund_service
+        from finance_manager import financial_order_code, financial_order_label, financial_order_state
+
         placeholders = ",".join("?" for _ in REFUNDABLE_ORDER_STATES)
         with _db() as conn:
             orders = conn.execute(
@@ -1000,11 +1484,11 @@ def refunds_page(ctx, *, parent_callback: str | None = None, page=0):
                 "ORDER BY created_at DESC,order_id DESC LIMIT 20",
                 REFUNDABLE_ORDER_STATES,
             ).fetchall()
-            limits={order["order_id"]:refund_service.refundable_order_amount(conn,order["order_id"]) for order in orders}
+            limits = {order["order_id"]: refund_service.refundable_order_amount(conn, order["order_id"])
+                      for order in orders}
+            codes = {order["order_id"]: financial_order_code(conn, order["order_id"]) for order in orders}
         lines = [
-            "این صفحه عودت وجه سفارش‌های پرداخت‌شده را ثبت می‌کند. ثبت درخواست، مبلغ را "
-            "بلافاصله از موجودی قابل‌خرج کاربر نگه می‌دارد و تا تسویهٔ بانکی به همان "
-            "وضعیت «در حال پردازش» می‌ماند.",
+            "این فهرست مبلغ قابل عودت را نشان می‌دهد. مبلغ فقط هنگام ثبت درخواست عودت محفوظ می‌شود.",
             "",
             f"• سفارش‌های قابل عودت (آخرین {len(orders)} مورد):",
         ]
@@ -1012,17 +1496,30 @@ def refunds_page(ctx, *, parent_callback: str | None = None, page=0):
         if not orders:
             lines.append("   موردی یافت نشد.")
         for order in orders:
+            code, amount = codes[order["order_id"]], limits[order["order_id"]]
             lines.append(
-                f"   ◦ {order['order_id']} | کاربر {int(order['actor_tg_id'])} | "
-                f"قابل عودت {_money(limits[order['order_id']])} تومان | وضعیت {order['status']}"
+                f"   ◦ {financial_order_label(code)} | قابل عودت {_money(amount)} تومان | "
+                f"{financial_order_state(order['status'])}"
             )
-            if limits[order['order_id']]>0:
-                rows.append([button(
-                    f"↩️ عودت {str(order['order_id'])[:24]} · {_money(limits[order['order_id']])} ت"[:60],
-                    f"v52:refundorder:{order['order_id']}")])
+            rows.append([button(f"بررسی {code or 'سفارش'}", f"v52:refundorder:{order['order_id']}")])
         import refund_workflows
         with _db() as conn:
             refund_workflows.append_cases(conn,lines,rows,page)
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scheduled_jobs'").fetchone():
+                compensations = conn.execute("SELECT job_key,result_json FROM scheduled_jobs WHERE kind='unknown_compensation' AND state='operator_review' ORDER BY due_at DESC LIMIT 20").fetchall()
+                if compensations:
+                    import json as _json
+                    lines.append("")
+                    lines.append("• جبران مالی عملیات UNKNOWN (بدون حرکت خودکار پول):")
+                    for job in compensations:
+                        try:
+                            data = _json.loads(job["result_json"] or "{}")
+                        except Exception:
+                            data = {}
+                        code = financial_order_code(conn, data.get("order_id"))
+                        lines.append(f"   ◦ {financial_order_label(code)} | مبلغ {_money(data.get('amount_toman'))} تومان")
+                        if data.get("order_id"):
+                            rows.append([button(f"بررسی {code or 'عودت'}", f"v52:refundorder:{data['order_id']}")])
         return render_page(
             "↩️ لغو و عودت وجه سفارش", "\n".join(lines),
             persona="admin", rows=rows, parent_callback=parent_callback or "v52:home:admin")
@@ -1034,43 +1531,54 @@ def preview_order_refund(ctx, order_id, *, parent_callback: str | None = None):
     """Preview one order refund and offer the destination step."""
     try:
         _require_root(ctx)
+        if not _private(ctx):
+            raise PermissionError("پیش‌نمایش عودت فقط در گفت‌وگوی خصوصی مجاز است.")
+        from checkout_ui import reference_copy_row
+        from finance_manager import financial_order_code, financial_order_label, financial_order_state, refund_state_label
+        from refund_workflows import _case_time
+
         with _db() as conn:
             order = conn.execute(
                 "SELECT order_id,actor_tg_id,merchant_key,purpose,amount_toman,status "
                 "FROM payment_orders WHERE order_id=?", (str(order_id),)).fetchone()
             existing = conn.execute(
-                "SELECT refund_id,state,amount_toman FROM refund_requests WHERE order_id=? "
+                "SELECT refund_id,state,amount_toman,created_at FROM refund_requests WHERE order_id=? "
                 "ORDER BY created_at DESC", (str(order_id),)).fetchall()
             import refund_service
-            refundable=refund_service.refundable_order_amount(conn,str(order_id))
+            refundable = refund_service.refundable_order_amount(conn, str(order_id))
+            code = financial_order_code(conn, str(order_id))
         if order is None:
             raise ValueError("سفارش موردنظر یافت نشد.")
         if str(order["status"]) not in REFUNDABLE_ORDER_STATES:
             raise ValueError("این سفارش در وضعیت قابل عودت نیست.")
         lines = [
-            f"• شناسه سفارش: {order['order_id']}",
-            f"• پرداخت‌کننده: {int(order['actor_tg_id'])}",
-            f"• فروشنده: {order['merchant_key']}",
+            f"• سفارش: {financial_order_label(code)}",
             f"• مبلغ سفارش: {_money(order['amount_toman'])} تومان",
             f"• مبلغ وصول و اعتبار قابل عودت: {_money(refundable)} تومان",
-            f"• وضعیت سفارش: {order['status']}",
+            f"• وضعیت سفارش: {financial_order_state(order['status'])}",
         ]
         if existing:
             lines.append("• درخواست‌های عودت قبلی این سفارش:")
             for row in existing:
                 lines.append(
-                    f"   ◦ {row['refund_id']} | {_money(row['amount_toman'])} تومان | {row['state']}")
+                    f"   ◦ {_money(row['amount_toman'])} تومان | {refund_state_label(row['state'])} | "
+                    f"{_case_time(row['created_at'])}")
         else:
             lines.append("• درخواست عودت قبلی: ندارد")
-        lines.extend([
-            "",
-            "با زدن دکمهٔ زیر، مبلغ کامل سفارش از موجودی قابل‌خرج کاربر نگه داشته می‌شود و "
-            "درخواست عودت بانکی ثبت می‌گردد. سپس شماره کارت یا شبای مقصد را ارسال می‌کنید.",
-        ])
+        rows = []
+        if copy := reference_copy_row("کپی کد خرید", code):
+            rows.append(copy)
+        prior = any(row["refund_id"] == f"admin-refund:{order_id}" for row in existing)
+        if refundable > 0 or prior:
+            rows.append([button("پیگیری پرونده" if prior else "ادامه به مقصد عودت",
+                                f"v52:refundstart:{order['order_id']}")])
+        lines.append("در پیش‌نمایش مبلغی محفوظ نمی‌شود.")
+        if refundable <= 0:
+            lines.append("اعتبار تازه‌ای برای عودت باقی نمانده است.")
         return render_page(
             "↩️ پیش‌نمایش عودت وجه سفارش", "\n".join(lines),
             persona="admin",
-            rows=[[button("ثبت یا پیگیری عودت", f"v52:refundstart:{order['order_id']}")]],
+            rows=rows,
             parent_callback=parent_callback or "v52:refunds")
     except (TypeError, ValueError, PermissionError) as exc:
         return render_error(str(exc), persona="admin", parent_callback=parent_callback)
@@ -1082,13 +1590,15 @@ def begin_refund_destination(ctx, order_id, *, parent_callback: str | None = Non
         _require_root(ctx)
         if not _private(ctx):
             raise PermissionError("ثبت عودت وجه فقط در پیوی مدیریت انجام می‌شود.")
+        from finance_manager import financial_order_code, financial_order_label
         with _db() as conn:
             order = conn.execute(
                 "SELECT order_id,actor_tg_id,merchant_key,amount_toman,status "
                 "FROM payment_orders WHERE order_id=?", (str(order_id),)).fetchone()
             import refund_service
             prior=conn.execute("SELECT refund_id FROM refund_requests WHERE refund_id=?",(f"admin-refund:{order_id}",)).fetchone()
-            amount=refund_service.refundable_order_amount(conn,str(order_id))
+            amount = refund_service.refundable_order_amount(conn, str(order_id))
+            code = financial_order_code(conn, str(order_id))
         if prior:
             import refund_workflows
             return refund_workflows.detail(ctx,refund_id=prior[0])
@@ -1108,7 +1618,10 @@ def begin_refund_destination(ctx, order_id, *, parent_callback: str | None = Non
                      "amount_toman": amount},
             parent_callback=parent_callback or "v52:refunds", now=int(time.time()))
         return render_page(
-            "↩️ مقصد عودت وجه", REFUND_DESTINATION_FORMAT,
+            "↩️ مقصد عودت وجه",
+            f"سفارش: {financial_order_label(code)}\nمبلغ قابل عودت: {_money(amount)} تومان\n"
+            "هنوز مبلغی محفوظ نشده است. ارسال مقصد، درخواست را ثبت می‌کند.\n"
+            + REFUND_DESTINATION_FORMAT,
             persona="admin", page_kind="form",
             rows=[[button("بازگشت به سفارش", f"v52:refundorder:{order['order_id']}")]],
             parent_callback=parent_callback or "v52:refunds")
@@ -1124,6 +1637,7 @@ def apply_refund_destination(ctx, payload, value, *, parent_callback: str | None
             raise PermissionError("ثبت عودت فقط در گفت‌وگوی خصوصی مجاز است.")
         import refund_service
         import time
+        from finance_manager import financial_order_code, financial_order_label, refund_state_label
         state = dict(payload or {})
         order_id = str(state.get("order_id") or "").strip()
         destination = str(value or "").strip()
@@ -1146,11 +1660,12 @@ def apply_refund_destination(ctx, payload, value, *, parent_callback: str | None
                 order_id=order_id,
             )
             token=refund_service.review_target(conn,"refund",result["refund_id"])["token"]
+            code = financial_order_code(conn, order_id)
         return render_page(
             "✅ درخواست عودت ثبت شد",
-            f"• شناسه درخواست: {result['refund_id']}\n"
+            f"• سفارش: {financial_order_label(code)}\n"
             f"• مبلغ: {_money(result.get('amount_toman', 0))} تومان\n"
-            f"• وضعیت: {result['state']}\n"
+            f"• وضعیت: {refund_state_label(result['state'])}\n"
             + ("• این درخواست قبلاً ثبت شده بود و دوباره اجرا نشد."
                if result.get("replayed") else "")
             + ("\n\nمبلغ تا تعیین نتیجهٔ بانکی مسدود است." if result["state"] in {"processing","unknown"} else
@@ -1441,6 +1956,25 @@ def _register_finance_wizards() -> None:
     ))
 
     ui_v52.register_flow(ui_v52.WizardFlow(
+        BANK_CARD_SETTINGS_WIZARD, "تنظیمات کارت بانکی",
+        steps=(
+            ui_v52.WizardStep("target_scope", "دامنهٔ پرداخت", choices=(
+                ("همه", "all"), ("پرداخت مستقیم مدیر", "root"), ("تسویهٔ نماینده", "rep_settlement"))),
+            ui_v52.WizardStep("priority", "اولویت", parse=lambda raw: _wz_toman(raw, "اولویت")),
+            ui_v52.WizardStep("daily_limit_toman", "سقف روزانه (تومان)",
+                              parse=lambda raw: _wz_toman(raw, "سقف روزانه")),
+            ui_v52.WizardStep("is_active", "وضعیت", choices=(("فعال", 1), ("غیرفعال", 0))),
+        ),
+        preview=lambda v: "\n".join([
+            f"دامنه: {v['target_scope']}",
+            f"اولویت: {v['priority']}",
+            f"سقف روزانه: {v['daily_limit_toman']:,} تومان",
+            "وضعیت: " + ("فعال" if v["is_active"] else "غیرفعال"),
+        ]),
+        commit=_commit_bank_card_settings,
+    ))
+
+    ui_v52.register_flow(ui_v52.WizardFlow(
         BANK_CARD_WIZARD_KEY, "کارت بانکی مقصد",
         intro="این کارت مقصد پرداخت کارت‌به‌کارت می‌شود؛ شمارهٔ کامل هرگز در فهرست‌ها نمایش داده نمی‌شود.",
         steps=(
@@ -1466,7 +2000,7 @@ def _register_finance_wizards() -> None:
 _register_finance_wizards()
 
 
-def start_finance_wizard(context, query, flow_key: str, *, parent_callback: str):
+def start_finance_wizard(context, query, flow_key: str, *, parent_callback: str, seed=None):
     """Open one finance wizard on the live conversation store.
 
     The draft FSM is cleared on purpose: the wizard supersedes the legacy text draft,
@@ -1477,7 +2011,7 @@ def start_finance_wizard(context, query, flow_key: str, *, parent_callback: str)
     message = getattr(query, "message", None)
     chat = getattr(message, "chat", None)
     state = ui_v52.start_wizard(
-        context.user_data, flow_key, return_callback=parent_callback,
+        context.user_data, flow_key, return_callback=parent_callback, seed=seed,
         message_id=getattr(message, "message_id", None),
         chat_id=getattr(chat, "id", None))
     state["issuing_bot_id"] = getattr(getattr(context, "bot", None), "id", None)
@@ -1499,6 +2033,7 @@ __all__ = [
     "begin_plan_category_edit", "begin_plan_category_new", "begin_refund_destination",
     "coupons_page", "delete_coupon", "delete_plan_category", "edit_bank_card",
     "edit_plan", "plan_categories_page", "plan_detail", "preview_order_refund",
+    "apply_plan_sale_status", "PLAN_SALE_STATUSES",
     "preview_settlement", "refunds_page", "tariff_hub", "toggle_coupon",
-    "toggle_plan_audience", "toggle_plan_category", "toggle_plan_panel",
+    "toggle_plan_audience", "toggle_plan_category", "toggle_plan_panel", "preview_plan_change", "confirm_plan_change",
 ]

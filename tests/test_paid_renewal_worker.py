@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import database
+from checkout_ui import display_reference
 import paid_renewal
 import paid_renewal_delivery
 import rep_bot
@@ -19,11 +20,20 @@ from test_callback_confirmations import BOT, OTHER_BOT, OWNER, ROOT, _button, _p
 
 
 class RenewalPanel(Panel):
+    version = "v3.13.0"
     resets = 0
     interrupt_reset = False
     partial_addon = False
+    separate_traffic = False
+    disagree_after_update = False
+    delay_released = False
+    saved_before = None
+    reads_after_update = 0
+    renewal_payloads = None
 
     async def request(self, method, url, **kwargs):
+        if method == "GET" and url.endswith("/server/status"):
+            return self._response({"panelVersion": self.version})
         if method == "POST" and "/clients/resetTraffic/" in url:
             self.resets += 1
             self.client["traffic"] = {"up": 0, "down": 0}
@@ -33,6 +43,8 @@ class RenewalPanel(Panel):
         if method == "GET" and "/clients/traffic/" in url:
             return self._response(dict(self.client["traffic"]))
         if method == "POST" and url.endswith("/clients/bulkAdjust"):
+            if self.disagree_after_update:
+                self.saved_before = dict(self.client)
             payload = kwargs["json"]
             assert payload["emails"] == [self.client["email"]]
             self.writes += 1
@@ -42,13 +54,31 @@ class RenewalPanel(Panel):
             if self.interrupt:
                 raise ProcessInterrupted
             return self._response(None)
-        return await super().request(method, url, **kwargs)
+        if method == "POST" and "/clients/update/" in url:
+            if self.renewal_payloads is not None:
+                self.renewal_payloads.append(dict(kwargs["json"]))
+            if self.disagree_after_update:
+                self.saved_before = dict(self.client)
+        response = await super().request(method, url, **kwargs)
+        if method == "GET" and "/clients/get/" in url:
+            record = response.json()["obj"]
+            if self.saved_before is not None and not self.delay_released:
+                self.reads_after_update += 1
+                if self.reads_after_update > 1:
+                    record.update(self.saved_before)
+            if self.separate_traffic:
+                del record["traffic"]
+                return self._response({"client": record, "inboundIds": record.pop("inboundIds")})
+            return self._response(record)
+        return response
 
 
 @pytest.fixture
 def panel(db, monkeypatch):
     transport = RenewalPanel()
+    # Existing immediate-renewal tests explicitly use a critical time window.
     transport.client["expiryTime"] = (int(time.time()) + 5 * 86400) * 1000
+    database.set_setting("reserve_lead_sec", 6 * 86400)
     with database.get_db() as conn:
         conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'admin')", (ROOT,))
         conn.execute("UPDATE bot_registry SET token_cipher=? WHERE bot_id=?",
@@ -195,7 +225,9 @@ def test_database_failure_after_response_replays_finalizing_without_panel(panel)
 
 def test_proven_no_write_compensation_is_atomic_and_replayed_once(panel):
     def drift():
-        panel.client["traffic"]["up"] += 1
+        # Directional semantics: used-traffic growth alone is legitimate;
+        # a quota change is a non-directional snapshot drift.
+        panel.client["totalGB"] += 1
 
     _, now = _approve(change=drift)
     with database.get_db() as conn:
@@ -232,8 +264,12 @@ def test_proven_addon_failure_credits_only_the_selling_rep_wallet(panel, monkeyp
                      (encrypt_secret(rep_token, "hstagent/columns/v1"), OTHER_BOT))
         conn.execute("UPDATE accounts SET seller_key='rep:202' WHERE id=303")
         conn.execute("UPDATE bank_cards SET merchant_key='rep:202' WHERE id=1")
+        # Upstream price chain requires exactly one active parent edge.
+        conn.execute(
+            "INSERT INTO rep_edges(parent_key,child_rep_id,billing_mode,active,started_at) "
+            "VALUES('root',202,'credit',1,?)", (int(time.time()),))
     _, now = _approve_addon("gib", 2, bot=OTHER_BOT)
-    panel.client["traffic"]["down"] += 1
+    panel.client["totalGB"] += 1
     paid_renewal.process_pending(clock=lambda: now)
     assert _state() == ("complete", "closed_refunded", "definite_failure")
     assert tuple(_select("SELECT merchant_key,user_tg_id,balance_toman FROM merchant_wallets")) == ("rep:202", OWNER, 36000)
@@ -251,7 +287,9 @@ def test_proven_addon_failure_credits_only_the_selling_rep_wallet(panel, monkeyp
     assert not messages
     asyncio.run(paid_renewal_delivery.deliver_pending(seller, clock=lambda: now))
     asyncio.run(paid_renewal_delivery.deliver_pending(seller, clock=lambda: now + 1))
-    assert len(messages) == 1 and messages[0][0] == OWNER and "همان فروشنده" in messages[0][1]
+    # Buyer refund notice + SVC-10 seller failure notice (no config/account).
+    assert len(messages) == 2 and messages[0][0] == OWNER and "همان فروشنده" in messages[0][1]
+    assert messages[1][0] != OWNER and "کانفیگ" in messages[1][1]
 
 
 @pytest.mark.parametrize("kind,expiry_mode", [("gib", "future"), ("day", "future"), ("gib", "on_hold"), ("gib", "expired")])
@@ -263,6 +301,13 @@ def test_paid_addon_preserves_usage_other_terms_and_identity(panel, kind, expiry
             conn.execute("UPDATE accounts SET expiry_time=? WHERE id=303", (expiry_ms,))
         callbacks = [button.callback_data for row in _press("v52:addon:303").markup.inline_keyboard for button in row]
         assert "v52:addon:303:day" not in callbacks
+        if expiry_mode == "expired":
+            # SVC-58 fail-closed: an expired account gets no one-dimensional
+            # addon at all; renewal is the only path, and no order is made.
+            assert "v52:addon:303:gib" not in callbacks
+            assert _select("SELECT COUNT(*) FROM payment_orders")[0] == 0
+            assert panel.writes == 0
+            return
     before = dict(panel.client)
     target, now = _approve_addon(kind, 2)
     assert tuple(_select("SELECT purpose,amount_toman FROM payment_orders")) == (
@@ -320,7 +365,7 @@ def test_notice_uses_matching_bot_and_is_never_resent_after_ambiguous_response(p
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now))
     asyncio.run(paid_renewal_delivery.deliver_pending(bot, clock=lambda: now + 90))
     order_id = _select("SELECT order_id FROM payment_orders")[0]
-    assert messages == [(OWNER, f"تمدید سفارش {order_id} تکمیل شد.")]
+    assert messages == [(OWNER, f"تمدید سفارش {display_reference('S', order_id)} تکمیل شد.")]
     assert tuple(_select("SELECT state,message_id FROM delivery_outbox")) == (
         ("delivery_unknown", None) if times_out else ("sent", 73)
     )
@@ -379,7 +424,142 @@ def test_explicit_node_pending_cannot_be_reconciled_from_master_renewal(panel, m
     assert panel.client["expiryTime"] == expected["expires_at"] * 1000
     reads = panel.reads
     paid_renewal.process_pending(clock=lambda: now + 31)
-    assert panel.reads == reads
+    assert panel.reads >= reads  # SVC-53 read-only probe; no remutation below
     assert _state() == ("running", "accepted", "needs_reconciliation")
     assert panel.writes == 1
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 0
+
+
+@pytest.mark.parametrize("operation", ["renew", "addon"])
+def test_paid_service_with_split_client_and_traffic_response(panel, operation):
+    panel.separate_traffic = True
+    _, now = _approve() if operation == "renew" else _approve_addon("gib", 2)
+    paid_renewal.process_pending(clock=lambda: now)
+    paid_renewal.process_pending(clock=lambda: now + 1)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert panel.writes == 1
+    assert panel.resets == (1 if operation == "renew" else 0)
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 1
+
+
+@pytest.mark.parametrize("zero", [True, False])
+def test_renewal_keeps_conflicting_readbacks_unknown_then_recovers_same_dispatch(panel, zero):
+    panel.separate_traffic = True
+    panel.disagree_after_update = True
+    panel.client["traffic"] = {"up": 0 if zero else 5, "down": 0}
+    target, now = _approve()
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert (panel.writes, panel.resets) == (1, 0 if zero else 1)
+    trace = json.loads(_select("SELECT expected_effect_json FROM panel_operations")[0])["lifecycle"]
+    facts = trace["stages"]
+    assert facts["before"]["same_inbounds"]
+    assert facts["update_ack"]["accepted"]
+    assert facts["adapter_readback"]["expires_at"] == target["expires_at"]
+    assert facts["worker_readback"]["expires_at"] != target["expires_at"]
+    assert ("after_reset" in facts) is not zero
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 0
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 0
+    paid_renewal.process_pending(clock=lambda: now + 31)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert panel.writes == 1
+    panel.delay_released = True
+    if not zero:
+        # Activity can legitimately exceed the pre-reset counter after the reset.
+        panel.client["traffic"] = {"up": 7, "down": 0}
+    paid_renewal.process_pending(clock=lambda: now + 1000)
+    paid_renewal.process_pending(clock=lambda: now + 1001)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert (panel.writes, panel.resets) == (1, 0 if zero else 1)
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='panel_operation_result'")[0] == 1
+
+
+def test_addon_keeps_conflicting_readbacks_unknown_without_redispatch(panel):
+    panel.separate_traffic = True
+    panel.disagree_after_update = True
+    _, now = _approve_addon("gib", 2)
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert panel.writes == 1 and panel.resets == 0
+    trace = json.loads(_select("SELECT expected_effect_json FROM panel_operations")[0])["lifecycle"]
+    assert trace["stages"]["update_ack"]["accepted"]
+    assert trace["stages"]["adapter_readback"]["quota_bytes"] != trace["stages"]["worker_readback"]["quota_bytes"]
+    panel.delay_released = True
+    paid_renewal.process_pending(clock=lambda: now + 31)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert panel.writes == 1
+
+
+@pytest.mark.parametrize("version", ["3.13.0", "3.13.5"])
+def test_paid_partial_renewal_reduces_quota_without_replacing_unrelated_fields(panel, version):
+    panel.version = "v" + version
+    panel.renewal_payloads = []
+    panel.client.update(totalGB=11 * 1024**3, traffic={"up": 0, "down": 0},
+                        comment="keep fixture", reverse={"tag": "synthetic"}, inboundIds=[9, 11])
+    with database.get_db() as conn:
+        conn.execute("UPDATE pricing_plans SET gb=10 WHERE plan_code='20gb_30d'")
+    before = dict(panel.client)
+    target, now = _approve()
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert panel.renewal_payloads == [{"totalGB": 10 * 1024**3, "expiryTime": target["expires_at"] * 1000}]
+    assert panel.resets == 0
+    for key in ("comment", "reverse", "id", "subId", "inboundIds"):
+        assert panel.client[key] == before[key]
+    journal = json.loads(_select("SELECT expected_effect_json FROM panel_operations")[0])["lifecycle"]
+    assert journal["stages"]["update_ack"]["ack_kind"] == "accepted"
+    assert journal["stages"]["update_ack"]["update_contract"] == "partial_" + version.replace(".", "_")
+
+
+@pytest.mark.parametrize("addon", [False, True])
+def test_operator_readback_restarts_the_job_without_redispatch(panel, addon):
+    from reconciliation_service import ReconciliationError, decision_binding, operator_decide
+
+    panel.disagree_after_update = True
+    panel.client["traffic"] = {"up": 0, "down": 0}
+    _, now = _approve_addon("gib", 2) if addon else _approve()
+    paid_renewal.process_pending(clock=lambda: now)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    with database.get_db() as conn:
+        row = conn.execute("SELECT * FROM panel_operations").fetchone()
+        evidence = json.loads(row["evidence_json"])
+        evidence.setdefault("unknown_recovery", {})["escalated_at"] = now
+        conn.execute("UPDATE panel_operations SET evidence_json=?", (json.dumps(evidence),))
+        conn.execute("UPDATE scheduled_jobs SET state='operator_review' WHERE kind='fulfill_order'")
+    scope = dict(operation_id=row["operation_id"], actor_id=ROOT, bot_id=BOT,
+                 chat_id=ROOT, chat_type="private", decision="requeue", now=now + 3)
+    with database.get_db() as conn:
+        stamp = decision_binding(conn, **scope)
+        with pytest.raises((PermissionError, ReconciliationError)):
+            operator_decide(conn, **{**scope, "bot_id": OTHER_BOT}, **stamp, reason="fixture case reference")
+        with pytest.raises(ReconciliationError):
+            operator_decide(conn, **scope, binding=stamp["binding"],
+                            generation=stamp["generation"] + 1, reason="fixture case reference")
+        assert conn.execute("SELECT state FROM scheduled_jobs WHERE kind='fulfill_order'").fetchone()[0] == "operator_review"
+        assert operator_decide(conn, **scope, **stamp, reason="fixture case reference")["requeued"]
+        with pytest.raises(ReconciliationError):
+            operator_decide(conn, **scope, **stamp, reason="fixture case reference")
+    assert _state() == ("pending", "accepted", "needs_reconciliation")
+    paid_renewal.process_pending(clock=lambda: now + 3)
+    assert _state() == ("running", "accepted", "needs_reconciliation")
+    assert panel.writes == 1
+    panel.delay_released = True
+    paid_renewal.process_pending(clock=lambda: now + 120)
+    assert _state() == ("complete", "completed", "succeeded")
+    assert panel.writes == 1
+    assert _select("SELECT generation FROM panel_operations")[0] == stamp["generation"]
+    assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE event_key LIKE '%:succeeded'")[0] == 1
+
+
+def test_unreviewed_release_blocks_renewal_before_reset_and_never_resends(panel):
+    _, now = _approve()
+    panel.version = "3.13.6"
+    paid_renewal.process_pending(clock=lambda: now)
+    panel.version = "3.13.5"
+    paid_renewal.process_pending(clock=lambda: now + 90)
+    assert _state() == ("complete", "closed_refunded", "definite_failure")
+    assert panel.writes == panel.resets == 0
+    assert _select("SELECT COUNT(*) FROM operation_attempts")[0] == 1
+    assert _select("SELECT COUNT(*) FROM financial_ledger")[0] == 1
+    assert json.loads(_select("SELECT evidence_json FROM panel_operations")[0])["proof"] == "unsupported_panel_version"

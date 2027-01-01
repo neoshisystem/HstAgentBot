@@ -39,9 +39,10 @@ SETTINGS_CATEGORIES = (
     ("registration", "🔐 سیاست‌های ثبت‌نام، عضویت و کد معرف",
      ("registration_mode", "referral_requires_approval", "referral_signup_bonus",
       "referral_first_purchase_bonus", "referral_purchase_reward_percent",
-      "sub_profile_limit")),
+      "referral_budget_toman", "referral_reward_cap_toman",
+      "referral_referrer_cap_toman", "sub_profile_limit")),
     ("finance", "💰 آستانه‌های مالی، رزرو و قوانین تمدید (Rollover)",
-     ("rollover_max_gb", "rollover_max_days", "reserve_trigger_gb", "renewal_lock_ttl_sec")),
+     ("rollover_max_gb", "rollover_max_days", "reserve_trigger_gb", "reserve_lead_sec", "renewal_lock_ttl_sec")),
     ("monitoring", "🔍 تنظیمات مانیتورینگ، دیده‌بان (Watchdog) و استخر آزاد",
      ("watchdog_interval_sec", "pool_warning_threshold", "critical_audit_gb", "critical_audit_days", "dm_alert_new_ticket", "dm_alert_new_receipt")),
     ("features", "🎛 قابلیت‌های رابط کاربری و چندباتی (v5.2 Features)",
@@ -376,13 +377,13 @@ def _pending_intent_confirm_card(intent: dict, action: str):
     return text, rows
 
 
-def build_pending_transactions_page(user_id: int | None = None):
-    """Queue of every transaction still holding a customer's money."""
+def build_pending_transactions_page(user_id: int | None = None, *, show_operations=False):
+    """List legacy transaction intents; service operations have a separate queue."""
     rows_data = database.list_unresolved_user_action_intents(limit=30, user_id=user_id)
     lines = ["⏳ **تراکنش‌های معلق و قفل‌شده:**\n"]
     buttons = []
     if not rows_data:
-        lines.append("✅ در حال حاضر هیچ تراکنش معلق یا قفل‌شده‌ای وجود ندارد.")
+        lines.append("✅ در این فهرست تراکنش معلق یا قفل‌شدهٔ قدیمی وجود ندارد.")
     else:
         total = sum(int(item.get("amount") or 0) for item in rows_data)
         lines.append(f"• تعداد: **{len(rows_data)}** | مجموع مبلغ قفل‌شده: **{total:,} تومان**\n")
@@ -399,6 +400,9 @@ def build_pending_transactions_page(user_id: int | None = None):
                 f"{item.get('full_name') or item.get('username') or '—'}"[:60],
                 callback_data=f"admin:pending_tx:{item['intent_id']}",
             )])
+    if show_operations:
+        lines.append("\nبرای پیگیری خرید یا عملیات سرویس با نتیجهٔ نامعلوم، صف تطبیق عملیات را باز کنید.")
+        buttons.append(_operations_queue_row())
     return "\n".join(lines), buttons
 
 
@@ -507,35 +511,57 @@ async def _dispatch_v52_from_admin(update, context):
 
 # --- Keyboards ---
 
-def build_admin_main_keyboard(*, enforce_readiness: bool = False) -> InlineKeyboardMarkup:
+def _operations_queue_row():
+    return [InlineKeyboardButton("صف تطبیق عملیات", callback_data="v52:ops")]
+
+
+def _operations_queue_available(update, context):
+    from authorization_policy import allowed
+
+    if not allowed(update, context, root=True):
+        return False
+    with database.get_db() as conn:
+        return database._table_present(conn, "panel_operations") and conn.execute(
+            "SELECT 1 FROM bot_registry WHERE bot_id=? AND status='active' AND is_primary=1 AND rep_id IS NULL",
+            (context.bot.id,),
+        ).fetchone() is not None
+
+
+def build_admin_main_keyboard(*, reserve_count=None, enforce_readiness: bool = False,
+                              show_operations: bool = False) -> InlineKeyboardMarkup:
     """Return the focused v5.2 admin workspace after rollout."""
+    reserve_title = "📦 بسته‌های رزرو" + (f" ({reserve_count})" if reserve_count is not None else " در انتظار")
     if enforce_readiness or _v52_admin_enabled():
         return InlineKeyboardMarkup(available_menu_rows([
-            [InlineKeyboardButton("🖥 مدیریت پنل‌ها", callback_data="v52:panels"),
-             InlineKeyboardButton("🤖 مدیریت بات‌ها", callback_data="v52:bots")],
-            [InlineKeyboardButton("🌐 مدیریت دامنه‌ها", callback_data="v52:domains"),
-             InlineKeyboardButton("💳 کارت‌های پرداخت", callback_data="v52:cards")],
-            [InlineKeyboardButton("🏷 مدیریت تعرفه‌ها، دسته‌بندی‌ها و پنل‌ها", callback_data="v52:plans"),
-             InlineKeyboardButton("🛍 فروشگاه", callback_data="v52:shop")],
-            [InlineKeyboardButton("🎫 تیکت‌های پشتیبانی", callback_data="v52:tickets"),
-             InlineKeyboardButton("⚙️ تنظیمات تیکت و وضعیت‌ها", callback_data="v52:ticketsettings")],
-            [InlineKeyboardButton("🚨 گزارش‌های تخلف", callback_data="v52:abuse:list"),
-             InlineKeyboardButton("🎖 سطوح کاربری و قیمت‌گذاری", callback_data="v52:tiers")],
-            [InlineKeyboardButton("🧩 همگام‌سازی فروم", callback_data="v52:forums:root")],
-            # --- بخش‌های عملیاتی: ادغام‌شده با منوی قدیمی (نه حذف‌شده) ---
-            [InlineKeyboardButton("👥 مدیریت نماینده‌ها", callback_data="admin:reps"),
-             InlineKeyboardButton("👤 مدیریت کاربران", callback_data="admin:users")],
-            [InlineKeyboardButton("📦 تخصیص و اسکوپ", callback_data="admin:scope"),
-             InlineKeyboardButton("💰 امور مالی و تسویه‌ها", callback_data="admin:finance")],
-            [InlineKeyboardButton("🎁 کدهای تخفیف و کوپن‌ها", callback_data="v52:coupons"),
-             InlineKeyboardButton("🔄 همگام‌سازی و آمار", callback_data="admin:sync")],
-            [InlineKeyboardButton("⚠️ مانیتورینگ اکانت‌های بحرانی", callback_data="admin:audit"),
+            # Service operations
+            [InlineKeyboardButton("🖥 پنل‌ها", callback_data="v52:panels"),
+             InlineKeyboardButton("🏷 تعرفه‌ها", callback_data="v52:plans")],
+            [InlineKeyboardButton("وضعیت فروش سرویس", callback_data="v52:salestatus"),
              InlineKeyboardButton("🏊 استخر آزاد", callback_data="admin:pool")],
-            [InlineKeyboardButton("📦 بسته‌های رزرو در انتظار", callback_data="admin:reserves"),
-             InlineKeyboardButton("🛠 تنظیمات پیشرفته سامانه", callback_data="admin:settings")],
-            [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
-            [InlineKeyboardButton("💾 پشتیبان‌گیری سریع دیتابیس", callback_data="admin:backup")],
-            # --- Persona Switcher ---
+            [InlineKeyboardButton("📋 فهرست سرویس‌ها", callback_data="v52:adminsvc:active:1")],
+            [InlineKeyboardButton(reserve_title, callback_data="admin:reserves")],
+            [InlineKeyboardButton("📦 تخصیص و اسکوپ", callback_data="admin:scope")],
+            *([_operations_queue_row()] if show_operations else []),
+            [InlineKeyboardButton("🔄 همگام‌سازی و آمار", callback_data="admin:sync"),
+             InlineKeyboardButton("پایش سرویس", callback_data="admin:audit")],
+            # Finance and membership
+            [InlineKeyboardButton("💰 امور مالی و تسویه‌ها", callback_data="admin:finance")],
+            [InlineKeyboardButton("تراکنش‌های معلق", callback_data="admin:pending_tx")],
+            [InlineKeyboardButton("💳 کارت‌های پرداخت", callback_data="v52:cards"),
+             InlineKeyboardButton("سطوح قیمت", callback_data="v52:tiers")],
+            [InlineKeyboardButton("🎁 کدهای تخفیف و کوپن‌ها", callback_data="v52:coupons")],
+            [InlineKeyboardButton("👤 مدیریت کاربران", callback_data="admin:users"),
+             InlineKeyboardButton("👥 مدیریت نماینده‌ها", callback_data="admin:reps")],
+            # Store, support and infrastructure
+            [InlineKeyboardButton("فروشگاه کالا", callback_data="v52:shop")],
+            [InlineKeyboardButton("🎫 تیکت‌های پشتیبانی", callback_data="v52:tickets"),
+             InlineKeyboardButton("تنظیمات تیکت", callback_data="v52:ticketsettings")],
+            [InlineKeyboardButton("گزارش تخلف", callback_data="v52:abuse:list"),
+             InlineKeyboardButton("🧩 همگام‌سازی فروم", callback_data="v52:forums:root")],
+            [InlineKeyboardButton("بات‌ها", callback_data="v52:bots"),
+             InlineKeyboardButton("🌐 مدیریت دامنه‌ها", callback_data="v52:domains")],
+            [InlineKeyboardButton("تنظیمات سامانه", callback_data="admin:settings")],
+            [InlineKeyboardButton("پشتیبان‌گیری", callback_data="admin:backup")],
             [InlineKeyboardButton("🧑‍💼 ورود به میزکار نمایندگی", callback_data="v52:persona:rep")],
             [InlineKeyboardButton("👤 پورتال کاربری", callback_data="v52:persona:user")],
         ], persona="admin"))
@@ -548,9 +574,10 @@ def build_admin_main_keyboard(*, enforce_readiness: bool = False) -> InlineKeybo
          InlineKeyboardButton("🔄 همگام‌سازی و آمار", callback_data="admin:sync")],
         [InlineKeyboardButton("⚠️ مانیتورینگ اکانت‌های بحرانی", callback_data="admin:audit"),
          InlineKeyboardButton("🏊 استخر آزاد", callback_data="admin:pool")],
-        [InlineKeyboardButton("📦 بسته‌های رزرو در انتظار", callback_data="admin:reserves"),
+        [InlineKeyboardButton(reserve_title, callback_data="admin:reserves"),
          InlineKeyboardButton("🛠 تنظیمات پیشرفته سامانه", callback_data="admin:settings")],
         [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
+        *([_operations_queue_row()] if show_operations else []),
         [InlineKeyboardButton("💾 پشتیبان‌گیری سریع دیتابیس", callback_data="admin:backup")],
     ]
     # The persona switcher is a navigation guarantee, not a v5.2-only feature: the
@@ -645,7 +672,7 @@ async def show_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYP
     from rep_bot import build_actor_navigation_keyboard
     user = update.effective_user
     chat = update.effective_chat
-    if not user or not chat or chat.type != "private":
+    if not user or not chat or chat.type != "private" or chat.id != user.id:
         notice = "⛔️ پنل مدیریت فقط در گفت‌وگوی خصوصی ربات قابل استفاده است."
         if update.callback_query:
             await update.callback_query.answer(notice, show_alert=True)
@@ -686,7 +713,14 @@ async def show_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYP
         "👇 بخش مورد نظر را از دکمه‌های زیر انتخاب کنید:"
     )
     
-    keyboard = build_admin_main_keyboard(enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
+    from rep_bot import _v52_actor_context
+    from reservation_service import visible_pending
+    scope = _v52_actor_context(update, context, "admin")
+    keyboard = build_admin_main_keyboard(
+        reserve_count=len(visible_pending(scope)) if scope["bot_id"] and scope["is_root"] else None,
+        enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")),
+        show_operations=_operations_queue_available(update, context),
+    )
     if edit_message and update.callback_query:
         # The dashboard is reached from a receipt, and a receipt is a PHOTO
         # message. Editing its text is illegal, and the old `except BadRequest:
@@ -1188,6 +1222,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             [InlineKeyboardButton("🎁 کدهای تخفیف و کوپن‌ها", callback_data="v52:coupons")],
             [InlineKeyboardButton("↩️ لغو و عودت وجه سفارش", callback_data="v52:refunds")],
             [InlineKeyboardButton("⏳ تراکنش‌های معلق و قفل‌شده", callback_data="admin:pending_tx")],
+            *([_operations_queue_row()] if _operations_queue_available(update, context) else []),
             [InlineKeyboardButton("📑 تاریخچه کل فیش‌ها و تراکنش‌ها", callback_data="admin:recent_tx:all")]
         ]
         keyboard = build_back_to_admin_keyboard(extra_btns)
@@ -1295,6 +1330,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             f"⚙️ **مشخصات و مدیریت پلن: {escape_markdown(plan.get('name') or '')}**\n",
             f"• کد پلن: `{escape_markdown_code(plan['plan_code'])}`",
             f"• مشخصات: **{plan['gb']} گیگابایت / {plan['days']} روز**",
+            "• آغاز اعتبار: " + ("اولین مصرف" if plan.get("start_policy") == "first_usage" else "تحویل"),
             f"• قیمت نماینده: **{plan['rep_price']:,} تومان**",
             f"• قیمت کاربر نهایی: **{plan['user_price']:,} تومان**",
             f"• حالت نمایش: **{quick_text}**",
@@ -1333,6 +1369,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             f"⚙️ **مشخصات و مدیریت پلن: {escape_markdown(plan.get('name') or '')}**\n",
             f"• کد پلن: `{escape_markdown_code(plan['plan_code'])}`",
             f"• مشخصات: **{plan['gb']} گیگابایت / {plan['days']} روز**",
+            "• آغاز اعتبار: " + ("اولین مصرف" if plan.get("start_policy") == "first_usage" else "تحویل"),
             f"• قیمت نماینده: **{plan['rep_price']:,} تومان**",
             f"• قیمت کاربر نهایی: **{plan['user_price']:,} تومان**",
             f"• حالت نمایش: **{quick_text}**",
@@ -1382,6 +1419,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             f"⚙️ **مشخصات و مدیریت پلن: {escape_markdown(plan.get('name') or '')}**\n",
             f"• کد پلن: `{escape_markdown_code(plan['plan_code'])}`",
             f"• مشخصات: **{plan['gb']} گیگابایت / {plan['days']} روز**",
+            "• آغاز اعتبار: " + ("اولین مصرف" if plan.get("start_policy") == "first_usage" else "تحویل"),
             f"• قیمت نماینده: **{plan['rep_price']:,} تومان**",
             f"• قیمت کاربر نهایی: **{plan['user_price']:,} تومان**",
             f"• سطح کاربری: **{'🌐 عمومی' if not tier_val else f'🎖 {tier_val}'}**",
@@ -1645,7 +1683,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
     }:
         intent_id = sub_action
         if action == "pending_tx" and not intent_id:
-            text, rows = build_pending_transactions_page()
+            text, rows = build_pending_transactions_page(show_operations=_operations_queue_available(update, context))
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN,
                                           reply_markup=build_back_to_admin_keyboard(rows))
             await query.answer("تراکنش‌های معلق")
@@ -1654,7 +1692,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         intent = database.get_unresolved_user_action_intent(intent_id)
         if not intent:
             await query.answer("این تراکنش دیگر معلق نیست؛ فهرست تازه شد.", show_alert=True)
-            text, rows = build_pending_transactions_page()
+            text, rows = build_pending_transactions_page(show_operations=_operations_queue_available(update, context))
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN,
                                           reply_markup=build_back_to_admin_keyboard(rows))
             return
@@ -1750,7 +1788,7 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         else:
             headline = f"✅ تراکنش `{intent_id}` به‌عنوان تحویل‌شده نهایی و قفل آن آزاد شد."
 
-        text, rows = build_pending_transactions_page()
+        text, rows = build_pending_transactions_page(show_operations=_operations_queue_available(update, context))
         await query.edit_message_text(
             f"{headline}\n\n{text}", parse_mode=ParseMode.MARKDOWN,
             reply_markup=build_back_to_admin_keyboard(rows),
@@ -1759,35 +1797,10 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
 
     # 12. Reserved Packages Queue Watcher
     elif action == "reserves":
-        pending_list = database.get_all_pending_reservations()
-        if not pending_list:
-            text = (
-                "📦 **صف بسته‌های رزرو در انتظار (Reserve Queue):**\n\n"
-                "✅ در حال حاضر هیچ بسته رزرو فعالی در صف انتظار نیست.\n"
-                "کلیه تمدیدها و اکانت‌ها در وضعیت نرمال قرار دارند."
-            )
-            keyboard = build_back_to_admin_keyboard()
-            await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-            await query.answer("صف بسته‌های رزرو")
-        else:
-            lines = [
-                f"📦 **صف بسته‌های رزرو در انتظار ({len(pending_list)} بسته):**\n",
-                "این بسته‌ها با اتمام حجم یا زمان اکانت فعلی به صورت خودکار فعال خواهند شد:\n"
-            ]
-            extra_btns = []
-            for r in pending_list:
-                lines.append(
-                    f"• اکانت: `{r['account_code']}` ({r.get('rep_name') or 'عمومی'})\n"
-                    f"  پلن: **{r['plan_name']}** ({r['gb']}G / {r['days']}D)\n"
-                    f"  ثبت: `{r['created_at'][:16]}` | فاکتور: `{r['charge_amount']:,} ت`"
-                )
-                extra_btns.append([
-                    InlineKeyboardButton(f"🚀 فعال‌سازی فوری {r['account_code']}", callback_data=f"admin:confirm_force_res:{r['id']}:{r['account_code']}"),
-                    InlineKeyboardButton(f"🗑 لغو و عودت {r['account_code']}", callback_data=f"admin:confirm_cancel_res:{r['id']}:{r['account_code']}")
-                ])
-            keyboard = build_back_to_admin_keyboard(extra_btns)
-            await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-            await query.answer("صف بسته‌های رزرو")
+        from account_card_service import reservation_page
+        from rep_bot import _send_v52_page, _v52_actor_context
+        scope = _v52_actor_context(update, context, "admin")
+        await _send_v52_page(query, reservation_page(scope, "a", 1), ctx=scope)
 
     # 13. Reservation actions require a separate confirmation click.
     elif action in ("force_res", "cancel_res"):
@@ -1815,10 +1828,13 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             )
             return
 
+        if res_item.get("order_id") and action == "confirm_cancel_res":
+            await query.answer("عودت این سفارش از مسیر قدیمی نمایندگی مجاز نیست.", show_alert=True)
+            return
         if action == "confirm_force_res":
             buttons = InlineKeyboardMarkup([
                 [InlineKeyboardButton(
-                    "🚀 تأیید فعال‌سازی فوری در پنل",
+                    "بررسی و فعال‌سازی در آستانه" if res_item.get("order_id") else "🚀 تأیید فعال‌سازی فوری در پنل",
                     callback_data=f"admin:do_force_res:{res_id}:{acc_code}"
                 )],
                 [InlineKeyboardButton("❌ انصراف / بازگشت به صف", callback_data="admin:reserves")]
@@ -1829,6 +1845,9 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
                 f"پلن: **{res_item['plan_name']}** ({res_item['gb']}G / {res_item['days']}D)\n\n"
                 "با تأیید، درخواست تمدید فوراً به پنل X-UI ارسال می‌شود."
             )
+            if res_item.get("order_id"):
+                prompt = (f"بررسی رزرو حساب `{acc_code}`\n"
+                          "در صورت رسیدن به آستانه، حجم و زمان قبلی جایگزین و مصرف صفر می‌شود.")
         else:
             buttons = InlineKeyboardMarkup([
                 [InlineKeyboardButton(
@@ -1867,12 +1886,13 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
 
         import reservation_dispatch
         try:
-            result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or 'Admin'})
+            request = reservation_dispatch.manual_context(update, context, user)
+            result = await reservation_dispatch.activate_manual(res_id, request)
         except Exception:
             await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
             return
         if result['state']!='success':
-            message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'نتیجه نامعلوم است؛ رزرو و قفل‌های تطبیق حفظ شدند.'
+            message='هنوز زمان فعال‌سازی نرسیده یا وضعیت قابل تأیید نیست.' if result['state']=='waiting' else 'رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'نتیجه نامعلوم است؛ رزرو و قفل‌های تطبیق حفظ شدند.'
             await query.answer(message,show_alert=True)
             return
         await query.answer(f"🚀 بسته رزرو اکانت {acc_code} فعال شد.", show_alert=True)
@@ -1929,12 +1949,16 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             f"• سقف اعتبار: `{rep['credit_limit_toman']:,} تومان`",
             f"• بدهی جاری: `{rep['balance_toman']:,} تومان`"
         ]
+        from rep_admin_ui import sub_rep_status
+        lines.append(sub_rep_status(rep_id)[0])
         if rep.get("parent_rep_id"):
             lines.append(f"• نمایندهٔ والد: `{int(rep['parent_rep_id'])}`")
         keyboard = build_back_to_admin_keyboard([
+            *([[InlineKeyboardButton("مجوز زیرنماینده", callback_data=f"v52:repquota:{rep_id}")]]
+              if rep.get("rep_code") != "root_admin_rep" else []),
             [InlineKeyboardButton("👤 پروفایل ۳۶۰ درجه",
                                   callback_data=f"admin:user_detail:{int(rep['telegram_id'])}:reps:{rep_id}"),
-             InlineKeyboardButton("👥 زیرنماینده‌های این نماینده",
+             InlineKeyboardButton("👥 زیرنماینده‌ها",
                                   callback_data=f"v52:subreps:{rep_id}")],
             [InlineKeyboardButton("🟢 تسویه / تعدیل تراز", callback_data=f"admin:prompt_pay:{rep['rep_code']}"),
              InlineKeyboardButton("💳 تغییر سقف اعتبار", callback_data=f"admin:prompt_edit_credit:{rep_id}")],
@@ -2357,20 +2381,47 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         if not u_info:
             await query.answer("کاربر یافت نشد.", show_alert=True)
             return
+        # SVC-59: one-shot nonce bound to this admin session + target, and the
+        # open obligations are shown before the destructive step.
+        import secrets as _secrets
+        del_nonce = _secrets.token_urlsafe(12)
+        context.user_data["del_user_nonce"] = {
+            "nonce": del_nonce, "target": target_user_id, "ts": time.time()}
+        try:
+            with database.get_db() as _conn:
+                _obligations = database.user_deletion_obligations(_conn, target_user_id)
+        except Exception:
+            _obligations = {}
+        _obligation_text = "؛ ".join(
+            f"{_label}: {_obligations.get(_key, 0)}" for _key, _label in (
+                ("owned_accounts", "اکانت متصل"), ("open_orders", "سفارش باز"),
+                ("open_support_tickets", "تیکت باز"), ("active_grants", "دسترسی فعال"),
+                ("active_profiles", "پروفایل اشتراک فعال")))
         keyboard = build_back_to_admin_keyboard([
-            [InlineKeyboardButton("🗑 بله، حذف دسترسی کاربر", callback_data=f"admin:do_del_user:{target_user_id}")],
+            [InlineKeyboardButton("🗑 بله، حذف دسترسی کاربر",
+                                  callback_data=f"admin:do_del_user:{target_user_id}:{del_nonce}")],
             [InlineKeyboardButton("❌ انصراف",
                                   callback_data=build_profile_callback(target_user_id, del_origin, del_ref))]
         ], parent_cb="admin:users:1")
         await query.edit_message_text(
             f"⚠️ **حذف پروفایل کاربر `{target_user_id}`؟**\n"
-            "اکانت‌های متصل از مالکیت او جدا می‌شوند؛ کیف پول، فیش‌ها و سوابق مالی برای حسابرسی حفظ خواهند شد.",
+            "اکانت‌های متصل قرنطینه می‌شوند (بدون مالک، غیرفعال و غیرقابل claim تا تعیین تکلیف root)؛ "
+            "کیف پول، فیش‌ها و سوابق مالی برای حسابرسی حفظ خواهند شد.\n"
+            f"تعهدهای باز: {_obligation_text}",
             parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard
         )
         await query.answer()
 
     elif action == "do_del_user":
         target_user_id = int(sub_action)
+        _pending = context.user_data.pop("del_user_nonce", None) or {}
+        _nonce = parts[3] if len(parts) > 3 else ""
+        if (_pending.get("target") != target_user_id or not _nonce
+                or _pending.get("nonce") != _nonce
+                or time.time() - float(_pending.get("ts") or 0) > 900):
+            await query.answer("این تأیید حذف کهنه یا نامعتبر است؛ از کارت کاربر دوباره شروع کنید.",
+                               show_alert=True)
+            return
         removed = database.delete_bot_user(target_user_id)
         await query.answer("پروفایل کاربر حذف شد." if removed else "کاربر یافت نشد.", show_alert=True)
         await query.edit_message_text(
@@ -2411,13 +2462,19 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
         return
 
     elif action == "recent_tx":
+        import finance_manager
+
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
         entries, total, total_pages = database.get_financial_ledger_paginated(
             rep_id=None, page=page, page_size=10
         )
         lines = [f"📑 **تاریخچه تراکنش‌های سیستم ({total} مورد) — صفحه {page}/{total_pages}:**\n"]
-        for tx in entries:
-            sign = "🔺 بدهکار" if tx["transaction_type"] == "debit" else "🟢 بستانکار"
+        from checkout_ui import reference_copy_row
+
+        with database.get_db() as conn:
+            references = [finance_manager.financial_order_code(conn, tx.get("order_id")) for tx in entries]
+        for tx, code in zip(entries, references):
+            label, note = finance_manager.ledger_summary(tx)
             if tx.get("rep_id") is not None:
                 rep_name = escape_markdown(tx.get("rep_name") or "بدون نام")
                 rep_code = escape_markdown(tx.get("rep_code") or "بدون کد")
@@ -2430,18 +2487,22 @@ async def _handle_admin_callbacks_impl(update: Update, context: ContextTypes.DEF
             else:
                 actor_name = escape_markdown(tx.get("actor_name") or tx.get("actor_id"))
                 identity = f"عامل: {actor_name} (ID {tx.get('actor_id')})"
-            description = escape_markdown(tx.get("description") or "")
+            reference = finance_manager.financial_order_label(code)
+            description = f" | شرح: {escape_markdown(note[:140])}" if note else ""
             lines.append(
-                f"• {sign} | {identity}\n"
+                f"• {label} | {identity}\n"
                 f"  `{tx['created_at'][:16]}` | **{tx['amount']:,} تومان**\n"
-                f"  {description} | مانده: `{tx['balance_after']:,}`"
+                f"  {reference}{description} | مانده: `{tx['balance_after']:,}`"
             )
         nav = []
         if page > 1:
             nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"admin:recent_tx:{page-1}"))
         if page < total_pages:
             nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"admin:recent_tx:{page+1}"))
-        extra = [nav] if nav else []
+        extra = [row for code in dict.fromkeys(references)
+                 if (row := reference_copy_row(f"کپی {code}", code))]
+        if nav:
+            extra.append(nav)
         keyboard = build_back_to_admin_keyboard(extra, parent_cb="admin:finance")
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer("تاریخچه تراکنش‌ها")
@@ -3038,8 +3099,8 @@ async def _process_admin_text_input_impl(update: Update, context: ContextTypes.D
                 label = "تأیید رد رسید"
             await update.message.reply_text(
                 header + "\n" + receipt_review.warning_lines(draft["matches"]),
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                    label, callback_data=receipt_review.CONFIRM + draft["nonce"])]]),
+                reply_markup=InlineKeyboardMarkup(receipt_review.decision_rows(
+                    draft["nonce"], label, allow_note=draft["customer_note_allowed"])),
             )
             context.user_data.pop("admin_state", None)
         except (ValueError, PermissionError) as error:
@@ -3432,7 +3493,7 @@ def _register_plan_wizards() -> None:
         plan_code = str(values["plan_code"])
         database.add_or_update_plan(
             plan_code, str(values["name"]), float(values["gb"]), int(values["days"]),
-            int(values["rep_price"]), int(values["user_price"]))
+            int(values["rep_price"]), int(values["user_price"]), start_policy=values.get("start_policy"))
         linked = _apply_plan_selection(plan_code, values)
         return (f"تعرفه {values['name']} با کد {plan_code} ثبت شد.\n"
                 f"مشخصات: {float(values['gb']):g} گیگ / {int(values['days'])} روز\n"
@@ -3458,6 +3519,8 @@ def _register_plan_wizards() -> None:
             ui_v52.WizardStep("gb", "حجم (گیگابایت)", parse=lambda raw: _wz_gb(raw)),
             ui_v52.WizardStep("days", "مدت (روز)",
                               parse=lambda raw: _wz_int(raw, "مدت", minimum=1, maximum=3650)),
+            ui_v52.WizardStep("start_policy", "آغاز اعتبار", choices=(
+                ("از تحویل", "immediate"), ("از اولین مصرف · 3.13.0 یا 3.13.5", "first_usage"))),
             ui_v52.WizardStep("rep_price", "قیمت پایه نماینده (تومان)",
                               parse=lambda raw: _wz_int(raw, "قیمت نماینده", minimum=0)),
             ui_v52.WizardStep("user_price", "قیمت پایه کاربر (تومان)",
@@ -3476,6 +3539,7 @@ def _register_plan_wizards() -> None:
             f"• کد: <code>{_wz_escape(v.get('plan_code'))}</code>",
             f"• نوع: <b>{_wz_escape(PLAN_KIND_FA_FALLBACK.get(str(v.get('plan_kind')), v.get('plan_kind')))}</b>",
             f"• حجم و مدت: <b>{float(v.get('gb') or 0):g} گیگ / {int(v.get('days') or 0)} روز</b>",
+            "• آغاز اعتبار: " + ("اولین مصرف" if v.get("start_policy") == "first_usage" else "تحویل"),
             f"• قیمت نماینده: <b>{_wz_money(v.get('rep_price'))}</b>",
             f"• قیمت کاربر: <b>{_wz_money(v.get('user_price'))}</b>",
             f"• دسته‌بندی: {_wz_escape(_wz_category_titles(v.get('categories')))}",
@@ -3528,7 +3592,7 @@ def _register_plan_wizards() -> None:
     def commit_specs(values, actor):
         plan_code = str(values["plan_code"])
         database.update_plan_specs(plan_code, str(values["name"]),
-                                   float(values["gb"]), int(values["days"]))
+                                   float(values["gb"]), int(values["days"]), start_policy=values.get("start_policy"))
         return (f"حجم، زمان و نام تعرفه {values['name']} به‌روز شد.\n"
                 f"مشخصات جدید: {float(values['gb']):g} گیگ / {int(values['days'])} روز")
 
@@ -3538,6 +3602,8 @@ def _register_plan_wizards() -> None:
             ui_v52.WizardStep("gb", "حجم جدید (گیگابایت)", parse=lambda raw: _wz_gb(raw)),
             ui_v52.WizardStep("days", "مدت جدید (روز)",
                               parse=lambda raw: _wz_int(raw, "مدت", minimum=1, maximum=3650)),
+            ui_v52.WizardStep("start_policy", "آغاز اعتبار", choices=(
+                ("از تحویل", "immediate"), ("از اولین مصرف · 3.13.0 یا 3.13.5", "first_usage"))),
             ui_v52.WizardStep("name", "نام فارسی تعرفه",
                               parse=lambda raw: _wz_text(raw, "نام تعرفه")),
         ),
@@ -3546,6 +3612,7 @@ def _register_plan_wizards() -> None:
             f"(<code>{_wz_escape(v.get('plan_code'))}</code>)",
             f"• حجم قبلی ← جدید: {_wz_escape(v.get('previous_gb'))} ← <b>{float(v.get('gb') or 0):g}</b> گیگ",
             f"• مدت قبلی ← جدید: {_wz_escape(v.get('previous_days'))} ← <b>{int(v.get('days') or 0)}</b> روز",
+            "• آغاز اعتبار: " + ("اولین مصرف" if v.get("start_policy") == "first_usage" else "تحویل"),
             f"• نام: {_wz_escape(v.get('previous_name'))} ← <b>{_wz_escape(v.get('name'))}</b>",
         ]),
         commit=commit_specs,
@@ -3741,7 +3808,8 @@ def _register_money_wizards() -> None:
         new_balance = database.update_user_wallet_manual(
             target, amount, "شارژ / کسر دستی توسط ادمین کل",
             actor_id=int(actor.get("id") or 0), actor_name=actor.get("name") or "Admin",
-            bot_id=actor.get("bot_id"))
+            bot_id=actor.get("bot_id"), confirmation_version=actor.get("confirmation_version"),
+            expected_balance=values.get("current_balance"))
         return (f"کیف پول کاربر {target} بروزرسانی شد.\n"
                 f"میزان {'افزایش' if amount >= 0 else 'کاهش'}: {_wz_money(abs(amount))}\n"
                 f"مانده جدید: {_wz_money(new_balance)}")
@@ -3960,7 +4028,9 @@ def _register_setting_wizard(key: str, label: str, current_value=None) -> str:
         return (f"تنظیمات با موفقیت بروزرسانی شد.\n"
                 f"پارامتر: {label}\n"
                 f"مقدار جدید: {setting_value_display(key, new_value, markdown=False)}\n\n"
-                "تغییرات به‌صورت آنی در سامانه اعمال شد.")
+                + ("دیده‌بان مقدار را در چرخهٔ بعد می‌خواند." if key in {
+                    "critical_audit_days","critical_audit_gb","reserve_lead_sec",
+                    "reserve_trigger_gb","watchdog_interval_sec"} else "تنظیم ثبت شد."))
 
     async def after_commit(update, context, values, notice):
         """A new group id must provision its report topics, exactly as the legacy

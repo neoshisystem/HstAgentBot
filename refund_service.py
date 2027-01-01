@@ -420,6 +420,12 @@ def finalize_bank_refund(
             (f"bank_refund.{decision}", reviewer_tg_id, "root-admin",
              json.dumps(details, sort_keys=True, separators=(",", ":")), evidence_cipher),
         )
+        if decision == "settled" and row[0] is not None:
+            order_row = conn.execute("SELECT amount_toman FROM payment_orders WHERE order_id=?", (str(row[0]),)).fetchone()
+            if order_row is not None:
+                cumulative = int(conn.execute("SELECT COALESCE(SUM(amount_toman),0) FROM refund_requests WHERE order_id=? AND state='settled'", (str(row[0]),)).fetchone()[0])
+                from referral_reward_pipeline import reverse_for_order as _reverse_referral
+                _reverse_referral(conn, order_id=str(row[0]), actor_id=reviewer_tg_id, now=now, refunded_cumulative_toman=cumulative, order_amount_toman=int(order_row[0]), source_key=f"bank-refund:{refund_id}")
         return {"refund_id": refund_id, "state": decision, "ledger_id": ledger_id,
                 "hold_state": "active" if decision == "unknown" else ("captured" if decision == "settled" else "released"),
                 "replayed": False}

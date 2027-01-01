@@ -32,6 +32,22 @@ def _setting(conn: sqlite3.Connection, key: str) -> float | None:
     return value if math.isfinite(value) and value >= 0 else None
 
 
+def notification_bot(conn: sqlite3.Connection, seller_key: str):
+    """Prefer the active seller bot; fall back to the primary bot when absent."""
+    if seller_key != "root" and not (isinstance(seller_key, str) and
+            seller_key.startswith("rep:") and seller_key[4:].isdecimal()):
+        return None
+    candidates = conn.execute(
+        "SELECT bot_id,is_primary FROM bot_registry WHERE status='active' AND "
+        "((?='rep:'||rep_id AND is_primary=0) OR (is_primary=1 AND rep_id IS NULL)) "
+        "ORDER BY is_primary,bot_id", (seller_key,),
+    ).fetchall()
+    if not candidates:
+        return None
+    preferred = [row for row in candidates if row["is_primary"] == candidates[0]["is_primary"]]
+    return preferred[0] if len(preferred) == 1 else None
+
+
 def _recipients(conn: sqlite3.Connection, account_id: int, owner_tg_id: int | None) -> list[int]:
     ids: set[int] = set()
     if owner_tg_id is not None and int(owner_tg_id) > 0:
@@ -99,11 +115,7 @@ def plan_expiry_notifications(
         if account is None or account["deleted_at"] is not None:
             continue
         merchant = account["seller_key"] if "seller_key" in account.keys() else "root"
-        bot = conn.execute(
-            "SELECT bot_id FROM bot_registry WHERE status='active' AND "
-            "((?='root' AND is_primary=1 AND rep_id IS NULL) OR (?='rep:'||rep_id AND is_primary=0))",
-            (merchant, merchant),
-        ).fetchone()
+        bot = notification_bot(conn, merchant)
         if bot is None:
             continue
         bot_id = int(bot["bot_id"])

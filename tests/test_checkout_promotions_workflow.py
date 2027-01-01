@@ -40,6 +40,15 @@ def promotion_catalog(db):
             v52_router.DEFAULT_FSM.clear({"actor_tg_id":actor,"bot_id":bot,"chat_id":actor})
 
 
+def _revisions(conn):
+    """Live binding revisions a vpn_renew quote must freeze (CP0166 SVC-19)."""
+    account = conn.execute(
+        "SELECT revision,acl_revision,panel_id FROM accounts WHERE id=303").fetchone()
+    panel = conn.execute("SELECT revision FROM panels WHERE id=?", (account[2],)).fetchone()
+    return {"account_revision": int(account[0]), "acl_revision": int(account[1]),
+            "panel_revision": int(panel[0])}
+
+
 def _coupon(*, amount=1000, percent=0, budget=1000000, uses=50, issuer="root"):
     with database.get_db() as conn:
         conn.execute("INSERT INTO coupons(code,issuer_key,discount_toman,discount_percent,budget_toman,"
@@ -417,7 +426,7 @@ def test_admin_order_cashback_belongs_to_actual_payer(panel):
         conn.execute("INSERT INTO account_access_grants(account_id,grantee_tg_id,access_level,granted_by_tg_id,created_at) "
                      "VALUES(303,?,'manager',?,?)", (ROOT,OWNER,now))
         quote = create_quote(conn,actor_tg_id=ROOT,bot_id=BOT,merchant_key="root",purpose="vpn_renew",
-                             amount_toman=1000,spec={"payer_tg_id":OWNER,"is_test":False},price_edges=[],account_id=303,now=now)
+                             amount_toman=1000,spec={"payer_tg_id":OWNER,"is_test":False,**_revisions(conn)},price_edges=[],account_id=303,now=now)
         order = create_order(conn,quote_id=quote["quote_id"],actor_tg_id=ROOT,bot_id=BOT,payment_rail="card_to_card",now=now)
         conn.execute("UPDATE payment_orders SET status='completed' WHERE order_id=?",(order["order_id"],))
         checkout_promotions.complete_promotions(conn,order["order_id"],now=now)
@@ -433,7 +442,7 @@ def test_old_code_only_coupon_quote_requires_new_preview(panel):
     now = int(time.time())
     with database.get_db() as conn:
         quote = create_quote(conn,actor_tg_id=OWNER,bot_id=BOT,merchant_key="root",purpose="vpn_renew",
-                             amount_toman=1000,spec={"coupon":"SAVE"},price_edges=[],account_id=303,now=now)
+                             amount_toman=1000,spec={"coupon":"SAVE",**_revisions(conn)},price_edges=[],account_id=303,now=now)
         with pytest.raises(ValueError,match="کوپن قدیمی"):
             create_order(conn,quote_id=quote["quote_id"],actor_tg_id=OWNER,bot_id=BOT,payment_rail="card_to_card",now=now)
         assert conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0] == 0
@@ -479,7 +488,7 @@ def test_test_order_does_not_reserve_first_purchase_or_cashback(panel, marker):
     with database.get_db() as conn:
         conn.execute("UPDATE pricing_plans SET first_purchase_only=1 WHERE plan_code='20gb_30d'")
         quote = create_quote(conn,actor_tg_id=OWNER,bot_id=BOT,merchant_key="root",purpose="vpn_renew",
-                             amount_toman=1000,spec=marker,price_edges=[],account_id=303,plan_code="20gb_30d",now=now)
+                             amount_toman=1000,spec={**marker,**_revisions(conn)},price_edges=[],account_id=303,plan_code="20gb_30d",now=now)
         assert not quote["snapshot"]["spec"].get("cashback")
         create_order(conn,quote_id=quote["quote_id"],actor_tg_id=OWNER,bot_id=BOT,payment_rail="card_to_card",now=now)
         assert conn.execute("SELECT COUNT(*) FROM first_purchase_claims").fetchone()[0] == 0

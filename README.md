@@ -33,7 +33,8 @@ An asynchronous, high-performance Telegram Bot built with Python (`python-telegr
    ```bash
    python3 -m venv venv
    source venv/bin/activate
-   pip install -r requirements.txt
+   python -m pip install --require-hashes --no-deps -r requirements.lock -r requirements-test.lock
+   python -m pip check
    ```
 
 3. Configure environment variables:
@@ -55,13 +56,14 @@ For Ubuntu 24.04+ and Debian 12+, the repository includes a hardened Plug-and-Pl
 **Quick Install:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/neoshisystem/HstAgentBot/recovery/scope-1/scripts/hstagentbot-installer.sh | sudo bash
+# Pre-release: verify the installer SHA-256 from a trusted release record first.
+sudo bash scripts/hstagentbot-installer.sh --ref "$VERIFIED_COMMIT"
 ```
 
 To choose a different branch, tag, or commit:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/neoshisystem/HstAgentBot/recovery/scope-1/scripts/hstagentbot-installer.sh | sudo bash -s -- --ref recovery/scope-1
+sudo bash scripts/hstagentbot-installer.sh --ref "$VERIFIED_COMMIT"
 ```
 
 Full Persian deployment instructions, CLI options (including `--service-name` and `--advanced`), migration/test behavior, service management, and security guidance are available in [docs/INSTALLER_FA.md](docs/INSTALLER_FA.md).

@@ -125,9 +125,57 @@ def test_watchdog_entry_stages_warning_without_direct_send(panel):
     import rep_bot
     _ready()
     bot = _bot()
+    with database.get_db() as conn:
+        conn.execute("UPDATE system_settings SET value=0.5 WHERE key='critical_audit_days'")
+    assert asyncio.run(rep_bot._watchdog_cycle(SimpleNamespace(bot=bot), now=NOW))["expiry_warnings"] == 0
+    with database.get_db() as conn:
+        conn.execute("UPDATE system_settings SET value=1 WHERE key='critical_audit_days'")
     result = asyncio.run(rep_bot._watchdog_cycle(SimpleNamespace(bot=bot), now=NOW))
     assert result["expiry_warnings"] == 1
     bot.send_message.assert_not_awaited()
     assert _select("SELECT state FROM delivery_outbox")[0] == "pending"
     _deliver(bot, NOW)
     bot.send_message.assert_awaited_once()
+
+
+def test_expiry_for_rep_without_dedicated_bot(panel, monkeypatch):
+    monkeypatch.setattr("outbox_worker._LAST_SEND", {})
+    _ready()
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET seller_key='rep:202' WHERE id=303")
+    assert _stage(_plan()[0])
+    assert _select("SELECT bot_id FROM delivery_outbox")[0] == BOT
+    bot = _bot()
+    _deliver(bot, NOW)
+    bot.send_message.assert_awaited_once()
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_stale_expiry_evidence_waits_for_same_day_refresh(panel, monkeypatch, matching):
+    import json
+    from usage_monitor import telemetry_binding
+    monkeypatch.setattr("outbox_worker._default_rate_delay", lambda *_: 0)
+    _ready()
+    assert _stage(_plan()[0])
+    with database.get_db() as conn:
+        account = conn.execute("SELECT * FROM accounts WHERE id=303").fetchone()
+        binding = telemetry_binding(account)
+        state = dict(time_mode="dated", quota_mode="finite", quota_bytes=1000000000,
+                     used_bytes=0, expires_at=NOW+86400, enabled=True)
+        conn.execute("INSERT INTO service_telemetry(account_id,binding,observed_at,state_json) VALUES(?,?,?,?)",
+                     (303, binding, NOW-301, json.dumps(state)))
+    bot = _bot()
+    _deliver(bot, NOW)
+    bot.send_message.assert_not_awaited()
+    assert _select("SELECT state FROM delivery_outbox")[0] == "pending"
+    with database.get_db() as conn:
+        conn.execute("UPDATE service_telemetry SET observed_at=?,binding=? WHERE account_id=303",
+                     (NOW+30, binding if matching else "different"))
+    _deliver(bot, NOW+30)
+    _deliver(bot, NOW+60)
+    if matching:
+        bot.send_message.assert_awaited_once()
+        assert _select("SELECT state FROM delivery_outbox")[0] == "sent"
+    else:
+        bot.send_message.assert_not_awaited()
+        assert _select("SELECT state FROM delivery_outbox")[0] == "delivery_blocked"

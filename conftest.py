@@ -18,7 +18,10 @@ routing identifiers fall back to the defaults used in CI.
 """
 from __future__ import annotations
 
+import base64
 import os
+
+import pytest
 
 #: Flags a local ``.env`` may leak into the test session. Empty reproduces CI.
 _LEAKED_FLAGS = ("V52_MIGRATIONS_ENABLED", "V52_UI_ENABLED", "BACKUP_ENCRYPTION_KEY")
@@ -43,3 +46,26 @@ for _name, _default in _ROUTING_DEFAULTS.items():
         os.environ[_name] = _default
 
 del _flag, _name, _default
+
+#: Values pinned before collection imports any test module.  A test module
+#: that assigns ``os.environ[...]`` at import time (the CP0166 synthetic
+#: operations tests set a backup key that way) must not change what every
+#: later test sees, so each test starts from these pinned values again.
+#: Fixtures and ``monkeypatch.setenv`` in a test still override them.
+_PINNED_ENV = {flag: os.environ.get(flag, "") for flag in _LEAKED_FLAGS}
+
+#: The synthetic operations tests encrypt sealed envelopes and historically
+#: installed this key at import time; conftest now supplies it only to them.
+_SYNTHETIC_KEY_MODULES = {"test_cp0166_operations"}
+_SYNTHETIC_BACKUP_KEY = base64.urlsafe_b64encode(bytes(range(32))).decode()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item):
+    for flag, value in _PINNED_ENV.items():
+        os.environ[flag] = value
+    module_name = getattr(getattr(item, "module", None), "__name__", "")
+    if module_name.rsplit(".", 1)[-1] in _SYNTHETIC_KEY_MODULES:
+        if not os.environ.get("BACKUP_ENCRYPTION_KEY"):
+            os.environ["BACKUP_ENCRYPTION_KEY"] = _SYNTHETIC_BACKUP_KEY
+    return (yield)

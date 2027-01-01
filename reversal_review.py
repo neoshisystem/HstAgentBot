@@ -34,7 +34,7 @@ def resolve_claim(conn, *, job_key, actor_id, bot_id, nonce, decision, review_no
             or original["user_id"]!=payload["user_id"] or type(amount) is not int or amount<=0):
             raise FinancialError("مطالبه با سند مبنای کیف پول تطابق ندارد.")
         reversed_amount=conn.execute("SELECT COALESCE(SUM(amount),0) FROM financial_ledger WHERE reversal_of=? AND transaction_type='debit'",(original["id"],)).fetchone()[0]
-        if amount!=original["amount"]-reversed_amount:
+        if amount>original["amount"]-reversed_amount:
             raise FinancialError("ماندهٔ مطالبه با برگشت‌های ثبت‌شده منطبق نیست.")
         meta=refunds.review_target(conn,"claim",job_key)
         refunds._consume_refund_nonce(conn,nonce=nonce,bot_id=bot_id,reviewer_tg_id=actor_id,refund_id=job_key,

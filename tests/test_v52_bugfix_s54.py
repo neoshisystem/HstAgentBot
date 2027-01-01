@@ -252,7 +252,8 @@ def test_portal_main_menu_has_no_per_account_ticket_buttons(monkeypatch):
     callbacks = [b.callback_data for row in sent["markup"].inline_keyboard for b in row]
     assert not any(c.startswith("v52:support:") for c in callbacks)
     assert not any("default-pane" in b.text for row in sent["markup"].inline_keyboard for b in row)
-    assert "v52:tickets" in callbacks
+    assert "user:support_hub" in callbacks
+    assert callbacks.count("user:support_hub") == 1
 
 
 def test_account_card_offers_per_service_support_button(monkeypatch):

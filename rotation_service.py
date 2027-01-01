@@ -11,20 +11,27 @@ import secrets
 import time
 import uuid
 
-from panel_effects import node_application_unverified
+from panel_effects import mutation_receipt, node_application_unverified
 import database
 from access_service import _actor, _authorize_row
 from confirmation_service import consume_confirmation, create_confirmation
 from crypto_store import decrypt_secret, encrypt_secret
-from operation_service import _atomic, _canonical, finalize_failure, finalize_success
+from operation_node_scope import expected_nodes_from_row, node_results_verdict
+from operation_service import (
+    _atomic, _canonical, finalize_failure, finalize_success,
+    sanitize_node_results, unknown_policy,
+)
 from operation_worker import claim_prepared, dispatch_claimed
-from reconciliation_service import mark_unknown
+from reconciliation_service import (
+    attempt_classification, mark_unknown, record_unknown_probe,
+    recovery_state, requeue_unsent,
+)
 from v52_models import MutationResult
 
 
 logger = logging.getLogger(__name__)
 KINDS = {"sub": "rotate_subscription_url", "cred": "rotate_connection_credentials"}
-_FEATURES = {"sub": "multipanel", "cred": "uuid_disconnect"}
+_FEATURES = {"sub": "multipanel", "cred": "multipanel"}
 _DOMAIN = "hstagent/columns/v1"
 _PANEL_TYPES = {"3x-ui", "3xui", "xui"}
 
@@ -58,6 +65,11 @@ def _require_scope(conn, account, actor_id, bot_id):
     user = conn.execute("SELECT is_blocked,rep_id FROM bot_users WHERE telegram_id=?", (actor_id,)).fetchone()
     if user is None or user["is_blocked"]:
         raise RotationError("active actor required")
+    from authorization_policy import current
+    try:
+        current(conn, actor_id, bot_id=bot_id)
+    except PermissionError as exc:
+        raise RotationError("actor no longer admitted") from exc
     actor = _actor({"actor_tg_id": actor_id, "rep_id": user["rep_id"]})
     if not _authorize_row(conn, actor, account, "rotate"):
         raise RotationError("rotation is not authorized")
@@ -69,11 +81,25 @@ def _require_scope(conn, account, actor_id, bot_id):
         raise RotationError("the account belongs to a different bot scope")
 
 
+def require_native(account, kind):
+    """Check local capabilities only. The worker verifies the actual wire snapshot."""
+    try:
+        adapter = database._get_panel_adapter(account["panel_id"])
+        action = KINDS[kind]
+        if (adapter.capabilities.supports(action) and callable(getattr(adapter, action, None))
+                and callable(getattr(adapter, "read_rotation_snapshot", None))):
+            return
+    except (ValueError, RuntimeError, KeyError, AttributeError):
+        pass
+    raise RotationError("قابلیت چرخش و بازخوانی این پنل تأیید نشد. تنظیمات پنل را بررسی کنید.")
+
+
 def preview(conn, *, kind, account_id, actor_id, bot_id):
     action = KINDS[kind]
     with _atomic(conn):
         account = _binding(conn, account_id)
         _require_scope(conn, account, actor_id, bot_id)
+        require_native(account, kind)
         return create_confirmation(
             conn, actor_tg_id=actor_id, bot_id=bot_id, action=action,
             target_type=kind, target_id=account_id, expected_revision=account["revision"],
@@ -94,7 +120,7 @@ def prepare(conn, *, nonce, actor_id, bot_id):
         existing = row["operation_id"]
         if row["consumed_at"] is not None:
             operation = conn.execute(
-                "SELECT operation_id,state FROM panel_operations "
+                "SELECT operation_id,state,json_extract(evidence_json,'$.proof') AS proof FROM panel_operations "
                 "WHERE operation_id=? AND idempotency_key=? AND order_id IS NULL "
                 "AND actor_tg_id=? AND bot_id=? AND account_id=? AND kind=?",
                 (existing, "rotation:" + nonce, actor_id, bot_id, account_id, row["action"]),
@@ -104,6 +130,7 @@ def prepare(conn, *, nonce, actor_id, bot_id):
             return dict(operation)
         if _snapshot(account) != json.loads(row["payload_json"]):
             raise RotationError("account or panel changed after preview")
+        require_native(account, kind)
         db_lock = conn.execute(
             "SELECT 1 FROM panel_operations WHERE account_id=? "
             "AND state IN ('prepared','dispatching','needs_reconciliation') LIMIT 1", (account_id,),
@@ -134,6 +161,47 @@ def prepare(conn, *, nonce, actor_id, bot_id):
         return {"operation_id": operation_id, "state": "prepared"}
 
 
+def verify_rotated_links(conn, account, uris):
+    """Reject stale clients/links for the revision sealed by a UUID change."""
+    if not uris or "revision" not in account.keys() or int(account["revision"] or 0) < 2:
+        return
+    rows = conn.execute(
+        "SELECT p.request_cipher FROM panel_operations p JOIN action_confirmations c "
+        "ON c.operation_id=p.operation_id AND c.action=p.kind AND c.actor_tg_id=p.actor_tg_id "
+        "AND c.bot_id=p.bot_id WHERE p.account_id=? AND p.panel_id=? AND p.order_id IS NULL "
+        "AND p.kind=? AND p.state='succeeded' AND c.expected_revision=?",
+        (account["id"], account["panel_id"], KINDS["cred"], account["revision"] - 1),
+    ).fetchall()
+    if not rows:
+        return
+    import base64
+    from urllib.parse import urlsplit, unquote
+
+    try:
+        (row,) = rows
+        envelope = json.loads(decrypt_secret(row[0], _DOMAIN))
+        request = envelope["request"]
+        if (envelope["account_id"] != account["id"] or envelope["panel_id"] != account["panel_id"]
+                or envelope["kind"] != KINDS["cred"] or request["email"] != account["email"]
+                or request["binding"]["revision"] != account["revision"] - 1):
+            raise ValueError
+        expected = uuid.UUID(request["candidate"]["id"])
+        for uri in uris:
+            parts = urlsplit(uri)
+            if parts.scheme not in {"vless", "vmess"}:
+                raise ValueError
+            if parts.scheme == "vmess" and not parts.username:
+                raw = (parts.netloc + parts.path).encode("ascii")
+                token = json.loads(base64.b64decode(raw + b"=" * (-len(raw) % 4),
+                                                    altchars=b"-_", validate=True))["id"]
+            else:
+                token = unquote(parts.username or "")
+            if uuid.UUID(token) != expected:
+                raise ValueError
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
+        raise RotationError("rotated configuration could not be verified") from None
+
+
 def _matches_binding(account, request):
     return (account is not None and _snapshot(account) == request["binding"]
             and account["email"] == request["email"])
@@ -145,19 +213,42 @@ def _ref_matches(snapshot, row, request):
             and ref[2].casefold() == request["email"].casefold())
 
 
-def _effect_matches(observed, row, request, baseline, kind):
+def _effect_verdict(observed, row, request, baseline, kind):
+    """Do not deliver access when another credential or the bound scope drifted."""
     if observed is None:
-        return False
+        return {"matched": False, "classification": "unknown", "diff": {}}
     scope, current = observed
     target = request["candidate"] if kind == "sub" else request["candidate"]["id"]
-    return (isinstance(current, str) and _ref_matches(scope, row, request)
-            and hmac.compare_digest(current.encode(), target.encode())
-            and scope["inbounds"] == baseline["inbounds"]
-            and scope["invariants"] == baseline["invariants"])
+    if not _ref_matches(scope, row, request):
+        return {"matched": False, "classification": "conflict",
+                "diff": {"identity": {"observed": "mismatch"}}}
+    diff = {}
+    if baseline:
+        if scope["inbounds"] != baseline.get("inbounds"):
+            diff["inbounds"] = {"observed": "changed"}
+        if scope["invariants"] != baseline.get("invariants"):
+            diff["invariants"] = {"observed": "changed"}
+    target_seen = isinstance(current, str) and hmac.compare_digest(current.encode(), target.encode())
+    access_ok = bool(baseline) and "inbounds" not in diff and (
+        "invariants" not in diff or (bool(baseline.get("access_digest"))
+                                    and baseline["access_digest"] == scope.get("access_digest")))
+    matched = target_seen and access_ok
+    return {"matched": matched, "target_seen": target_seen,
+            "classification": "applied" if matched else "conflict",
+            "diff": diff}
 
 
 def _no_write(reason):
-    return MutationResult("definite_failure", {"not_applied_proven": True, "proof": reason})
+    return MutationResult("definite_failure", {
+        "not_applied_proven": True, "proof": reason,
+        "classification": "failed_not_applied", "wire_write_started": False})
+
+
+def _retryable(reason):
+    """Provably unsent, transient (SVC-14); bounded by prepared TTL."""
+    return MutationResult("unknown", {
+        "reason": reason, "classification": "unsent_retryable",
+        "not_applied_proven": True, "wire_write_started": False})
 
 
 def _dispatch(conn, row, claim, envelope, kind, ready, clock):
@@ -185,8 +276,14 @@ def _dispatch(conn, row, claim, envelope, kind, ready, clock):
             return False
         return _matches_binding(account, request) and is_current()
 
+    if not ready(kind) or not is_current():
+        return _retryable("rotation_scope_or_lease_changed_before_send")
     if not preflight(operation_id, request["candidate"], KINDS[kind]):
-        return _no_write("rotation_scope_or_lease_changed_before_send")
+        # Authority/binding is bound to this prepared intent: revocation
+        # before send is a proven permanent failure, never a blind retry
+        # that could execute after authority is restored without a fresh
+        # preview/confirmation.
+        return _no_write("rotation_scope_changed_before_send")
 
     async def run():
         try:
@@ -196,37 +293,67 @@ def _dispatch(conn, row, claim, envelope, kind, ready, clock):
                 return _no_write("rotation_capability_unavailable")
             observed = await read(request["email"], kind)
         except Exception:
-            return _no_write("rotation_pre_read_failed")
+            return _retryable("rotation_pre_read_failed")
         if observed is None or not _ref_matches(observed[0], row, request):
+            # The read itself succeeded (exceptions above stay retryable);
+            # an unverifiable/unsupported credential scope or identity
+            # mismatch is permanent for this bound intent.
             return _no_write("rotation_pre_read_scope_unverified")
 
-        baseline = {key: observed[0][key] for key in ("inbounds", "invariants")}
+        baseline = {key: observed[0][key] for key in ("inbounds", "invariants", "access_digest")
+                    if key in observed[0]}
         with _atomic(conn):
             if not is_current():
-                return _no_write("rotation_lease_expired_before_send")
+                return _retryable("rotation_lease_expired_before_send")
             conn.execute(
                 "UPDATE panel_operations SET expected_effect_json=? WHERE operation_id=?",
                 (_canonical({"target": {"effect_verified": True}, "baseline": baseline}), operation_id),
             )
+        if not ready(kind) or not is_current():
+            return _retryable("rotation_scope_or_lease_changed_before_send")
         if not preflight(operation_id, request["candidate"], KINDS[kind]):
-            return _no_write("rotation_scope_or_lease_changed_before_send")
+            return _no_write("rotation_scope_changed_before_send")
         mutate = getattr(adapter, KINDS[kind])
         options = {"require_uuid_inbounds": True} if kind == "cred" else {}
+        # Never persist the prior credential. Check it again inside the adapter.
+        options["expected_scope"] = {**baseline, "prior": observed[1]}
         result = await mutate(request["email"], request["candidate"], operation_id, **options)
+        receipt = mutation_receipt(result.evidence)
         if node_application_unverified(result.evidence):
-            return MutationResult("unknown", {"reason": "node_apply_unverified", "node_apply_unverified": True})
+            evidence = {**receipt, "reason": "node_apply_unverified",
+                        "node_apply_unverified": True,
+                        "classification": "unknown"}
+            if receipt.get("node_results") and not receipt.get("nodes_truncated"):
+                evidence["expected_nodes"] = [n["node_id"] for n in receipt["node_results"]]
+            return MutationResult("unknown", evidence)
         if result.state == "definite_failure" and result.evidence.get("network_call_made") is False:
-            return _no_write("adapter_proved_no_rotation_write")
-        if result.state == "success" and _effect_matches(
-            await read(request["email"], kind), row, request, baseline, kind,
-        ):
-            return MutationResult("success", {"reason": "rotation_readback_matched"}, {"effect_verified": True})
-        return MutationResult("unknown", {"reason": "rotation_effect_unverified"})
+            # Adapter definite_failure with no network call is already the
+            # permanent classification (e.g. unsupported credential scope);
+            # only an explicit transient marker makes it retryable.
+            unsent = (_retryable if result.evidence.get("retryable") is True
+                      or result.evidence.get("transient") is True else _no_write)
+            reason = result.evidence.get("reason")
+            failure = unsent(reason if reason in ("unsupported_panel_version", "panel_version_unavailable",
+                                                  "legacy_scope_unverified") else "adapter_proved_no_rotation_write")
+            return MutationResult(failure.state, {**receipt, **failure.evidence})
+        if result.state == "success":
+            try:
+                final = await read(request["email"], kind)
+            except Exception:
+                final = None
+            verdict = _effect_verdict(final, row, request, baseline, kind)
+            receipt["target_seen"] = verdict.get("target_seen", False)
+            receipt["collateral_changed"] = bool(verdict["diff"])
+            if verdict["matched"]:
+                return MutationResult("success", {**receipt, "reason": "rotation_readback_matched"},
+                                      {"effect_verified": True})
+            receipt["stage"] = "final_readback"
+        return MutationResult("unknown", {**receipt, "reason": "rotation_effect_unverified"})
 
     return asyncio.run(run())
 
 
-def _finalize(conn, row, request, kind, *, clock, recovered=False):
+def _finalize(conn, row, request, kind, *, clock, recovered=False, collateral_changed=False):
     """Read committed attempt evidence and apply local mapping in the same transaction."""
     op_id = row["operation_id"]
     with _atomic(conn):
@@ -238,6 +365,7 @@ def _finalize(conn, row, request, kind, *, clock, recovered=False):
             if current["state"] != "needs_reconciliation":
                 return
             evidence = {"outcome": "success", "reconciliation_state": "applied",
+                        "target_seen": True, "collateral_changed": collateral_changed,
                         "expected_effect": {"effect_verified": True}}
         else:
             if current["state"] != "dispatching" or current["lease_until"] is not None:
@@ -270,18 +398,155 @@ def _finalize(conn, row, request, kind, *, clock, recovered=False):
         finalize_success(conn, operation_id=op_id, generation=generation, account_mapping=mapping,
                          evidence=evidence, now=now)
         conn.execute("UPDATE accounts SET revision=revision+1 WHERE id=?", (row["account_id"],))
+        owner = account["owner_tg_id"]
+        if owner and owner != current["actor_tg_id"]:
+            from operation_service import _insert_operation_notice
+            _insert_operation_notice(conn, operation_id=op_id, bot_id=current["bot_id"],
+                                     recipient_tg_id=owner, outcome="rotation_owner")
+
+
+def _expire_prepared(conn, row, kind, *, clock):
+    """Expire only contiguous generations with durable proof of no wire write."""
+    op_id = row["operation_id"]
+    with _atomic(conn):
+        current = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
+        if (current["state"] != "prepared" or current["generation"] != row["generation"]
+                or current["order_id"] is not None or current["lease_until"] is not None):
+            return
+        prior = conn.execute("SELECT attempt_no,finished_at,outcome,evidence_json FROM operation_attempts "
+                             "WHERE operation_id=? ORDER BY attempt_no", (op_id,)).fetchall()
+        if len(prior) != current["generation"]:
+            raise RotationError("rotation_history_gap")
+        for number, attempt in enumerate(prior, 1):
+            proof = json.loads(attempt["evidence_json"] or "{}")
+            unsent = (proof.get("classification") == "unsent" and proof.get("dispatch_started") is False)
+            retry = (proof.get("classification") == "unsent_retryable"
+                     and proof.get("wire_write_started") is False and proof.get("not_applied_proven") is True)
+            if (attempt["attempt_no"] != number or not attempt["finished_at"] or attempt["outcome"] != "unknown"
+                    or proof.get("generation") != number or not (unsent or retry)):
+                raise RotationError("rotation_prior_effect_not_excluded")
+        claim = claim_prepared(conn, operation_id=op_id, lease_seconds=120, clock=clock)
+        if not claim or claim["state"] != "claimed":
+            return
+        now, generation = int(clock()), claim["generation"]
+        evidence = dict(_no_write("prepared_rotation_expired_unsent").evidence,
+                        dispatch_started=False, generation=generation, outcome="definite_failure")
+        if conn.execute("UPDATE operation_attempts SET finished_at=?,outcome=?,evidence_json=? "
+                        "WHERE operation_id=? AND attempt_no=? AND finished_at IS NULL",
+                        (now, evidence["outcome"], _canonical(evidence), op_id, generation)).rowcount != 1:
+            raise RotationError("rotation_expiry_conflict")
+        finalize_failure(conn, operation_id=op_id, generation=generation, evidence=evidence, now=now)
+
+
+def _handle_unsent(conn, row, *, clock):
+    if recovery_state(row["evidence_json"]).get("operator_readback_only") is True:
+        return False
+    now, op_id, generation = int(clock()), row["operation_id"], row["generation"]
+    verdict = attempt_classification(conn, op_id, generation)
+    if verdict["classification"] in ("unsent", "unsent_retryable"):
+        requeue_unsent(conn, operation_id=op_id, generation=generation,
+                       now=now, reason=verdict.get("reason") or "unsent")
+        return True
+    if verdict["classification"] == "unsent_operator":
+        policy = unknown_policy()
+        record_unknown_probe(
+            conn, operation_id=op_id, generation=generation, now=now,
+            classification="unsent_operator", reason=verdict.get("reason"),
+            policy=type(policy)(**{**policy.__dict__,
+                                   "escalate_after_seconds": 0,
+                                   "max_probes": 1}))
+        return True
+    return False
+
+
+def _reconcile(conn, row, request, kind, *, clock):
+    now, op_id, generation = int(clock()), row["operation_id"], row["generation"]
+    baseline = json.loads(row["expected_effect_json"]).get("baseline")
+    if not _matches_binding(_binding(conn, row["account_id"]), request):
+        record_unknown_probe(conn, operation_id=op_id, generation=generation,
+                             now=now, classification="conflict",
+                             reason="account_binding_changed")
+        return
+    adapter = database._get_panel_adapter(row["panel_id"])
+    if node_application_unverified(row["evidence_json"]):
+        if json.loads(row["evidence_json"]).get("nodes_truncated"):
+            record_unknown_probe(conn, operation_id=op_id, generation=generation, now=now,
+                                 classification="unknown", reason="incomplete_node_scope")
+            return
+        probe = getattr(adapter, "probe_node_application", None)
+        results = None
+        if callable(probe):
+            try:
+                raw = probe(request["email"])
+                if asyncio.iscoroutine(raw):
+                    raw = asyncio.run(raw)
+                results = sanitize_node_results(
+                    raw.get("node_results") if isinstance(raw, dict) else raw)
+            except Exception:
+                results = None
+        if results is None:
+            record_unknown_probe(conn, operation_id=op_id,
+                                 generation=generation, now=now,
+                                 classification="unknown",
+                                 reason="node_probe_unavailable")
+            return
+        verdict = node_results_verdict(expected_nodes_from_row(row), results)
+        if verdict["state"] != "applied":
+            record_unknown_probe(conn, operation_id=op_id,
+                                 generation=generation, now=now,
+                                 classification=verdict["state"],
+                                 reason="node_results_" + verdict["state"],
+                                 node_results=results)
+            return
+        # Node proof does not replace identity, target and inbound readback.
+    try:
+        observed = asyncio.run(adapter.read_rotation_snapshot(request["email"], kind))
+    except Exception:
+        observed = None
+    verdict = _effect_verdict(observed, row, request, baseline, kind)
+    if verdict["matched"] and kind == "sub":
+        # A failed fan-out can update only some inbounds. Never close that
+        # incident on a central match alone. This check is read-only.
+        attempt = attempt_classification(conn, op_id, generation).get("evidence", {})
+        if attempt.get("ack") == "inbound_rejected":
+            try:
+                applied = asyncio.run(adapter._verify_inbound_credentials(
+                    request["email"], baseline["inbounds"], {"subId": request["candidate"]}))
+            except Exception:
+                applied = False
+            if not applied:
+                record_unknown_probe(conn, operation_id=op_id, generation=generation, now=now,
+                                     classification="conflict", reason="rotation_inbound_unverified")
+                return
+    if verdict["matched"]:
+        _finalize(conn, row, request, kind, clock=clock, recovered=True,
+                  collateral_changed=bool(verdict["diff"]))
+        return
+    # No baseline (crash before pre-read persisted) is not a dead end:
+    # candidate absence + unsent proof requeues, otherwise bounded probes
+    # escalate to the operator (SVC-13). Never resend on ambiguity.
+    record_unknown_probe(conn, operation_id=op_id, generation=generation,
+                         now=now, classification=verdict["classification"],
+                         reason="rotation_effect_" + verdict["classification"],
+                         diff=verdict["diff"] or None)
 
 
 def _process(conn, op_id, *, ready, clock):
     row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
     kind = next(key for key, name in KINDS.items() if name == row["kind"])
+    now = int(clock())
     if row["state"] == "prepared":
-        if not ready(kind):
+        if now - int(row["created_at"]) > unknown_policy().prepared_ttl_seconds:
+            _expire_prepared(conn, row, kind, clock=clock)
+            return
+        recovery = recovery_state(row["evidence_json"])
+        if int(recovery.get("next_attempt_at") or 0) > now or not ready(kind):
             return
         claim = claim_prepared(conn, operation_id=op_id, lease_seconds=120, clock=clock)
         if claim is not None and claim["state"] == "claimed":
             dispatch_claimed(
                 conn, claim=claim, clock=clock,
+                heartbeat_factory=lambda: database.get_db(),
                 dispatch=lambda payload: _dispatch(conn, row, claim, payload, kind, ready, clock),
             )
         row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
@@ -290,46 +555,72 @@ def _process(conn, op_id, *, ready, clock):
         row = conn.execute("SELECT * FROM panel_operations WHERE operation_id=?", (op_id,)).fetchone()
     if row["state"] not in {"dispatching", "needs_reconciliation"}:
         return
-    request = json.loads(decrypt_secret(row["request_cipher"], _DOMAIN))["request"]
+    try:
+        request = json.loads(decrypt_secret(row["request_cipher"], _DOMAIN))["request"]
+    except Exception:
+        _handle_unsent(conn, row, clock=clock)
+        return
     if row["state"] == "dispatching":
         _finalize(conn, row, request, kind, clock=clock)
-    elif row["updated_at"] < int(clock()) - 30:
-        # Rate-limit read-only reconciliation independently of write attempts.
-        with _atomic(conn):
-            touched = conn.execute(
-                "UPDATE panel_operations SET updated_at=? WHERE operation_id=? AND state='needs_reconciliation' "
-                "AND generation=? AND updated_at=?",
-                (int(clock()), op_id, row["generation"], row["updated_at"]),
-            ).rowcount
-        baseline = json.loads(row["expected_effect_json"]).get("baseline")
-        if not touched or not isinstance(baseline, Mapping) or node_application_unverified(row["evidence_json"]):
+    elif _handle_unsent(conn, row, clock=clock):
+        return
+    else:
+        recovery = recovery_state(row["evidence_json"])
+        if recovery.get("escalated_at") or recovery.get("dead_letter_at"):
             return
-        if not _matches_binding(_binding(conn, row["account_id"]), request):
-            return
-        adapter = database._get_panel_adapter(row["panel_id"])
-        observed = asyncio.run(adapter.read_rotation_snapshot(request["email"], kind))
-        if _effect_matches(observed, row, request, baseline, kind):
-            _finalize(conn, row, request, kind, clock=clock, recovered=True)
+        if int(recovery.get("next_probe_at")
+               or (row["updated_at"] + 30)) <= int(clock()):
+            _reconcile(conn, row, request, kind, clock=clock)
 
 
 def process_pending(*, limit=5, clock=time.time):
+    """Fair prepared/reconciliation queues with backoff + escalation."""
+    limit = max(1, int(limit))
     ready = lambda kind: database.v52_feature_available(_FEATURES[kind])
     ready_actions = tuple(action for kind, action in KINDS.items() if ready(kind))
     with database.get_db() as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='panel_operations'").fetchone() is None:
-            return
+            return False
         now = int(clock())
         placeholders = ",".join("?" for _ in ready_actions) or "NULL"
-        rows = conn.execute(
-            "SELECT operation_id FROM panel_operations WHERE order_id IS NULL AND kind IN (?,?) "
-            "AND ((state='dispatching' AND (lease_until IS NULL OR lease_until<=?)) "
-            "OR (state='needs_reconciliation' AND updated_at<?) "
-            f"OR (state='prepared' AND kind IN ({placeholders}))) ORDER BY updated_at,operation_id LIMIT ?",
-            (*KINDS.values(), now, now - 30, *ready_actions, limit),
-        ).fetchall()
-    for row in rows:
+        dispatch_rows = conn.execute(
+            "SELECT operation_id FROM panel_operations WHERE order_id IS NULL "
+            "AND kind IN (?,?) AND ((state='dispatching' AND "
+            "(lease_until IS NULL OR lease_until<=?)) OR (state='prepared' "
+            f"AND (created_at<? OR (kind IN ({placeholders}) "
+            "AND COALESCE(json_extract(evidence_json,"
+            "'$.unknown_recovery.next_attempt_at'),0)<=?)))) "
+            "ORDER BY updated_at,operation_id LIMIT ?",
+            (*KINDS.values(), now, now - unknown_policy().prepared_ttl_seconds,
+             *ready_actions, now, limit)).fetchall()
+        recon_rows = conn.execute(
+            "SELECT operation_id FROM panel_operations WHERE order_id IS NULL "
+            "AND kind IN (?,?) AND state='needs_reconciliation' "
+            "AND json_extract(evidence_json,"
+            "'$.unknown_recovery.escalated_at') IS NULL "
+            "AND json_extract(evidence_json,"
+            "'$.unknown_recovery.dead_letter_at') IS NULL "
+            "AND COALESCE(json_extract(evidence_json,"
+            "'$.unknown_recovery.next_probe_at'),updated_at+30)<=? "
+            "ORDER BY COALESCE(json_extract(evidence_json,"
+            "'$.unknown_recovery.next_probe_at'),updated_at),operation_id LIMIT ?",
+            (*KINDS.values(), now, limit)).fetchall()
+    ordered, seen = [], set()
+    queues = [[r["operation_id"] for r in dispatch_rows],
+              [r["operation_id"] for r in recon_rows]]
+    while len(ordered) < limit and any(queues):
+        for queue in queues:
+            if queue and len(ordered) < limit:
+                op_id = queue.pop(0)
+                if op_id not in seen:
+                    seen.add(op_id)
+                    ordered.append(op_id)
+    failures = 0
+    for op_id in ordered:
         try:
             with database.get_db() as conn:
-                _process(conn, row["operation_id"], ready=ready, clock=clock)
+                _process(conn, op_id, ready=ready, clock=clock)
         except Exception as exc:
-            logger.warning("Rotation %s remains pending: %s", row["operation_id"], type(exc).__name__)
+            failures += 1
+            logger.warning("Rotation remains pending: %s", type(exc).__name__)
+    return failures == 0

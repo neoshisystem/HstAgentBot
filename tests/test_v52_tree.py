@@ -120,10 +120,15 @@ def test_cycle_depth_quota_atomic(tmp_path, monkeypatch):
                 (quota_parent["rep_id"],),
             ).fetchone()[0] == 1
 
+        with pytest.raises(tree.RepQuotaExceeded):
+            tree.create_sub_rep(root_actor,None,rep_code="invalid",name="Invalid",
+                                telegram_id=300,can_create_sub_reps=True,max_sub_reps=0)
         zero_parent = tree.create_sub_rep(
             root_actor, None, rep_code="TREE-ZERO", name="Zero quota",
-            telegram_id=300, can_create_sub_reps=True, max_sub_reps=0, now=1030,
+            telegram_id=300, now=1030,
         )
+        with database.get_db() as conn:
+            conn.execute("UPDATE representatives SET can_create_sub_reps=1 WHERE id=?", (zero_parent["rep_id"],))
         with pytest.raises(tree.RepQuotaExceeded):
             tree.create_sub_rep(
                 root_actor, zero_parent["rep_id"], rep_code="TREE-ZERO-CHILD",

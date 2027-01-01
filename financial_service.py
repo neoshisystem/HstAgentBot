@@ -128,6 +128,75 @@ def panel_reversal_blocked(conn, order_id):
                         "AND state IN ('prepared','dispatching','needs_reconciliation') LIMIT 1",(order_id,)).fetchone() is not None
 
 
+def wallet_display(conn, merchant_key, user_id):
+    """Read assets and both kinds of escrow in the caller's SQLite snapshot."""
+    user_id = identities.current(conn, user_id)
+    source = f"wallet:{merchant_key}:{user_id}"
+    _source(source)
+    from database import _financial_cutover_recorded, _table_present
+    legacy = 0
+    if merchant_key == "root" and _table_present(conn, "user_action_intents"):
+        family = identities.family(conn, user_id)
+        legacy = int(conn.execute(
+            f"SELECT COALESCE(SUM(amount),0) FROM user_action_intents "
+            f"WHERE user_id IN ({identities.placeholders(family)}) "
+            "AND status IN ('processing','needs_reconciliation')", family,
+        ).fetchone()[0])
+    if not _table_present(conn, "financial_holds"):
+        if merchant_key != "root":
+            raise FinancialSourceError("merchant wallet schema is unavailable")
+        row = conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=?", (user_id,)).fetchone()
+        balance = int(row[0]) if row is not None else 0
+        return {"total": balance + legacy, "available": balance, "held": legacy}
+
+    balance = _wallet_balance(conn, merchant_key, user_id)
+    if merchant_key == "root" and not _financial_cutover_recorded(conn):
+        family = identities.family(conn, user_id)
+        canonical = conn.execute(
+            f"SELECT 1 FROM financial_ledger WHERE ledger_scope='wallet' AND merchant_key='root' "
+            f"AND user_id IN ({identities.placeholders(family)}) LIMIT 1", family,
+        ).fetchone()
+        if canonical is None:
+            cached = conn.execute("SELECT balance_toman FROM user_wallets WHERE user_id=?", (user_id,)).fetchone()
+            balance = int(cached[0]) if cached else 0
+    held = _active_holds(conn, source) + int(conn.execute(
+        "SELECT COALESCE(SUM(amount_toman),0) FROM wallet_refund_holds "
+        "WHERE merchant_key=? AND user_tg_id=? AND state='active'", (merchant_key, user_id),
+    ).fetchone()[0])
+    return {"total": balance + legacy, "available": max(balance - held, 0), "held": held + legacy}
+
+
+def read_wallet_display(bot_id, actor_id):
+    """The same bot-scoped snapshot for portal, commands and representative desks."""
+    import database
+    from quote_service import _bot_context
+
+    with database.get_db() as conn:
+        conn.execute("BEGIN")
+        registered = database._table_present(conn, "bot_registry") and conn.execute(
+            "SELECT 1 FROM bot_registry LIMIT 1"
+        ).fetchone()
+        merchant = _bot_context(conn, bot_id)["merchant_key"] if registered else "root"
+        return wallet_display(conn, merchant, actor_id)
+
+
+def wallet_display_lines(wallet):
+    if wallet is None:
+        return "ماندهٔ کیف پول فعلاً قابل بررسی نیست."
+    return (f"کل دارایی: {wallet['total']:,} تومان\n"
+            f"قابل برداشت: {wallet['available']:,} تومان\n"
+            f"مبلغ محفوظ: {wallet['held']:,} تومان")
+
+
+def wallet_display_for_context(context, actor_id):
+    from quote_service import QuoteError
+
+    try:
+        return read_wallet_display(getattr(getattr(context, "bot", None), "id", None), actor_id)
+    except (sqlite3.Error, OSError, ValueError, PermissionError, FinancialError, QuoteError):
+        return None
+
+
 def available_balance(conn: sqlite3.Connection, source_key: str) -> int | None:
     """Return spendable ledger balance; None means unbounded credit.
 
@@ -291,6 +360,33 @@ def _require_transaction(conn: sqlite3.Connection) -> None:
         raise FinancialError("financial posting must run inside the caller transaction")
 
 
+def _validate_new_posting_source(conn, *, merchant_key, ledger_scope, rep_id, user_id, edge_id):
+    # Test the merchant namespace independently of its projection. A historical
+    # obligation may settle after a merchant or edge was deactivated.
+    _, _, merchant_rep_id, _ = _source(f"wallet:{merchant_key}:1")
+    if merchant_rep_id:
+        merchant = conn.execute(
+            "SELECT rep_code FROM representatives WHERE id=?", (merchant_rep_id,),
+        ).fetchone()
+        if merchant is None or merchant[0] == "root_admin_rep":
+            raise FinancialSourceError("posting merchant is not a commercial representative")
+
+    if ledger_scope == "wallet":
+        # Some writers (e.g. cashback credit) omit the redundant rep_id.
+        if user_id is None or edge_id is not None or rep_id not in (None, merchant_rep_id):
+            raise FinancialSourceError("wallet posting source does not match merchant and user")
+        return
+
+    if user_id is not None or edge_id is None or rep_id is None:
+        raise FinancialSourceError("edge posting requires an edge and its child representative")
+    edge = conn.execute(
+        "SELECT e.parent_key,e.child_rep_id,r.rep_code FROM rep_edges e "
+        "JOIN representatives r ON r.id=e.child_rep_id WHERE e.id=?", (edge_id,),
+    ).fetchone()
+    if edge is None or edge[0] != merchant_key or edge[1] != rep_id or edge[2] == "root_admin_rep":
+        raise FinancialSourceError("edge posting source does not match its parent and child")
+
+
 def post_entry(
     conn: sqlite3.Connection,
     *,
@@ -357,6 +453,10 @@ def post_entry(
             raise LedgerConflict("business_key already belongs to a different ledger posting")
         return int(prior[0])
 
+    _validate_new_posting_source(
+        conn, merchant_key=merchant_key, ledger_scope=ledger_scope,
+        rep_id=rep_id, user_id=user_id, edge_id=edge_id,
+    )
     if reversal_of is None:
         # Keep the W07.4 canonical posting contract exact for ordinary capture rows.
         cur = conn.execute(
@@ -459,12 +559,14 @@ def _available_excluding_own_hold(
         return _wallet_balance(conn, merchant_key, user_tg_id) - other_holds - refund_holds
 
     edge_id = parsed[1]
+    # Historical edge: a hold reserved while the edge was active must stay
+    # capturable after the edge is replaced/deactivated.
     edge = conn.execute(
-        "SELECT billing_mode,credit_limit_toman FROM rep_edges WHERE id=? AND active=1",
+        "SELECT billing_mode,credit_limit_toman FROM rep_edges WHERE id=?",
         (edge_id,),
     ).fetchone()
     if edge is None:
-        raise FinancialSourceError("active representative edge does not exist")
+        raise FinancialSourceError("representative edge does not exist")
     mode, limit = str(edge[0]), int(edge[1])
     debt = _edge_debt(conn, edge_id)
     if mode == "credit":
@@ -540,11 +642,11 @@ def capture_holds(
         else:
             edge_id = parsed[1]
             edge = conn.execute(
-                "SELECT child_rep_id,parent_key FROM rep_edges WHERE id=? AND active=1",
+                "SELECT child_rep_id,parent_key FROM rep_edges WHERE id=?",
                 (edge_id,),
             ).fetchone()
             if edge is None:
-                raise FinancialSourceError("active representative edge does not exist")
+                raise FinancialSourceError("representative edge does not exist")
             prepared.append((
                 hold_id, source_key, amount, state, None,
                 {
@@ -782,6 +884,22 @@ def reverse_order(
             )
             debt_claims.append({"ledger_id": original_id, "amount_toman": remainder})
 
+    # Referral first-purchase reward is a root-program credit tied to this
+    # order; a full reversal claws it back (or records a debt claim) in the
+    # same transaction instead of leaving it as free money.
+    order_amount_row = conn.execute(
+        "SELECT amount_toman FROM payment_orders WHERE order_id=?", (order_id,)).fetchone()
+    if order_amount_row is not None:
+        from referral_reward_pipeline import reverse_for_order as _reverse_referral
+        referral = _reverse_referral(
+            conn, order_id=order_id, actor_id=actor_id, now=now,
+            refunded_cumulative_toman=int(order_amount_row[0]),
+            order_amount_toman=int(order_amount_row[0]),
+            source_key=f"order-reverse:{order_id}")
+        if referral.get("debt_claim_toman"):
+            debt_claims.append({"ledger_id": referral.get("ledger_id"),
+                                "amount_toman": referral["debt_claim_toman"],
+                                "referral": True})
     release_holds(conn, order_id=order_id)
     final_status = "exception" if debt_claims else "closed_refunded"
     conn.execute(

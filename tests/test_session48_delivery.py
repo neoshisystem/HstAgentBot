@@ -19,7 +19,19 @@ def test_caption_and_full_uri(length):
         message=SimpleNamespace(reply_photo=photo,reply_document=document)))
     assert rendered==[uri] and result.status=='ok'
     assert len(photos[0]['caption'].encode('utf-16-le'))//2<=1024
-    if length>=1024: assert documents[0]['document'].getvalue()==uri.encode()
+    assert len(photos) == 1 and not documents and photos[0]['protect_content']
+    if length >= 1024:
+        # The full URI remains available without a second unsolicited send.
+        callback = photos[0]['reply_markup'].inline_keyboard[0][0].callback_data
+        match = re.fullmatch(r"v52:qr:1:([0-9a-f]{16}):(f_[0-9a-f]{16})", callback)
+        assert match and len(callback.encode()) <= 64
+        full = asyncio.run(delivery.deliver_config_qr(
+            {"actor_tg_id":101,"chat_id":101,"chat_type":"private"}, 1, adapter_factory=factory,
+            config_key=match[1], page_token=match[2],
+            account_loader=lambda _: {'email':'fake'}, authorizer=lambda *a:True,
+            message=SimpleNamespace(reply_document=document)))
+        assert full.status == "document" and len(documents) == 1 and len(photos) == 1
+        assert documents[0]["protect_content"] and documents[0]["document"].getvalue() == uri.encode()
 
 
 def test_capacity_fallback():
@@ -81,16 +93,28 @@ def test_real_profile_callback(tmp_path,monkeypatch,actor,chat,allowed):
         else: assert not photos and not renders
 
 @pytest.mark.parametrize('size',[1024,1025])
-def test_exact_caption_boundary(monkeypatch,size):
-    monkeypatch.setattr(delivery,'_escape_markdown_v2',lambda _: 'a'*size)
-    photos=[];docs=[]
-    async def photo(**kw):photos.append(kw)
-    async def document(**kw):docs.append(kw)
-    factory=SimpleNamespace(resolve_account_adapter=lambda _:SimpleNamespace(get_client_configs=lambda _: [{'uri':'vless://full'}]))
-    asyncio.run(delivery.deliver_config_qr({"actor_tg_id":101,"chat_id":101,"chat_type":"private"},1,0,adapter_factory=factory,account_loader=lambda _: {"email":"fake"},
-        authorizer=lambda *a:True,qr_factory=lambda _:b'PNG',message=SimpleNamespace(reply_photo=photo,reply_document=document)))
-    assert len(photos[0]['caption'])<=1024
-    assert bool(docs)==(size>1024)
+def test_exact_caption_boundary(size):
+    photos, docs = [], []
+    async def photo(**kw): photos.append(kw)
+    async def document(**kw): docs.append(kw)
+    item = {'uri': 'vless://full📱'}
+    factory = SimpleNamespace(resolve_account_adapter=lambda _: SimpleNamespace(get_client_configs=lambda _: [item]))
+    def send():
+        asyncio.run(delivery.deliver_config_qr(
+            {"actor_tg_id":101,"chat_id":101,"chat_type":"private"}, 1, 0, adapter_factory=factory,
+            account_loader=lambda _: {"email":"fake"}, authorizer=lambda *a:True, qr_factory=lambda _:b'PNG',
+            message=SimpleNamespace(reply_photo=photo, reply_document=document)))
+    send()
+    base = len(photos.pop()['caption'].encode('utf-16-le')) // 2
+    item['uri'] += 'x' * (size - base)
+    send()
+    assert len(photos) == 1 and not docs and photos[0]['protect_content']
+    caption = photos[0]['caption']
+    assert len(caption.encode('utf-16-le')) // 2 <= 1024
+    assert (item['uri'] in caption) == (size == 1024)
+    buttons = [b.callback_data for row in photos[0]['reply_markup'].inline_keyboard for b in row]
+    assert "v52:allcfg:1" not in buttons
+    assert any(":f_" in (cb or "") for cb in buttons) == (size > 1024)
 
 
 def test_nested_html_and_literal_slashes(monkeypatch):

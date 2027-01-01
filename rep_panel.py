@@ -2,11 +2,11 @@
 rep_panel.py - Representative Interactive Dashboard for HstAgentBot
 Provides a 100% inline keyboard-driven interface for Representatives:
 1. [🆕 صدور اکانت جدید]
-2. [📋 لیست اکانت‌های من (صفحه‌بندی)]
-3. [🔍 جستجو و استعلام اکانت]
-4. [💰 کیف پول و صورت‌حساب مالی]
-5. [⏳ صف بسته‌های رزرو من]
-6. [🏷 تعرفه‌های همکاری] & [📊 آمار کلی]
+2. [📋 سرویس‌های تحت پوشش (صفحه‌بندی)]
+3. [جستجوی سرویس]
+4. [کیف پول مالی]
+5. [رزروهای من]
+6. [تعرفهٔ همکاری] & [📊 آمار کلی]
 """
 
 import logging
@@ -37,6 +37,17 @@ logger = logging.getLogger("RepPanel")
 
 def _v52_ui_enabled() -> bool:
     return database.v52_feature_available()
+
+
+_LEGACY_ISSUE_CLOSED = (
+    "صدور از مسیر قدیمی بسته شده است؛ خرید نماینده اکنون از فروشگاه v5.2 با "
+    "قیمت زنجیره‌ای و بدهی هر لبه انجام می‌شود. هیچ برداشتی انجام نشد."
+)
+
+
+def _legacy_issue_closed() -> bool:
+    from legacy_rep_issuance import legacy_issuance_allowed
+    return not legacy_issuance_allowed()
 
 
 
@@ -89,25 +100,28 @@ def build_rep_main_keyboard(base_role: str | None = None, *, enforce_readiness: 
     """Build the representative workspace with v5.2 sales, profiles and support."""
     if enforce_readiness or _v52_ui_enabled():
         rows = [
-            [InlineKeyboardButton("📋 سرویس‌های من", callback_data="rep:acc_list:all:1"),
-             InlineKeyboardButton("🆕 صدور سرویس", callback_data="rep:new_acc_plans")],
+            [InlineKeyboardButton("🆕 صدور سرویس", callback_data="v52:service")],
+            [InlineKeyboardButton("📋 سرویس‌های تحت پوشش", callback_data="rep:acc_list:all:1")],
+            *([[InlineKeyboardButton("صدور برای مشتری", callback_data="v52:ri")]]
+              if str(base_role or "").lower() != "super_admin" else []),
             [InlineKeyboardButton("👤 پروفایل‌ها", callback_data="v52:profiles"),
-             InlineKeyboardButton("🛍 فروشگاه محصولات دیجیتال", callback_data="v52:shop")],
-            [InlineKeyboardButton("🎫 تیکت‌های پشتیبانی", callback_data="v52:tickets")],
-            [InlineKeyboardButton("🌐 مدیریت دامنه‌ها", callback_data="v52:domains")],
+             InlineKeyboardButton("فروشگاه کالا", callback_data="v52:shop")],
+            [InlineKeyboardButton("سفارش‌های فروش", callback_data="v52:salesorders"),
+             InlineKeyboardButton("پشتیبانی", callback_data="v52:tickets")],
+            [InlineKeyboardButton("دامنه‌ها", callback_data="v52:domains")],
             # --- بخش‌های عملیاتی: ادغام‌شده با منوی قدیمی (نه حذف‌شده) ---
             [InlineKeyboardButton("🔍 جستجو و استعلام اکانت", callback_data="rep:prompt_search"),
              InlineKeyboardButton("💰 کیف پول و صورت‌حساب", callback_data="rep:wallet")],
-            [InlineKeyboardButton("⏳ صف بسته‌های رزرو من", callback_data="rep:reserves"),
-             InlineKeyboardButton("📊 آمار کلی اکانت‌ها", callback_data="rep:stats")],
-            [InlineKeyboardButton("👥 کاربران و زیرنماینده‌های من", callback_data="rep:my_network")],
+            [InlineKeyboardButton("رزروها", callback_data="rep:reserves"),
+             InlineKeyboardButton("آمار سرویس", callback_data="rep:stats")],
+            [InlineKeyboardButton("👥 کاربران و نمایندگان", callback_data="rep:my_network")],
             [InlineKeyboardButton("🏷 تعرفه‌های همکاری", callback_data="rep:pricing")],
         ]
         rows.extend(_persona_switch_rows(base_role))
         return InlineKeyboardMarkup(available_menu_rows(rows, persona="rep"))
     rows = [
         [InlineKeyboardButton("🆕 صدور اکانت جدید", callback_data="rep:new_acc_plans"),
-         InlineKeyboardButton("📋 لیست اکانت‌های من", callback_data="rep:acc_list:all:1")],
+         InlineKeyboardButton("📋 سرویس‌های تحت پوشش", callback_data="rep:acc_list:all:1")],
         [InlineKeyboardButton("🔍 جستجو و استعلام اکانت", callback_data="rep:prompt_search"),
          InlineKeyboardButton("💰 کیف پول و صورت‌حساب", callback_data="rep:wallet")],
         [InlineKeyboardButton("⏳ صف بسته‌های رزرو من", callback_data="rep:reserves"),
@@ -138,6 +152,7 @@ async def show_rep_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE,
     """Renders or edits the representative interactive dashboard."""
     user = update.effective_user
     summary = database.get_rep_financial_summary(rep["id"])
+    _, account_count, _ = database.get_rep_accounts_paginated(rep["id"], "all", 1, 1)
     credit_limit = database.get_rep_credit_limit(rep["id"])
     limit_text = f"{credit_limit:,} تومان" if credit_limit > 0 else "نامحدود"
     status_text = "🟢 فعال" if rep.get("is_active", 1) else "🔴 معلق"
@@ -147,16 +162,21 @@ async def show_rep_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"• وضعیت پنل: **{status_text}**\n"
         f"• مانده بدهی جاری: **{summary['balance_toman']:,} تومان**\n"
         f"• سقف اعتبار مجاز: **{limit_text}**\n"
-        f"• تعداد اکانت‌های تحت پوشش: **{summary.get('tx_count', 0)} تراکنش**\n\n"
+        f"• تعداد اکانت‌های تحت پوشش: **{account_count} حساب**\n\n"
         "👇 لطفاً یکی از گزینه‌های زیر را انتخاب فرمایید:"
     )
     keyboard = build_rep_main_keyboard(base_role=_base_role_for(update), enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
 
     if edit_message and update.callback_query:
+        if message_edit.is_media_message(getattr(update.callback_query, "message", None)):
+            await message_edit.render_page(update.callback_query, text=text, parse_mode=ParseMode.MARKDOWN,
+                                           reply_markup=keyboard)
+            return
         try:
             await update.callback_query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        except BadRequest:
-            pass
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                raise
     elif update.message:
         await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
 
@@ -190,8 +210,10 @@ async def _show_rep_network(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         except Exception:
             logger.debug("Representative network query failed", exc_info=True)
 
-    lines = ["👥 **کاربران و زیرنماینده‌های من:**", ""]
-    lines.append(f"🧑‍💼 **زیرنماینده‌های مستقیم ({len(children)}):**")
+    from rep_admin_ui import sub_rep_status
+    status, eligible = sub_rep_status(rep_id)
+    lines = ["👥 **کاربران و زیرنماینده‌های من:**", status, ""]
+    lines.append(f"🧑‍💼 **زیرنماینده‌های مستقیم در این صفحه ({len(children)}):**")
     rows: list[list[InlineKeyboardButton]] = []
     if children:
         for child in children:
@@ -220,6 +242,8 @@ async def _show_rep_network(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                     "view", int(customer["telegram_id"]), "repnet", str(rep_id)))])
     else:
         lines.append("   • کاربری ثبت نشده است.")
+    if eligible:
+        rows.append([InlineKeyboardButton("ساخت زیرنماینده",callback_data=f"v52:repnew:{rep_id}")])
     rows.append([InlineKeyboardButton("🔙 بازگشت به پیشخوان نماینده", callback_data="rep:main")])
     await message_edit.render_page(
         query, text="\n".join(lines), parse_mode=ParseMode.MARKDOWN,
@@ -283,6 +307,14 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
     # 2. New Account: Plan Selection
     elif action == "new_acc_plans":
         import pricing_service
+        if _legacy_issue_closed():
+            keyboard = build_back_to_rep_keyboard([[InlineKeyboardButton(
+                "صدور سرویس", callback_data="v52:service")]])
+            await query.edit_message_text(_LEGACY_ISSUE_CLOSED, reply_markup=keyboard)
+            await query.answer("مسیر قدیمی بسته است", show_alert=True)
+            return
+        if len(parts) > 2 and parts[2].isdigit():
+            context.user_data["rep_issue_customer_tg_id"] = int(parts[2])
         show_all = len(parts) > 2 and parts[2] == "all"
         # The plan list still comes from this module's own accessor; the v5.2 layer
         # only adds the category grouping and the representative's own wholesale
@@ -337,6 +369,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
     # 2.1 Plan chosen: Ask customer name
     elif action == "new_plan_chosen":
         import pricing_service
+        if _legacy_issue_closed():
+            await query.answer(_LEGACY_ISSUE_CLOSED, show_alert=True)
+            return
         plan_code = parts[2] if len(parts) > 2 else "20gb_30d"
         plan = database.get_plan(plan_code)
         if not plan or not plan.get("is_active", 1):
@@ -350,6 +385,16 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 plan_code=plan["plan_code"], plan_name=plan["name"],
                 gb=plan["gb"], days=plan["days"], amount=resolved["effective_price"],
             )
+            customer_tg_id = context.user_data.get("rep_issue_customer_tg_id")
+            if customer_tg_id:
+                from legacy_rep_issuance import resolve_customer, set_intent_customer
+                with database.get_db() as conn:
+                    resolved_customer, customer_name = resolve_customer(
+                        conn, rep["id"], str(customer_tg_id))
+                    set_intent_customer(conn, intent_id, rep["id"], user.id, resolved_customer)
+                if customer_name:
+                    database.set_rep_action_intent_customer_name(
+                        intent_id, rep["id"], user.id, customer_name)
         except ValueError as exc:
             await query.answer(f"⛔️ ایجاد درخواست صدور ممکن نشد: {exc}", show_alert=True)
             return
@@ -375,7 +420,7 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         msg = (
             f"👤 **ثبت نام مشتری برای پلن {plan['name']}:**\n\n"
             f"{price_note}\n\n"
-            "لطفاً **نام مشتری** را ارسال فرمایید یا دکمه «بدون نام / رد کردن» را بزنید:\n"
+            "لطفاً **نام مشتری**، یا «نام | شناسه تلگرام» مشتری منتسب، یا @username او را ارسال کنید؛ یا دکمه «بدون نام / رد کردن» را بزنید:\n"
             "این درخواست تا ۱۵ دقیقه معتبر است و فقط یک بار قابل اجراست."
         )
         await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
@@ -414,6 +459,7 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 "expired": "⌛️ درخواست صدور منقضی شده است؛ منوی صدور را دوباره باز کنید.",
                 "plan_changed": "⚠️ تعرفه از زمان نمایش منو تغییر کرده است؛ منوی صدور را تازه کنید.",
                 "busy": "⏳ این درخواست در حال پردازش است؛ از اجرای مجدد خودداری کنید.",
+                "rep_inactive": "⛔️ نمایندگی فعال نیست یا حذف شده است؛ هیچ برداشتی انجام نشد.",
             }
             await query.answer(messages.get(started["status"], "❌ درخواست صدور قابل اجرا نیست."), show_alert=True)
             return
@@ -467,7 +513,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                     database.upsert_account_record(
                     rep_id=rep["id"], email=email, account_code=code,
                     customer_name=cust_name, sub_id=sub_id, enable=1,
-                    total_gb=gb, expiry_time=alloc_res.get("data", {}).get("expiry_time", 0)
+                    total_gb=gb, expiry_time=alloc_res.get("data", {}).get("expiry_time", 0),
+                    owner_tg_id=intent.get("customer_tg_id") or user.id,
+                    panel_id=alloc_res.get("panel_id"),
                 )
             except Exception:
                 logger.exception("X-UI allocated %s but local persistence failed", email)
@@ -507,6 +555,31 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             if alloc_res.get('account_id'):
                 from telegram.helpers import escape_markdown
                 deliv_text = escape_markdown(deliv_text, version=1)
+            customer_tg_id = intent.get("customer_tg_id")
+            if customer_tg_id and int(customer_tg_id) != user.id:
+                # SVC-04: config goes to the customer owner; the rep gets a
+                # receipt without the customer's private config.
+                delivered = True
+                try:
+                    await context.bot.send_message(
+                        chat_id=int(customer_tg_id), text=deliv_text,
+                        parse_mode=ParseMode.MARKDOWN)
+                except Exception:
+                    delivered = False
+                    logger.exception("Customer delivery failed for intent %s", intent_id)
+                receipt_text = (
+                    f"✅ اکانت برای مشتری صادر شد و مالک آن مشتری است.\n"
+                    f"🧾 **فاکتور:** `{amount:,} تومان` | **مانده بدهی جدید:** `{new_bal:,} تومان`\n"
+                    + ("کانفیگ برای مشتری ارسال شد." if delivered else
+                       "ارسال مستقیم کانفیگ ناموفق بود؛ مشتری از بخش سرویس‌های من به آن دسترسی دارد.")
+                )
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except BadRequest:
+                    pass
+                await query.message.reply_text(receipt_text, parse_mode=ParseMode.MARKDOWN)
+                await query.answer("✅ اکانت جدید با موفقیت صادر شد.")
+                return
             deliv_text += (
                 f"\n\n🧾 **فاکتور:** `{amount:,} تومان`"
                 f" | **مانده بدهی جدید:** `{new_bal:,} تومان`"
@@ -561,67 +634,113 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         filter_type = parts[2] if len(parts) > 2 else "all"
         page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1
 
-        accs, total, total_pages = database.get_rep_accounts_paginated(rep["id"], filter_type=filter_type, page=page, page_size=10)
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("فهرست سرویس را در گفت‌وگوی خصوصی باز کنید.", show_alert=True)
+            return
+        from rep_bot import _v52_actor_context
+        ctx = _v52_actor_context(update, context, "rep", rep)
+        if filter_type not in {"personal", "all", "active", "critical", "inactive", "any", "reserved"} or not ctx["bot_id"]:
+            await query.answer("فهرست را دوباره باز کنید.", show_alert=True)
+            return
+        from registration_service import registration_tenant
+        with database.get_db() as conn:
+            if registration_tenant(conn, ctx["bot_id"]) not in (None, rep["id"]):
+                raise PermissionError("دامنهٔ نمایندگی معتبر نیست.")
+        personal = database.get_user_accounts(user.id, ctx["bot_id"])
+        mine = filter_type == "personal"
 
-        filter_row = [
-            InlineKeyboardButton("✅ همه" if filter_type == "all" else "همه", callback_data=f"rep:acc_list:all:1"),
-            InlineKeyboardButton("✅ 🟢 فعال" if filter_type == "active" else "🟢 فعال", callback_data=f"rep:acc_list:active:1"),
-            InlineKeyboardButton("✅ 🔴 بحرانی" if filter_type == "critical" else "🔴 بحرانی", callback_data=f"rep:acc_list:critical:1"),
-            InlineKeyboardButton("✅ 📦 رزرو" if filter_type == "reserved" else "📦 رزرو", callback_data=f"rep:acc_list:reserved:1"),
-        ]
+        from account_card_service import service_filter, SERVICE_FILTERS
+        selected = parts[4] if mine and len(parts)>4 else filter_type
+        if selected not in SERVICE_FILTERS:
+            selected = "active"
+        def route(key,n):
+            if mine:
+                return f"rep:acc_list:personal:{n}" + ("" if key == "active" else ":"+key)
+            return f"rep:acc_list:{'all' if key == 'active' else key}:{n}"
+        customers, customer_count, chunks = database.get_rep_accounts_paginated(
+            rep["id"], page_size=100, exclude_owner=user.id)
+        if not mine:
+            for chunk in range(2,chunks+1):
+                customers.extend(database.get_rep_accounts_paginated(
+                    rep["id"],page=chunk,page_size=100,exclude_owner=user.id)[0])
+        accs, filters = service_filter(personal if mine else customers, selected, route)
+        total = len(accs)
+        total_pages = max(1,(total+9)//10)
+        page = max(1,min(page,total_pages))
+        accs = accs[(page-1)*10:page*10]
+        category = "سرویس‌های شخصی" if mine else "سرویس‌های مشتریان"
+        from account_card_service import reservation_page, reservation_button, send_service_list
+        if filter_type == "reserved":
+            from rep_bot import _send_v52_page
+            return await _send_v52_page(query, reservation_page(ctx, "r", page), ctx=ctx)
 
         lines = [
-            f"📋 **لیست اکانت‌های تحت پوشش ({total} اکانت - صفحه {page} از {total_pages}):**\n",
-            "جهت مشاهده وضعیت و مدیریت هر اکانت، روی دکمه آن کلیک کنید:\n"
+            f"📋 **{category} ({total} اکانت - صفحه {page} از {total_pages}):**\n",
+            ("برای مدیریت، سرویس را انتخاب کنید.\n" if accs else
+             "در این فیلتر سرویسی پیدا نشد.\n" if filter_type != "all" or customer_count else
+             "فعلاً سرویسی تحت پوشش این نمایندگی نیست.\n")
         ]
 
-        acc_buttons = [filter_row]
+        acc_buttons = [
+            [InlineKeyboardButton(f"👤 سرویس‌های شخصی ({len(personal)})", callback_data="rep:acc_list:personal:1")],
+            [InlineKeyboardButton(f"👥 سرویس‌های مشتریان ({customer_count})", callback_data="rep:acc_list:all:1")],
+        ]
+        acc_buttons.extend(filters)
+        desk = "personal" if mine else "all"
+        acc_buttons.append([InlineKeyboardButton("🔎 جستجوی سرویس", callback_data=f"v52:svcq:{desk}:{selected}:{page}")])
         row = []
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
-            status_dot = "🟢" if a.get("enable") else "🛑"
-            row.append(InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}", callback_data=f"rep:view_acc:{a['account_code']}"))
-            if len(row) == 2:
-                acc_buttons.append(row)
-                row = []
+            status_dot = a["service_badge"]
+            from account_card_service import remember_parent
+            from rep_bot import _v52_actor_context
+            surface = filter_type
+            remember_parent(_v52_actor_context(update, context, "rep", rep), a["id"],
+                            route(selected,page))
+            acc_buttons.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
+                                                     callback_data=f"v52:account:{int(a['id'])}:summary")])
         if row:
             acc_buttons.append(row)
 
+        acc_buttons.append([reservation_button(ctx, desk if selected=="active" else desk+"_"+selected, page)])
         nav_row = []
         if page > 1:
-            nav_row.append(InlineKeyboardButton("⬅️ صفحه قبل", callback_data=f"rep:acc_list:{filter_type}:{page - 1}"))
+            nav_row.append(InlineKeyboardButton("⬅️ صفحه قبل", callback_data=route(selected,page-1)))
         if page < total_pages:
-            nav_row.append(InlineKeyboardButton("صفحه بعد ➡️", callback_data=f"rep:acc_list:{filter_type}:{page + 1}"))
+            nav_row.append(InlineKeyboardButton("صفحه بعد ➡️", callback_data=route(selected,page+1)))
         if nav_row:
             acc_buttons.append(nav_row)
 
+        if chat.type == "private" and chat.id == user.id:
+            acc_buttons.append([InlineKeyboardButton("👤 پورتال کاربری · خریدهای شخصی", callback_data="v52:persona:user")])
         keyboard = build_back_to_rep_keyboard(acc_buttons)
-        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        await query.answer("لیست اکانت‌ها")
+        await send_service_list(query, ctx, accs, lines, keyboard)
 
     # 3.1 View Specific Account Card
     elif action == "view_acc":
         requested_code = parts[2] if len(parts) > 2 else ""
-        owned_account = database.is_account_in_rep_scope(rep["id"], requested_code)
-        if not owned_account:
-            await query.answer("⛔️ این اکانت در محدوده ثبت‌شده نمایندگی شما نیست.", show_alert=True)
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("مشاهدهٔ سرویس در محدوده ثبت‌شده فقط در گفت‌وگوی خصوصی مجاز است.", show_alert=True)
             return
-        acc_code = owned_account["account_code"]
-        insp = await asyncio.to_thread(
-            xui_manager.inspect_client, owned_account["email"],
-            scope=rep.get("scope_filter", "all"), by_code_only=True
-        )
-        if insp.get("status") == "ok":
-            client_info = insp["data"]
-            report_text = xui_manager.format_status_report(client_info, is_admin=False)
-            pending_res = database.get_pending_reservation(acc_code)
-            if pending_res:
-                report_text += f"\n\n📦 **بسته رزرو:** **{pending_res['plan_name']}** ({pending_res['gb']}G / {pending_res['days']}D)"
-            keyboard = _build_account_keyboard(acc_code, user.id, is_enabled=bool(client_info["raw"].get("enable", True)), role="rep", pending_res=pending_res)
-            await query.message.reply_text(report_text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-            await query.answer()
-        else:
-            await query.answer("⚠️ اطلاعات اکانت در پنل یافت نشد.", show_alert=True)
+        import account_card_service
+        import admin_panel
+        from rep_bot import _v52_actor_context, _send_v52_page
+        with database.get_db() as conn:
+            matches = conn.execute("SELECT id FROM accounts WHERE rep_id=? AND deleted_at IS NULL "
+                                   "AND account_code=? COLLATE NOCASE LIMIT 2",
+                                   (rep["id"], requested_code)).fetchall()
+        if len(matches) != 1:
+            await query.answer("سرویس را از محدوده ثبت‌شده و فهرست فعلی انتخاب کنید.", show_alert=True)
+            return
+        try:
+            card = await account_card_service.build_account_card(
+                _v52_actor_context(update, context, "rep", rep), matches[0][0],
+                adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+                parent_callback="rep:acc_list:all:1")
+            await _send_v52_page(query, card, ctx=_v52_actor_context(update, context, "rep", rep),
+                                 account_id=matches[0][0], service=True)
+        except (PermissionError, ValueError, account_card_service.AccountCardError):
+            await query.answer("کارت سرویس در این گفتگو در دسترس نیست.", show_alert=True)
 
     # 4. Search Account Prompt
     elif action == "prompt_search":
@@ -642,6 +761,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # 5. Wallet & Financial View
     elif action in ("wallet", "finance"):
+        from financial_service import wallet_display_for_context, wallet_display_lines
+
+        wallet = wallet_display_for_context(context, user.id)
         summary = database.get_rep_financial_summary(rep["id"])
         credit_limit = database.get_rep_credit_limit(rep["id"])
         limit_text = f"{credit_limit:,} تومان" if credit_limit > 0 else "نامحدود"
@@ -649,6 +771,7 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
         lines = [
             f"💰 **کیف پول و تراز مالی: {rep['name']}**\n",
+            wallet_display_lines(wallet),
             f"• **مانده بدهی جاری:** **{summary['balance_toman']:,} تومان**\n",
             f"• **سقف اعتبار مجاز:** **{limit_text}**\n",
             f"• مجموع فاکتورهای صادره: `{summary['total_debits']:,} تومان`\n",
@@ -703,25 +826,15 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # 6. Reserve Packages Queue
     elif action == "reserves":
-        res_list = database.get_rep_reservations(rep["id"])
-        lines = [f"⏳ **صف بسته‌های رزرو من ({len(res_list)} بسته در انتظار):**\n"]
-        extra_btns = []
-        if not res_list:
-            lines.append("• در حال حاضر هیچ بسته رزرو فعالی در صف انتظار شما نیست.")
-        else:
-            for r in res_list:
-                lines.append(
-                    f"• اکانت: `{r['account_code']}` | پلن: **{r['plan_name']}** ({r['gb']}G / {r['days']}D)\n"
-                    f"  هزینه: `{r['charge_amount']:,} ت` | ثبت: `{r['created_at'][:16]}`"
-                )
-                extra_btns.append([
-                    InlineKeyboardButton(f"🚀 فعال‌سازی {r['account_code']}", callback_data=f"rep:confirm_force_res:{r['id']}:{r['account_code']}"),
-                    InlineKeyboardButton(f"🗑 لغو و عودت {r['account_code']}", callback_data=f"rep:confirm_cancel_res:{r['id']}:{r['account_code']}")
-                ])
-
-        keyboard = build_back_to_rep_keyboard(extra_btns)
-        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        await query.answer("صف بسته‌های رزرو")
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("صف رزرو را در گفت‌وگوی خصوصی باز کنید.", show_alert=True)
+            return
+        from reservation_service import visible_pending
+        from rep_bot import _v52_actor_context
+        scope = _v52_actor_context(update, context, "rep", rep)
+        from account_card_service import reservation_page
+        from rep_bot import _send_v52_page
+        await _send_v52_page(query, reservation_page(scope, "r", 1), ctx=scope)
 
     # 6.1 Legacy single-click reservation callbacks are read-only.
     elif action in ("force_res", "cancel_res"):
@@ -748,10 +861,13 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             await query.answer("⛔️ رزرو در انتظار و متعلق به نمایندگی شما یافت نشد.", show_alert=True)
             return
 
+        if res_item.get("order_id") and action == "confirm_cancel_res":
+            await query.answer("عودت این سفارش از مسیر قدیمی نمایندگی مجاز نیست.", show_alert=True)
+            return
         if action == "confirm_force_res":
             confirm_keyboard = InlineKeyboardMarkup([
                 [InlineKeyboardButton(
-                    "🚀 تأیید فعال‌سازی فوری (بسته فعلی مصرف می‌شود)",
+                    "بررسی و فعال‌سازی در آستانه" if res_item.get("order_id") else "🚀 تأیید فعال‌سازی فوری (بسته فعلی مصرف می‌شود)",
                     callback_data=f"rep:do_force_res:{res_id}:{acc_code}"
                 )],
                 [InlineKeyboardButton("❌ انصراف / بازگشت به صف", callback_data="rep:reserves")]
@@ -762,6 +878,9 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"پلن رزرو: **{res_item['plan_name']}** ({res_item['gb']}G / {res_item['days']}D)\n\n"
                 "با تأیید، بسته فعلی اکانت کنار گذاشته می‌شود و درخواست تمدید فوراً به پنل ارسال خواهد شد."
             )
+            if res_item.get("order_id"):
+                confirm_text = (f"بررسی رزرو حساب `{acc_code}`\n"
+                          "در صورت رسیدن به آستانه، حجم و زمان قبلی جایگزین و مصرف صفر می‌شود.")
         else:
             confirm_keyboard = InlineKeyboardMarkup([
                 [InlineKeyboardButton(
@@ -804,12 +923,13 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         if action == "do_force_res":
             import reservation_dispatch
             try:
-                result=await reservation_dispatch.activate_manual(res_id,{'actor_tg_id':user.id,'actor_name':user.full_name or 'Rep','rep_id':rep['id']})
+                request = reservation_dispatch.manual_context(update, context, user, rep)
+                result = await reservation_dispatch.activate_manual(res_id, request)
             except Exception:
                 await query.answer('فعال‌سازی مجاز یا قابل تأیید نیست؛ وضعیت پنل را بازخوانی کنید.',show_alert=True)
                 return
             if result['state']!='success':
-                message='رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
+                message='هنوز زمان فعال‌سازی نرسیده یا وضعیت قابل تأیید نیست.' if result['state']=='waiting' else 'رزرو در حال پردازش است.' if result['state']=='busy' else 'پنل فعال‌سازی را رد کرد؛ رزرو در صف باقی ماند.' if result['state']=='definite_failure' else 'پاسخ پنل مبهم است؛ رزرو و قفل تطبیق حفظ شدند.'
                 if result.get('reason')=='local_finalization_failed': message='پنل بسته را فعال کرد اما ثبت محلی انجام نشد؛ قفل برای بررسی محفوظ است.'
                 await query.answer(message,show_alert=True)
                 return
@@ -851,9 +971,16 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 else:
                     tier_note = f"تخفیف سطح شما: {resolved['discount_percent']:g}%"
                 price_line += f" (قیمت پایه {resolved['base_price']:,} ت — {tier_note})"
+            try:
+                with database.get_db() as conn:
+                    selling = pricing_service.rep_selling_price(
+                        conn, rep_id=rep["id"], plan_code=p["plan_code"])
+                selling_line = f"نرخ فروش شما: `{selling:,} تومان`"
+            except Exception:
+                selling_line = f"فروش مصوب کاربر: `{p['user_price']:,} تومان`"
             lines.append(
                 f"{quick_tag} **{p['name']}**:\n"
-                f"   • {price_line} | فروش مصوب کاربر: `{p['user_price']:,} تومان`"
+                f"   • {price_line} | {selling_line}"
             )
         keyboard = build_back_to_rep_keyboard()
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
@@ -861,11 +988,17 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # 8. Representative Statistics
     elif action == "stats":
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("آمار را در گفت‌وگوی خصوصی باز کنید.", show_alert=True)
+            return
         summary = database.get_rep_financial_summary(rep["id"])
         _, total_all, _ = database.get_rep_accounts_paginated(rep["id"], "all", 1, 1)
         _, total_act, _ = database.get_rep_accounts_paginated(rep["id"], "active", 1, 1)
         _, total_crit, _ = database.get_rep_accounts_paginated(rep["id"], "critical", 1, 1)
-        res_list = database.get_rep_reservations(rep["id"])
+        from reservation_service import visible_pending
+        from rep_bot import _v52_actor_context
+        scope = _v52_actor_context(update, context, "rep", rep)
+        res_list = visible_pending(scope)
 
         text = (
             f"📊 **آمار کلی اکانت‌های نمایندگی: {rep['name']}**\n\n"
@@ -957,6 +1090,79 @@ async def _reply_fsm_validation_error(update, context, state, message: str) -> b
     return True
 
 
+def _service_matches(ctx, term="", selected=None, desk=None, status="any"):
+    """Private account picker. The shared card reauthorizes each selection."""
+    import access_service
+    from account_card_service import require_current
+    needle = term.strip().casefold()
+    if (not needle and selected is None) or ctx["chat_type"] != "private" or ctx["chat_id"] != ctx["actor_tg_id"]:
+        return []
+    exact, partial = [], []
+    from account_card_service import admin_accounts
+    candidates = admin_accounts(ctx) if desk == "a" else [
+        row for row in access_service.list_visible_accounts(ctx) if "id" in row]
+    if status != "any":
+        from account_card_service import service_filter
+        candidates, _ = service_filter(candidates, status, None)
+    for row in candidates:
+        if desk and desk != "a" and (row["owner_tg_id"] == ctx["actor_tg_id"]) != (desk != "all"):
+            continue
+        owner = row["owner_tg_id"] == ctx["actor_tg_id"]
+        if desk != "a" and not owner and (ctx["persona"] != "rep" or not ctx["rep_id"] or row["rep_id"] != ctx["rep_id"]):
+            continue
+        values = [str(row.get(k) or "").casefold() for k in ("account_code", "email", "customer_name")]
+        if (row["id"] not in selected if selected is not None else not any(needle in value for value in values)):
+            continue
+        try:
+            require_current(ctx, row)
+        except (PermissionError, ValueError):
+            continue
+        label = str(row["account_code"] or row["email"])[:36]
+        (exact if selected is None and needle in values else partial).append((row["id"], label))
+    return exact or partial
+
+
+def service_results(ctx, token, page, matches=None, options=None):
+    from account_card_service import remember_parent
+    from ui_v52 import render_page, button
+    key = (ctx["bot_id"], ctx["actor_tg_id"], ctx["persona"], ctx.get("rep_id"), token)
+    cache = ctx["user_data"].setdefault("service_search_pages", {})
+    if matches is None:
+        if key not in cache:
+            raise PermissionError("جستجو منقضی شد.")
+        ids, options = cache[key]
+        matches = _service_matches(ctx, selected=ids, **options["filters"])
+    else:
+        options = options or {"filters":{}, "parent":None}
+        cache[key] = ({aid for aid, _ in matches}, options)
+        while len(cache) > 5:
+            cache.pop(next(iter(cache)))
+    pages = max(1, (len(matches)+9)//10)
+    page = max(1, min(page, pages))
+    prefix = f"v52:findsvc:{token}:"
+    rows = []
+    for aid, label in matches[(page-1)*10:page*10]:
+        remember_parent(ctx, aid, prefix+str(page))
+        rows.append([button(label, f"v52:account:{aid}:summary")])
+    nav = [button(title, prefix+str(n)) for title,n in (("قبلی",page-1),("بعدی",page+1)) if 1 <= n <= pages]
+    return render_page("سرویس را انتخاب کنید.", f"{len(matches)} نتیجه · صفحه {page} از {pages}",
+                       persona=ctx["persona"], rows=rows+([nav] if nav else []), parent_callback=options["parent"])
+
+
+async def service_search(update, ctx, term, options=None):
+    import secrets
+    from account_card_service import carry_parent
+    matches = _service_matches(ctx, term, **(options or {}).get("filters",{}))
+    if not matches:
+        return False
+    page = service_results(ctx, secrets.token_hex(6), 1, matches, options)
+    sent = await update.message.reply_text(page.text, parse_mode="HTML", reply_markup=page.reply_markup,
+                                           protect_content=True)
+    for aid, _ in matches[:10]:
+        carry_parent(ctx, aid, sent)
+    return True
+
+
 async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEFAULT_TYPE, rep: dict) -> bool:
     """Process only this representative's form state; every failure exits safely."""
     rep_state = context.user_data.get("rep_state")
@@ -1001,7 +1207,7 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
         )
         return True
 
-    if time.time() - float(rep_state.get("ts", 0) or 0) > 60:
+    if time.time() - float(rep_state.get("ts", 0) or 0) > 900:
         context.user_data.pop("rep_state", None)
         await update.message.reply_text(
             "⏱ مهلت زمانی تکمیل این فرم به پایان رسیده است. برای شروع دوباره، فرم را از منو باز کنید.",
@@ -1040,8 +1246,14 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
             )
             return True
         try:
+            from legacy_rep_issuance import resolve_customer, set_intent_customer
+            with database.get_db() as conn:
+                customer_tg_id, customer_name = resolve_customer(conn, rep["id"], msg_text)
+                if customer_tg_id:
+                    set_intent_customer(conn, intent_id, rep["id"],
+                                        update.effective_user.id, customer_tg_id)
             saved = database.set_rep_action_intent_customer_name(
-                intent_id, rep["id"], update.effective_user.id, msg_text
+                intent_id, rep["id"], update.effective_user.id, customer_name or msg_text
             )
         except (TypeError, ValueError) as exc:
             return await _reply_fsm_validation_error(update, context, rep_state, f"ثبت نام مشتری انجام نشد: {exc}")
@@ -1072,34 +1284,14 @@ async def _process_rep_text_input_impl(update: Update, context: ContextTypes.DEF
     if action == "awaiting_search_query":
         if not msg_text:
             return await _reply_fsm_validation_error(update, context, rep_state, "کد اکانت یا ایمیل برای جستجو خالی است.")
-        try:
-            insp = await asyncio.to_thread(
-                xui_manager.inspect_client, msg_text,
-                scope=rep.get("scope_filter", "all"), by_code_only=False
-            )
-        except Exception:
-            logger.exception("Representative account search failed")
-            return await _reply_fsm_validation_error(update, context, rep_state, "جستجوی سرویس موقتاً ممکن نشد؛ دوباره تلاش کنید.")
-        if not isinstance(insp, dict) or insp.get("status") != "ok":
-            return await _reply_fsm_validation_error(
-                update, context, rep_state, f"اکانت {msg_text} در پنل یا محدوده ثبت‌شده نمایندگی شما یافت نشد."
-            )
-        client_info = insp.get("data") or {}
-        owned_account = database.is_account_in_rep_scope(rep["id"], client_info.get("email", ""))
-        if not owned_account:
-            return await _reply_fsm_validation_error(
-                update, context, rep_state, f"اکانت {msg_text} در محدوده ثبت‌شده نمایندگی شما یافت نشد."
-            )
+        from rep_bot import _v52_actor_context
+        ctx = _v52_actor_context(update, context, "rep", rep)
+        error = "سرویس در محدوده ثبت‌شده نمایندگی شما یافت نشد. کد یا ایمیل دقیق را در گفت‌وگوی خصوصی بفرستید."
+        if ctx["chat_type"] != "private" or ctx["chat_id"] != ctx["actor_tg_id"]:
+            return await _reply_fsm_validation_error(update, context, rep_state, error)
+        if not await service_search(update, ctx, msg_text):
+            return await _reply_fsm_validation_error(update, context, rep_state, error)
         context.user_data.pop("rep_state", None)
-        acc_code = owned_account["account_code"]
-        report_text = xui_manager.format_status_report(client_info, is_admin=False)
-        pending_res = database.get_pending_reservation(acc_code)
-        keyboard = _build_account_keyboard(
-            acc_code, update.effective_user.id,
-            is_enabled=bool(client_info.get("raw", {}).get("enable", True)),
-            role="rep", pending_res=pending_res,
-        )
-        await update.message.reply_text(report_text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         return True
 
     # Unknown/stale FSM states must never consume text or leave a dead-end form open.

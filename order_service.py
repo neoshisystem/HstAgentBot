@@ -85,7 +85,7 @@ def _validate_merchant(conn: sqlite3.Connection, merchant_key: str) -> int | Non
 
 def _validate_account(
     conn: sqlite3.Connection, quote: Mapping[str, object], actor_tg_id: int,
-    merchant_key: str,
+    merchant_key: str, *, rail=None,
 ) -> None:
     account_id = quote.get("account_id")
     purpose = str(quote.get("purpose") or "")
@@ -100,14 +100,37 @@ def _validate_account(
     if row is None or row["deleted_at"] is not None or not bool(row["enable"]):
         raise OrderError("quoted account is not active")
     import access_service
+    if access_service.connection_block(conn, int(account_id)):
+        raise OrderError("اتصال سرویس متوقف است.")
+    from identity_service import active_rep_membership
     member = conn.execute("SELECT is_blocked,rep_id FROM bot_users WHERE telegram_id=?", (actor_tg_id,)).fetchone()
+    membership = active_rep_membership(conn, actor_tg_id)
     actor = access_service._actor({"actor_tg_id": actor_tg_id,
                                    "is_blocked": member is None or bool(member["is_blocked"]),
-                                   "rep_id": member["rep_id"] if member else None})
+                                   "rep_id": membership["rep_id"] if membership else None})
     if not access_service._authorize_row(conn, actor, row, "renew"):
         raise OrderError("actor does not have access to the quoted account")
-    if str(row["seller_key"] or "root") != merchant_key:
+    if purpose in {"vpn_renew", "vpn_addon"} and (quote.get("spec") or {}).get("account_checkout") is not None:
+        from checkout_identity import validate_account_checkout
+        try:
+            validate_account_checkout(conn, row, quote, rail=rail)
+        except PermissionError as exc:
+            raise OrderError(str(exc)) from exc
+    elif str(row["seller_key"] or "root") != merchant_key:
         raise OrderError("quoted account merchant changed")
+    if purpose in {"vpn_renew", "vpn_addon"}:
+        # CP0166 SVC-19: missing/stale binding revisions fail closed at
+        # order creation instead of defaulting to the current revision.
+        spec = quote.get("spec") or {}
+        panel = conn.execute("SELECT revision FROM panels WHERE id=?",
+                             (row["panel_id"],)).fetchone()
+        if (type(spec.get("account_revision")) is not int
+                or spec["account_revision"] != row["revision"]
+                or type(spec.get("acl_revision")) is not int
+                or spec["acl_revision"] != row["acl_revision"]
+                or type(spec.get("panel_revision")) is not int
+                or panel is None or spec["panel_revision"] != panel[0]):
+            raise OrderError("quoted account binding revision changed; take a fresh quote")
 
 
 def _quote_holds(quote: Mapping[str, object]) -> dict[str, int]:
@@ -222,10 +245,22 @@ def create_order(
         quote = load_quote_for_actor(conn, quote_id, actor_tg_id, bot_id, now=now)
         merchant_key = str(quote["merchant_key"])
         merchant_rep_id = _validate_merchant(conn, merchant_key)
-        _validate_account(conn, quote, actor_tg_id, merchant_key)
+        _validate_account(conn, quote, actor_tg_id, merchant_key, rail=rail)
 
         amount = int(quote["amount_toman"])
         purpose = str(quote["purpose"])
+        if purpose == "vpn_renew" and quote["spec"].get("mode"):
+            from reservation_service import pending
+            account = conn.execute("SELECT * FROM accounts WHERE id=?", (quote["account_id"],)).fetchone()
+            if pending(conn, account) or conn.execute(
+                "SELECT 1 FROM payment_orders o JOIN quotes q USING(quote_id) WHERE q.account_id=? "
+                "AND o.purpose='vpn_renew' AND o.status IN ('awaiting_payment','pending_review','accepted')",
+                (account["id"],)).fetchone():
+                raise OrderConflict("تمدید یا رزرو قبلی این سرویس هنوز باز است.")
+        if purpose == "vpn_buy":
+            from purchase_checkout import validate_issuance_rail
+
+            validate_issuance_rail(quote, rail)
         if purpose == "digital_product_buy":
             from runtime_workers import require_digital_admission
             require_digital_admission(bot_id)
@@ -234,12 +269,25 @@ def create_order(
         if rail in {"wallet", "card_to_card"} and amount <= 0:
             raise OrderError("paid rails require a positive quote amount")
 
-        # A card/payment order is not a wallet debit. Wallet rails reserve every
-        # source in the immutable price-edge chain under this same BEGIN IMMEDIATE.
-        holds = _quote_holds(quote) if rail == "wallet" else {}
+        # CP0166 SVC-01/45: a card order is not a customer-wallet debit, but
+        # every upstream edge obligation is reserved now (credit/prepaid
+        # checked before the customer pays) and captured on receipt
+        # approval.  Wallet rails reserve every source in the chain.
+        all_holds = _quote_holds(quote)
+        if rail == "wallet":
+            holds = all_holds
+        elif rail == "card_to_card":
+            holds = {source: value for source, value in all_holds.items()
+                     if source.startswith("edge:")}
+        else:
+            holds = {}
         if rail == "wallet" and amount > 0 and not holds:
             raise OrderError("wallet quote has no immutable financial hold sources")
 
+        from purchase_references import allocate, ensure_schema
+
+        ensure_schema(conn)
+        allocate(conn, quote_id)
         order_id = str(uuid.uuid4())
         conn.execute(
             "INSERT INTO payment_orders(order_id,quote_id,actor_tg_id,bot_id,merchant_key,"
@@ -269,8 +317,6 @@ def create_order(
                 snapshot_count = panel_spec.get("active_count", panel_spec.get("snapshot_count"))
             if snapshot_at is None and isinstance(panel_spec, Mapping):
                 snapshot_at = panel_spec.get("snapshot_at")
-            if snapshot_count is None or snapshot_at is None:
-                raise OrderCapacityError("fresh panel capacity snapshot is required")
             capacity_result = reserve_capacity(
                 conn,
                 reservation_id=f"cap:{order_id}",
@@ -357,7 +403,7 @@ def release_order_resources(
 
 
 def expire_unpaid_orders(
-    conn: sqlite3.Connection, *, now: int, purpose: str | None = None,
+    conn: sqlite3.Connection, *, now: int, purpose: str | None = None, order_id: str | None = None,
 ) -> dict:
     """Expire awaiting_payment orders only; pending_review orders keep their resources."""
     if isinstance(now, bool) or not isinstance(now, int) or now < 0:
@@ -368,8 +414,8 @@ def expire_unpaid_orders(
         rows = conn.execute(
             "SELECT order_id,status FROM payment_orders "
             "WHERE expires_at<=? AND status IN ('awaiting_payment','pending_review') "
-            "AND (? IS NULL OR purpose=?) ORDER BY order_id",
-            (now, purpose, purpose),
+            "AND (? IS NULL OR purpose=?) AND (? IS NULL OR order_id=?) ORDER BY order_id",
+            (now, purpose, purpose, order_id, order_id),
         ).fetchall()
         for row in rows:
             order_id, status = str(row[0]), str(row[1])

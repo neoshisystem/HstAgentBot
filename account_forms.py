@@ -47,6 +47,12 @@ def invalidate(conn, actor, bot, now):
                  "AND target_type='account_form' AND consumed_at IS NULL", (now, actor, bot))
 
 
+def _parent(action, target):
+    if action == "profile.create" and target:
+        return f"v52:sub:{target}"
+    return "v52:profiles" if action.startswith("profile.") else f"v52:grants:{target}"
+
+
 def begin(ctx, action, target, *, level=None):
     actor, bot = _private(ctx)
     now = int(time.time())
@@ -55,7 +61,7 @@ def begin(ctx, action, target, *, level=None):
         invalidate(conn, actor, bot, now)
     v52_router.DEFAULT_FSM.set(ctx, "account_form", payload={"action": action, "target": target,
                                 "level": level, "revision": revision},
-                              parent_callback="v52:profiles" if action.startswith("profile.") else f"v52:grants:{target}", now=now)
+                              parent_callback=_parent(action, target), now=now)
     if isinstance(ctx.get("user_data"), dict):
         ctx["user_data"]["_account_form_active"] = True
 
@@ -86,7 +92,7 @@ def _preview_page(ctx, action, target, values, confirmation):
     text = f"عملیات: {action}\nحساب یا پروفایل: {target}\n"
     text += f"دریافت‌کننده: {values['grantee']}\nسطح: {values.get('level', 'لغو')}" if "grantee" in values else f"نام: {values['name']}"
     return render_page("پیش‌نمایش", text, persona=ctx.get("persona", "user"), page_kind="preview",
-                       parent_callback="v52:profiles" if action.startswith("profile.") else f"v52:grants:{target}",
+                       parent_callback=_parent(action, target),
                        rows=[[button("تأیید", confirmation["callback_ok"]), button("لغو", confirmation["callback_no"])]])
 
 
@@ -134,4 +140,4 @@ def confirm(ctx, nonce):
                 subscription_service.create_profile(conn, actor, values["name"], account_id=target or None, now=now)
             else:
                 subscription_service.rename_profile(conn, actor, target, values["name"], expected_revision=int(row["expected_revision"]))
-    return render_page("ثبت شد", "درخواست تأییدشده ثبت شده است.", persona=ctx.get("persona", "user"), parent_callback="v52:profiles" if action.startswith("profile.") else f"v52:grants:{target}")
+    return render_page("ثبت شد", "درخواست تأییدشده ثبت شده است.", persona=ctx.get("persona", "user"), parent_callback=_parent(action, target))

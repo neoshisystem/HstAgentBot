@@ -160,6 +160,11 @@ def _rep_cost(conn: sqlite3.Connection, rep_id: int, plan: dict, seen: set[int])
         conn, "rep", str(rep[2] or "normal"), plan["plan_code"]
     ) if _table_present(conn, "tier_plan_prices") else None
     final_price = fixed if fixed is not None else round_toman(Decimal(cost) * Decimal(10000 - discount) / Decimal(10000))
+    if fixed is not None and upstream_edges and fixed < upstream_edges[-1]["price_toman"]:
+        # CP0166 SVC-09 safe default: a fixed tier price below the amount
+        # this seller already owes upstream fails closed.  No audited root
+        # override exists in this codebase, so none is invented here.
+        raise PricingError("fixed tier price is below upstream cost")
     edge_item = {
         "edge_id": int(edge[0]),
         "seller_key": seller_key,
@@ -279,6 +284,8 @@ def price_chain(
             conn, "end_user", str(actor[0] or "normal"), plan["plan_code"]
         ) if _table_present(conn, "tier_plan_prices") else None
         amount = fixed if fixed is not None else round_toman(Decimal(base) * Decimal(10000 - discount) / Decimal(10000))
+        if fixed is not None and seller_key != "root" and fixed < upstream_cost:
+            raise PricingError("fixed tier price is below upstream cost")
         edges[-1] = {**edges[-1], "discount_bps": discount, "price_toman": amount, "tier_fixed_toman": fixed}
         buyer_key = f"user:{buyer_tg_id}"
 
@@ -300,6 +307,233 @@ def price_chain(
         "buyer_key": buyer_key, "purpose": purpose, "amount_toman": amount,
         "price_edges": edges, "policy_version": POLICY_VERSION, "coupon": coupon_result,
     }
+
+
+def _generic_rep_cost(conn, rep_id, rep_base_toman, seen):
+    """Per-edge cost chain for a non-plan good (addon/digital), CP0166 SVC-45.
+
+    ``rep_base_toman`` is the root-to-level-1 price.  Each deeper edge adds
+    the parent's markup; the buyer rep's tier discount applies on the final
+    edge only, exactly like ``_rep_cost`` for plans (minus plan custom/fixed
+    prices, which are plan-scoped).  A discounted final price below the
+    upstream obligation fails closed.
+    """
+    rep_id = _positive_id(rep_id, "rep_id")
+    if rep_id in seen or len(seen) >= 4:
+        raise PricingError("representative ancestry is cyclic or too deep")
+    seen.add(rep_id)
+    rep = conn.execute(
+        "SELECT parent_rep_id,tier,markup_bps,is_active,deleted_at "
+        "FROM representatives WHERE id=?", (rep_id,),
+    ).fetchone()
+    if rep is None or not bool(rep[3]) or rep[4] is not None:
+        raise PricingError("representative is unavailable")
+    edges = conn.execute(
+        "SELECT id,parent_key FROM rep_edges WHERE child_rep_id=? AND active=1 ORDER BY id",
+        (rep_id,),
+    ).fetchall()
+    if len(edges) != 1:
+        raise PricingError("representative must have exactly one active parent edge")
+    edge = edges[0]
+    seller_key = str(edge[1])
+    expected_parent = "root" if rep[0] is None else f"rep:{int(rep[0])}"
+    if seller_key != expected_parent:
+        raise PricingError("representative hierarchy and active edge disagree")
+    markup = 0
+    upstream_edges = []
+    if seller_key == "root":
+        cost = rep_base_toman
+    else:
+        parent_id = int(seller_key.split(":", 1)[1])
+        parent_cost, upstream_edges = _generic_rep_cost(conn, parent_id, rep_base_toman, seen)
+        parent = conn.execute(
+            "SELECT markup_bps FROM representatives WHERE id=?", (parent_id,),
+        ).fetchone()
+        if parent is None:
+            raise PricingError("parent representative is unavailable")
+        markup = _bps(parent[0], "parent markup")
+        cost = round_toman(Decimal(parent_cost) * Decimal(10000 + markup) / Decimal(10000))
+    discount = _tier_discount(conn, "rep", str(rep[1] or "normal"))
+    final_price = round_toman(Decimal(cost) * Decimal(10000 - discount) / Decimal(10000))
+    if upstream_edges and final_price < upstream_edges[-1]["price_toman"]:
+        raise PricingError("discounted price is below upstream cost")
+    edge_item = {
+        "edge_id": int(edge[0]), "seller_key": seller_key,
+        "buyer_key": f"rep:{rep_id}", "source_key": f"edge:{int(edge[0])}",
+        "cost_before_tier_toman": cost, "discount_bps": discount,
+        "markup_bps": markup, "price_toman": final_price,
+        "revision": 1, "custom": False,
+    }
+    return final_price, [*upstream_edges, edge_item]
+
+
+def amount_chain(conn, *, seller_key, buyer_rep_id=None, buyer_tg_id=None,
+                 rep_base_toman, user_base_toman):
+    """Price chain for addons/digital goods with upstream debt (SVC-45/64).
+
+    Customer buyer: pays ``user_base_toman`` (tier-discounted, HALF_UP — the
+    same number the catalogue shows) to ``seller_key``; every upstream edge
+    of the seller is present so card/wallet rails post the same debt chain
+    as a plan sale.  Rep buyer: seller must be the direct parent and the
+    amount is the per-edge rep cost chain.  A rep seller with no configured
+    rep base price fails closed instead of creating debt-free service.
+    """
+    if (buyer_rep_id is None) == (buyer_tg_id is None):
+        raise PricingError("exactly one buyer identity is required")
+    rep_base = round_toman(rep_base_toman)
+    user_base = round_toman(user_base_toman)
+    if buyer_rep_id is not None:
+        buyer_rep_id = _positive_id(buyer_rep_id, "buyer_rep_id")
+        buyer = conn.execute(
+            "SELECT parent_rep_id FROM representatives WHERE id=?", (buyer_rep_id,),
+        ).fetchone()
+        if buyer is None:
+            raise PricingError("buyer representative does not exist")
+        expected = "root" if buyer[0] is None else f"rep:{int(buyer[0])}"
+        if expected != seller_key:
+            raise PricingError("seller is not the buyer representative's direct parent")
+        if rep_base <= 0:
+            raise PricingError("representative base price is not configured")
+        amount, edges = _generic_rep_cost(conn, buyer_rep_id, rep_base, set())
+        return {"amount_toman": amount, "price_edges": edges,
+                "seller_key": seller_key, "buyer_key": f"rep:{buyer_rep_id}"}
+    buyer_tg_id = _positive_id(buyer_tg_id, "buyer_tg_id")
+    actor = conn.execute(
+        "SELECT tier,is_blocked FROM bot_users WHERE telegram_id=?", (buyer_tg_id,),
+    ).fetchone()
+    if actor is None or bool(actor[1]):
+        raise PricingError("buyer user identity is unavailable")
+    discount = _tier_discount(conn, "end_user", str(actor[0] or "normal"))
+    amount = round_toman(Decimal(user_base) * Decimal(10000 - discount) / Decimal(10000))
+    if amount <= 0:
+        raise PricingError("customer base price is not configured")
+    edges = []
+    upstream_cost = 0
+    if seller_key != "root":
+        match = re.fullmatch(r"rep:([1-9][0-9]*)", str(seller_key))
+        if match is None:
+            raise PricingError("seller_key must be root or rep:<id>")
+        if rep_base <= 0:
+            raise PricingError("representative base price is not configured")
+        upstream_cost, edges = _generic_rep_cost(conn, int(match.group(1)), rep_base, set())
+        if amount < upstream_cost:
+            raise PricingError("customer price is below upstream cost")
+    edges = list(edges)
+    edges.append({
+        "edge_id": None, "seller_key": seller_key, "buyer_key": f"user:{buyer_tg_id}",
+        "source_key": f"wallet:{seller_key}:{buyer_tg_id}",
+        "cost_before_tier_toman": user_base, "discount_bps": discount,
+        "markup_bps": 0, "price_toman": amount, "revision": 1, "custom": False,
+    })
+    return {"amount_toman": amount, "price_edges": edges,
+            "seller_key": seller_key, "buyer_key": f"user:{buyer_tg_id}",
+            "upstream_cost_toman": upstream_cost}
+
+
+def rep_selling_price(conn, *, rep_id, plan_code):
+    """What this rep's customer/sub-rep pays before buyer tier (SVC-11)."""
+    plan = _plan(conn, plan_code)
+    cost, _edges = _rep_cost(conn, _positive_id(rep_id, "rep_id"), plan, set())
+    row = conn.execute(
+        "SELECT markup_bps FROM representatives WHERE id=?", (int(rep_id),),
+    ).fetchone()
+    markup = _bps(row[0], "seller markup") if row else 0
+    return round_toman(Decimal(cost) * Decimal(10000 + markup) / Decimal(10000))
+
+
+def _pricing_actor_authorized(conn, actor_tg_id, seller_key):
+    """Root, or the active rep who is the seller, may set edge pricing."""
+    import config
+    if int(actor_tg_id) == int(getattr(config, "ADMIN_TELEGRAM_ID", 0) or 0) and int(actor_tg_id) > 0:
+        return True
+    if seller_key == "root":
+        return False
+    match = re.fullmatch(r"rep:([1-9][0-9]*)", str(seller_key))
+    if match is None:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM representatives WHERE id=? AND telegram_id=? "
+        "AND is_active=1 AND deleted_at IS NULL",
+        (int(match.group(1)), int(actor_tg_id)),
+    ).fetchone() is not None
+
+
+def _audit_pricing_change(conn, *, actor_tg_id, action, details):
+    if not _table_present(conn, "audit_logs"):
+        return
+    import json as _json
+    conn.execute(
+        "INSERT INTO audit_logs(rep_id,account_code,email,action,actor_id,actor_name,"
+        "details_json,result_status) VALUES(NULL,'','',?,?,?,?,'recorded')",
+        (action, int(actor_tg_id), "pricing", _json.dumps(details, sort_keys=True)),
+    )
+
+
+def set_rep_custom_price(conn, *, actor_tg_id, seller_key, buyer_rep_id, plan_code, price_toman):
+    """Versioned writer for rep_custom_prices (SVC-09).
+
+    Only root or the selling rep may write; the buyer must be the seller's
+    direct child.  ``price_toman=None`` clears the custom price.  Locked
+    quotes keep their snapshot; only new quotes see the new revision.
+    """
+    if not _pricing_actor_authorized(conn, actor_tg_id, seller_key):
+        raise PermissionError("only root or the selling representative may set a custom price")
+    buyer_rep_id = _positive_id(buyer_rep_id, "buyer_rep_id")
+    buyer = conn.execute(
+        "SELECT parent_rep_id,is_active,deleted_at FROM representatives WHERE id=?",
+        (buyer_rep_id,),
+    ).fetchone()
+    expected = None
+    if buyer is not None:
+        expected = "root" if buyer[0] is None else f"rep:{int(buyer[0])}"
+    if buyer is None or not bool(buyer[1]) or buyer[2] is not None or expected != seller_key:
+        raise PricingError("buyer is not an active direct child of the seller")
+    _plan(conn, plan_code)
+    if price_toman is None:
+        conn.execute(
+            "DELETE FROM rep_custom_prices WHERE seller_key=? AND buyer_rep_id=? AND plan_code=?",
+            (seller_key, buyer_rep_id, plan_code),
+        )
+        _audit_pricing_change(conn, actor_tg_id=actor_tg_id, action="rep_custom_price_cleared",
+                              details={"seller_key": seller_key, "buyer_rep_id": buyer_rep_id,
+                                       "plan_code": plan_code})
+        return None
+    price = round_toman(price_toman)
+    conn.execute(
+        "INSERT INTO rep_custom_prices(seller_key,buyer_rep_id,plan_code,price_toman,revision) "
+        "VALUES(?,?,?,?,1) ON CONFLICT(seller_key,buyer_rep_id,plan_code) "
+        "DO UPDATE SET price_toman=excluded.price_toman, revision=revision+1",
+        (seller_key, buyer_rep_id, plan_code, price),
+    )
+    revision = conn.execute(
+        "SELECT revision FROM rep_custom_prices WHERE seller_key=? AND buyer_rep_id=? AND plan_code=?",
+        (seller_key, buyer_rep_id, plan_code),
+    ).fetchone()[0]
+    _audit_pricing_change(conn, actor_tg_id=actor_tg_id, action="rep_custom_price_set",
+                          details={"seller_key": seller_key, "buyer_rep_id": buyer_rep_id,
+                                   "plan_code": plan_code, "price_toman": price,
+                                   "revision": int(revision)})
+    return {"price_toman": price, "revision": int(revision)}
+
+
+def set_rep_markup(conn, *, actor_tg_id, rep_id, markup_bps):
+    """Versioned-by-audit writer for a rep's own markup (SVC-09)."""
+    rep_id = _positive_id(rep_id, "rep_id")
+    markup = _bps(markup_bps, "markup")
+    if not _pricing_actor_authorized(conn, actor_tg_id, f"rep:{rep_id}"):
+        raise PermissionError("only root or the representative may set this markup")
+    row = conn.execute(
+        "SELECT markup_bps,is_active,deleted_at FROM representatives WHERE id=?", (rep_id,),
+    ).fetchone()
+    if row is None or not bool(row[1]) or row[2] is not None:
+        raise PricingError("representative is unavailable")
+    conn.execute("UPDATE representatives SET markup_bps=? WHERE id=?", (markup, rep_id))
+    _audit_pricing_change(conn, actor_tg_id=actor_tg_id, action="rep_markup_set",
+                          details={"rep_id": rep_id, "markup_bps": markup,
+                                   "previous_markup_bps": int(row[0] or 0)})
+    return {"rep_id": rep_id, "markup_bps": markup}
+
+
 
 
 # --------------------------------------------------------------------------- #

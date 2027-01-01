@@ -92,6 +92,29 @@ def _load_child_summaries(parent_rep_id: int) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def sub_rep_status(rep_id, *, conn=None):
+    import rep_tree_service as tree
+    with tree._connection(conn) as db:
+        row = db.execute("SELECT can_create_sub_reps,max_sub_reps,rep_code FROM representatives "
+                         "WHERE id=?", (rep_id,)).fetchone()
+        if not row or row[2] == "root_admin_rep":
+            return "مجوز ساخت زیرنماینده برای این رکورد قابل تنظیم نیست.", False
+        cap = int(row[1] or 0)
+        used = tree.active_children(db, rep_id)
+        enabled = bool(row[0]) and cap > 0
+        status = "فعال" if enabled else "غیرفعال"
+        line = f"مجوز زیرنماینده: {status} · سقف: {cap} · استفاده‌شده: {used}"
+        if not enabled:
+            return line + "\nساخت فرزند نیاز به مجوز و سقف مثبت از مدیر کل دارد.", False
+        try:
+            tree.validate_parent_change(db, rep_id)
+        except tree.RepQuotaExceeded:
+            return line + "\nسقف فرزند فعال پر است.", False
+        except tree.RepTreeError:
+            return line + "\nوضعیت فعالیت یا عمق درخت اجازهٔ ساخت نمی‌دهد.", False
+        return line, True
+
+
 def show_sub_reps(
     ctx,
     parent_rep_id: int,
@@ -127,8 +150,15 @@ def show_sub_reps(
         if not safe:
             lines.append("زیرنمایندهٔ مستقیمی ثبت نشده است.")
         parent = database.get_rep_by_id(parent_id) if children is None else None
-        if parent and parent.get("can_create_sub_reps") and int(parent.get("max_sub_reps") or 0)>0:
-            rows.append([button("ساخت نماینده", f"v52:repnew:{parent_id}")])
+        if parent:
+            status, eligible = sub_rep_status(parent_id)
+            lines.append(status)
+            if eligible:
+                rows.append([button("ساخت زیرنماینده", f"v52:repnew:{parent_id}")])
+            if _is_root(ctx):
+                parent_callback = parent_callback or f"admin:rep_detail:{parent_id}"
+                if parent.get("rep_code") != "root_admin_rep":
+                    rows.append([button("مدیریت مجوز", f"v52:repquota:{parent_id}")])
         return render_page("زیرنمایندگان", "\n".join(lines),
                            persona="admin" if _is_root(ctx) else persona,
                            page_kind="aggregate", parent_callback=parent_callback, rows=rows)
@@ -148,6 +178,9 @@ def begin_sub_rep(
         record = parent
         if record is None:
             record = database.get_rep_by_id(parent_id)
+            status, eligible = sub_rep_status(parent_id)
+            if not eligible:
+                return render_error(status, persona=persona, parent_callback=parent_callback)
         if record is None:
             raise ValueError("parent representative does not exist")
         if not bool(record.get("is_active", 1)) or record.get("deleted_at") is not None:
@@ -271,4 +304,39 @@ def preview_rep_change(
                             parent_callback=parent_callback)
 
 
-__all__ = ["show_sub_reps", "begin_sub_rep", "preview_rep_change"]
+def preview_pricing_change(ctx, *, seller_key, buyer_rep_id=None, plan_code=None,
+                           price_toman=None, markup_bps=None, parent_callback=None):
+    """Preview a custom-price/markup write (SVC-09); dispatch is parent-owned."""
+    actor, _ = _actor(ctx)
+    if actor is None:
+        return render_error("هویت مدیر معتبر نیست.", persona="admin", parent_callback=parent_callback)
+    if markup_bps is not None:
+        body = f"فروشنده: {seller_key}\nMarkup جدید: {markup_bps} bps\nفقط quoteهای تازه اثر می‌گیرند."
+    else:
+        body = (f"فروشنده: {seller_key}\nخریدار نماینده: {buyer_rep_id}\nپلن: {plan_code}\n"
+                f"قیمت سفارشی: {'حذف' if price_toman is None else f'{price_toman:,} تومان'}\n"
+                "فقط quoteهای تازه اثر می‌گیرند؛ quote قفل‌شده تغییر نمی‌کند.")
+    return render_page("پیش‌نمایش قیمت‌گذاری نماینده", body,
+                       persona="admin" if _is_root(ctx) else "rep",
+                       page_kind="preview", parent_callback=parent_callback,
+                       rows=[[button("بازگشت", parent_callback or "v52:home:rep")]])
+
+
+def apply_pricing_change(ctx, *, seller_key, buyer_rep_id=None, plan_code=None,
+                         price_toman=None, markup_bps=None):
+    """Apply after the caller's confirmation; authorization lives in pricing_service."""
+    from pricing_service import set_rep_custom_price, set_rep_markup
+    actor, _ = _actor(ctx)
+    if actor is None:
+        raise PermissionError("هویت مدیر معتبر نیست.")
+    with database.get_db() as conn:
+        if markup_bps is not None:
+            rep_id = int(str(seller_key).split(":", 1)[1])
+            return set_rep_markup(conn, actor_tg_id=actor, rep_id=rep_id, markup_bps=markup_bps)
+        return set_rep_custom_price(
+            conn, actor_tg_id=actor, seller_key=seller_key,
+            buyer_rep_id=buyer_rep_id, plan_code=plan_code, price_toman=price_toman)
+
+
+__all__ = ["show_sub_reps", "begin_sub_rep", "preview_rep_change",
+           "preview_pricing_change", "apply_pricing_change"]

@@ -20,6 +20,10 @@ class DeliveryRejected(DeliveryError):
     """The transport reported a definitive, non-retryable rejection."""
 
 
+class DeliveryEvidencePending(DeliveryError):
+    """Known pre-send evidence needs refresh; no transport attempt occurred."""
+
+
 class StaleDeliveryLease(DeliveryError):
     """A worker no longer owns the delivery lease."""
 
@@ -73,6 +77,13 @@ def _notify_backlog(
     callback: Callable[[int, int, Mapping[str, Any]], Any] | None,
     *, bot_id: int, delivery_id: int, state: str, attempts: int,
 ) -> None:
+    # SVC-61/23: a terminal delivery always alarms (structured, secret-free),
+    # even when the production caller passes no backlog callback.
+    if state in {"delivery_unknown", "delivery_blocked"}:
+        import logging
+        logging.getLogger(__name__).warning(
+            "outbox terminal delivery_id=%s bot_id=%s state=%s attempts=%s",
+            delivery_id, bot_id, state, attempts)
     if callback is None:
         return
     try:
@@ -139,6 +150,8 @@ def deliver_one(
 
     try:
         allowed = authorize_delivery(conn, claim)
+    except DeliveryEvidencePending:
+        return record("pending", next_at=int(read_clock()) + 30, error="evidence_pending")
     except Exception:
         return record("delivery_blocked", error="acl_check_failed")
     if allowed is not True:
@@ -161,6 +174,8 @@ def deliver_one(
         resource = dict(resource)
         if "file_id" in resource and int(resource.get("file_bot_id") or 0) != bot_id:
             return record("delivery_blocked", error="file_id_bot_mismatch")
+    except DeliveryEvidencePending:
+        return record("pending", next_at=int(read_clock()) + 30, error="evidence_pending")
     except Exception:
         return record("delivery_blocked", error="resource_or_credential_unavailable")
 
@@ -203,5 +218,5 @@ def deliver_one(
 
 
 __all__ = [
-    "DeliveryError", "DeliveryRejected", "StaleDeliveryLease", "retry_delay", "deliver_one",
+    "DeliveryError", "DeliveryRejected", "DeliveryEvidencePending", "StaleDeliveryLease", "retry_delay", "deliver_one",
 ]

@@ -7,6 +7,8 @@ import config
 import database
 import v52_router
 from confirmation_service import create_confirmation
+from finance_manager import financial_order_code, financial_order_label
+from checkout_ui import reference_copy_row
 from order_service import _atomic
 from settlement_service import edge_snapshot
 from ui_v52 import render_page, button
@@ -47,7 +49,7 @@ def settlement_page(ctx, edge_id):
             callback, title = "v52:order:"+quote["quote_id"], "پرداخت بدهی و ثبت رسید"
     return render_page("پیش‌نمایش تسویهٔ نمایندگی",
         f"یال {edge_id}\nبدهی همین رابطهٔ مالی {edge['debt_toman']:,} تومان\n"
-        "واریزی فقط پس از تأیید به همین رابطهٔ مالی منظور می‌شود.",
+        "واریزی فقط پس از تأیید به همین رابطهٔ مالی منظور می‌شود؛ اگر بدهی تا زمان تأیید کمتر شده باشد، مازاد به کیف پول شما نزد همین فروشنده برمی‌گردد.",
         persona="admin" if root else "rep", page_kind="preview",
         parent_callback="v52:finance" if root else "v52:home:rep", rows=[[button(title, callback)]])
 
@@ -72,9 +74,11 @@ def begin_additional(ctx, order_id):
     _private(ctx, root=True)
     with database.get_db() as conn:
         _extra_order(conn, ctx, order_id)
+        code = financial_order_code(conn, order_id)
     v52_router.DEFAULT_FSM.set(ctx, "additional_payment", payload={"order_id":order_id},
                               parent_callback="v52:finance", now=int(time.time()))
     return render_page("ثبت واریز تکمیلی",
+        f"سفارش: {financial_order_label(code)}\n"
         "پس از تطبیق با بانک، مبلغ واقعی، مرجع بانکی، شمارهٔ کارت یا شبای مقصد و شرح مدرک را وارد کنید.\n"
         "<code>مبلغ | مرجع بانکی | مقصد | شرح مدرک</code>\n"
         "این مبلغ به کیف پول مشتری نزد همان فروشنده می‌رود و تحویل سفارش دوباره اجرا نمی‌شود.",
@@ -93,6 +97,7 @@ def preview_additional(ctx, order_id, text):
     now = int(time.time())
     with database.get_db() as conn, _atomic(conn):
         order = _extra_order(conn, ctx, order_id)
+        code = financial_order_code(conn, order_id)
         # Validate the immutable destination before offering a confirmation.
         attempt = conn.execute("SELECT evidence_cipher FROM payment_attempts WHERE order_id=? AND merchant_key=? AND state='succeeded' "
                                "AND assigned_card_id IS NOT NULL ORDER BY verified_at DESC,created_at DESC LIMIT 1", (order_id,order["merchant_key"])).fetchone()
@@ -109,12 +114,15 @@ def preview_additional(ctx, order_id, text):
                      (nonce,encrypt_secret(json.dumps(payment,ensure_ascii=False,sort_keys=True),"hstagent/columns/v1")))
     v52_router.DEFAULT_FSM.clear(ctx)
     import html
+    rows = [[button("تأیید و ثبت واریز", "v52:extraok:" + nonce)]]
+    if copy := reference_copy_row("کپی کد خرید", code):
+        rows.append(copy)
     return render_page("تأیید واریز تکمیلی",
-        f"سفارش {order_id}\nمبلغ {amount:,} تومان\nمرجع {html.escape(parts[1])}\n"
+        f"سفارش: {financial_order_label(code)}\nمبلغ {amount:,} تومان\nمرجع {html.escape(parts[1])}\n"
         f"مقصد با پایان {html.escape(parts[2][-4:])}\nشرح {html.escape(parts[3])}\n"
         "مبلغ فقط به کیف پول همان مشتری و فروشنده اضافه می‌شود.",
         persona="admin", page_kind="preview", parent_callback="v52:finance",
-        rows=[[button("تأیید و ثبت واریز", "v52:extraok:"+nonce)]])
+        rows=rows)
 
 
 def confirm_additional(ctx, nonce):

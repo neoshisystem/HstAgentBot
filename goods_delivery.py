@@ -105,6 +105,8 @@ def _record(conn, order_id, state, *, delivery_id=None, now=None):
                                   purpose=PURPOSE, resource_type=RESOURCE, now=now)
         from checkout_promotions import complete_delivered_promotions
         complete_delivered_promotions(conn, order_id, now=now)
+        from checkout_ui import enqueue_order_audience_notices
+        enqueue_order_audience_notices(conn, order_id, "completed")
         _job_state(conn, order_id, "complete")
     elif state in {"delivery_unknown", "delivery_blocked"}:
         conn.execute(

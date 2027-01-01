@@ -22,6 +22,7 @@ from telegram.ext import ContextTypes
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import database
+from financial_service import wallet_display_for_context, wallet_display_lines
 from v52_ui_policy import available_menu_rows
 import nlp_matcher
 import finance_manager
@@ -40,7 +41,8 @@ def _v52_ui_enabled() -> bool:
 
 
 async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, order_id,
-                              for_role="end_user", rep_id=None):
+                              for_role="end_user", rep_id=None, owner_tg_id=None,
+                              customer_name=None):
     """Create the client on an active panel when the pre-allocated pool is empty.
 
     Returns a legacy-shaped result so the caller's existing SUCCESS / FAILURE /
@@ -49,10 +51,22 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
     lock for reconciliation.
     """
     import panel_provisioning_service as provisioning
+    if for_role == "rep":
+        # CP0166 SVC-07: a deleted/inactive rep cannot provision on a panel,
+        # and the actor must own the membership.  Checked before dispatch.
+        with database.get_db() as conn:
+            rep_row = conn.execute(
+                "SELECT telegram_id FROM representatives WHERE id=? AND is_active=1"
+                + database.representative_not_deleted_clause(conn),
+                (rep_id,)).fetchone()
+        if rep_row is None or int(rep_row[0] or 0) != int(user.id):
+            return {"status": "failed", "state": "definite_failure", "dispatched": False,
+                    "reason": "representative_inactive_or_deleted"}
     try:
         with database.get_db() as conn:
             panel = provisioning.select_panel(
-                conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code)
+                conn, for_role=for_role, rep_id=rep_id, plan_code=plan_code,
+                mintable_only=True, chosen_amount=True)
     except provisioning.ProvisioningError as exc:
         return {"status": "failed", "state": "definite_failure", "dispatched": False,
                 "reason": str(exc)}
@@ -62,19 +76,23 @@ async def _provision_on_panel(user, context, *, plan_code, gb, days, comment, or
         return {"status": "failed", "state": "definite_failure", "dispatched": False,
                 "reason": f"adapter_unavailable:{type(exc).__name__}"}
     try:
-        inbound_ids = provisioning.resolve_inbound_ids(panel)
-        if not inbound_ids:
-            inbound_ids = await provisioning.discover_inbound_ids(adapter)
+        if callable(getattr(adapter, "list_inbounds", None)):
+            inbounds = await adapter.list_inbounds()
+            inbound_ids = provisioning.resolve_sellable_inbound_ids(panel, inbounds)
+        else:
+            inbound_ids = provisioning.resolve_inbound_ids(panel)
         email = None
         with database.get_db() as conn:
             outcome = await provisioning.provision_account(
                 adapter, conn,
                 panel=panel, email=email, gb=float(gb), days=int(days),
-                plan_code=plan_code, for_role=for_role,
-                owner_tg_id=int(user.id), actor_tg_id=int(user.id),
+                plan_code=plan_code, for_role=for_role, chosen_amount=True,
+                owner_tg_id=int(owner_tg_id or user.id), actor_tg_id=int(user.id),
                 bot_id=int(getattr(context.bot, "id", 0) or 0),
                 seller_key="root" if rep_id is None else f"rep:{int(rep_id)}",
-                rep_id=rep_id, customer_name=getattr(user, "full_name", "") or "",
+                rep_id=rep_id,
+                customer_name=(customer_name if customer_name is not None
+                               else getattr(user, "full_name", "") or ""),
                 # ``panel_operations.order_id`` is a foreign key into
                 # ``payment_orders``; a wallet purchase is keyed by its
                 # user_action_intent, so the intent id travels in the comment
@@ -167,19 +185,13 @@ def build_user_portal_keyboard(base_role: str | None = None, *, enforce_readines
     """Build a focused consumer workspace after the v5.2 rollout."""
     if enforce_readiness or _v52_ui_enabled():
         rows = [
-            [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services"),
-             InlineKeyboardButton("🛍 فروشگاه کالای دیجیتال", callback_data="v52:shop:catalog")],
-            [InlineKeyboardButton("👤 پروفایل‌های اشتراک", callback_data="v52:profiles"),
-             InlineKeyboardButton("💳 کیف پول", callback_data="user:wallet")],
-            [InlineKeyboardButton("سفارش‌های من", callback_data="v52:orders")],
-            [InlineKeyboardButton("🎫 تیکت‌های من", callback_data="v52:tickets"),
-             InlineKeyboardButton("📦 محصولات خریداری‌شده من", callback_data="user:digital_goods:1")],
-            [InlineKeyboardButton("🚨 گزارش تخلف", callback_data="v52:abuse")],
-            [InlineKeyboardButton("🎁 دعوت از دوستان (کد معرف)", callback_data="user:referral")],
-            # --- بخش‌های عملیاتی: ادغام‌شده با منوی قدیمی (نه حذف‌شده) ---
-            [InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="v52:shop"),
-             InlineKeyboardButton("🔗 اتصال اکانت به تلگرام", callback_data="user:prompt_link")],
-            [InlineKeyboardButton("📋 تعرفه‌ها و قیمت‌ها", callback_data="user:pricing")],
+            [InlineKeyboardButton("🛒 خرید سرویس", callback_data="v52:service")],
+            [InlineKeyboardButton("📱 سرویس‌های من", callback_data="user:services")],
+            [InlineKeyboardButton("🛍 فروشگاه کالا", callback_data="user:goods_hub")],
+            [InlineKeyboardButton("📋 سفارش‌های من", callback_data="v52:orders")],
+            [InlineKeyboardButton("💳 کیف پول", callback_data="user:wallet"),
+             InlineKeyboardButton("🎫 پشتیبانی", callback_data="user:support_hub")],
+            [InlineKeyboardButton("🎁 دعوت از دوستان", callback_data="user:referral")],
         ]
         rows.extend(persona_switch_rows(base_role))
         return InlineKeyboardMarkup(available_menu_rows(rows, persona="user"))
@@ -209,6 +221,20 @@ def build_back_to_user_keyboard(extra_buttons=None, back_callback="user:main") -
     else:
         buttons.append([InlineKeyboardButton("🏠 بازگشت به پورتال کاربری", callback_data="user:main")])
     return InlineKeyboardMarkup(buttons)
+
+
+def _personal_services(update, context):
+    actor = update.effective_user.id
+    chat = update.effective_chat
+    bot_id = getattr(getattr(context, "bot", None), "id", None)
+    if (getattr(chat, "type", None) != "private" or chat.id != actor
+            or type(bot_id) is not int or bot_id <= 0):
+        return None
+    from registration_service import RegistrationError
+    try:
+        return database.get_user_linked_accounts(actor, bot_id)
+    except (PermissionError, RegistrationError):
+        return None
 
 
 async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, edit_message=False):
@@ -244,13 +270,14 @@ async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, e
             await update.message.reply_text(msg)
         return
 
-    wallet_bal = database.get_user_wallet_balance(user.id)
-    linked_accs = database.get_user_linked_accounts(user.id)
+    wallet = wallet_display_for_context(context, user.id)
+    linked_accs = _personal_services(update, context)
+    service_count = f"{len(linked_accs)} سرویس" if linked_accs is not None else "در دسترس نیست"
 
     text = (
         f"👋 **سلام {user.first_name} گرامی، به پورتال هوشمند خوش آمدید.**\n\n"
-        f"• موجودی کیف پول شما: **{wallet_bal:,} تومان**\n"
-        f"• تعداد سرویس‌های متصل: **{len(linked_accs)} سرویس**\n\n"
+        f"{wallet_display_lines(wallet)}\n"
+        f"• تعداد سرویس‌های متصل: **{service_count}**\n\n"
         "👇 لطفاً بخش مورد نظر خود را انتخاب نمایید:"
     )
     keyboard = build_user_portal_keyboard(base_role=role, enforce_readiness=bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")))
@@ -262,10 +289,16 @@ async def show_user_portal(update: Update, context: ContextTypes.DEFAULT_TYPE, e
     # so the menu keeps the single, correctly-labelled entry.
 
     if edit_message and update.callback_query:
+        import message_edit
+        if message_edit.is_media_message(getattr(update.callback_query, "message", None)):
+            await message_edit.render_page(update.callback_query, text=text, parse_mode=ParseMode.MARKDOWN,
+                                           reply_markup=keyboard)
+            return
         try:
             await update.callback_query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        except BadRequest:
-            pass
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                raise
     elif update.message:
         await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
 
@@ -319,6 +352,22 @@ def _delivered_goods_scope(conn, update, context):
         "AND d.state='sent' AND d.message_id>0)))",
         (bot, merchant, *actors, *actors),
     )
+
+
+async def _show_owned_card(update, context, account):
+    import account_card_service
+    import admin_panel
+    from rep_bot import _v52_actor_context, _send_v52_page, _v52_confirmation_identity
+    try:
+        ctx = _v52_actor_context(update, context, "user")
+        _v52_confirmation_identity(ctx)
+        card = await account_card_service.build_account_card(
+            ctx, int(account["id"]),
+            adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
+            parent_callback="user:services")
+        await _send_v52_page(update.callback_query, card)
+    except (PermissionError, ValueError, account_card_service.AccountCardError):
+        await update.callback_query.answer("کارت سرویس در این گفتگو در دسترس نیست.", show_alert=True)
 
 
 async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -415,7 +464,8 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             await query.answer("⛔️ این سرویس به حساب تلگرام شما متصل نیست.", show_alert=True)
             return
         parts[2] = owned_account["email"]
-    if _v52_ui_enabled() and action in {"reset_sub", "confirm_reset_sub", "do_reset_sub"}:
+    if (action in {"reset_sub", "confirm_reset_sub", "do_reset_sub"}
+            and (_v52_ui_enabled() or getattr(context, "bot_data", {}).get("enforce_v52_readiness"))):
         await _show_legacy_reset_preview(update, context, owned_account)
         return
 
@@ -427,114 +477,101 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         return
 
     # 2. My Services List
+    elif action in {"goods_hub", "support_hub"}:
+        if action == "goods_hub":
+            title = "فروشگاه کالای دیجیتال"
+            buttons = [("کاتالوگ کالا", "v52:shop:catalog"), ("کالاهای من", "user:digital_goods:1")]
+        else:
+            title = "پشتیبانی"
+            buttons = [("تیکت‌های من", "v52:tickets"), ("گزارش تخلف", "v52:abuse")]
+        rows = available_menu_rows(
+            [[InlineKeyboardButton(label, callback_data=route)] for label, route in buttons], persona="user",
+        )
+        await query.edit_message_text(title, reply_markup=build_back_to_user_keyboard(rows))
+        await query.answer()
+
     elif action == "services":
-        accs = database.get_user_linked_accounts(user.id)
-        if not accs:
+        canonical = bool(getattr(context, "bot_data", {}).get("enforce_v52_readiness")) or _v52_ui_enabled()
+        purchase_path = "v52:service" if canonical else "user:buy_service"
+        accs = _personal_services(update, context)
+        if accs is None:
+            await query.answer("فهرست در دسترس نیست. از گفت‌وگوی خصوصی بات معتبر وارد شوید.", show_alert=True)
+            return
+        from account_card_service import reservation_button, send_service_list
+        from rep_bot import _v52_actor_context
+        scope = _v52_actor_context(update, context, "user")
+        from account_card_service import service_filter, SERVICE_FILTERS
+        selected = parts[3] if len(parts)>3 and parts[3] in SERVICE_FILTERS else "active"
+        def route(key,n):
+            if key == "active":
+                return "user:services" if n == 1 else f"user:services:{n}"
+            return f"user:services:{n}:{key}"
+        has_services = bool(accs)
+        accs, filters = service_filter(accs, selected, route)
+        total = len(accs)
+        pages = max(1, (total + 9) // 10)
+        raw = parts[2] if len(parts) > 2 else "1"
+        page = max(1, min(pages, int(raw))) if raw.isdecimal() and len(raw) <= 8 else 1
+        accs = accs[(page-1)*10:page*10]
+        service_tools = [
+            [reservation_button(scope, "u" if selected=="active" else "u_"+selected, page)],
+            [InlineKeyboardButton("🔎 جستجوی سرویس", callback_data=f"v52:svcq:u:{selected}:{page}")],
+            [InlineKeyboardButton("اتصال حساب", callback_data="user:prompt_link"),
+             InlineKeyboardButton("تعرفه‌ها", callback_data="user:pricing")],
+        ]
+        if canonical:
+            service_tools += available_menu_rows(
+                [[InlineKeyboardButton("پروفایل اشتراک", callback_data="v52:profiles")]], persona="user",
+            )
+        if not has_services:
+            extra_btns = [[InlineKeyboardButton("خرید سرویس", callback_data=purchase_path)]]
+            if canonical:
+                extra_btns = available_menu_rows(extra_btns, persona="user")
+            purchase = extra_btns[0][0]
             lines = [
                 "📱 **سرویس‌های من:**\n",
-                "در حال حاضر هیچ سرویسی به تلگرام شما متصل نیست!\n",
-                "• اگر قبلاً سرویسی خریده‌اید، با دکمه «اتصال اکانت به تلگرام» آن را اضافه کنید.",
-                "• اگر سرویس جدید می‌خواهید، از دکمه «خرید سرویس جدید» استفاده نمایید."
+                "در این بات سرویسی به نام شما پیدا نشد.\n",
+                "برای بررسی دسترسی به سرویس قبلی، «اتصال حساب» را بزنید.",
+                (f"برای دیدن دلیل، «{purchase.text}» را بزنید." if purchase.callback_data != purchase_path
+                 else f"برای دیدن تعرفه‌های قابل خرید، «{purchase.text}» را بزنید."),
             ]
-            extra_btns = [
-                [
-                    InlineKeyboardButton("🛒 خرید سرویس جدید", callback_data="user:buy_service"),
-                    InlineKeyboardButton("🔗 اتصال اکانت به تلگرام", callback_data="user:prompt_link")
-                ]
-            ]
-            keyboard = build_back_to_user_keyboard(extra_btns)
-            await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-            await query.answer()
+            keyboard = build_back_to_user_keyboard(extra_btns + service_tools)
+            await send_service_list(query, scope, accs, lines, keyboard)
             return
 
         lines = [
-            f"📱 **سرویس‌های فعال شما ({len(accs)} سرویس):**\n",
+            f"📱 **سرویس‌های شما ({total} سرویس) · صفحه {page} از {pages}:**\n",
             "جهت مشاهده وضعیت، تمدید، دریافت لینک یا QR، روی سرویس مورد نظر کلیک فرمایید:\n"
         ]
-        extra_btns = []
-        row = []
+        extra_btns = filters
+        if not total:
+            lines[-1] = "نتیجه‌ای در این فیلتر نیست."
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
-            status_dot = "🟢" if a.get("enable") else "🛑"
-            row.append(InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name} · #{a['id']}", callback_data=f"v52:account:{int(a['id'])}"))
-            if len(row) == 2:
-                extra_btns.append(row)
-                row = []
-        if row:
-            extra_btns.append(row)
+            status_dot = a["service_badge"]
+            from account_card_service import remember_parent
+            from rep_bot import _v52_actor_context
+            remember_parent(scope, a["id"], route(selected,page))
+            extra_btns.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
+                                                    callback_data=f"v52:account:{int(a['id'])}:summary")])
+        nav = [InlineKeyboardButton(label, callback_data=route(selected,n))
+               for label,n in (("قبلی",page-1),("بعدی",page+1)) if 1 <= n <= pages]
+        if nav:
+            extra_btns.append(nav)
 
-        keyboard = build_back_to_user_keyboard(extra_btns)
-        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-        await query.answer("لیست سرویس‌ها")
+        keyboard = build_back_to_user_keyboard(extra_btns + service_tools)
+        await send_service_list(query, scope, accs, lines, keyboard)
 
     # 2.1 View Specific Service — beautiful Account Card
     elif action == "view_acc":
         if not owned_account:
             await query.answer("⚠️ اطلاعات این سرویس در دسترس نیست.", show_alert=True)
             return
-        import account_card_service
-        import admin_panel
-        card_ctx = {"actor_tg_id": user.id, "persona": "user", "telegram_id": user.id}
-        try:
-            card = await account_card_service.build_account_card(
-                card_ctx, int(owned_account["id"]),
-                adapter_factory=admin_panel._get_admin_panel_adapter_factory(context),
-                parent_callback="user:services")
-            await query.edit_message_text(
-                card.text, parse_mode=ParseMode.HTML, reply_markup=card.reply_markup)
-            await query.answer()
-        except account_card_service.AccountCardDenied as exc:
-            await query.answer(f"⛔️ {exc}", show_alert=True)
-        except account_card_service.AccountCardError as exc:
-            await query.answer(f"⚠️ {exc}", show_alert=True)
+        await _show_owned_card(update, context, owned_account)
 
-    # 2.2 Sub Link Delivery
-    elif action == "get_sub_link":
-        acc_code = parts[2] if len(parts) > 2 else ""
-        insp = await asyncio.to_thread(xui_manager.inspect_client, acc_code, scope="all", by_code_only=True)
-        if insp.get("status") == "ok":
-            sub_link = insp["data"].get("sub_link") or sub_manager.get_subscription_url(insp["data"].get("sub_id", ""))
-            if not sub_link:
-                await query.answer("لینک اشتراک در تنظیمات دامنه تعریف نشده است.", show_alert=True)
-                return
-            msg = (
-                f"🔗 **لینک اشتراک سابسکریپشن اکانت {acc_code}:**\n\n"
-                f"`{sub_link}`\n\n"
-                "💡 این لینک را کپی کرده و در نرم‌افزار اتصال خود (v2rayNG, Streisand, v2box, Hiddify) وارد فرمایید."
-            )
-            await query.message.reply_text(
-                msg, parse_mode=ParseMode.MARKDOWN,
-                reply_markup=build_back_to_user_keyboard(back_callback="user:services"),
-            )
-            await query.answer("لینک ارسال شد.")
-        else:
-            await query.answer("❌ خطا در بازیابی لینک.", show_alert=True)
-
-    # 2.3 QR Delivery
-    elif action == "get_qr":
-        acc_code = parts[2] if len(parts) > 2 else ""
-        qr_type = parts[3] if len(parts) > 3 else "sub"
-        insp = await asyncio.to_thread(xui_manager.inspect_client, acc_code, scope="all", by_code_only=True)
-        if insp.get("status") == "ok":
-            client_info = insp["data"]
-            sub_url = client_info.get("sub_link") or sub_manager.get_subscription_url(client_info.get("sub_id", ""))
-            if not sub_url:
-                await query.answer("دامنه سابسکریپشن در تنظیمات سامانه تعریف نشده است.", show_alert=True)
-                return
-            try:
-                qr_bytes = sub_manager.generate_qr_code(sub_url)
-                caption = f"📱 **QR کد اشتراک اکانت {acc_code}**\n\nلینک: `{sub_url}`"
-                await query.message.reply_photo(
-                    photo=qr_bytes, caption=caption, parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=build_back_to_user_keyboard(back_callback="user:services"),
-                )
-            except Exception:
-                logger.exception("Could not create or deliver subscription QR for %s", acc_code)
-                await query.answer("❌ ساخت یا ارسال QR ناموفق بود؛ لینک اشتراک تغییری نکرده است.", show_alert=True)
-                return
-            await query.answer("QR ارسال شد.")
-        else:
-            await query.answer("❌ خطا در تولید QR.", show_alert=True)
+    # Compatibility callbacks never inspect a code across all panels.
+    elif action in {"get_sub_link", "get_qr"}:
+        await _show_owned_card(update, context, owned_account)
 
     # 2.4 Reset Sub — persist only a confirmed remote rotation.
     elif action == "reset_sub":
@@ -637,7 +674,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
     elif action == "buy_service":
         import pricing_service
         show_all = len(parts) > 2 and parts[2] == "all"
-        wallet_bal = database.get_user_wallet_balance(user.id)
+        wallet = wallet_display_for_context(context, user.id)
+        if wallet is None:
+            await query.answer("ماندهٔ کیف پول فعلاً قابل بررسی نیست.", show_alert=True)
+            return
+        wallet_bal = wallet["available"]
         # Every price shown here is the actor's own effective tier price, computed by
         # the same resolver the intent guard re-checks at confirmation time, so a VIP
         # user sees and pays the VIP rate instead of the untiered list price. The plan
@@ -712,7 +753,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             await query.answer("⛔️ این درخواست خرید منقضی شده یا قبلاً استفاده شده است؛ منوی خرید را دوباره باز کنید.", show_alert=True)
             return
 
-        wallet_bal = database.get_user_wallet_balance(user.id)
+        wallet = wallet_display_for_context(context, user.id)
+        if wallet is None:
+            await query.answer("ماندهٔ کیف پول فعلاً قابل بررسی نیست.", show_alert=True)
+            return
+        wallet_bal = wallet["available"]
         price = int(intent["amount"])
         if wallet_bal < price:
             deficit = price - wallet_bal
@@ -970,13 +1015,13 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 failure_text = (
                     f"❌ سرویس صادر نشد (درخواست هرگز به پنل ارسال نشد).\n"
                     f"• مبلغ **{price:,} تومان** کامل به کیف پول شما بازگشت داده شد.\n"
-                    f"• موجودی جدید: **{database.get_user_wallet_balance(user.id):,} تومان**"
+                    + wallet_display_lines(wallet_display_for_context(context, user.id))
                 )
             else:
                 failure_text = (
                     f"❌ صدور سرویس توسط پنل رد شد.\n"
                     f"• مبلغ **{price:,} تومان** به کیف پول بازگشت داده شد.\n"
-                    f"• موجودی جدید: **{database.get_user_wallet_balance(user.id):,} تومان**"
+                    + wallet_display_lines(wallet_display_for_context(context, user.id))
                 )
             await query.message.reply_text(
                 failure_text,
@@ -1000,11 +1045,27 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
     # 4. User Wallet View
     elif action == "wallet":
-        bal = database.get_user_wallet_balance(user.id)
-        locked = database.get_user_locked_amount(user.id)
+        from financial_service import wallet_display
+        from quote_service import _bot_context
+        try:
+            with database.get_db() as conn:
+                conn.execute("BEGIN")
+                merchant = (_bot_context(conn, context.bot.id)["merchant_key"]
+                            if database._table_present(conn, "bot_registry") and
+                            conn.execute("SELECT 1 FROM bot_registry LIMIT 1").fetchone() else "root")
+                wallet = wallet_display(conn, merchant, user.id)
+        except (ValueError, OSError, sqlite3.Error):
+            await query.edit_message_text(
+                "ماندهٔ کیف پول در حال حاضر قابل بررسی نیست. دوباره تلاش کنید.",
+                reply_markup=build_back_to_user_keyboard(),
+            )
+            await query.answer()
+            return
+        locked = wallet["held"]
         lines = [
             f"💳 **کیف پول من: {user.first_name}**\n",
-            f"• موجودی قابل برداشت: **{bal:,} تومان**",
+            f"• کل دارایی: **{wallet['total']:,} تومان**",
+            f"• موجودی قابل برداشت: **{wallet['available']:,} تومان**",
         ]
         if locked:
             lines.append(f"• مبلغ محفوظ در تراکنش معلق: **{locked:,} تومان**")
@@ -1015,7 +1076,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         )
         if locked:
             lines.append(
-                "\nℹ️ مبلغ محفوظ کسر شده اما سرویس آن هنوز نهایی نشده است؛ "
+                "\nℹ️ مبلغ محفوظ فعلاً قابل خرج نیست؛ "
                 "برای مشاهده جزئیات روی «⏳ تراکنش‌های معلق» بزنید."
             )
         extra_btns = [
@@ -1134,22 +1195,65 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
 
     # 4.1 User Receipts
     elif action == "receipts":
-        rcps = database.get_user_receipts(user.id, limit=10)
-        lines = ["📑 **سوابق پرداخت‌ها و فیش‌های واریزی شما:**\n"]
+        from html import escape
+        from finance_manager import receipt_status_label
+        from checkout_ui import receipt_reference, reference_copy_row
+        from purchase_references import display
+
+        if chat.type != "private" or chat.id != user.id:
+            await query.answer("سوابق رسید فقط در گفت‌وگوی خصوصی خودتان نمایش داده می‌شود.", show_alert=True)
+            return
+        bot_id = getattr(getattr(context, "bot", None), "id", None)
+        if bot_id:
+            from checkout_ui import order_scope
+            from telegram_identity import placeholders
+            try:
+                with database.get_db() as conn:
+                    conn.execute("BEGIN")
+                    if database._table_present(conn, "bot_registry") and conn.execute(
+                        "SELECT 1 FROM bot_registry LIMIT 1"
+                    ).fetchone():
+                        bot, merchant, actors = order_scope(conn, {
+                            "actor_tg_id": user.id, "chat_id": chat.id, "chat_type": chat.type, "bot_id": bot_id,
+                        })
+                        rows = conn.execute(
+                            "SELECT r.* FROM payment_receipts r WHERE r.merchant_key=? "
+                            f"AND r.user_id IN ({placeholders(actors)}) AND ((r.order_id IS NOT NULL AND r.bot_id=?) OR "
+                            "(?='root' AND r.order_id IS NULL AND r.role='end_user' "
+                            "AND (r.bot_id IS NULL OR r.bot_id=?) "
+                            "AND EXISTS (SELECT 1 FROM receipt_notification_outbox n "
+                            "WHERE n.receipt_id=r.id AND n.source_bot_id=?))) "
+                            "ORDER BY r.created_at DESC,r.id DESC LIMIT 10",
+                            (merchant, *actors, bot, merchant, bot, bot),
+                        ).fetchall()
+                        rcps = [dict(row) for row in rows]
+                    else:
+                        rcps = database.get_user_receipts(user.id, limit=10)
+            except (ValueError, PermissionError, OSError, sqlite3.Error):
+                await query.answer("سوابق رسید در این بات قابل بررسی نیست.", show_alert=True)
+                return
+        else:
+            # Transport-less legacy callers still use the pre-registry reader.
+            rcps = database.get_user_receipts(user.id, limit=10)
+        lines = ["📑 <b>سوابق پرداخت‌ها و فیش‌های واریزی شما:</b>"]
+        rows = []
         if not rcps:
             lines.append("• تاکنون هیچ تراکنش واریزی ثبت نکرده‌اید.")
-        else:
-            for r in rcps:
-                status_icon = "⏳ در انتظار تایید" if r["status"] == "pending" else ("✅ تایید شده" if r["status"] == "approved" else "❌ رد شده")
-                lines.append(
-                    f"• `{r['tracking_code']}` | **{r['amount_toman']:,} ت** | {status_icon}\n"
-                    f"  تاریخ: `{r['created_at'][:16]}`"
-                )
-                if r.get("rejection_reason") and r["status"] == "rejected":
-                    lines.append(f"  علت رد: _{r['rejection_reason']}_")
-
-        keyboard = build_back_to_user_keyboard([[InlineKeyboardButton("➕ شارژ مجدد کیف پول", callback_data="user_deposit_start")]], back_callback="user:wallet")
-        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+        for receipt in rcps:
+            reference = receipt_reference(dict(receipt))
+            code = escape(display(reference))
+            date = escape(str(receipt["created_at"])[:16])
+            status = escape(receipt_status_label(receipt["status"]))
+            lines.append(f"• <code>{code}</code> | <b>{receipt['amount_toman']:,} تومان</b> | {status}\n  تاریخ: {date}")
+            if copy := reference_copy_row("کپی کد", reference):
+                rows.append(copy)
+            if receipt.get("order_id"):
+                rows.append([InlineKeyboardButton(
+                    "پشتیبانی رسید", callback_data=f"v52:sreceipt:1:{receipt['id']}",
+                )])
+        rows.append([InlineKeyboardButton("شارژ کیف پول", callback_data="user_deposit_start")])
+        keyboard = build_back_to_user_keyboard(rows, back_callback="user:wallet")
+        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=keyboard)
         await query.answer("سوابق پرداخت")
 
     # 5. Account activation and existing-access prompt
@@ -1249,13 +1353,14 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             if nav:
                 extra_btns.append(nav)
         lines.append("\nبرای پیگیری کالای تحویل‌نشده یا سابقهٔ قدیمی، با پشتیبانی تماس بگیرید.")
-        keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:main")
+        keyboard = build_back_to_user_keyboard(extra_btns, back_callback="user:goods_hub" if _v52_ui_enabled() or getattr(context, "bot_data", {}).get("enforce_v52_readiness") else "user:main")
         await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         await query.answer()
 
-    elif action in {"digital_goods_detail", "dg_order", "dg_guide"}:
+    elif action in {"digital_goods_detail", "dg_order", "dg_guide", "dga", "dgg"}:
+        from_order = action in {"dga", "dgg"}
         key = parts[2] if len(parts) >= 3 else ""
-        show_guide = action == "dg_guide"
+        show_guide = action in {"dg_guide", "dgg"}
         page = parts[3] if len(parts) >= 4 else "1"
         guide_page = parts[4] if show_guide and len(parts) == 5 else ""
         inventory_detail = action == "digital_goods_detail"
@@ -1277,7 +1382,8 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             with database.get_db() as conn:
                 conn.execute("BEGIN")
                 scope, bindings = _delivered_goods_scope(conn, update, context)
-                selector = " AND di.id=?" if inventory_detail else " AND f.inventory_id IS NULL AND o.order_id=?"
+                selector = (" AND di.id=?" if inventory_detail else " AND o.order_id=?" if from_order
+                            else " AND f.inventory_id IS NULL AND o.order_id=?")
                 columns = {column["name"] for column in conn.execute("PRAGMA table_info(digital_products)")}
                 guide = "dp.usage_guide" if "usage_guide" in columns else "''"
                 row = conn.execute(
@@ -1306,16 +1412,18 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         except (PermissionError, ValueError, sqlite3.OperationalError):
             await query.answer("تحویل قابل تأیید نیست. در صورت نیاز با پشتیبانی پیگیری کنید.", show_alert=True)
             return
+        guide_route = "dgg" if from_order else "dg_guide"
+        detail_route = "dga" if from_order else "dg_order"
         if show_guide:
             pages = [file_guide[i:i + 1500] for i in range(0, len(file_guide), 1500)]
             number = max(1, min(int(guide_page), len(pages)))
             navigation = [
-                InlineKeyboardButton(label, callback_data=f"user:dg_guide:{key}:{origin}:{target}")
+                InlineKeyboardButton(label, callback_data=f"user:{guide_route}:{key}:{origin}:{target}")
                 for target, label in ((number - 1, "قبلی"), (number + 1, "بعدی"))
                 if 1 <= target <= len(pages)
             ]
             keyboard = build_back_to_user_keyboard([navigation] if navigation else [],
-                                                   back_callback=f"user:dg_order:{key}:{origin}")
+                                                   back_callback=f"user:{detail_route}:{key}:{origin}")
             await query.edit_message_text(
                 f"راهنمای جاری محصول ({number}/{len(pages)})\n\n{pages[number - 1]}",
                 parse_mode=None, reply_markup=keyboard,
@@ -1330,8 +1438,9 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                                                              usage_guide="" if row["kind"] == "file_document" else str(row["usage_guide"] or ""))
         if len(html_text.encode("utf-16-le")) // 2 > 4096:
             html_text = heading + "\n\nبرای محتوای کامل، پیام تحویل را ببینید یا با پشتیبانی تماس بگیرید."
-        extra = [[InlineKeyboardButton("راهنمای کامل محصول", callback_data=f"user:dg_guide:{key}:{origin}:1")]] if file_guide else []
-        keyboard = build_back_to_user_keyboard(extra, back_callback=f"user:digital_goods:{origin}")
+        extra = [[InlineKeyboardButton("راهنمای کامل محصول", callback_data=f"user:{guide_route}:{key}:{origin}:1")]] if file_guide else []
+        parent = f"v52:orders:{origin}:{key}" if from_order else f"user:digital_goods:{origin}"
+        keyboard = build_back_to_user_keyboard(extra, back_callback=parent)
         await query.edit_message_text(
             html_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         await query.answer()
@@ -1343,7 +1452,11 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             return
         acc_code = owned_account["account_code"]
         import pricing_service
-        wallet_bal = database.get_user_wallet_balance(user.id)
+        wallet = wallet_display_for_context(context, user.id)
+        if wallet is None:
+            await query.answer("ماندهٔ کیف پول فعلاً قابل بررسی نیست.", show_alert=True)
+            return
+        wallet_bal = wallet["available"]
         with database.get_db() as conn:
             plans = pricing_service.plan_catalog(conn, audience="end_user")
             priced = {plan["plan_code"]: pricing_service.resolve_effective_plan_price(
@@ -1501,13 +1614,13 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
                 renew_failure = (
                     f"❌ تمدید انجام نشد (درخواست هرگز به پنل ارسال نشد).\n"
                     f"• مبلغ **{price:,} تومان** کامل به کیف پول شما بازگشت داده شد.\n"
-                    f"• موجودی جدید: **{database.get_user_wallet_balance(user.id):,} تومان**"
+                    + wallet_display_lines(wallet_display_for_context(context, user.id))
                 )
             else:
                 renew_failure = (
                     f"❌ پنل تمدید را رد کرد.\n"
                     f"• مبلغ **{price:,} تومان** به کیف پول بازگشت داده شد.\n"
-                    f"• موجودی جدید: **{database.get_user_wallet_balance(user.id):,} تومان**"
+                    + wallet_display_lines(wallet_display_for_context(context, user.id))
                 )
             await query.message.reply_text(
                 renew_failure,

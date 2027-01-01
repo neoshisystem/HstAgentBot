@@ -200,6 +200,20 @@ def _decode_message(row, ticket_bot_id: int) -> dict:
     }
 
 
+def require_service_context(conn, ctx, account_id):
+    from authorization_policy import current
+    from registration_service import registration_tenant
+    actor, bot = _actor_id(ctx), _bot_id(ctx)
+    current(conn, actor, bot_id=bot)
+    tenant = registration_tenant(conn, bot)
+    account = conn.execute(
+        "SELECT rep_id,seller_key FROM accounts WHERE id=? AND deleted_at IS NULL", (account_id,),
+    ).fetchone()
+    if (not account or not authorize_account(ctx, account_id, "view_stats")
+            or tenant is not None and account["rep_id"] != tenant and account["seller_key"] != f"rep:{tenant}"):
+        raise PermissionError("service ticket is outside this account scope")
+
+
 def build_diagnostic_snapshot(
     ctx: Any, account_id: int, *, panel_reader=None, now: int | None = None
 ) -> dict:
@@ -210,6 +224,7 @@ def build_diagnostic_snapshot(
         raise PermissionError("actor cannot view diagnostics for this account")
 
     with database.get_db() as conn:
+        require_service_context(conn, ctx, exact_id)
         row = conn.execute(
             "SELECT id,account_code,panel_id,deleted_at FROM accounts WHERE id=?",
             (exact_id,),
@@ -403,6 +418,7 @@ def create_ticket(
     ctx: Any, account_id: int | None = None, body: str = "", *,
     ticket_type: str = "disorder", attachment_file_id: str | None = None,
     attachment_bot_id: int | None = None, panel_reader=None, now: int | None = None,
+    purchase=None,
 ) -> dict:
     """Create a support ticket even when the panel snapshot is unavailable.
 
@@ -419,10 +435,13 @@ def create_ticket(
     selected_type = str(ticket_type or "").strip().lower()
     if selected_type not in _TICKET_TYPES:
         raise SupportError("unsupported support ticket type")
+    sale = isinstance(purchase, Mapping) and purchase.get("sale") is True
+    if sale and (exact_id != 0 or purchase.get("receipt_id") is not None):
+        raise SupportError("sale tickets cannot link an account or receipt")
     if exact_id == 0:
         if selected_type == "disorder":
             selected_type = "general"
-        if not str(body or "").strip() and not attachment_file_id:
+        if not sale and not str(body or "").strip() and not attachment_file_id:
             raise SupportError("a ticket must contain text or an attachment")
     elif not authorize_account(ctx, exact_id, "view_stats"):
         raise PermissionError("actor cannot open a ticket for this account")
@@ -442,13 +461,21 @@ def create_ticket(
 
     with database.get_db() as conn, _atomic(conn):
         _validate_bot(conn, bot_id)
+        if purchase is not None:
+            from checkout_ui import purchase_support_context, sale_support_context
+
+            if sale:
+                _, subject = sale_support_context(conn, ctx, purchase["order_id"])
+            else:
+                _, subject = purchase_support_context(conn, ctx, **purchase)
+            note = str(body or "").strip()
+            body = subject + ("\n\n" + note if note else "")
         ticket_id = _next_ticket_code(conn)
         sender_is_rep = _sender_is_rep(conn, ctx)
         if exact_id:
             # The writer lock now excludes ownership changes between this
             # authorization and the ticket/assignment inserts.
-            if not authorize_account(ctx, exact_id, "view_stats"):
-                raise PermissionError("actor cannot open a ticket for this account")
+            require_service_context(conn, ctx, exact_id)
             account = conn.execute(
                 "SELECT id,rep_id,seller_key,deleted_at FROM accounts WHERE id=?",
                 (exact_id,),
@@ -456,6 +483,13 @@ def create_ticket(
             if account is None or account["deleted_at"] is not None:
                 raise SupportError("account does not exist or is deleted")
             assigned_key, assigned_rep = _assignment(conn, account, sender_is_rep=sender_is_rep)
+            if purchase is None and selected_type == "disorder":
+                from account_card_service import owned_purchase
+                from purchase_references import find, display
+                linked = owned_purchase(conn, bot_id, exact_id, actor_id)
+                reference = linked and find(conn, "S", linked["order_id"])
+                if reference:
+                    body = f"سرویس سفارش {display(reference)}\n{body}"
         else:
             assigned_key, assigned_rep = "root", None
         conn.execute(

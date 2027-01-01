@@ -247,7 +247,7 @@ def build_bots_page(ctx, bots, *, reps=(), parent_callback: str = "v52:bots"):
             status = str(_get(bot, "status") or "").lower()
             label = _STATUS_FA.get(status, status)
             rows.append([button(f"{label} | {_owner_label(bot)} | {bot_id}",
-                                f"v52:bot:show:{bot_id}")])
+                                f"v52:bot:view:{bot_id}")])
         rows.append([button("ثبت بات اصلی", "v52:bot:primary")])
         for rep in reps or ():
             rep_id = _positive(_get(rep, "id"), "rep_id")
@@ -293,7 +293,7 @@ def build_bot_detail_page(ctx, bot, *, parent_callback: str = "v52:bots"):
             rows.append([button("🔄 تغییر مالکیت / مصادره به مدیریت کل",
                                 f"v52:bot:reassign:{bot_id}")])
             if status != "active":
-                rows.append([button("🗑 حذف بات", f"v52:bot:delete:{bot_id}")])
+                rows.append([button("🗑 حذف بات", f"v52:bot:del:{bot_id}")])
         rows.append([button("↩️ بازگشت به فهرست بات‌ها", "v52:bots")])
         body = (
             f"شناسهٔ بات: {bot_id}\n"

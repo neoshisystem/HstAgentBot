@@ -158,7 +158,7 @@ def test_the_super_admin_menu_carries_one_unified_tariff_entry_point(monkeypatch
     labels = {button.callback_data: button.text
               for row in admin_panel.build_admin_main_keyboard().inline_keyboard
               for button in row}
-    assert labels["v52:plans"] == "🏷 مدیریت تعرفه‌ها، دسته‌بندی‌ها و پنل‌ها"
+    assert labels["v52:plans"] == "🏷 تعرفه‌ها"
     # The old duplicate entry is gone from the v5.2 menu, and its slot now carries a
     # surface that did not exist before rather than a second tariff menu.
     assert "admin:plans" not in labels
@@ -391,7 +391,7 @@ def test_the_end_user_guard_still_rejects_a_stale_amount(monkeypatch, tmp_path):
             intent_id, VIP_TG_ID, "buy")["status"] == "plan_changed"
 
 
-def test_a_gold_representative_is_charged_their_tier_price(monkeypatch, tmp_path):
+def test_a_gold_representative_legacy_issue_closed_routes_to_shop(monkeypatch, tmp_path):
     with _ecosystem_db(monkeypatch, tmp_path, filename="s57-gold-rep.sqlite3"):
         with database.get_db() as conn:
             _seed_gold_rep(conn)
@@ -403,31 +403,11 @@ def test_a_gold_representative_is_charged_their_tier_price(monkeypatch, tmp_path
         update, query, _message = _make_rep_update("rep:new_acc_plans")
         asyncio.run(rep_panel.handle_rep_callbacks(
             update, SimpleNamespace(user_data={}), rep))
-
         text, kwargs = query.edits[-1]
-        buttons = [button for row in kwargs["reply_markup"].inline_keyboard for button in row]
-        plan_buttons = [b for b in buttons if b.callback_data.startswith("rep:new_plan_chosen:")]
-        assert any("250,000" in b.text for b in plan_buttons)
-
-        update, query, _message = _make_rep_update("rep:new_plan_chosen:20gb_30d")
-        asyncio.run(rep_panel.handle_rep_callbacks(
-            update, SimpleNamespace(user_data={}), rep))
-        text, kwargs = query.edits[-1]
-        issue = [b for row in kwargs["reply_markup"].inline_keyboard for b in row
-                 if b.callback_data.startswith("rep:issue_acc_direct:")]
-        assert issue, "the issuance confirmation must be offered"
-        intent_id = issue[0].callback_data.split(":")[2]
-        intent = database.get_rep_action_intent(intent_id, GOLD_REP_ID, GOLD_REP_TG_ID)
-        assert int(intent["amount"]) == 250000
-        assert "250,000" in text
-
-        started = database.begin_rep_action_intent(intent_id, GOLD_REP_ID, GOLD_REP_TG_ID)
-        assert started["status"] == "started"
-
-
-# --------------------------------------------------------------------------
-# 3. Bank card, domains, pool view and panel settings
-# --------------------------------------------------------------------------
+        assert "مسیر قدیمی بسته" in text
+        callbacks = [b.callback_data for row in kwargs["reply_markup"].inline_keyboard for b in row]
+        assert "v52:service" in callbacks
+        assert not any(c.startswith("rep:new_plan_chosen:") for c in callbacks)
 
 def test_updating_the_card_encrypts_the_number_and_the_payment_reader_sees_it(monkeypatch, tmp_path):
     with _ecosystem_db(monkeypatch, tmp_path, filename="s57-card.sqlite3"):
@@ -688,7 +668,7 @@ def test_the_admin_refund_flow_creates_a_request_and_a_wallet_hold(monkeypatch, 
             {"order_id": "s57-order-1", "user_tg_id": 6601, "merchant_key": "root",
              "amount_toman": 300000},
             "6037-9911-2233-4455")
-        assert result.kind == "result" and "processing" in result.text
+        assert result.kind == "result" and "در حال بررسی" in result.text
         with database.get_db() as conn:
             request = conn.execute(
                 "SELECT state,amount_toman FROM refund_requests WHERE refund_id=?",

@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: ["main", "beta", "recovery/**", "hstagentbot-ui11-wizard-navigation"]
+    branches: ["main", "beta", "recovery/**", "hstagentbot-ui11-wizard-navigation", "cp0166-service-lifecycle"]
   pull_request:
     branches: ["main", "beta"]
 
@@ -20,18 +20,87 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
+          cache-dependency-path: |
+            requirements.lock
+            requirements-test.lock
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pytest
+          python -m pip install --require-hashes --no-deps -r requirements.lock -r requirements-test.lock
+          python -m pip check
+          python -m pip list --format=json > "$RUNNER_TEMP/installed.json"
       - name: Compile Python sources
         run: python -m compileall -q .
+      - name: Check scoped service navigation regressions
+        if: github.ref == 'refs/heads/cp0166-service-lifecycle'
+        run: >
+          python -m pytest -q
+          tests/test_cp0166_auth_finance.py::test_new_posting_requires_canonical_source_and_historical_replay_is_stable
+          tests/test_cp0166_auth_finance.py::test_card_sale_reserves_and_captures_upstream_timely_receipt_late_review
+          tests/test_cp0166_auth_finance.py::test_settlement_partial_excess_and_late_receipt
+          tests/test_v52_ledger.py
+          tests/test_callback_confirmations.py
+          tests/test_v52_profile_member_ui.py
+          tests/test_v52_config_delivery.py
+          tests/test_v52_profile_list_ui.py
+          tests/test_v52_s58_profile_hub.py
+          tests/test_account_card_ui.py::test_rep_issuance_plans_are_single_column
+          tests/test_cp0166_entrypoints.py::test_entrypoint_rep_seller_home
+          tests/test_cp0166_entrypoints.py::test_admin_sale_status_reports_configuration_without_buyer_or_panel_calls
+          tests/test_cp0166_entrypoints.py::test_root_dashboard_links_to_private_operation_and_readback_reason
+          tests/test_cp0166_entrypoints.py::test_admin_wallet_wizard_preserves_cutoff_and_holds
+          tests/test_v52_bootstrap.py
+          tests/test_v52_installer_script.py
+          tests/test_cp0166_entrypoints.py::test_admin_new_account_text_never_allocates_or_locks
+          tests/test_paid_goods_worker.py::test_user_digital_catalogue_preview_back_does_not_order
+          tests/test_session44_checkout.py::test_r016_real_user_buy_button
+          tests/test_support_workflow.py::test_ticket_portal_keeps_status_catalog_filter_and_page
+          tests/test_v52_bootstrap.py::test_panel_setup_and_service_visibility_without_default
+          tests/test_v52_bridge_user.py::test_legacy_buy_guard_rechecks_actor_scope
+          tests/test_v52_bugfix_s48.py::test_every_v52_callback_literal_in_the_product_is_reachable
+          tests/test_v52_bugfix_s48.py::test_feature_help_registry_has_exact_allowed_affordances
+          tests/test_v52_bugfix_s54.py::test_portal_main_menu_has_no_per_account_ticket_buttons
+          tests/test_v52_bugfix_s56_phase_c.py::test_the_two_plan_buttons_are_unambiguous
+          tests/test_v52_s57_ecosystem.py
+          tests/test_v52_bridge_callbacks.py::test_service_navigation_and_goods_are_separate_for_each_persona
+          tests/test_order_history_workflow.py
+          tests/test_cp0166_runtime_ui.py::test_order_detail_has_registered_actions
+          tests/test_receipt_review_workflow.py
+          tests/test_refund_review_workflow.py::test_finance_pages_show_scoped_purchase_code_and_current_refundable_amount
+          tests/test_refund_review_workflow.py::test_rejected_request_replays_the_actual_amount_and_reopens_with_new_destination
+          tests/test_refund_review_workflow.py::test_old_long_refund_ids_are_reachable_beyond_the_first_page
+          tests/test_finance_workflows.py::test_additional_payment_from_callback_text_confirmation_and_replay
+          tests/test_e002_receipt_evidence.py
+          tests/test_v52_bugfix_s55.py::test_approve_handler_rewrites_the_photo_caption
+          tests/test_paid_purchase_worker.py::test_root_personal_catalogue_explains_and_rep_keeps_paid_entry
+          tests/test_paid_purchase_worker.py::test_missing_card_does_not_reserve_a_service_order_and_wallet_stays_selectable
+          tests/test_wallet_checkout_worker.py
+          tests/test_paid_purchase_worker.py
+          tests/test_paid_renewal_worker.py
+          tests/test_historical_reporting_workflow.py::test_root_renewal_menu_uses_customer_tier_not_admin_tier
+          tests/test_cp0166_remaining.py
+          tests/test_v52_xui_renew.py
+          tests/test_v52_xui_addon.py
+          tests/test_finance_workflows.py::test_root_card_list_and_detail_mask_actual_encrypted_destination
+          tests/test_v52_xui_mutations.py
+          tests/test_v52_xui_lookup.py
+          tests/test_v52_xui_admin.py
+          tests/test_v52_xui_credentials.py
+          tests/test_paid_goods_worker.py
+          tests/test_checkout_promotions_workflow.py
+          tests/test_cp0166_operations.py
+          tests/test_session44_checkout.py::test_r028_seller_menu_quote_order
+          tests/test_user_callback_routing.py::test_post_receipt_user_navigation_callbacks_open_their_pages
+          tests/test_paid_purchase_worker.py::test_service_catalogue_distinguishes_pool_maintenance_and_mint_without_dispatch
+          tests/test_paid_purchase_worker.py::test_approved_purchase_allocates_once_and_delivers_the_bound_account
+          tests/test_lab_activation.py::test_c02_three_menus_offer_ready_actions_or_readonly_guidance
+          tests/test_lab_activation.py::test_enforced_all_closed_primary_capabilities_remain_visible
       - name: Run tests
         run: python -m pytest -q --junitxml="$RUNNER_TEMP/readiness-raw.xml"
       - name: Build sanitized readiness evidence
         run: |
           python - <<'PY'
           import hashlib
+          import platform
           import json
           import os
           import re
@@ -98,7 +167,15 @@ jobs:
                   or set(verified["contracts"]) != set(CONTRACT_MODULES)
                   or not all(verified["contracts"].values())):
               raise SystemExit("Readiness evidence did not validate")
-          provenance = {"commit": commit, "tree": tree,
+          installed = json.loads((Path(os.environ["RUNNER_TEMP"]) / "installed.json").read_text())
+          dependencies = {
+              "platform": platform.system(), "machine": platform.machine(),
+              "locks": {path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                        for path in ("requirements.lock", "requirements-test.lock")},
+              "pip_check": "passed",
+              "installed": {item["name"]: item["version"] for item in installed},
+          }
+          provenance = {"commit": commit, "tree": tree, "dependencies": dependencies,
                         "run_id": int(os.environ["GITHUB_RUN_ID"]),
                         "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
                         "job": os.environ["GITHUB_JOB"], "event": os.environ["GITHUB_EVENT_NAME"],

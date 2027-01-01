@@ -87,8 +87,9 @@ def _can_view_account(conn, owner_tg_id: int, account) -> bool:
 def _cache_key(account) -> tuple[int, int, str]:
     panel_id = int(account["panel_id"])
     account_id = int(account["id"])
-    revision = str(account["credential_revision"] if "credential_revision" in account.keys()
-                   else account["revision"])
+    revision = str(account["revision"]) if "revision" in account.keys() else ""
+    if "credential_revision" in account.keys():
+        revision += ":" + str(account["credential_revision"])
     return panel_id, account_id, revision
 
 
@@ -111,7 +112,7 @@ def prune_cache(cache=None, *, now=None):
 
 async def collect_configs(
     accounts: list[Any], adapter_factory: Any, *,
-    timeout=None, cache_ttl=None, concurrency=None, cache=None, max_entries=None,
+    timeout=None, cache_ttl=None, concurrency=None, cache=None, max_entries=None, conn=None,
 ) -> tuple[list[str], int]:
     """The deadline includes semaphore wait, adapter resolution and HTTP retries."""
     from panel_adapters.read_deadline import deadline
@@ -136,6 +137,9 @@ async def collect_configs(
                     configs = await adapter.get_client_configs(str(account["email"]))
                 uris = [node.uri for node in configs or () if isinstance(getattr(node, "uri", None), str)
                         and node.uri and "\n" not in node.uri and "\r" not in node.uri]
+                if conn is not None and uris:
+                    from rotation_service import verify_rotated_links
+                    verify_rotated_links(conn, account, uris)
                 if cache_ttl > 0:
                     prune_cache(selected_cache)
                     while len(selected_cache) >= max_entries:
@@ -214,7 +218,7 @@ async def resolve_subscription_request(
         return GatewayResult(200, b"", int(profile["profile_id"]), outcome="healthy_empty")
     if adapter_factory is None:
         return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=len(authorized), outcome="all_sources_failed")
-    uris, failures = await collect_configs(authorized, adapter_factory, cache=cache, timeout=timeout,
+    uris, failures = await collect_configs(authorized, adapter_factory, conn=conn, cache=cache, timeout=timeout,
                                            cache_ttl=cache_ttl, concurrency=concurrency, max_entries=max_entries)
     current = conn.execute("SELECT * FROM subscription_profiles WHERE profile_id=? AND enabled=1 AND deleted_at IS NULL",
                            (profile["profile_id"],)).fetchone()
@@ -228,11 +232,19 @@ async def resolve_subscription_request(
         if (fresh is None or not _can_view_account(conn, int(current["owner_tg_id"]), fresh)
                 or _cache_key(fresh) != _cache_key(account) or fresh["email"] != account["email"]):
             return GatewayResult(404)
-    if failures == len(authorized):
-        return GatewayResult(503, profile_id=int(profile["profile_id"]), failures=failures, outcome="all_sources_failed")
+    if failures:
+        # CP0166 SVC-40 partial-failure contract: never return HTTP 200 with a
+        # subset, because subscription clients replace their whole list with
+        # the response. Any failed source makes the whole subscription a
+        # retryable 503 with an empty body; the client keeps its previous
+        # complete list and retries. Healthy-empty (no authorized accounts /
+        # no configs and no failures) remains a genuine 200.
+        return GatewayResult(503, b"", int(profile["profile_id"]), failures,
+                             "partial_failure_retryable" if failures < len(authorized)
+                             else "all_sources_failed")
     return GatewayResult(200, "\n".join(uris).encode("utf-8"),
-                         int(profile["profile_id"]), failures,
-                         "partial_failure" if failures else "success" if uris else "healthy_empty")
+                         int(profile["profile_id"]), 0,
+                         "success" if uris else "healthy_empty")
 
 
 def encode_subscription(uris_or_body: Iterable[str] | bytes, format_name: str) -> bytes:

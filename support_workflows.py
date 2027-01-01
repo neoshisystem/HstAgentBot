@@ -91,6 +91,7 @@ async def observation(ctx, account_id):
     if not authorize_account(ctx, account_id, "view_stats"):
         raise PermissionError("دسترسی به حساب مجاز نیست.")
     with database.get_db() as conn:
+        support.require_service_context(conn, ctx, account_id)
         account = conn.execute("SELECT panel_id,email,account_code FROM accounts WHERE id=? AND deleted_at IS NULL", (account_id,)).fetchone()
     if account is None:
         raise support.SupportError("حساب در دسترس نیست.")
@@ -112,6 +113,38 @@ async def observation(ctx, account_id):
     return result
 
 
+def begin_purchase(ctx, page, *, order_id=None, receipt_id=None, sale=False):
+    import checkout_ui
+    import support_ui
+    import v52_router
+
+    with database.get_db() as conn:
+        conn.execute("BEGIN")
+        if sale:
+            confirmed_order, description = checkout_ui.sale_support_context(conn, ctx, order_id)
+        else:
+            confirmed_order, description = checkout_ui.purchase_support_context(
+                conn, ctx, order_id=order_id, receipt_id=receipt_id,
+            )
+    desk = "salesorders" if sale else "orders"
+    parent = f"v52:{desk}:{page}:{confirmed_order}"
+    purchase = {"order_id": confirmed_order if sale else order_id, "receipt_id": receipt_id}
+    if sale:
+        purchase["sale"] = True
+    v52_router.DEFAULT_FSM.set(
+        ctx, "support_ticket_body",
+        payload={"kind": "purchase", "purchase": purchase, "parent": parent, "page": page},
+        parent_callback=parent, now=int(time.time()),
+    )
+    instruction = "شرح مشکل یا تصویر را در همین گفت‌وگو بفرستید."
+    if sale:
+        instruction += "\nبرای ثبت بدون متن، «بدون توضیح» را بفرستید. برای خروج، «لغو» یا بازگشت را بزنید."
+    return render_page(
+        "پشتیبانی فروش" if sale else "پشتیبانی خرید", description + "\n\n" + instruction,
+        persona=support_ui._persona(ctx), page_kind="form", parent_callback=parent,
+    )
+
+
 async def submit(ctx, state, payload, *, body="", file_id=None):
     """Persist photo or text through the same authorized service path."""
     if support._value(ctx, "chat_type", "private") != "private":
@@ -127,6 +160,19 @@ async def submit(ctx, state, payload, *, body="", file_id=None):
         parent = ("v52:abuse:view:" if payload.get("kind") == "abuse" else "v52:ticket:") + str(payload["ticket_id"])
         return render_page("پاسخ ثبت شد", f"شناسه پیام: {result['message_id']}",
                            persona=support_ui._persona(ctx), parent_callback=parent)
+    if payload.get("kind") == "purchase":
+        purchase = payload["purchase"]
+        if purchase.get("sale") is True and file_id is None:
+            if str(body).strip() == "لغو":
+                from checkout_ui import audience_order_detail
+
+                return audience_order_detail(ctx, purchase["order_id"], payload["page"])
+            if str(body).strip() == "بدون توضیح":
+                body = ""
+        return await runtime_workers.run_in_thread(lambda: support_ui.begin_ticket(
+            ctx, 0, body=body, attachment_file_id=file_id, ticket_type="finance", submit=True,
+            parent_callback=payload["parent"], purchase=payload["purchase"],
+        ))
     if payload.get("kind") == "abuse":
         return await runtime_workers.run_in_thread(lambda: support_ui.begin_abuse(
             ctx, body, attachment_file_id=file_id, parent_callback="v52:tickets"))
@@ -139,4 +185,42 @@ async def submit(ctx, state, payload, *, body="", file_id=None):
     return await runtime_workers.run_in_thread(lambda: support_ui.begin_ticket(
         ctx, aid, body=body, attachment_file_id=file_id,
         ticket_type=str(payload.get("ticket_type", "general")), submit=True,
-        panel_reader=reader if aid else None, parent_callback="v52:tickets"))
+        panel_reader=reader if aid else None, parent_callback=f"v52:account:{aid}" if aid else "v52:tickets"))
+
+
+MAX_SUPPORT_IMAGE_BYTES = 10 * 1024 * 1024
+_SUPPORT_IMAGE_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+
+
+def photo_attachment_decision(ctx, state, message):
+    """SVC-62: who may attach an image, and which file_id to persist.
+
+    Admission follows the FSM state and the workflow role, not a hard-coded
+    end_user/rep gate: root/admin, rep and end user may all attach in a
+    support state. Both Telegram photos and image documents are accepted
+    with type/size validation. Returns (file_id, caption) or raises
+    PermissionError/ValueError with a Persian, secret-free reason. The
+    entrypoint (rep_bot.handle_photo) must call this before its role gate.
+    """
+    if state not in {"support_ticket_body", "support_reply"}:
+        raise PermissionError("در این مرحله ارسال عکس پشتیبانی فعال نیست.")
+    role = str(support._value(ctx, "persona", "") or support._value(ctx, "role", "")).lower()
+    if role not in {"admin", "root", "super_admin", "rep", "representative", "user", "end_user"}:
+        raise PermissionError("نقش شما اجازهٔ ارسال عکس پشتیبانی ندارد.")
+    caption = str(getattr(message, "caption", "") or "")
+    photos = getattr(message, "photo", None) or []
+    if photos:
+        largest = max(photos, key=lambda item: int(getattr(item, "file_size", 0) or 0))
+        size = int(getattr(largest, "file_size", 0) or 0)
+        if size > MAX_SUPPORT_IMAGE_BYTES:
+            raise ValueError("حجم عکس بیش از سقف مجاز است.")
+        return str(largest.file_id), caption
+    document = getattr(message, "document", None)
+    if document is not None:
+        mime = str(getattr(document, "mime_type", "") or "").lower()
+        if mime not in _SUPPORT_IMAGE_MIME:
+            raise ValueError("فقط سند تصویری (JPEG/PNG/WebP/GIF) پذیرفته می‌شود.")
+        if int(getattr(document, "file_size", 0) or 0) > MAX_SUPPORT_IMAGE_BYTES:
+            raise ValueError("حجم سند تصویری بیش از سقف مجاز است.")
+        return str(document.file_id), caption
+    raise ValueError("عکس یا سند تصویری ارسال کنید.")

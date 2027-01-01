@@ -23,6 +23,10 @@ class Session:
         self.calls.append((method, url, kwargs))
         if len(self.calls) == 1 and self.on_first:
             self.on_first()
+        if url.endswith("/inbounds/options"):
+            return Response({"success": True, "obj": [{"id": 11}, {"id": 12}]})
+        if url.endswith("/server/status"):
+            return Response({"success": True, "obj": {"panelVersion": "3.11.0"}})
         return self.responses.pop(0)
 
 def client(uuid="old-uuid"):
@@ -52,7 +56,7 @@ def test_rotation_not_equal_disconnect(monkeypatch):
     a = make(s)
     result = asyncio.run(a.rotate_connection_credentials("u@example.test", candidate, "op-credential"))
     assert result.state == "success"
-    update_payload = s.calls[1][2]["json"]
+    update_payload = s.calls[3][2]["json"]
     assert update_payload["id"] == "candidate-uuid"
     assert result.evidence["client_and_all_inbounds_match"] is True
     assert result.expected_effect["existing_sessions_disconnected"] is False

@@ -19,6 +19,10 @@ class Session:
     def __init__(self, *responses): self.responses, self.calls = list(responses), []
     def request(self, method, url, **kwargs):
         self.calls.append((method, url, kwargs))
+        if url.endswith("/inbounds/options"):
+            return Response(200, {"success": True, "obj": [{"id": 9}]})
+        if url.endswith("/server/status"):
+            return Response(200, {"success": True, "obj": {"panelVersion": "3.11.0"}})
         item = self.responses.pop(0)
         if isinstance(item, Exception): raise item
         return item
@@ -41,7 +45,7 @@ def test_central_sub_update_and_unknown(monkeypatch):
     adapter = make(success_session)
     result = asyncio.run(adapter.rotate_subscription_url("a@example.test", "new-sub", "op-1"))
     assert result.state == "success"
-    method, url, kwargs = success_session.calls[1]
+    method, url, kwargs = success_session.calls[3]
     assert method == "POST" and url.endswith("/clients/update/a%40example.test")
     assert kwargs["json"]["subId"] == "new-sub" and kwargs["json"]["enable"] is True
     assert kwargs["json"]["totalGB"] == 1000 and kwargs["json"]["expiryTime"] == 1_800_000_000_000
