@@ -4231,7 +4231,7 @@ async def _route_v52_fsm_text(update, context):
     )
     persona = _persona_for_role(role)
     search_payload = route.params.get("payload", {}) or {}
-    feature_route = ("v52:svcq" if route.name == "catalogue_search" and search_payload.get("service_lookup")
+    feature_route = ("service_lookup" if route.name == "catalogue_search" and search_payload.get("service_lookup")
                      else "v52:salestatus" if route.name == "catalogue_search" and search_payload.get("sale_status")
                      else route.name)
     if _v52_route_is_blocked(context, feature_route):
