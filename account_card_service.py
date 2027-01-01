@@ -272,6 +272,115 @@ def purchase_summary(record, *, initial=True):
             f"بازخوانی اولیه پنل · مصرف: {_format_bytes(used)} · مانده: {remaining}")
 
 
+SERVICE_FILTERS = {"active":"🟢 فعال", "critical":"🟠 بحرانی", "inactive":"🔴 غیرفعال", "any":"همه"}
+
+
+def service_state(meta, stamp, revision, now, days, gb, ttl=300):
+    if (not isinstance(meta, dict) or type(revision) is not int
+            or type(meta.get("account_revision")) is not int or meta["account_revision"] != revision
+            or type(stamp) is not int or not now-ttl <= stamp <= now):
+        return "unknown"
+    if meta.get("enabled") is False:
+        return "inactive"
+    mode, quota = meta.get("time_mode"), meta.get("quota_mode")
+    if mode == "on_hold":
+        return "waiting"
+    end, total, used = meta.get("expires_at"), meta.get("quota_bytes"), meta.get("used_bytes")
+    remaining = seconds = None
+    if mode == "dated" and type(end) is int and end > 0:
+        seconds = (end//1000 if end > 100000000000 else end) - now
+        if seconds <= 0:
+            return "inactive"
+    if quota == "finite" and type(total) is int and total > 0 and type(used) is int and used >= 0:
+        remaining = total-used
+        if remaining <= 0:
+            return "inactive"
+    if (meta.get("enabled") is not True or days is None or gb is None
+            or (seconds is None and (mode != "unlimited" or end is not None))
+            or (remaining is None and (quota != "unlimited" or total is not None))):
+        return "unknown"
+    if ((seconds is not None and seconds <= days*86400)
+            or (remaining is not None and remaining <= gb*1024**3)):
+        return "critical"
+    return "active"
+
+
+def service_filter(accounts, selected, route):
+    import json, time
+    from notification_service import _setting
+    now = int(time.time())
+    states = {}
+    with database.get_db() as conn:
+        days, gb = (_setting(conn, "critical_audit_"+key) for key in ("days","gb"))
+        from usage_monitor import telemetry_binding
+        interval = _setting(conn, "watchdog_interval_sec")
+        ttl = int(interval)+30 if interval and 1 <= interval <= 86400 else 300
+        hints = {}
+        for offset in range(0,len(accounts),400):
+            ids = [a["id"] for a in accounts[offset:offset+400]]
+            for aid, stamp, binding, payload in conn.execute(
+                    "SELECT account_id,observed_at,binding,state_json FROM service_telemetry WHERE account_id IN ("
+                    + ",".join("?" for _ in ids) + ")", ids):
+                try:
+                    hints[aid] = (json.loads(payload),stamp,binding)
+                except (TypeError, ValueError):
+                    continue
+            for aid, stamp, payload in conn.execute(
+                    "SELECT account_id,observed_at,state_json FROM account_sync_observations WHERE account_id IN ("
+                    + ",".join("?" for _ in ids) + ")", ids):
+                try:
+                    states[aid] = (json.loads(payload),stamp)
+                except (TypeError, ValueError):
+                    continue
+    result = []
+    for a in accounts:
+        meta, stamp = states.get(a["id"],(None,None))
+        hint = hints.get(a["id"])
+        if hint and hint[1] >= (stamp or 0) and "revision" in a:
+            meta, stamp = hint[:2] if hint[2] == telemetry_binding(a) else (None,None)
+        state = service_state(meta,stamp,a.get("revision"),now,days,gb,ttl)
+        if selected in ("any", state) or (selected == "active" and state in ("unknown","waiting")):
+            badge = {"unknown":"⚪ نامعلوم", "waiting":"🟡 در انتظار"}.get(state, SERVICE_FILTERS.get(state,"")[:1])
+            result.append(dict(a, service_badge=badge))
+    if route is None:
+        return result, []
+    controls = [button(("✓ " if key == selected else "")+title,route(key,1))
+                for key,title in SERVICE_FILTERS.items()]
+    return result, [controls[:2], controls[2:]]
+
+
+def admin_accounts(ctx):
+    from authorization_policy import current
+    from registration_service import registration_tenant
+    if (ctx.get("persona") != "admin" or not _is_root(ctx) or ctx.get("chat_type") != "private"
+            or ctx.get("chat_id") != _actor_id(ctx) or not ctx.get("bot_id")):
+        raise PermissionError("private root required")
+    with database.get_db() as conn:
+        current(conn, _actor_id(ctx), bot_id=ctx["bot_id"])
+        if registration_tenant(conn, ctx["bot_id"]) is not None:
+            raise PermissionError("primary bot required")
+    return [a for a in access_service.list_visible_accounts(ctx)
+            if "id" in a and database.account_in_tenant(a, None)]
+
+
+def admin_services(ctx, selected, page):
+    def route(key,n):
+        return f"v52:adminsvc:{key}:{n}"
+    accounts, rows = service_filter(admin_accounts(ctx),selected,route)
+    pages = max(1,(len(accounts)+9)//10)
+    page = min(page,pages)
+    for account in accounts[(page-1)*10:page*10]:
+        aid = account["id"]
+        remember_parent(ctx,aid,route(selected,page))
+        rows.append([button(f"{account['service_badge']} {account['account_code']}"[:36],f"v52:account:{aid}:summary")])
+    nav = [button(label,route(selected,n)) for label,n in (("قبلی",page-1),("بعدی",page+1)) if 1<=n<=pages]
+    if nav:
+        rows.append(nav)
+    rows.append([button("🔎 جستجوی سرویس",f"v52:svcq:a:{selected}:{page}"), reservation_button(ctx,"a_"+selected,page)])
+    return render_page("فهرست سرویس‌ها",f"{len(accounts)} سرویس · صفحه {page} از {pages}",
+                       persona="admin",rows=rows,parent_callback="admin:main")
+
+
 async def send_service_list(query, ctx, accounts, lines, keyboard):
     import message_edit
     def transfer(sent):
@@ -284,7 +393,7 @@ async def send_service_list(query, ctx, accounts, lines, keyboard):
 
 def reservation_items(ctx, scope):
     from reservation_service import visible_pending
-    scope = str(scope)
+    scope = str(scope).partition("_")[0]
     if scope.isdigit():
         aid = int(scope)
         if not access_service.authorize_account(ctx, aid, "view_config"):
@@ -330,6 +439,11 @@ def reservation_page(ctx, account_id, page, origin=1, rid=None):
         return render_page("📦 جزئیات رزرو", body, persona=persona, rows=rows, parent_callback=prefix+str(page))
     parent = (f"v52:account:{scope}" if scope.isdigit() else
               {"u":"user:services" if origin == 1 else f"user:services:{origin}","a":"admin:main","r":"rep:main"}.get(scope, f"rep:acc_list:{scope}:{origin}"))
+    desk, _, selected = scope.partition("_")
+    if selected:
+        parent = (f"v52:adminsvc:{selected}:{origin}" if desk == "a" else f"user:services:{origin}:{selected}" if desk == "u" else
+                  f"rep:acc_list:personal:{origin}:{selected}" if desk == "personal" else
+                  f"rep:acc_list:{selected}:{origin}")
     rows, lines = [], []
     for p in packages[(page-1)*8:page*8]:
         kind = "شخصی" if p["mine"] else "مشتری"
@@ -403,6 +517,9 @@ async def build_account_card(
         require_current(ctx, account)
         if not authorize(ctx, exact_id, "view_config"):
             raise AccountCardDenied("access changed")
+    if account_loader is None:
+        from usage_monitor import record_read
+        record_read(account, client, int(time.time()))
     if client is not None:
         seen_at = int(getattr(client, "observed_at", 0) or observed)
         enabled = getattr(client, "enabled", None)

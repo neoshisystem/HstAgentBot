@@ -538,6 +538,7 @@ def build_admin_main_keyboard(*, reserve_count=None, enforce_readiness: bool = F
              InlineKeyboardButton("🏷 تعرفه‌ها", callback_data="v52:plans")],
             [InlineKeyboardButton("وضعیت فروش سرویس", callback_data="v52:salestatus"),
              InlineKeyboardButton("🏊 استخر آزاد", callback_data="admin:pool")],
+            [InlineKeyboardButton("📋 فهرست سرویس‌ها", callback_data="v52:adminsvc:active:1")],
             [InlineKeyboardButton(reserve_title, callback_data="admin:reserves")],
             [InlineKeyboardButton("📦 تخصیص و اسکوپ", callback_data="admin:scope")],
             *([_operations_queue_row()] if show_operations else []),
@@ -4027,7 +4028,9 @@ def _register_setting_wizard(key: str, label: str, current_value=None) -> str:
         return (f"تنظیمات با موفقیت بروزرسانی شد.\n"
                 f"پارامتر: {label}\n"
                 f"مقدار جدید: {setting_value_display(key, new_value, markdown=False)}\n\n"
-                "تغییرات به‌صورت آنی در سامانه اعمال شد.")
+                + ("دیده‌بان مقدار را در چرخهٔ بعد می‌خواند." if key in {
+                    "critical_audit_days","critical_audit_gb","reserve_lead_sec",
+                    "reserve_trigger_gb","watchdog_interval_sec"} else "تنظیم ثبت شد."))
 
     async def after_commit(update, context, values, notice):
         """A new group id must provision its report topics, exactly as the legacy

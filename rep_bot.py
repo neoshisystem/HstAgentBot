@@ -2065,6 +2065,11 @@ async def _send_v52_page(query, page, notice="", *, ctx=None, account_id=None, s
         sent = await message.reply_text(text_value, reply_markup=markup, parse_mode="HTML",
                                         protect_content=not share)
         carry_parent(ctx, account_id, sent)
+        if str(getattr(query, "data", "")).startswith(("v52:findsvc:", "v52:adminsvc:")):
+            for row in markup.inline_keyboard:
+                for item in row:
+                    if (item.callback_data or "").startswith("v52:account:"):
+                        carry_parent(ctx, int(item.callback_data.split(":")[2]), sent)
         await query.answer(notice or "صفحهٔ تازه")
         return
     try:
@@ -3346,6 +3351,25 @@ async def _dispatch_v52_callback(update, context, *, role=None, rep=None):
                     # The protected photo/file already carries the complete link and navigation.
                     await query.answer("اشتراک ارسال شد.")
                     return True
+            elif name == "admin_services":
+                import account_card_service
+                page = account_card_service.admin_services(ctx, params["status"], params["page"])
+            elif name == "begin_service_lookup":
+                from ui_v52 import render_page
+                desk, selected, n = params["desk"], params["status"], params["page"]
+                if persona != ("admin" if desk == "a" else "user" if desk == "u" else "rep") or ctx["chat_type"] != "private" or ctx["chat_id"] != ctx["actor_tg_id"]:
+                    raise PermissionError("دامنه جستجو معتبر نیست.")
+                suffix = "" if selected == "active" else ":"+selected
+                parent = (f"v52:adminsvc:{selected}:{n}" if desk == "a" else f"user:services:{n}{suffix}" if desk == "u" else
+                          f"rep:acc_list:personal:{n}{suffix}" if desk == "personal" else
+                          f"rep:acc_list:{'all' if selected == 'active' else selected}:{n}")
+                options = dict(parent=parent, filters=dict(desk=desk,status=selected), persona=persona, rep=ctx.get("rep_id"))
+                v52_router.DEFAULT_FSM.set(ctx, "catalogue_search", payload={"service_lookup":options},
+                                           parent_callback=parent, now=int(time.time()))
+                page = render_page("جستجوی سرویس", "نام مشتری، کد یا ایمیل را در همین فیلتر بفرستید.",
+                                   persona=persona, page_kind="form", parent_callback=parent)
+            elif name == "service_results":
+                page = rep_panel.service_results(ctx, params["token"], params["page"])
             elif name == "reservation_queue":
                 import account_card_service
                 page = account_card_service.reservation_page(ctx, params["scope"], params["page"],
@@ -4269,6 +4293,14 @@ async def _route_v52_fsm_text(update, context):
             await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
             return True
         if route.name == "catalogue_search":
+            if options := payload.get("service_lookup"):
+                if persona != options["persona"] or ctx.get("rep_id") != options["rep"]:
+                    raise PermissionError("نقش تغییر کرده است.")
+                if not await rep_panel.service_search(update, ctx, text_value, options):
+                    from ui_v52 import render_page
+                    page = render_page("نتیجه‌ای در این فیلتر نیست.", persona=persona, parent_callback=options["parent"])
+                    await message.reply_text(page.text, reply_markup=page.reply_markup, parse_mode="HTML")
+                return True
             if payload.get("sale_status"):
                 import finance_admin_ui
 
@@ -7372,7 +7404,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     InlineKeyboardButton("گفت‌وگوی خصوصی با بات", url=context.bot.link)
                 ]]))
             return
-        ctx = _v52_actor_context(update, context, role, rep)
+        ctx = _v52_actor_context(update, context, "rep" if role == "rep" else "user", rep)
         if not await rep_panel.service_search(update, ctx, account_code):
             await update.message.reply_text("سرویسی در محدوده دسترسی شما پیدا نشد.",
                                             reply_markup=build_actor_navigation_keyboard(role))
@@ -8605,8 +8637,13 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None, r
             lookup = await asyncio.wait_for(adapter.get_client(str(binding["email"])), 30)
         except Exception:
             result["failed"] += 1
+            from usage_monitor import record_read
+            record_read(binding,None,timestamp)
             logger.warning("Watchdog panel read failed for reservation %s", reservation_id)
             continue
+        from usage_monitor import record_read
+        record_read(binding, getattr(lookup,"client",None) if getattr(lookup,"state",None) == "found" else None,
+                    int(time.time()) if now is None else timestamp)
         if getattr(lookup, "state", None) != "found" or getattr(lookup, "client", None) is None:
             result["failed"] += 1
             continue
@@ -8709,7 +8746,11 @@ async def _watchdog_cycle(application: Application, *, now: int | None = None, r
     try:
         import expiry_delivery
         with database.get_db() as conn:
-            warnings = scheduler_service.due_expiry_warnings(conn, now=timestamp)
+            from notification_service import _setting
+            days = _setting(conn, "critical_audit_days")
+            window = None if days is None else int(days * 86400)
+            warnings = [] if window == 0 else scheduler_service.due_expiry_warnings(
+                conn, now=timestamp, within_seconds=window)
         for warning in warnings:
             with database.get_db() as conn:
                 queued = expiry_delivery.stage_warning(conn, warning, now=int(time.time()) if now is None else timestamp)

@@ -136,3 +136,79 @@ def test_periodic_watchdog_calls_usage_monitor(panel, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(rep_bot.watchdog_worker(SimpleNamespace(bot=_bot())))
     assert _select("SELECT COUNT(*) FROM delivery_outbox WHERE purpose='usage_notice'")[0] == 1
+
+
+@pytest.mark.parametrize("reason", ["time","volume","both"])
+def test_verified_end_once(panel, reason, monkeypatch):
+    monkeypatch.setattr("outbox_worker._LAST_SEND", {})
+    import time
+    _low(panel)
+    if reason != "time":
+        panel.client["traffic"]["down"] = 5*1024**3
+    if reason != "volume":
+        panel.client["expiryTime"] = (int(time.time())-60)*1000
+    before = tuple(_select("SELECT revision,owner_tg_id,deleted_at FROM accounts WHERE id=303"))
+    for _ in range(2):
+        usage_monitor.process_pending()
+    assert tuple(_select("SELECT revision,owner_tg_id,deleted_at FROM accounts WHERE id=303")) == before
+    assert not _select("SELECT COUNT(*) FROM account_sync_observations WHERE account_id=303")[0]
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 1
+    assert _select("SELECT event_key FROM delivery_outbox")[0].startswith("ended:"+reason+":")
+    bot = _bot()
+    _send(bot)
+    _send(bot)
+    bot.send_message.assert_awaited_once()
+    assert "پایان رسید" in bot.send_message.await_args.kwargs["text"]
+
+
+@pytest.mark.parametrize("change", ["pending", "unavailable", "revision"])
+def test_stop_obsolete_end_before_delivery(panel, monkeypatch, change):
+    import time
+    monkeypatch.setattr("outbox_worker._LAST_SEND", {})
+    _low(panel)
+    panel.client["traffic"]["down"] = 5*1024**3
+    usage_monitor.process_pending()
+    assert _select("SELECT COUNT(*) FROM delivery_outbox")[0] == 1
+    with database.get_db() as conn:
+        account = conn.execute("SELECT * FROM accounts WHERE id=303").fetchone()
+        if change == "pending":
+            conn.execute("INSERT INTO reserved_packages(account_id,account_code,email,plan_code,plan_name,gb,days,charge_amount,actor_id) "
+                         "VALUES(303,?,?,'test','Test',5,30,0,?)",(account["account_code"], account["email"],OWNER))
+        if change == "revision":
+            conn.execute("UPDATE accounts SET revision=revision+1 WHERE id=303")
+    if change == "unavailable":
+        usage_monitor.record_read(account, None, int(time.time()))
+    bot = _bot()
+    _send(bot)
+    bot.send_message.assert_not_awaited()
+
+
+def test_critical_values_and_bound_hint(panel):
+    import account_card_service
+    for key in ("critical_audit_days","critical_audit_gb"):
+        for value in ("NaN","Infinity",-1,"bad"):
+            with pytest.raises(ValueError):
+                database.set_setting(key,value)
+    _low(panel)
+    usage_monitor.process_pending()
+    with database.get_db() as conn:
+        account = dict(conn.execute("SELECT * FROM accounts WHERE id=303").fetchone())
+    assert account_card_service.service_filter([account],"critical",None)[0]
+    assert not account_card_service.service_filter([dict(account,revision=account["revision"]+1)],"critical",None)[0]
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_rep_without_dedicated_bot_routes_to_primary(panel, monkeypatch, ended):
+    monkeypatch.setattr("outbox_worker._LAST_SEND", {})
+    _low(panel)
+    if ended:
+        panel.client["traffic"]["down"] = 5*1024**3
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET seller_key='rep:202' WHERE id=303")
+    usage_monitor.process_pending()
+    usage_monitor.process_pending()
+    assert tuple(_select("SELECT COUNT(*),bot_id,chat_id FROM delivery_outbox")) == (1, BOT, OWNER)
+    primary = _bot()
+    _send(primary)
+    _send(primary)
+    primary.send_message.assert_awaited_once()
+    assert _select("SELECT state FROM delivery_outbox")[0] == "sent"

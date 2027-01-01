@@ -125,9 +125,26 @@ def test_watchdog_entry_stages_warning_without_direct_send(panel):
     import rep_bot
     _ready()
     bot = _bot()
+    with database.get_db() as conn:
+        conn.execute("UPDATE system_settings SET value=0.5 WHERE key='critical_audit_days'")
+    assert asyncio.run(rep_bot._watchdog_cycle(SimpleNamespace(bot=bot), now=NOW))["expiry_warnings"] == 0
+    with database.get_db() as conn:
+        conn.execute("UPDATE system_settings SET value=1 WHERE key='critical_audit_days'")
     result = asyncio.run(rep_bot._watchdog_cycle(SimpleNamespace(bot=bot), now=NOW))
     assert result["expiry_warnings"] == 1
     bot.send_message.assert_not_awaited()
     assert _select("SELECT state FROM delivery_outbox")[0] == "pending"
+    _deliver(bot, NOW)
+    bot.send_message.assert_awaited_once()
+
+
+def test_expiry_for_rep_without_dedicated_bot(panel, monkeypatch):
+    monkeypatch.setattr("outbox_worker._LAST_SEND", {})
+    _ready()
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET seller_key='rep:202' WHERE id=303")
+    assert _stage(_plan()[0])
+    assert _select("SELECT bot_id FROM delivery_outbox")[0] == BOT
+    bot = _bot()
     _deliver(bot, NOW)
     bot.send_message.assert_awaited_once()

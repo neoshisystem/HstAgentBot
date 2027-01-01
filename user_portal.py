@@ -500,13 +500,22 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
         from account_card_service import reservation_button, send_service_list
         from rep_bot import _v52_actor_context
         scope = _v52_actor_context(update, context, "user")
+        from account_card_service import service_filter, SERVICE_FILTERS
+        selected = parts[3] if len(parts)>3 and parts[3] in SERVICE_FILTERS else "active"
+        def route(key,n):
+            if key == "active":
+                return "user:services" if n == 1 else f"user:services:{n}"
+            return f"user:services:{n}:{key}"
+        has_services = bool(accs)
+        accs, filters = service_filter(accs, selected, route)
         total = len(accs)
         pages = max(1, (total + 9) // 10)
         raw = parts[2] if len(parts) > 2 else "1"
         page = max(1, min(pages, int(raw))) if raw.isdecimal() and len(raw) <= 8 else 1
         accs = accs[(page-1)*10:page*10]
         service_tools = [
-            [reservation_button(scope, "u", page)],
+            [reservation_button(scope, "u" if selected=="active" else "u_"+selected, page)],
+            [InlineKeyboardButton("🔎 جستجوی سرویس", callback_data=f"v52:svcq:u:{selected}:{page}")],
             [InlineKeyboardButton("اتصال حساب", callback_data="user:prompt_link"),
              InlineKeyboardButton("تعرفه‌ها", callback_data="user:pricing")],
         ]
@@ -514,7 +523,7 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             service_tools += available_menu_rows(
                 [[InlineKeyboardButton("پروفایل اشتراک", callback_data="v52:profiles")]], persona="user",
             )
-        if not accs:
+        if not has_services:
             extra_btns = [[InlineKeyboardButton("خرید سرویس", callback_data=purchase_path)]]
             if canonical:
                 extra_btns = available_menu_rows(extra_btns, persona="user")
@@ -534,17 +543,18 @@ async def _handle_user_callbacks_impl(update: Update, context: ContextTypes.DEFA
             f"📱 **سرویس‌های شما ({total} سرویس) · صفحه {page} از {pages}:**\n",
             "جهت مشاهده وضعیت، تمدید، دریافت لینک یا QR، روی سرویس مورد نظر کلیک فرمایید:\n"
         ]
-        extra_btns = []
-        row = []
+        extra_btns = filters
+        if not total:
+            lines[-1] = "نتیجه‌ای در این فیلتر نیست."
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
-            status_dot = "🟢" if a.get("enable") else "🛑"
+            status_dot = a["service_badge"]
             from account_card_service import remember_parent
             from rep_bot import _v52_actor_context
-            remember_parent(scope, a["id"], "user:services" if page == 1 else f"user:services:{page}")
+            remember_parent(scope, a["id"], route(selected,page))
             extra_btns.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
                                                     callback_data=f"v52:account:{int(a['id'])}:summary")])
-        nav = [InlineKeyboardButton(label, callback_data=f"user:services:{n}")
+        nav = [InlineKeyboardButton(label, callback_data=route(selected,n))
                for label,n in (("قبلی",page-1),("بعدی",page+1)) if 1 <= n <= pages]
         if nav:
             extra_btns.append(nav)

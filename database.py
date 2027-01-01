@@ -451,6 +451,10 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_rep_code ON accounts(rep_id, account_code)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_tg_id)")
+        # UI telemetry never establishes presence in a full sync (tombstone eligibility).
+        cur.execute("""CREATE TABLE IF NOT EXISTS service_telemetry (
+            account_id INTEGER PRIMARY KEY, observed_at INTEGER NOT NULL,
+            binding TEXT NOT NULL, state_json TEXT NOT NULL)""")
         # Panel-sync observations are schema, not sync-time DDL: creating the
         # table here means a sync never has to take a write lock for DDL
         # before its BEGIN IMMEDIATE persistence transaction (SVC-39).
@@ -1643,6 +1647,15 @@ def v52_feature_available(feature=None) -> bool:
 
 def set_setting(key: str, value, actor_id=0, actor_name="admin"):
     str_val = str(value).strip()
+    if key in {"critical_audit_days","critical_audit_gb"}:
+        from decimal import Decimal, InvalidOperation
+        try:
+            number = Decimal(str_val)
+            scale = 86400 if key.endswith("days") else 1024**3
+            if not number.is_finite() or not 0 <= number < (2**63-1)//scale or (number and number*scale < 1):
+                raise InvalidOperation
+        except InvalidOperation:
+            raise ValueError("آستانه باید عدد نامنفی با دقت حداقل یک ثانیه یا یک بایت باشد.") from None
     if key == INVENTORY_STAGING_RETENTION_KEY and str_val != "inherit":
         str_val = str(parse_inventory_staging_retention(str_val))
     if key in GROUP_ID_SETTING_KEYS:

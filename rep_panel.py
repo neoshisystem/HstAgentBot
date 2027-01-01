@@ -639,7 +639,7 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             return
         from rep_bot import _v52_actor_context
         ctx = _v52_actor_context(update, context, "rep", rep)
-        if filter_type not in {"personal", "all", "active", "critical", "reserved"} or not ctx["bot_id"]:
+        if filter_type not in {"personal", "all", "active", "critical", "inactive", "any", "reserved"} or not ctx["bot_id"]:
             await query.answer("فهرست را دوباره باز کنید.", show_alert=True)
             return
         from registration_service import registration_tenant
@@ -648,33 +648,36 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise PermissionError("دامنهٔ نمایندگی معتبر نیست.")
         personal = database.get_user_accounts(user.id, ctx["bot_id"])
         mine = filter_type == "personal"
-        accs, total, total_pages = database.get_rep_accounts_paginated(
-            rep["id"], filter_type="all" if mine else filter_type, page=page,
-            page_size=10, exclude_owner=user.id)
-        customer_count = total if mine or filter_type == "all" else database.get_rep_accounts_paginated(
-            rep["id"], page_size=1, exclude_owner=user.id)[1]
-        if mine:
-            total = len(personal)
-            total_pages = max(1, (total + 9) // 10)
-            page = max(1, min(page, total_pages))
-            accs = personal[(page - 1)*10:page*10]
-        page = max(1, min(page, total_pages))
+
+        from account_card_service import service_filter, SERVICE_FILTERS
+        selected = parts[4] if mine and len(parts)>4 else filter_type
+        if selected not in SERVICE_FILTERS:
+            selected = "active"
+        def route(key,n):
+            if mine:
+                return f"rep:acc_list:personal:{n}" + ("" if key == "active" else ":"+key)
+            return f"rep:acc_list:{'all' if key == 'active' else key}:{n}"
+        customers, customer_count, chunks = database.get_rep_accounts_paginated(
+            rep["id"], page_size=100, exclude_owner=user.id)
+        if not mine:
+            for chunk in range(2,chunks+1):
+                customers.extend(database.get_rep_accounts_paginated(
+                    rep["id"],page=chunk,page_size=100,exclude_owner=user.id)[0])
+        accs, filters = service_filter(personal if mine else customers, selected, route)
+        total = len(accs)
+        total_pages = max(1,(total+9)//10)
+        page = max(1,min(page,total_pages))
+        accs = accs[(page-1)*10:page*10]
         category = "سرویس‌های شخصی" if mine else "سرویس‌های مشتریان"
         from account_card_service import reservation_page, reservation_button, send_service_list
         if filter_type == "reserved":
             from rep_bot import _send_v52_page
             return await _send_v52_page(query, reservation_page(ctx, "r", page), ctx=ctx)
 
-        filter_row = [
-            InlineKeyboardButton("✅ همه" if filter_type == "all" else "همه", callback_data=f"rep:acc_list:all:1"),
-            InlineKeyboardButton("✅ 🟢 فعال" if filter_type == "active" else "🟢 فعال", callback_data=f"rep:acc_list:active:1"),
-            InlineKeyboardButton("✅ 🔴 بحرانی" if filter_type == "critical" else "🔴 بحرانی", callback_data=f"rep:acc_list:critical:1"),
-        ]
-
         lines = [
             f"📋 **{category} ({total} اکانت - صفحه {page} از {total_pages}):**\n",
             ("برای مدیریت، سرویس را انتخاب کنید.\n" if accs else
-             "در این فیلتر سرویسی پیدا نشد.\n" if filter_type != "all" else
+             "در این فیلتر سرویسی پیدا نشد.\n" if filter_type != "all" or customer_count else
              "فعلاً سرویسی تحت پوشش این نمایندگی نیست.\n")
         ]
 
@@ -682,28 +685,29 @@ async def handle_rep_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
             [InlineKeyboardButton(f"👤 سرویس‌های شخصی ({len(personal)})", callback_data="rep:acc_list:personal:1")],
             [InlineKeyboardButton(f"👥 سرویس‌های مشتریان ({customer_count})", callback_data="rep:acc_list:all:1")],
         ]
-        if not mine:
-            acc_buttons.append(filter_row)
+        acc_buttons.extend(filters)
+        desk = "personal" if mine else "all"
+        acc_buttons.append([InlineKeyboardButton("🔎 جستجوی سرویس", callback_data=f"v52:svcq:{desk}:{selected}:{page}")])
         row = []
         for a in accs:
             c_name = f" ({a['customer_name']})" if a.get("customer_name") else ""
-            status_dot = "📦" if filter_type == "reserved" else "🟢" if a.get("enable") else "🛑"
+            status_dot = a["service_badge"]
             from account_card_service import remember_parent
             from rep_bot import _v52_actor_context
             surface = filter_type
             remember_parent(_v52_actor_context(update, context, "rep", rep), a["id"],
-                            f"rep:acc_list:{surface}:{max(1,min(page,total_pages))}")
+                            route(selected,page))
             acc_buttons.append([InlineKeyboardButton(f"{status_dot} {a['account_code']}{c_name}"[:28],
                                                      callback_data=f"v52:account:{int(a['id'])}:summary")])
         if row:
             acc_buttons.append(row)
 
-        acc_buttons.append([reservation_button(ctx, filter_type, page)])
+        acc_buttons.append([reservation_button(ctx, desk if selected=="active" else desk+"_"+selected, page)])
         nav_row = []
         if page > 1:
-            nav_row.append(InlineKeyboardButton("⬅️ صفحه قبل", callback_data=f"rep:acc_list:{filter_type}:{page - 1}"))
+            nav_row.append(InlineKeyboardButton("⬅️ صفحه قبل", callback_data=route(selected,page-1)))
         if page < total_pages:
-            nav_row.append(InlineKeyboardButton("صفحه بعد ➡️", callback_data=f"rep:acc_list:{filter_type}:{page + 1}"))
+            nav_row.append(InlineKeyboardButton("صفحه بعد ➡️", callback_data=route(selected,page+1)))
         if nav_row:
             acc_buttons.append(nav_row)
 
@@ -1086,35 +1090,76 @@ async def _reply_fsm_validation_error(update, context, state, message: str) -> b
     return True
 
 
-async def service_search(update, ctx, term):
+def _service_matches(ctx, term="", selected=None, desk=None, status="any"):
     """Private account picker. The shared card reauthorizes each selection."""
     import access_service
     from account_card_service import require_current
     needle = term.strip().casefold()
-    if not needle or ctx["chat_type"] != "private" or ctx["chat_id"] != ctx["actor_tg_id"]:
-        return False
+    if (not needle and selected is None) or ctx["chat_type"] != "private" or ctx["chat_id"] != ctx["actor_tg_id"]:
+        return []
     exact, partial = [], []
-    for row in access_service.list_visible_accounts(ctx):
-        if "id" not in row:
+    from account_card_service import admin_accounts
+    candidates = admin_accounts(ctx) if desk == "a" else [
+        row for row in access_service.list_visible_accounts(ctx) if "id" in row]
+    if status != "any":
+        from account_card_service import service_filter
+        candidates, _ = service_filter(candidates, status, None)
+    for row in candidates:
+        if desk and desk != "a" and (row["owner_tg_id"] == ctx["actor_tg_id"]) != (desk != "all"):
             continue
         owner = row["owner_tg_id"] == ctx["actor_tg_id"]
-        if not owner and (ctx["persona"] != "rep" or not ctx["rep_id"] or row["rep_id"] != ctx["rep_id"]):
+        if desk != "a" and not owner and (ctx["persona"] != "rep" or not ctx["rep_id"] or row["rep_id"] != ctx["rep_id"]):
             continue
-        values = [str(row[k] or "").casefold() for k in ("account_code", "email")]
-        if not any(needle in value for value in values):
+        values = [str(row.get(k) or "").casefold() for k in ("account_code", "email", "customer_name")]
+        if (row["id"] not in selected if selected is not None else not any(needle in value for value in values)):
             continue
         try:
             require_current(ctx, row)
         except (PermissionError, ValueError):
             continue
         label = str(row["account_code"] or row["email"])[:36]
-        (exact if needle in values else partial).append(
-            [InlineKeyboardButton(label, callback_data=f"v52:account:{row['id']}:summary")])
-    choices = exact or partial
-    if not choices:
+        (exact if selected is None and needle in values else partial).append((row["id"], label))
+    return exact or partial
+
+
+def service_results(ctx, token, page, matches=None, options=None):
+    from account_card_service import remember_parent
+    from ui_v52 import render_page, button
+    key = (ctx["bot_id"], ctx["actor_tg_id"], ctx["persona"], ctx.get("rep_id"), token)
+    cache = ctx["user_data"].setdefault("service_search_pages", {})
+    if matches is None:
+        if key not in cache:
+            raise PermissionError("جستجو منقضی شد.")
+        ids, options = cache[key]
+        matches = _service_matches(ctx, selected=ids, **options["filters"])
+    else:
+        options = options or {"filters":{}, "parent":None}
+        cache[key] = ({aid for aid, _ in matches}, options)
+        while len(cache) > 5:
+            cache.pop(next(iter(cache)))
+    pages = max(1, (len(matches)+9)//10)
+    page = max(1, min(page, pages))
+    prefix = f"v52:findsvc:{token}:"
+    rows = []
+    for aid, label in matches[(page-1)*10:page*10]:
+        remember_parent(ctx, aid, prefix+str(page))
+        rows.append([button(label, f"v52:account:{aid}:summary")])
+    nav = [button(title, prefix+str(n)) for title,n in (("قبلی",page-1),("بعدی",page+1)) if 1 <= n <= pages]
+    return render_page("سرویس را انتخاب کنید.", f"{len(matches)} نتیجه · صفحه {page} از {pages}",
+                       persona=ctx["persona"], rows=rows+([nav] if nav else []), parent_callback=options["parent"])
+
+
+async def service_search(update, ctx, term, options=None):
+    import secrets
+    from account_card_service import carry_parent
+    matches = _service_matches(ctx, term, **(options or {}).get("filters",{}))
+    if not matches:
         return False
-    prompt = "سرویس را انتخاب کنید." if len(choices) <= 12 else "۱۲ نتیجه اول؛ برای محدود کردن، نام دقیق‌تر بفرستید."
-    await update.message.reply_text(prompt, reply_markup=InlineKeyboardMarkup(choices[:12]), protect_content=True)
+    page = service_results(ctx, secrets.token_hex(6), 1, matches, options)
+    sent = await update.message.reply_text(page.text, parse_mode="HTML", reply_markup=page.reply_markup,
+                                           protect_content=True)
+    for aid, _ in matches[:10]:
+        carry_parent(ctx, aid, sent)
     return True
 
 

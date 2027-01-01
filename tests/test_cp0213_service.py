@@ -535,3 +535,84 @@ def test_private_service_pages(panel, monkeypatch, count):
             if count:
                 assert any(key[-2:] == (desk.sent.message_id,count) for key in desk.ctx.user_data["service_parents"])
     asyncio.run(check())
+
+
+def test_service_states():
+    from account_card_service import service_state
+    now = 1800000000
+    base = dict(account_revision=3, enabled=True, time_mode="dated", expires_at=now+86401,
+                quota_mode="finite", quota_bytes=2**31, used_bytes=0)
+    def state(**changes):
+        return service_state(dict(base, **changes),now,3,now,1,1)
+    assert state() == "active"
+    assert state(expires_at=(now+86400)*1000) == state(used_bytes=2**30) == "critical"
+    assert state(used_bytes=2**31) == state(expires_at=now) == state(enabled=False) == "inactive"
+    assert state(time_mode="on_hold",expires_at=None) == "waiting"
+    assert state(time_mode="unlimited",expires_at=None,quota_mode="unlimited",quota_bytes=None) == "active"
+    assert state(used_bytes=False) == state(account_revision=4) == "unknown"
+    assert service_state(base,now-301,3,now,1,1) == "unknown"
+
+
+def test_service_lookup_form(panel, monkeypatch):
+    desk = Desk()
+    monkeypatch.setattr(rep_bot, "_persona_aware_role", lambda *_: ("end_user",None))
+    with database.get_db() as conn:
+        conn.execute("UPDATE accounts SET customer_name='نام چند کلمه' WHERE id=303")
+    async def check():
+        listing = await desk.page("user:services:1:any")
+        queue = await desk.page(button(listing,"v52:rq:u_any:"))
+        assert button(queue,"user:services:1:any")
+        await desk.page(button(listing, "v52:svcq:"))
+        message = NS(text="نام چند کلمه", reply_text=AsyncMock(return_value=desk.sent))
+        update = NS(effective_user=desk.actor, effective_chat=desk.chat, message=message)
+        assert await rep_bot._route_v52_fsm_text(update, desk.ctx)
+        result = message.reply_text.await_args.kwargs["reply_markup"]
+        assert button(result,"v52:account:303:")
+        assert button(result,"user:services:1:any")
+    asyncio.run(check())
+
+
+def test_scoped_search_pages(panel):
+    import rep_panel
+    desk = Desk()
+    with database.get_db() as conn:
+        for i in range(304,318):
+            conn.execute("INSERT INTO accounts(id,account_code,email,owner_tg_id,panel_id,seller_key,customer_name) "
+                         "VALUES(?,?,?,?,9,'root','FixtureName')",
+                         (i,str(i),f"{i}@example.invalid",OWNER if i < 317 else ROOT))
+
+    async def check():
+        msg = NS(reply_text=AsyncMock(return_value=desk.source))
+        update = NS(message=msg, effective_user=desk.actor, effective_chat=desk.chat)
+        ctx = rep_bot._v52_actor_context(update, desk.ctx, "user")
+        assert await rep_panel.service_search(update, ctx, "FixtureName")
+        next_page = button(msg.reply_text.await_args.kwargs["reply_markup"], "v52:findsvc:")
+        assert "FixtureName" not in next_page
+        assert button(await desk.page(next_page), "v52:account:316:")
+        with database.get_db() as conn:
+            conn.execute("UPDATE accounts SET owner_tg_id=? WHERE id=316", (ROOT,))
+        await desk.tap(next_page, desk.photo)
+        items = desk.bot.send_message.await_args.kwargs["reply_markup"]
+        assert button(items, "v52:account:315:")
+        assert not any((b.callback_data or "").startswith(("v52:account:316:", "v52:account:317:"))
+                       for row in items.inline_keyboard for b in row)
+        assert any(k[-2:] == (desk.sent.message_id,315) for k in desk.ctx.user_data["service_parents"])
+    asyncio.run(check())
+
+
+def test_root_service_desk(panel):
+    with database.get_db() as conn:
+        conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'end_user')", (ROOT,))
+    async def check():
+        menu = admin_panel.build_admin_main_keyboard(enforce_readiness=True)
+        cb = button(menu,"v52:adminsvc:")
+        desk = Desk(ROOT)
+        listing = await desk.page(cb)
+        assert button(listing,"v52:account:303:")
+        all_items = await desk.page(button(listing,"v52:adminsvc:any:"))
+        assert button(all_items,"v52:svcq:a:any:")
+        queue = await desk.page(button(all_items,"v52:rq:a_any:"))
+        assert button(queue,"v52:adminsvc:any:")
+        denied = await Desk().tap(cb)
+        assert "v52:account:303" not in str(denied.edit_message_text.await_args)
+    asyncio.run(check())
