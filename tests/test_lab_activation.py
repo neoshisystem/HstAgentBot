@@ -536,6 +536,9 @@ def test_fresh_root_opens_all_desks_with_finance_and_multibot_off(tmp_path, monk
     initial = _fresh_start()
     assert _persona() == "admin"
     initial.message.reply_text.assert_awaited()
+    keyboard = initial.message.reply_text.await_args.kwargs["reply_markup"]
+    assert any(b.callback_data == "admin:reserves" and "(0)" in b.text
+               for row in keyboard.inline_keyboard for b in row)
     assert not database.v52_feature_available("corefinance")
     assert not database.v52_feature_available("multibot")
     for target, expected in (("user", "end_user"), ("rep", "rep"), ("admin", "admin")):
@@ -566,7 +569,11 @@ def test_root_desk_bootstrap_excludes_untrusted_context(tmp_path, monkeypatch, c
             ensure_schema(conn)
             conn.execute("INSERT INTO telegram_identity_transfers VALUES(?,?,?,?,?)",
                          (ROOT, ROOT + 10, ROOT, 0, "fixture-retired"))
-    _fresh_start(actor=actor, chat_id=chat_id)
+    if case == "wrong_private_chat":
+        monkeypatch.setattr("reservation_service.visible_pending", lambda ctx: pytest.fail("unexpected queue read"))
+    started = _fresh_start(actor=actor, chat_id=chat_id)
+    if case == "wrong_private_chat":
+        assert not any(call.kwargs.get("reply_markup") for call in started.message.reply_text.await_args_list)
     with database.get_db() as conn:
         assert not conn.execute("SELECT 1 FROM representatives WHERE rep_code='root_admin_rep'").fetchone()
         assert not conn.execute("SELECT 1 FROM user_settings WHERE user_id=?", (ROOT,)).fetchone()

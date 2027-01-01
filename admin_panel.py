@@ -671,7 +671,7 @@ async def show_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYP
     from rep_bot import build_actor_navigation_keyboard
     user = update.effective_user
     chat = update.effective_chat
-    if not user or not chat or chat.type != "private":
+    if not user or not chat or chat.type != "private" or chat.id != user.id:
         notice = "⛔️ پنل مدیریت فقط در گفت‌وگوی خصوصی ربات قابل استفاده است."
         if update.callback_query:
             await update.callback_query.answer(notice, show_alert=True)
