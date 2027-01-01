@@ -8,7 +8,8 @@ def route_feature(route, *, persona=None):
         return "corefinance"
     key = route.removeprefix("v52:").split(":", 1)[0]
     if key in {"salestatus", "sd", "ops", "reconcile", "refund", "refunds", "refundstart", "refund_destination",
-               "refundorder", "orders", "order", "fulfill", "goods_manual_secret", "no", "ok", "receipt"}:
+               "refundorder", "orders", "order", "fulfill", "goods_manual_secret", "no", "ok", "receipt",
+               "adminsvc", "svcq", "findsvc", "rq"}:
         return None
     if key.startswith(("shop", "goods", "inventory_digital")) or key in {"inventory", "invok", "invno"}:
         return "digital"

@@ -4230,8 +4230,10 @@ async def _route_v52_fsm_text(update, context):
         user, chat, getattr(message, "message_thread_id", None),
     )
     persona = _persona_for_role(role)
-    feature_route = ("v52:salestatus" if route.name == "catalogue_search"
-                     and route.params.get("payload", {}).get("sale_status") else route.name)
+    search_payload = route.params.get("payload", {}) or {}
+    feature_route = ("v52:svcq" if route.name == "catalogue_search" and search_payload.get("service_lookup")
+                     else "v52:salestatus" if route.name == "catalogue_search" and search_payload.get("sale_status")
+                     else route.name)
     if _v52_route_is_blocked(context, feature_route):
         await _v52_refuse_closed_draft(context, message, identity, support_draft,
                                        role, persona, route.name, user, chat)

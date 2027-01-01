@@ -555,6 +555,8 @@ def test_service_states():
 
 def test_service_lookup_form(panel, monkeypatch):
     desk = Desk()
+    desk.ctx.bot_data.update(enforce_v52_readiness=True, legacy_only=False)
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: feature is None)
     monkeypatch.setattr(rep_bot, "_persona_aware_role", lambda *_: ("end_user",None))
     with database.get_db() as conn:
         conn.execute("UPDATE accounts SET customer_name='نام چند کلمه' WHERE id=303")
@@ -600,19 +602,31 @@ def test_scoped_search_pages(panel):
     asyncio.run(check())
 
 
-def test_root_service_desk(panel):
+def test_root_service_desk(panel, monkeypatch):
+    monkeypatch.setattr(database, "v52_feature_available", lambda feature=None: False)
+    monkeypatch.setattr(rep_bot, "_persona_aware_role", lambda *_: ("super_admin", None))
     with database.get_db() as conn:
         conn.execute("INSERT INTO bot_users(telegram_id,role) VALUES(?,'end_user')", (ROOT,))
+        conn.execute("UPDATE accounts SET customer_name='Root scope lookup' WHERE id=303")
     async def check():
         menu = admin_panel.build_admin_main_keyboard(enforce_readiness=True)
         cb = button(menu,"v52:adminsvc:")
         desk = Desk(ROOT)
+        desk.ctx.bot_data.update(enforce_v52_readiness=True, legacy_only=False)
         listing = await desk.page(cb)
         assert button(listing,"v52:account:303:")
         all_items = await desk.page(button(listing,"v52:adminsvc:any:"))
-        assert button(all_items,"v52:svcq:a:any:")
+        search = button(all_items,"v52:svcq:a:any:")
+        await desk.page(search)
+        message = NS(text="Root scope lookup", reply_text=AsyncMock(return_value=desk.sent))
+        update = NS(effective_user=desk.actor, effective_chat=desk.chat, message=message)
+        assert await rep_bot._route_v52_fsm_text(update, desk.ctx)
+        result = message.reply_text.await_args.kwargs["reply_markup"]
+        assert button(result,"v52:account:303:")
         queue = await desk.page(button(all_items,"v52:rq:a_any:"))
         assert button(queue,"v52:adminsvc:any:")
-        denied = await Desk().tap(cb)
+        unauthorized = Desk()
+        unauthorized.ctx.bot_data.update(enforce_v52_readiness=True, legacy_only=False)
+        denied = await unauthorized.tap(cb)
         assert "v52:account:303" not in str(denied.edit_message_text.await_args)
     asyncio.run(check())

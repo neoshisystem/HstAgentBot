@@ -7,7 +7,7 @@ import database
 from runtime_workers import run_in_thread
 from notification_service import notification_bot
 from outbox_service import _atomic, enqueue_delivery
-from outbox_worker import DeliveryRejected, StaleDeliveryLease, deliver_one
+from outbox_worker import DeliveryEvidencePending, DeliveryRejected, StaleDeliveryLease, deliver_one
 
 
 PURPOSE = "scheduled_expiry_warning"
@@ -56,7 +56,7 @@ def stage_warning(conn, warning, *, now):
     return stage_warning_result(conn, warning, now=now)[0]
 
 
-def _account(conn, claim):
+def _account(conn, claim, *, clock=time.time):
     if claim["purpose"] == "operational_report":
         from operational_reporting import notice
         return notice(conn, claim)
@@ -75,29 +75,41 @@ def _account(conn, claim):
     bound = conn.execute("SELECT * FROM accounts WHERE id=? AND deleted_at IS NULL", (account_id,)).fetchone()
     if not bound or unsettled(conn, bound):
         return None
-    hint = conn.execute("SELECT * FROM service_telemetry WHERE account_id=?", (account_id,)).fetchone()
-    if hint:
-        import json
-        state = json.loads(hint["state_json"])
-        now = int(time.time())
-        if (hint["binding"] != telemetry_binding(bound) or not now-300 <= hint["observed_at"] <= now
-                or state.get("time_mode") != "dated" or state.get("enabled") is not True
-                or state.get("expires_at") != (expiry//1000 if expiry > 100000000000 else expiry)
-                or exhaustion(state, now) or state["expires_at"] <= now):
-            return None
     bot = notification_bot(conn, bound["seller_key"])
     if bot is None or bot["bot_id"] != claim["bot_id"]:
         return None
-    return conn.execute(
+    account = conn.execute(
         "SELECT a.id,a.account_code FROM accounts a "
         "JOIN bot_users u ON u.telegram_id=a.owner_tg_id AND u.is_blocked=0 "
         "WHERE a.id=? AND a.owner_tg_id=? AND a.expiry_time=? AND a.deleted_at IS NULL",
         (account_id, claim["chat_id"], expiry),
     ).fetchone()
+    if not account:
+        return None
+    hint = conn.execute("SELECT * FROM service_telemetry WHERE account_id=?", (account_id,)).fetchone()
+    if hint:
+        import json
+        from scheduler_service import tehran_period
+        state = json.loads(hint["state_json"])
+        now = int(clock())
+        if hint["binding"] != telemetry_binding(bound):
+            return None
+        expected_expiry = expiry//1000 if expiry > 100000000000 else expiry
+        if (hint["observed_at"] < now-300 and expected_expiry > now
+                and day == tehran_period(now)[0]):
+            # Wait for the existing monitor to refresh; never send using a
+            # stale hint or reopen a terminal/ambiguous Telegram delivery.
+            raise DeliveryEvidencePending("stale expiry evidence")
+        if (not now-300 <= hint["observed_at"] <= now
+                or state.get("time_mode") != "dated" or state.get("enabled") is not True
+                or state.get("expires_at") != expected_expiry
+                or exhaustion(state, now) or state["expires_at"] <= now):
+            return None
+    return account
 
 
-def _resource(conn, claim):
-    account = _account(conn, claim)
+def _resource(conn, claim, *, clock=time.time):
+    account = _account(conn, claim, clock=clock)
     if account is None:
         raise DeliveryRejected("expiry warning access changed")
     if claim["purpose"] == "operational_report":
@@ -123,8 +135,8 @@ def _deliver(bot_id, send, clock, limit):
             try:
                 deliver_one(
                     conn, delivery_id=row[0], now=int(clock()), clock=clock, lease_seconds=60,
-                    authorize_delivery=lambda db, claim: _account(db, claim) is not None,
-                    resolve_resource=_resource, send=send,
+                    authorize_delivery=lambda db, claim: _account(db, claim, clock=clock) is not None,
+                    resolve_resource=lambda db, claim: _resource(db, claim, clock=clock), send=send,
                 )
             except StaleDeliveryLease:
                 continue

@@ -20,6 +20,10 @@ class DeliveryRejected(DeliveryError):
     """The transport reported a definitive, non-retryable rejection."""
 
 
+class DeliveryEvidencePending(DeliveryError):
+    """Known pre-send evidence needs refresh; no transport attempt occurred."""
+
+
 class StaleDeliveryLease(DeliveryError):
     """A worker no longer owns the delivery lease."""
 
@@ -146,6 +150,8 @@ def deliver_one(
 
     try:
         allowed = authorize_delivery(conn, claim)
+    except DeliveryEvidencePending:
+        return record("pending", next_at=int(read_clock()) + 30, error="evidence_pending")
     except Exception:
         return record("delivery_blocked", error="acl_check_failed")
     if allowed is not True:
@@ -168,6 +174,8 @@ def deliver_one(
         resource = dict(resource)
         if "file_id" in resource and int(resource.get("file_bot_id") or 0) != bot_id:
             return record("delivery_blocked", error="file_id_bot_mismatch")
+    except DeliveryEvidencePending:
+        return record("pending", next_at=int(read_clock()) + 30, error="evidence_pending")
     except Exception:
         return record("delivery_blocked", error="resource_or_credential_unavailable")
 
@@ -210,5 +218,5 @@ def deliver_one(
 
 
 __all__ = [
-    "DeliveryError", "DeliveryRejected", "StaleDeliveryLease", "retry_delay", "deliver_one",
+    "DeliveryError", "DeliveryRejected", "DeliveryEvidencePending", "StaleDeliveryLease", "retry_delay", "deliver_one",
 ]

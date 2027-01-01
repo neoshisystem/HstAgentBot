@@ -165,6 +165,7 @@ def test_c01_caller_supplied_representative_never_authorizes_navigation(lab, cas
 _PRIMARY_AFFORDANCES = {
     "admin": {"panels": "v52:panels", "bots": "v52:bots", "domains": "v52:domains",
               "cards": "v52:cards", "plans": "v52:plans", "shop": "v52:shop", "salestatus": "v52:salestatus",
+              "adminsvc": "v52:adminsvc:active:1",
               "tickets": "v52:tickets", "ticketsettings": "v52:ticketsettings",
               "abuse_admin": "v52:abuse:list", "tiers": "v52:tiers",
               "forums": "v52:forums:root", "coupons": "v52:coupons"},
@@ -589,7 +590,7 @@ def test_enforced_all_closed_primary_capabilities_remain_visible(lab, monkeypatc
     buttons = _observed_primary_buttons(persona, markup)
     # This entry point switches the configured root into each workspace.
     gated = {key: route for key, route in _PRIMARY_AFFORDANCES[persona].items()
-             if key not in {"orders", "salestatus", "issuance"}}
+             if key not in {"orders", "salestatus", "issuance", "adminsvc"}}
     assert "v52:ri" not in buttons and "v52:featurehelp:issuance" not in buttons
     expected = {"v52:featurehelp:" + key for key in gated}
     assert {route for route in buttons if route.startswith("v52:featurehelp:")} == expected
@@ -599,6 +600,7 @@ def test_enforced_all_closed_primary_capabilities_remain_visible(lab, monkeypatc
         assert buttons["v52:orders"] == "📋 سفارش‌های من"
     if persona == "admin":
         assert buttons["v52:salestatus"] == "وضعیت فروش سرویس"
+        assert buttons["v52:adminsvc:active:1"] == "📋 فهرست سرویس‌ها"
     assert "user:buy_service" not in buttons
     assert all(len(route.encode()) <= 64 for route in buttons)
 
